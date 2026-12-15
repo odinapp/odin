@@ -262,6 +262,8 @@ function main() {
     if (location.pathname !== `/d/${typed.id}`) history.replaceState(null, '', `/d/${typed.id}`);
     open(typed);
   });
+  // A new link in the same tab only changes the hash, so start over from it.
+  addEventListener('hashchange', () => location.reload());
   $('download').addEventListener('click', () => download());
   $('cancel').addEventListener('click', () => ctrl?.abort());
 
