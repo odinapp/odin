@@ -4,11 +4,8 @@
 
 list(APPEND FLUTTER_PLUGIN_LIST
   bitsdojo_window_windows
-  clipboard
   connectivity_plus
-  desktop_drop
   flutter_timezone
-  permission_handler_windows
   share_plus
   url_launcher_windows
 )

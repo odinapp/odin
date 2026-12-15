@@ -27,16 +27,13 @@ environment:
 # the latest version available on pub.dev. To see which dependencies have newer
 # versions available, run `flutter pub outdated`.
 dependencies:
-  aes_crypt_null_safe: ^3.1.1
   archive: ^4.0.9
   auto_route: ^11.1.0
   bitsdojo_window: ^0.1.6
-  clipboard: ^3.0.14
   collection: ^1.19.1
   connectivity_plus: ^7.0.0
   cross_file: ^0.3.3+1
   cupertino_icons: ^1.0.5
-  desktop_drop: ^0.7.0
   device_info_plus: ^12.3.0
   dio: ^5.9.2
   file_picker: ^8.3.0
@@ -49,7 +46,6 @@ dependencies:
   fluttertoast: ^9.0.0
   get_it: ^9.2.1
   google_fonts: ^6.3.3
-  http: ^1.2.2
   intl: ^0.20.2
   json_annotation: ^4.6.0
   logger: ^2.7.0
@@ -58,9 +54,7 @@ dependencies:
   package_info_plus: ^9.0.0
   path: ^1.8.2
   path_provider: ^2.0.11
-  permission_handler: ^12.0.1
   provider: ^6.0.3
-  qr_flutter: ^4.0.0
   rxdart: ^0.28.0
   open_filex: ^4.4.0
   share_plus: ^10.0.0

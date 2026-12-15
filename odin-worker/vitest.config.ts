@@ -4,9 +4,11 @@ export default defineWorkersConfig({
   test: {
     poolOptions: {
       workers: {
-        wrangler: { configPath: './wrangler.toml' },
+        main: './src/index.ts',
         isolatedStorage: false,
         miniflare: {
+          compatibilityDate: '2025-03-24',
+          compatibilityFlags: ['nodejs_compat'],
           kvNamespaces: ['KV_METADATA'],
           r2Buckets: ['R2_BUCKET'],
           bindings: {
