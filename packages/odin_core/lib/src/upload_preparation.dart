@@ -4,168 +4,109 @@ import 'dart:math';
 import 'package:archive/archive_io.dart';
 import 'package:path/path.dart' as p;
 
-final class PreparedUpload {
-  PreparedUpload({
-    required this.filesToUpload,
-    required this.totalFileSize,
-    required this.inputCount,
-    required this.usedCombinedZip,
-    required this.downloadFileName,
-    required this.originalFiles,
-    required this.originalTotalFileSize,
-    required this.tempArtifacts,
-  });
+/// The file to encrypt, and the v3 manifest that describes it.
+typedef PreparedSource = ({
+  String path,
+  bool isTempZip,
+  Map<String, Object?> manifest,
+  String summary,
+});
 
-  final List<File> filesToUpload;
-  final int totalFileSize;
-  final int inputCount;
-  final bool usedCombinedZip;
-  final String downloadFileName;
-  final List<PreparedFileEntry> originalFiles;
-  final int originalTotalFileSize;
-  final List<File> tempArtifacts;
-
-  String? get archivePath => usedCombinedZip && filesToUpload.isNotEmpty
-      ? filesToUpload.first.path
-      : null;
-
-  Future<void> cleanupTempArtifacts() async {
-    for (final file in tempArtifacts) {
-      if (await file.exists()) {
-        await file.delete();
-      }
-    }
-  }
-}
-
-final class PreparedFileEntry {
-  PreparedFileEntry({required this.path, required this.size});
-
-  final String path;
-  final int size;
-
-  Map<String, dynamic> toJson() => <String, dynamic>{
-    'path': path,
-    'size': size,
-  };
-}
-
-Future<PreparedUpload> prepareUploadInputs({
-  required List<String> inputPaths,
+/// A single file is used in place. Several inputs, or any folder, are zipped
+/// with STORE (no compression) into [tempDirectory]: the content is streamed,
+/// never buffered whole.
+Future<PreparedSource> prepareSource(
+  List<String> inputPaths, {
   Directory? tempDirectory,
-  bool zipIfMultiple = false,
 }) async {
   if (inputPaths.isEmpty) {
     throw ArgumentError.value(inputPaths, 'inputPaths', 'Must not be empty.');
   }
-
-  final normalized = inputPaths.map(p.normalize).toList(growable: false);
-  var hasDirectory = false;
-  final files = <File>[];
-  final directories = <Directory>[];
-  final originalFiles = <PreparedFileEntry>[];
-  var originalTotal = 0;
-
-  for (final path in normalized) {
-    final type = await FileSystemEntity.type(path, followLinks: true);
-    switch (type) {
+  final entries = <(File, String)>[];
+  var single = inputPaths.length == 1;
+  for (final raw in inputPaths) {
+    final path = p.normalize(raw);
+    switch (await FileSystemEntity.type(path)) {
       case FileSystemEntityType.file:
-        final file = File(path);
-        files.add(file);
-        final size = await file.length();
-        originalTotal += size;
-        originalFiles.add(
-          PreparedFileEntry(path: p.basename(file.path), size: size),
-        );
+        entries.add((File(path), p.basename(path)));
       case FileSystemEntityType.directory:
-        hasDirectory = true;
-        final dir = Directory(path);
-        directories.add(dir);
-        await for (final entity in dir.list(
-          recursive: true,
-          followLinks: true,
-        )) {
-          if (entity is! File) continue;
-          final relative = p.relative(entity.path, from: dir.path);
-          final entryPath = p.join(p.basename(dir.path), relative);
-          final size = await entity.length();
-          originalTotal += size;
-          originalFiles.add(PreparedFileEntry(path: entryPath, size: size));
+        single = false;
+        // A lone folder extracts into a directory named after it already.
+        final root = [if (inputPaths.length > 1) p.basename(path)];
+        await for (final e in Directory(path).list(recursive: true)) {
+          if (e is! File) continue;
+          final rel = p.split(p.relative(e.path, from: path));
+          entries.add((e, p.posix.joinAll([...root, ...rel])));
         }
       case FileSystemEntityType.notFound:
         throw FileSystemException('Input path not found', path);
-      case FileSystemEntityType.link:
-      case FileSystemEntityType.unixDomainSock:
-      case FileSystemEntityType.pipe:
+      default:
         throw FileSystemException('Unsupported input path type', path);
     }
   }
 
-  if (!hasDirectory && !(zipIfMultiple && normalized.length > 1)) {
-    var total = 0;
-    for (final file in files) {
-      total += await file.length();
-    }
-    return PreparedUpload(
-      filesToUpload: files,
-      totalFileSize: total,
-      inputCount: normalized.length,
-      usedCombinedZip: false,
-      downloadFileName: p.basename(files.first.path),
-      originalFiles: originalFiles,
-      originalTotalFileSize: originalTotal,
-      tempArtifacts: const <File>[],
+  final files = [
+    for (final (f, name) in entries) {'path': name, 'size': await f.length()},
+  ];
+  final summary = inputPaths.length == 1
+      ? p.basename(p.normalize(inputPaths.first))
+      : '${inputPaths.length} files';
+
+  if (single) {
+    final (file, name) = entries.single;
+    return (
+      path: file.path,
+      isTempZip: false,
+      manifest: {
+        'name': name,
+        'size': files.single['size'],
+        'zipped': false,
+        'fileCount': 1,
+        'files': files,
+      },
+      summary: summary,
     );
   }
 
-  final tempRoot = tempDirectory ?? Directory.systemTemp;
-  if (!await tempRoot.exists()) {
-    await tempRoot.create(recursive: true);
-  }
-
-  final randomSuffix = Random.secure().nextInt(1 << 32).toRadixString(16);
+  final tmp = tempDirectory ?? Directory.systemTemp;
+  await tmp.create(recursive: true);
   final zipPath = p.join(
-    tempRoot.path,
-    'odin_upload_${DateTime.now().millisecondsSinceEpoch}_$randomSuffix.zip',
+    tmp.path,
+    'odin_upload_${DateTime.now().microsecondsSinceEpoch}_'
+    '${Random.secure().nextInt(1 << 32).toRadixString(16)}.zip',
   );
-  final zipFile = File(zipPath);
-
-  final encoder = ZipFileEncoder();
-  encoder.create(zipPath);
+  final encoder = ZipFileEncoder()..create(zipPath);
   try {
-    for (final dir in directories) {
-      await encoder.addDirectory(dir, includeDirName: true);
+    for (final (file, name) in entries) {
+      final input = InputFileStream(file.path);
+      try {
+        encoder.addArchiveFile(
+          ArchiveFile.stream(name, input)
+            ..compression = CompressionType.none
+            ..lastModTime =
+                (await file.lastModified()).millisecondsSinceEpoch ~/ 1000,
+        );
+      } finally {
+        await input.close();
+      }
     }
-    for (final file in files) {
-      await encoder.addFile(file, p.basename(file.path));
-    }
-  } finally {
     await encoder.close();
+  } catch (_) {
+    await File(zipPath).delete().catchError((_) => File(zipPath));
+    rethrow;
   }
 
-  final size = await zipFile.length();
-  final downloadFileName = _deriveArchiveName(
-    files: files,
-    directories: directories,
+  final onlyDir = inputPaths.length == 1;
+  return (
+    path: zipPath,
+    isTempZip: true,
+    manifest: {
+      'name': onlyDir ? '$summary.zip' : 'files.zip',
+      'size': await File(zipPath).length(),
+      'zipped': true,
+      'fileCount': files.length,
+      'files': files,
+    },
+    summary: summary,
   );
-  return PreparedUpload(
-    filesToUpload: <File>[zipFile],
-    totalFileSize: size,
-    inputCount: normalized.length,
-    usedCombinedZip: true,
-    downloadFileName: downloadFileName,
-    originalFiles: originalFiles,
-    originalTotalFileSize: originalTotal,
-    tempArtifacts: <File>[zipFile],
-  );
-}
-
-String _deriveArchiveName({
-  required List<File> files,
-  required List<Directory> directories,
-}) {
-  if (files.isEmpty && directories.length == 1) {
-    return '${p.basename(directories.first.path)}.zip';
-  }
-  return 'files.zip';
 }

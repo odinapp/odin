@@ -6,7 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 void main() {
-  group('prepareUploadInputs', () {
+  group('prepareSource', () {
     late Directory tempDir;
 
     setUp(() async {
@@ -17,77 +17,68 @@ void main() {
       await tempDir.delete(recursive: true);
     });
 
-    test('returns raw files for file-only input', () async {
-      final fileA = File(p.join(tempDir.path, 'a.txt'))..writeAsStringSync('a');
-      final fileB = File(p.join(tempDir.path, 'b.txt'))
-        ..writeAsStringSync('bb');
+    test('uses a single file in place', () async {
+      final file = File(p.join(tempDir.path, 'a.txt'))..writeAsStringSync('ab');
 
-      final prepared = await prepareUploadInputs(
-        inputPaths: <String>[fileA.path, fileB.path],
-      );
+      final src = await prepareSource([file.path]);
 
-      expect(prepared.usedCombinedZip, isFalse);
-      expect(prepared.filesToUpload.map((f) => f.path), [
-        fileA.path,
-        fileB.path,
-      ]);
-      expect(prepared.totalFileSize, fileA.lengthSync() + fileB.lengthSync());
-      expect(prepared.tempArtifacts, isEmpty);
-      expect(prepared.downloadFileName, 'a.txt');
-      expect(prepared.originalFiles.length, 2);
+      expect(src.path, file.path);
+      expect(src.isTempZip, isFalse);
+      expect(src.manifest, {
+        'name': 'a.txt',
+        'size': 2,
+        'zipped': false,
+        'fileCount': 1,
+        'files': [
+          {'path': 'a.txt', 'size': 2},
+        ],
+      });
     });
 
-    test(
-      'creates combined zip for directory input preserving root folder',
-      () async {
-        final root = Directory(p.join(tempDir.path, 'folder'))..createSync();
-        final nested = Directory(p.join(root.path, 'nested'))..createSync();
-        final file = File(p.join(nested.path, 'file.txt'))
-          ..writeAsStringSync('hello');
+    test('zips a lone folder with STORE, relative to the folder', () async {
+      final root = Directory(p.join(tempDir.path, 'folder'));
+      File(p.join(root.path, 'nested', 'file.txt'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('hello hello hello hello');
 
-        final prepared = await prepareUploadInputs(
-          inputPaths: <String>[root.path],
-        );
+      final src = await prepareSource([root.path], tempDirectory: tempDir);
 
-        expect(prepared.usedCombinedZip, isTrue);
-        expect(prepared.filesToUpload.length, 1);
-
-        final archiveBytes = prepared.filesToUpload.first.readAsBytesSync();
-        final archive = ZipDecoder().decodeBytes(archiveBytes);
-        final names = archive.files.map((f) => f.name).toList(growable: false);
-        expect(names, contains('folder/nested/file.txt'));
-        expect(
-          prepared.totalFileSize,
-          prepared.filesToUpload.first.lengthSync(),
-        );
-        expect(prepared.downloadFileName, 'folder.zip');
-        expect(prepared.originalFiles.first.path, 'folder/nested/file.txt');
-
-        await prepared.cleanupTempArtifacts();
-        expect(prepared.filesToUpload.first.existsSync(), isFalse);
-        expect(file.existsSync(), isTrue);
-      },
-    );
-
-    test('creates one combined zip for mixed file and directory', () async {
-      final file = File(p.join(tempDir.path, 'top.txt'))
-        ..writeAsStringSync('t');
-      final root = Directory(p.join(tempDir.path, 'dir'))..createSync();
-      File(p.join(root.path, 'inside.txt')).writeAsStringSync('i');
-
-      final prepared = await prepareUploadInputs(
-        inputPaths: <String>[file.path, root.path],
+      expect(src.isTempZip, isTrue);
+      final archive = ZipDecoder().decodeBytes(
+        File(src.path).readAsBytesSync(),
       );
+      final entry = archive.files.single;
+      expect(entry.name, 'nested/file.txt');
+      expect(entry.compression, CompressionType.none);
+      expect(String.fromCharCodes(entry.content), 'hello hello hello hello');
+      expect(src.manifest['name'], 'folder.zip');
+      expect(src.manifest['size'], File(src.path).lengthSync());
+      expect(src.manifest['zipped'], isTrue);
+      expect(src.manifest['files'], [
+        {'path': 'nested/file.txt', 'size': 23},
+      ]);
+    });
 
-      expect(prepared.usedCombinedZip, isTrue);
-      expect(prepared.filesToUpload.length, 1);
+    test('zips several files into files.zip', () async {
+      final a = File(p.join(tempDir.path, 'top.txt'))..writeAsStringSync('t');
+      final b = File(p.join(tempDir.path, 'two.txt'))..writeAsStringSync('tw');
+
+      final src = await prepareSource([a.path, b.path], tempDirectory: tempDir);
 
       final archive = ZipDecoder().decodeBytes(
-        prepared.filesToUpload.first.readAsBytesSync(),
+        File(src.path).readAsBytesSync(),
       );
-      final names = archive.files.map((f) => f.name).toList(growable: false);
-      expect(names, contains('top.txt'));
-      expect(names, contains('dir/inside.txt'));
+      expect(archive.files.map((f) => f.name), ['top.txt', 'two.txt']);
+      expect(src.manifest['name'], 'files.zip');
+      expect(src.manifest['fileCount'], 2);
+      expect(src.summary, '2 files');
+    });
+
+    test('a missing path throws', () async {
+      expect(
+        () => prepareSource([p.join(tempDir.path, 'nope')]),
+        throwsA(isA<FileSystemException>()),
+      );
     });
   });
 }

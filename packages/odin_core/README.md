@@ -1,26 +1,43 @@
 # odin_core
 
-Pure Dart core client for Odin upload/download APIs.
+Pure Dart client for the Odin v3 API, shared by the Flutter app and the CLI.
 
 ## What it provides
 
-- API client + repository for:
-  - anonymous upload
-  - metadata fetch
-  - download
-- Shared token parser/builder for:
-  - plain file code (`abc123`)
-  - full URL (`https://.../d/abc123`)
-  - encrypted share URL with fragment key (`#k=...&v=1`)
-- Upload preparation pipeline:
-  - files-only uploads
-  - directory + multi-file zip preparation
-- Client-side encryption/decryption container logic used by app + CLI
-- Typed result/failure models for consistent error handling
+- `odin_v3.dart`: the codec. HKDF-SHA256 keys from the share secret and a
+  per-upload salt, a STREAM payload over AES-256-GCM in 1 MiB chunks, and a
+  sealed manifest (name, size, file list).
+- `share_code.dart`: the share code. An 8-symbol id (made by the server) and a
+  20-symbol secret (made on the sender's device), as a link
+  (`https://odin.prismwalls.com/d/<ID>#<SECRET>`) or a typed code
+  (`K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV`).
+- `OdinRepository`:
+  - `prepareUpload` zips several inputs or a folder (STORE, no compression)
+    and makes the secret and salt.
+  - `runUpload` encrypts and sends 8 MiB parts, 3 at a time, and resumes from
+    a persisted `UploadJob`.
+  - `fetchInfo` decrypts the manifest.
+  - `download` streams and decrypts to `<name>.<ID>.odin-part`, resumes with
+    `Range`, and extracts archives safely.
+  - `delete` and `fetchConfig`.
+- `Result<S, F>` with `OdinFailure` (an `OdinFailureReason` plus a message).
+  Repository methods never throw.
 
-## Encryption behavior
+## Encryption
 
-- Upload encryption is enabled by default in repository requests.
-- Decryption key is embedded in share token fragment (`#k=...`) and is never sent to backend query params.
-- Download path auto-detects encrypted payloads and decrypts when key is present.
-- Legacy plaintext downloads remain supported.
+Encryption is end-to-end. The secret never leaves the sender's device except
+inside the link or code the sender shares. The server stores only ciphertext,
+the salt and the sealed manifest, so it cannot read file contents or names. It
+does see the ciphertext size, which is close to the plaintext size. The link's
+secret is in the URL fragment, which browsers do not send to the server.
+
+A wrong secret fails the manifest's authentication tag (`wrongCode`). An
+unknown or expired id is a 404 (`notFound`).
+
+## Tests
+
+```bash
+fvm dart test
+```
+
+`test/fake_worker.dart` is an in-memory loopback fake of the v3 worker routes.

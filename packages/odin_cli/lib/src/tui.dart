@@ -1,24 +1,15 @@
 import 'dart:io';
 
 import 'package:dart_tui/dart_tui.dart';
-import 'package:dio/dio.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:odin_core/odin_core.dart';
 import 'package:path/path.dart' as p;
 
 import 'cli_storage.dart';
 
-/// Turn clipboard text into an 8-char file code when possible (raw code, URL, or line paste).
-String _normalizeClipboardToToken(String raw) {
-  final line = raw.split(RegExp(r'[\r\n]+')).first.trim();
-  if (line.isEmpty) return '';
-  try {
-    return parseShareToken(line).fileCode;
-  } on FormatException {
-    final m = RegExp(r'[A-Za-z0-9]{8}').firstMatch(line);
-    if (m != null) return m.group(0)!;
-    return line;
-  }
-}
+/// The first line of pasted text: a link or a typed code.
+String _normalizeClipboardToToken(String raw) =>
+    raw.split(RegExp(r'[\r\n]+')).first.trim();
 
 String _pendingTimeLeft(PendingUpload u) {
   final d = u.expiresAt.difference(DateTime.now());
@@ -44,8 +35,9 @@ String _pendingLineLabel(PendingUpload u) {
       ? '${summary.substring(0, 37)}...'
       : summary;
   final time = _pendingTimeLeft(u);
-  if (short.isEmpty) return '${u.shareToken}  ($time)';
-  return '${u.shareToken}  ($time)  $short';
+  final code = u.code?.typed ?? '${u.id} (unfinished)';
+  if (short.isEmpty) return '$code  ($time)';
+  return '$code  ($time)  $short';
 }
 
 /// Determinate bar matching [ProgressModel] glyphs, with a gradient on the filled segment.
@@ -97,12 +89,12 @@ final class _UploadProgressMsg extends Msg {
 
 final class _UploadCompletedMsg extends Msg {
   _UploadCompletedMsg(this.result);
-  final Result<UploadFilesSuccess, UploadFilesFailure> result;
+  final Result<UploadResult, OdinFailure> result;
 }
 
 final class _MetadataCompletedMsg extends Msg {
   _MetadataCompletedMsg(this.result);
-  final Result<FetchFilesMetadataSuccess, FetchFilesMetadataFailure> result;
+  final Result<FileInfo, OdinFailure> result;
 }
 
 final class _DownloadProgressMsg extends Msg {
@@ -113,7 +105,7 @@ final class _DownloadProgressMsg extends Msg {
 
 final class _DownloadCompletedMsg extends Msg {
   _DownloadCompletedMsg(this.result);
-  final Result<DownloadFileSuccess, DownloadFileFailure> result;
+  final Result<DownloadResult, OdinFailure> result;
 }
 
 final class _PendingUploadsUpdatedMsg extends Msg {
@@ -163,12 +155,12 @@ final class _TuiKeys implements KeyMap {
     help: (
       key: 'c',
       description:
-          'copy token (after upload / pending list) · clear pick (upload)',
+          'copy link (after upload / pending list) · clear pick (upload)',
     ),
   );
   static const pasteToken = KeyBinding(
     keys: <String>['right'],
-    help: (key: '→', description: 'paste clipboard at end of token field'),
+    help: (key: '→', description: 'paste clipboard at end of the code field'),
   );
   static const pendingDelete = KeyBinding(
     keys: <String>['d'],
@@ -193,6 +185,7 @@ final class _TuiKeys implements KeyMap {
 final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   _OdinTuiModel({
     required this.repo,
+    required this.linkBase,
     required this.program,
     required this.screen,
     required this.menu,
@@ -204,7 +197,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     this.metadataError,
     this.selectedInputs = const <String>[],
     this.downloadToken = '',
-    this.lastToken,
+    this.lastCode,
     this.lastPath,
     this.errorMessage,
     this.uploadFraction = 0,
@@ -236,6 +229,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   factory _OdinTuiModel.initial({
     required OdinRepository repo,
+    required Uri linkBase,
     required Program program,
     required OdinStorage storage,
     List<PendingUpload> pendingUploads = const <PendingUpload>[],
@@ -243,6 +237,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   }) {
     return _OdinTuiModel(
       repo: repo,
+      linkBase: linkBase,
       program: program,
       storage: storage,
       pendingUploads: pendingUploads,
@@ -254,6 +249,9 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   }
 
   final OdinRepository repo;
+
+  /// Share links are `<linkBase>/d/<id>#<secret>`.
+  final Uri linkBase;
   final Program program;
   final _Screen screen;
   final SelectListModel menu;
@@ -265,7 +263,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   final String? metadataError;
   final List<String> selectedInputs;
   final String downloadToken;
-  final String? lastToken;
+  final ShareCode? lastCode;
   final String? lastPath;
   final String? errorMessage;
   final double uploadFraction;
@@ -304,7 +302,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     String? metadataError,
     List<String>? selectedInputs,
     String? downloadToken,
-    String? lastToken,
+    ShareCode? lastCode,
     String? lastPath,
     String? errorMessage,
     double? uploadFraction,
@@ -327,6 +325,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   }) {
     return _OdinTuiModel(
       repo: repo,
+      linkBase: linkBase,
       program: program,
       screen: screen ?? this.screen,
       menu: menu ?? this.menu,
@@ -342,7 +341,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           : (metadataError ?? this.metadataError),
       selectedInputs: selectedInputs ?? this.selectedInputs,
       downloadToken: downloadToken ?? this.downloadToken,
-      lastToken: lastToken ?? this.lastToken,
+      lastCode: lastCode ?? this.lastCode,
       lastPath: lastPath ?? this.lastPath,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       uploadFraction: uploadFraction ?? this.uploadFraction,
@@ -499,8 +498,8 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           copyWith(
             screen: _Screen.downloadToken,
             tokenInput: TextInputModel(
-              label: 'Token:',
-              placeholder: 'Paste token and press enter',
+              label: 'Link or code:',
+              placeholder: 'Paste a link or type a code, then press enter',
               value: '',
               cursorPos: 0,
             ),
@@ -571,10 +570,13 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
     if (msg is KeyMsg && msg.key == 'c') {
       final i = pl.cursor.clamp(0, pendingUploads.length - 1);
-      final token = pendingUploads[i].shareToken;
+      final code = pendingUploads[i].code;
+      if (code == null) {
+        return (copyWith(pendingNotice: 'This upload did not finish.'), null);
+      }
       return (
-        copyWith(pendingNotice: 'Copied token $token'),
-        setClipboard(token),
+        copyWith(pendingNotice: 'Copied link for ${code.typed}'),
+        setClipboard(code.link(linkBase).toString()),
       );
     }
 
@@ -596,50 +598,36 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   void _deletePendingOnServer(PendingUpload upload) {
     Future<void>(() async {
-      try {
-        if (upload.deleteUrl.isEmpty) {
-          program.send(
-            _PendingDeleteResultMsg(
-              ok: false,
-              message: 'No delete URL stored for this upload.',
-            ),
-          );
-          return;
-        }
-        final dio = Dio(
-          BaseOptions(
-            connectTimeout: const Duration(seconds: 25),
-            receiveTimeout: const Duration(seconds: 25),
-            validateStatus: (code) => code != null && code < 500,
-            followRedirects: true,
-            responseType: ResponseType.plain,
+      final ownerSecret = upload.ownerSecret;
+      if (ownerSecret == null) {
+        program.send(
+          _PendingDeleteResultMsg(
+            ok: false,
+            message: 'This upload never reached the server.',
           ),
         );
-        final response = await dio.get<dynamic>(upload.deleteUrl);
-        final code = response.statusCode ?? 0;
-        final ok = code >= 200 && code < 400;
-        if (ok) {
-          await storage.init();
-          final list = (await storage.loadPendingUploads())
-              .where((u) => u.id != upload.id)
-              .toList();
-          await storage.savePendingUploads(list);
-          final fresh = list
-              .where((u) => u.expiresAt.isAfter(DateTime.now()))
-              .toList();
-          program.send(_PendingUploadsUpdatedMsg(fresh));
-          program.send(_PendingDeleteResultMsg(ok: true));
-        } else {
-          program.send(
-            _PendingDeleteResultMsg(
-              ok: false,
-              message: 'Delete failed (HTTP $code)',
-            ),
-          );
-        }
-      } on Object catch (e) {
-        program.send(_PendingDeleteResultMsg(ok: false, message: '$e'));
+        return;
       }
+      final result = await repo.delete(upload.id, ownerSecret);
+      if (result case Failure(:final value)) {
+        program.send(_PendingDeleteResultMsg(ok: false, message: '$value'));
+        return;
+      }
+      try {
+        await storage.init();
+        final list = (await storage.loadPendingUploads())
+            .where((u) => u.id != upload.id)
+            .toList();
+        await storage.savePendingUploads(list);
+        program.send(
+          _PendingUploadsUpdatedMsg(
+            list.where((u) => u.expiresAt.isAfter(DateTime.now())).toList(),
+          ),
+        );
+      } on Object {
+        // Deleted on the server; the local list is only a convenience.
+      }
+      program.send(_PendingDeleteResultMsg(ok: true));
     });
   }
 
@@ -738,7 +726,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           return (
             copyWith(
               screen: _Screen.uploadDone,
-              lastToken: success.token,
+              lastCode: success.code,
               clearError: true,
               cancelToken: CancelToken(),
             ),
@@ -749,7 +737,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           return (
             copyWith(
               screen: _Screen.error,
-              errorMessage: failure.message ?? 'Upload failed',
+              errorMessage: 'Upload failed: $failure',
               cancelToken: CancelToken(),
             ),
             null,
@@ -763,10 +751,10 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   (Model, Cmd?) _updateUploadDone(Msg msg) {
     if (msg is! KeyMsg) return (this, null);
-    if (msg.key == 'c' && (lastToken?.isNotEmpty ?? false)) {
+    if (msg.key == 'c' && lastCode != null) {
       return (
-        copyWith(statusBanner: 'Token copied to clipboard.'),
-        setClipboard(lastToken!),
+        copyWith(statusBanner: 'Link copied to clipboard.'),
+        setClipboard(lastCode!.link(linkBase).toString()),
       );
     }
     if (msg.key == 'enter' || msg.key == 'esc') {
@@ -799,21 +787,18 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     }
     if (msg is KeyMsg && msg.key == 'enter') {
       final token = input.value.trim();
-      if (token.isEmpty) {
-        return (
-          copyWith(
-            screen: _Screen.error,
-            errorMessage: 'Token cannot be empty.',
-          ),
-          null,
-        );
+      final ShareCode code;
+      try {
+        code = ShareCode.parse(token);
+      } on FormatException catch (e) {
+        return (copyWith(screen: _Screen.error, errorMessage: e.message), null);
       }
       final picker = FilePickerModel(
         currentDir: Directory.current.path,
         allowedExtensions: const <String>[],
         height: 10,
       );
-      _startFetchMetadata(token);
+      _startFetchMetadata(code);
       return (
         copyWith(
           screen: _Screen.downloadPickDir,
@@ -837,12 +822,11 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       return result.resolve(
         (success) {
           final rows = <List<String>>[
-            for (final file
-                in success.filesMetadata.files ?? const <FileMetadata>[])
+            for (final file in success.files)
               <String>[
-                p.basename(file.path ?? ''),
-                file.path ?? '',
-                file.size == null ? '' : formatBytes(file.size!),
+                p.basename(file.path),
+                file.path,
+                formatBytes(file.size),
               ],
           ];
           final table = TableModel(
@@ -858,10 +842,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         },
         (failure) {
           return (
-            copyWith(
-              metadataError: failure.message ?? 'Could not load metadata',
-              clearMetadata: true,
-            ),
+            copyWith(metadataError: '$failure', clearMetadata: true),
             null,
           );
         },
@@ -927,7 +908,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           return (
             copyWith(
               screen: _Screen.downloadDone,
-              lastPath: success.outputPath,
+              lastPath: success.path,
               clearError: true,
             ),
             null,
@@ -937,7 +918,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           return (
             copyWith(
               screen: _Screen.error,
-              errorMessage: failure.message ?? 'Download failed',
+              errorMessage: 'Download failed: $failure',
             ),
             null,
           );
@@ -963,37 +944,16 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     return (this, null);
   }
 
-  void _persistPendingUpload(UploadFilesSuccess success) {
-    final paths = List<String>.from(selectedInputs);
+  void _persistPendingUpload(UploadResult success) {
+    final summary = _fileSummaryFromPaths(selectedInputs);
     Future<void>(() async {
       try {
-        final deleteUrl = success.deleteToken ?? '';
-        await storage.init();
-        var list = await storage.loadPendingUploads();
-        list = list.where((u) => u.expiresAt.isAfter(DateTime.now())).toList();
-        if (deleteUrl.isNotEmpty) {
-          list = list.where((u) => u.deleteUrl != deleteUrl).toList();
-        }
-        final now = DateTime.now();
-        final summaryLabel = _fileSummaryFromPaths(paths);
-        list.insert(
-          0,
-          PendingUpload(
-            id: now.millisecondsSinceEpoch.toString(),
-            shareToken: success.token,
-            deleteUrl: deleteUrl,
-            expiresAt: now.add(Duration(hours: kPendingUploadTtlHours)),
-            createdAt: now,
-            fileSummary: summaryLabel.isEmpty ? null : summaryLabel,
-          ),
+        final fresh = await recordPendingUpload(
+          storage,
+          success,
+          summary.isEmpty ? null : summary,
         );
-        await storage.savePendingUploads(list);
-        final fresh = await storage.loadPendingUploads();
-        program.send(
-          _PendingUploadsUpdatedMsg(
-            fresh.where((u) => u.expiresAt.isAfter(DateTime.now())).toList(),
-          ),
-        );
+        program.send(_PendingUploadsUpdatedMsg(fresh));
       } on Object {
         // Ignore persistence failures (read-only home, etc.).
       }
@@ -1002,43 +962,23 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   void _startUpload(CancelToken token) {
     Future<void>(() async {
-      try {
-        final result = await repo.uploadFilesAnonymous(
-          request: UploadFilesRequest(
-            files: const <File>[],
-            inputPaths: selectedInputs,
-            cancelToken: token,
-            onSendProgress: (sent, total) =>
-                program.send(_UploadProgressMsg(sent, total)),
-          ),
-        );
-        program.send(_UploadCompletedMsg(result));
-      } on FileSystemException catch (e) {
-        program.send(
-          _UploadCompletedMsg(
-            Failure(
-              UploadFilesFailure(
-                message: 'Input error: ${e.path ?? ''} ${e.message}',
-              ),
-            ),
-          ),
-        );
-      } catch (e) {
-        program.send(
-          _UploadCompletedMsg(
-            Failure(UploadFilesFailure(message: e.toString())),
-          ),
-        );
-      }
+      final job = await repo.prepareUpload(selectedInputs);
+      final result = switch (job) {
+        Failure(:final value) => Failure<UploadResult, OdinFailure>(value),
+        Success(:final value) => await repo.runUpload(
+          value,
+          cancelToken: token,
+          onProgress: (sent, total) =>
+              program.send(_UploadProgressMsg(sent, total)),
+        ),
+      };
+      program.send(_UploadCompletedMsg(result));
     });
   }
 
-  void _startFetchMetadata(String token) {
+  void _startFetchMetadata(ShareCode code) {
     Future<void>(() async {
-      final result = await repo.fetchFilesMetadata(
-        request: FetchFilesMetadataRequest(token: token),
-      );
-      program.send(_MetadataCompletedMsg(result));
+      program.send(_MetadataCompletedMsg(await repo.fetchInfo(code)));
     });
   }
 
@@ -1061,14 +1001,12 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   void _startDownload(String dir, CancelToken token) {
     Future<void>(() async {
-      final result = await repo.downloadFile(
-        request: DownloadFileRequest(
-          token: downloadToken,
-          savePath: dir,
-          cancelToken: token,
-          onReceiveProgress: (received, total) =>
-              program.send(_DownloadProgressMsg(received, total)),
-        ),
+      final result = await repo.download(
+        ShareCode.parse(downloadToken),
+        dir,
+        cancelToken: token,
+        onProgress: (received, total) =>
+            program.send(_DownloadProgressMsg(received, total)),
       );
       program.send(_DownloadCompletedMsg(result));
     });
@@ -1119,7 +1057,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           body.writeln();
           body.writeln(
             const Style(isDim: true).render(
-              'Select "Pending uploads" to scroll, copy token (c), or delete on server (d).',
+              'Select "Pending uploads" to scroll, copy link (c), or delete on server (d).',
             ),
           );
         }
@@ -1204,9 +1142,9 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       case _Screen.uploadDone:
         body.writeln(_sectionTitle('Upload complete'));
         body.writeln();
-        final tok = lastToken ?? '';
+        final tok = lastCode?.link(linkBase).toString() ?? '';
         final tokenLine = joinHorizontal(0.0, <String>[
-          const Style(isBold: true).render('Token  '),
+          const Style(isBold: true).render('Link  '),
           if (plainUi)
             Style(foregroundRgb: const RgbColor(166, 227, 161)).render(tok)
           else
@@ -1216,6 +1154,9 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             ]),
         ]);
         body.writeln(tokenLine);
+        body.writeln(
+          '${const Style(isBold: true).render('Code  ')}${lastCode?.typed ?? ''}',
+        );
         final banner = statusBanner;
         if (banner != null) {
           body.writeln();
@@ -1231,7 +1172,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         body.writeln(_sectionTitle('Pending uploads'));
         body.writeln(
           const Style(isDim: true).render(
-            '↑/↓ j/k move · c copy token · d delete on server · esc back',
+            '↑/↓ j/k move · c copy link · d delete on server · esc back',
           ),
         );
         body.writeln();
@@ -1249,7 +1190,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         body.writeln(_sectionTitle('Download'));
         body.writeln(
           const Style(isDim: true).render(
-            'Paste or type an 8-character code · → at end reads clipboard',
+            'Paste a link or type the 28-character code · → at end reads clipboard',
           ),
         );
         body.writeln();
@@ -1329,6 +1270,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
 Future<int> runTui({
   required OdinRepository repo,
+  required Uri linkBase,
   required bool isJson,
   required bool noColor,
   required bool verbose,
@@ -1354,6 +1296,7 @@ Future<int> runTui({
 
   final model = _OdinTuiModel.initial(
     repo: repo,
+    linkBase: linkBase,
     program: program,
     storage: storage,
     pendingUploads: pending,

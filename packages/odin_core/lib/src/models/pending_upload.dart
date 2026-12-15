@@ -1,37 +1,51 @@
+import '../share_code.dart';
+import 'upload_job.dart';
+
+/// An upload this device started. A finished one has [code] and
+/// [ownerSecret]; an unfinished one has [job] (and, after init, both of the
+/// others too).
 class PendingUpload {
   PendingUpload({
     required this.id,
-    required this.shareToken,
-    required this.deleteUrl,
     required this.expiresAt,
     required this.createdAt,
+    this.code,
+    this.ownerSecret,
     this.fileSummary,
+    this.job,
   });
 
   final String id;
-  final String shareToken;
-  final String deleteUrl;
+  final ShareCode? code;
+  final String? ownerSecret;
   final DateTime expiresAt;
   final DateTime createdAt;
   final String? fileSummary;
+  final UploadJob? job;
+
+  bool get isFinished => job == null;
 
   Map<String, dynamic> toJson() => {
     'id': id,
-    'shareToken': shareToken,
-    'deleteUrl': deleteUrl,
+    'code': ?code?.typed,
+    'ownerSecret': ?ownerSecret,
     'expiresAt': expiresAt.millisecondsSinceEpoch,
     'createdAt': createdAt.millisecondsSinceEpoch,
-    if (fileSummary != null) 'fileSummary': fileSummary,
+    'fileSummary': ?fileSummary,
+    'job': ?job?.toJson(),
   };
 
   factory PendingUpload.fromJson(Map<String, dynamic> j) {
+    final code = j['code'] as String?;
+    final job = j['job'] as Map?;
     return PendingUpload(
       id: j['id'] as String,
-      shareToken: j['shareToken'] as String,
-      deleteUrl: j['deleteUrl'] as String,
+      code: code == null ? null : ShareCode.parse(code),
+      ownerSecret: j['ownerSecret'] as String?,
       expiresAt: DateTime.fromMillisecondsSinceEpoch(j['expiresAt'] as int),
       createdAt: DateTime.fromMillisecondsSinceEpoch(j['createdAt'] as int),
       fileSummary: j['fileSummary'] as String?,
+      job: job == null ? null : UploadJob.fromJson(job.cast<String, dynamic>()),
     );
   }
 }

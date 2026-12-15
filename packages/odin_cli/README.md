@@ -1,15 +1,15 @@
 # odin_cli
 
-Terminal client for Odin uploads/downloads.
+Terminal client for Odin uploads and downloads.
 
 ## Highlights
 
-- Uses `odin_core` for API + token behavior parity with app
-- Full-screen TUI (`dart_tui`) for interactive upload/download flows
-- Headless mode for CI, scripts, and non-interactive terminals
-- End-to-end encryption enabled by default on upload
-- Accepts both raw codes and full share links for download
-- Supports legacy plaintext and encrypted payload downloads
+- Uses `odin_core`, so it encrypts and decrypts exactly as the app does.
+- Full-screen TUI (`dart_tui`) for interactive upload and download.
+- Headless mode for CI, scripts and non-interactive terminals.
+- Files are encrypted end-to-end on this device. The server never sees the
+  secret, file names or contents.
+- Downloads accept a link or a typed code.
 
 ## Setup
 
@@ -21,65 +21,75 @@ fvm dart pub get
 ## Usage
 
 ```bash
-# TUI mode (if terminal is interactive)
+# TUI mode (if the terminal is interactive)
 fvm dart run bin/odin.dart
 
-# Headless upload (files and/or directories)
+# Headless upload (files and/or folders)
 fvm dart run bin/odin.dart upload ./file1.txt ./file2.txt
-fvm dart run bin/odin.dart upload ./my-folder ./another-file.txt
+fvm dart run bin/odin.dart upload ./my-folder --expiry-days 1
 
-# Disable encryption for upload (not recommended)
-fvm dart run bin/odin.dart upload ./file.txt --no-encrypt
-
-# Headless download
-fvm dart run bin/odin.dart download <token> -o ./downloads
-
-# Require encrypted payload when downloading
-fvm dart run bin/odin.dart download <token-or-share-url> -o ./downloads --require-encrypted
+# Headless download, by link or typed code
+fvm dart run bin/odin.dart download 'https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV' -o ./downloads
+fvm dart run bin/odin.dart download K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV -o ./downloads
 
 # JSON output for scripts
 fvm dart run bin/odin.dart --json upload ./file.txt
 ```
 
-Upload defaults:
+Upload:
 
-- Multiple files or any selected directory are zipped before upload.
-- Result token is a share link with URL fragment key (`#k=...&v=1`) when encryption is enabled.
-- URL fragment is local-only and is not sent in HTTP requests.
+- Several inputs, or any folder, are zipped first (STORE, no compression).
+- On success it prints the link (`<API_URL host>/d/<ID>#<SECRET>`) and the
+  typed code (`<ID>-XXXX-XXXX-XXXX-XXXX-XXXX`). Both carry the secret, so share
+  them only with the recipient.
+- `--expiry-days` must be allowed by your tier; the free tier allows `1`.
+- A headless upload that fails is deleted on the server. It does not resume.
+
+Download:
+
+- An archive is extracted into a folder next to it. Entries that would land
+  outside that folder are rejected.
+- If a download stops, run the same command again: it resumes from the
+  `.odin-part` file.
 
 ## Environment
 
-**Required:** `API_URL` and `API_VERSION` must be set in the process environment (your shell), unless you pass both `--api-url` and `--api-version`, or supply them via an optional `.env` file.
+Optional. Unset values use the defaults below.
 
 ```bash
-export API_URL=https://getodin.com/
-export API_VERSION=v1
-# optional:
-export SUCCESSFUL_STATUS_CODE=200
+export API_URL=https://odin.prismwalls.com/   # default
+export API_VERSION=v3                          # default
 ```
 
-Merge order when using `--env-file /path/to/.env`: values from the file are applied first, then **shell variables override** the file. `--api-url` / `--api-version` override both.
+Merge order with `--env-file /path/to/.env`: values from the file apply first,
+then shell variables override them. `--api-url` and `--api-version` override
+both.
 
-If something required is still missing, the CLI exits with a short message listing which variables are unset (exit code `78`).
+## Headless output
 
-## Headless behavior
+- `upload` prints the link and then the typed code. With `--json`:
+  `{link, code, id, ownerSecret, expiresAt}`.
+- `download` prints the saved path. With `--json`:
+  `{path, name, size, extracted, fileCount}`.
+- Failures print to stderr (with `--json`: `{error, message}`) and exit
+  non-zero.
 
-- `upload` prints share token to stdout on success.
-- `download` prints output path to stdout on success.
-- `--json` prints structured success/failure payloads.
-- Non-zero exit code is returned on failure.
+## Pending uploads
 
-## TUI pending uploads
-
-Successful **TUI** uploads are appended to `~/.odin/pending_uploads.json` (same JSON shape as the Flutter app’s pending list, but a separate file). The main menu includes **Pending uploads** when the list is non-empty; open it to scroll all non-expired entries (newest first). On that screen, **`c`** copies the highlighted share token (OSC 52) and **`d`** deletes that upload on the server (GET to the stored delete URL) and removes it from the JSON file. Entries expire after **24 hours** (aligned with `SharingPolicy.fileLifetimeHours` in the mobile app). `--no-color` uses a solid mauve fill for progress instead of a gradient.
+Successful uploads are added to `~/.odin/pending_uploads.json`, with the code
+and the owner secret. The TUI's main menu shows **Pending uploads** when the
+list has entries that have not expired. On that screen, **`c`** copies the
+highlighted link (OSC 52) and **`d`** deletes the upload on the server with
+its owner secret and removes it from the file. `--no-color` uses a solid fill
+for progress instead of a gradient.
 
 ## TUI keys
 
 - `↑/↓` or `j/k`: navigate (including the pending-uploads list)
-- `enter`: select/open file or navigate directory; on the main menu, choose Upload, Download, Pending uploads, or Quit
-- `d`: on the pending-uploads list, delete the highlighted upload on the server; during upload file pick, continue upload after selecting files
-- `c`: clear selected upload paths on the upload pick screen; after a successful upload, copy the token to the clipboard; on the pending-uploads list, copy the highlighted token
-- `→` (right arrow) at the **end** of the download token field: read the clipboard and insert a normalized token (raw code, share URL, or first line of paste)
+- `enter`: select or open; on the main menu, choose Upload, Download, Pending uploads or Quit
+- `d`: on the pending-uploads list, delete the highlighted upload on the server; during upload file pick, continue
+- `c`: clear selected upload paths on the upload pick screen; after an upload, copy the link; on the pending-uploads list, copy the highlighted link
+- `→` (right arrow) at the **end** of the download field: paste the first line of the clipboard (a link or a code)
 - `s`: upload flow = add current directory, download flow = choose output directory
 - `esc`: back/cancel
 - `?`: toggle help

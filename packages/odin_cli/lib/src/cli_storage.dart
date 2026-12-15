@@ -4,8 +4,30 @@ import 'dart:io';
 import 'package:odin_core/odin_core.dart';
 import 'package:path/path.dart' as p;
 
-/// Same TTL as [SharingPolicy.fileLifetimeHours] in the Flutter app (`lib/constants/sharing_policy.dart`).
-const int kPendingUploadTtlHours = 24;
+/// Adds a finished upload to the front of the pending list, drops expired
+/// ones, and returns the live list.
+Future<List<PendingUpload>> recordPendingUpload(
+  OdinStorage storage,
+  UploadResult upload,
+  String? fileSummary,
+) async {
+  await storage.init();
+  final now = DateTime.now();
+  final list = [
+    PendingUpload(
+      id: upload.code.id,
+      code: upload.code,
+      ownerSecret: upload.ownerSecret,
+      expiresAt: upload.expiresAt,
+      createdAt: now,
+      fileSummary: fileSummary,
+    ),
+    for (final u in await storage.loadPendingUploads())
+      if (u.expiresAt.isAfter(now) && u.id != upload.code.id) u,
+  ];
+  await storage.savePendingUploads(list);
+  return list;
+}
 
 /// JSON file under `~/.odin/pending_uploads.json` (or `%USERPROFILE%\.odin\` on Windows).
 final class CliOdinStorage implements OdinStorage {

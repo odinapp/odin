@@ -1,4 +1,4 @@
-abstract class Result<S, F> {
+sealed class Result<S, F> {
   const Result();
 
   B resolve<B>(
@@ -35,22 +35,4 @@ class Failure<S, F> extends Result<S, F> {
   ) {
     return onFailure(value);
   }
-}
-
-abstract class RepositorySuccess {
-  RepositorySuccess({this.message});
-
-  final String? message;
-}
-
-abstract class RepositoryFailure {
-  RepositoryFailure({this.statusCode, this.message, this.data});
-
-  final int? statusCode;
-  final String? message;
-  final dynamic data;
-}
-
-extension StatusCodeX on int? {
-  bool get isSuccess => this != null && this! >= 200 && this! <= 299;
 }
