@@ -75,7 +75,7 @@ def write_pubspec(text, version, build):
 
 def max_play_version_code(status):
     """Highest versionCode across every track in `gplay status` JSON."""
-    src = {s.get("name"): s for s in status.get("sources", [])}
+    src = {s.get("name"): s for s in status.get("sources") or []}
     if not src.get("tracks", {}).get("ok"):
         raise RuntimeError(f"gplay tracks: {src.get('tracks', {}).get('error', 'unavailable')}")
     codes = [
@@ -187,8 +187,13 @@ def self_test():
     assert max_play_version_code({"sources": [{"name": "tracks", "ok": True}], "tracks": {"tracks": []}}) == 0
     assert max_play_version_code({"sources": [{"name": "tracks", "ok": True}], "tracks": {"tracks": [
         {"track": "beta", "releases": None},
-        {"track": "production", "releases": [{"version_codes": [6]}]},
-    ]}}) == 6
+        {"track": "production", "releases": [
+            {"name": "6 (1.0.0)", "status": "completed", "version_codes": [6]},
+            {"name": "7 (2.0.0)", "status": "draft", "version_codes": [7]},
+            {"name": "empty", "status": "draft", "version_codes": None},
+        ]},
+    ]}}) == 7
+    assert max_play_version_code({"sources": [{"name": "tracks", "ok": True}], "tracks": {"tracks": None}}) == 0
     try:
         max_play_version_code({"sources": [{"name": "tracks", "ok": False, "error": "403"}]})
         raise AssertionError("403 must raise")
