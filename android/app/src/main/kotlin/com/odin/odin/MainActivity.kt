@@ -25,6 +25,7 @@ class MainActivity : FlutterActivity() {
         private const val MAX_EXT_BYTES = 20
 
         private val copier = Executors.newSingleThreadExecutor()
+        private val publisher = Executors.newSingleThreadExecutor()
         private val main = Handler(Looper.getMainLooper())
 
         /** Copied shares that Dart has not taken yet. Main thread only. */
@@ -145,6 +146,7 @@ class MainActivity : FlutterActivity() {
 
     private var shareChannel: MethodChannel? = null
     private var transferChannel: MethodChannel? = null
+    private var downloadsChannel: MethodChannel? = null
     private var frameworkHandlesBack = false
     private val onTransferActiveChanged: () -> Unit = { syncBackHandling() }
 
@@ -185,6 +187,24 @@ class MainActivity : FlutterActivity() {
         }
         activeShareChannel = shareChannel
 
+        downloadsChannel = MethodChannel(messenger, "com.odin.odin/downloads").apply {
+            setMethodCallHandler { call, result ->
+                if (call.method != "publish") return@setMethodCallHandler result.notImplemented()
+                val src = File(call.argument<String>("path")!!)
+                val resolver = applicationContext.contentResolver
+                // Off the main thread: a download can be gigabytes.
+                publisher.execute {
+                    val outcome = runCatching { PublicDownloads.publish(resolver, src) }
+                    main.post {
+                        outcome.onSuccess { result.success(it) }
+                            .onFailure {
+                                Log.w("OdinDownloads", "publish failed: ${it.javaClass.simpleName}")
+                                result.error("publish", it.javaClass.simpleName, null)
+                            }
+                    }
+                }
+            }
+        }
         transferChannel = MethodChannel(messenger, "com.odin.odin/transfers").apply {
             setMethodCallHandler { call, result ->
                 if (activeShareChannel !== shareChannel) {
@@ -199,6 +219,8 @@ class MainActivity : FlutterActivity() {
                         }
                         "update" -> TransferService.update(call.argument("text")!!, call.argument("upload")!!)
                         "stop" -> TransferService.stop()
+                        // Back during a transfer: never finish, even if the service was refused.
+                        "background" -> moveTaskToBack(true)
                         else -> return@setMethodCallHandler result.notImplemented()
                     }
                     result.success(null)
@@ -215,6 +237,7 @@ class MainActivity : FlutterActivity() {
         super.cleanUpFlutterEngine(flutterEngine)
         shareChannel?.setMethodCallHandler(null)
         transferChannel?.setMethodCallHandler(null)
+        downloadsChannel?.setMethodCallHandler(null)
         if (activeShareChannel === shareChannel) {
             activeShareChannel = null
             TransferService.setActiveListener(null)
@@ -223,6 +246,7 @@ class MainActivity : FlutterActivity() {
         }
         shareChannel = null
         transferChannel = null
+        downloadsChannel = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

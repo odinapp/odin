@@ -553,11 +553,13 @@ class _DesktopDownloadSuccessCardState
   OColor get color => widget.color;
 
   String _subtitle(core.DownloadResult r) {
-    if (!r.extracted) return 'Saved as ${_basename(r.path)}';
+    // Android moves finished downloads into the public Downloads folder.
+    final where = r.path.contains('/Download/') ? ' in Downloads' : '';
+    if (!r.extracted) return 'Saved as ${_basename(r.path)}$where';
     final count = r.info.fileCount;
     return count == 1
-        ? 'Extracted 1 file to ${_basename(r.path)}'
-        : 'Extracted $count files to ${_basename(r.path)}';
+        ? 'Extracted 1 file to ${_basename(r.path)}$where'
+        : 'Extracted $count files to ${_basename(r.path)}$where';
   }
 
   Future<void> _openFile(core.DownloadResult success) async {

@@ -15,6 +15,7 @@ import 'package:odin/pages/download/view.dart';
 import 'package:odin/pages/home/home_page.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
+import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
@@ -1070,19 +1071,19 @@ void main() {
         });
 
         await notifier.download();
-        expect(
-          snapshots.map((s) => (s.$1, s.$2)),
-          [(ApiStatus.loading, true), (ApiStatus.init, false)],
-        );
+        expect(snapshots.map((s) => (s.$1, s.$2)), [
+          (ApiStatus.loading, true),
+          (ApiStatus.init, false),
+        ]);
         expect(snapshots.last.$3, 0);
 
         snapshots.clear();
         fail = true;
         await notifier.download();
-        expect(
-          snapshots.map((s) => (s.$1, s.$2)),
-          [(ApiStatus.loading, true), (ApiStatus.init, false)],
-        );
+        expect(snapshots.map((s) => (s.$1, s.$2)), [
+          (ApiStatus.loading, true),
+          (ApiStatus.init, false),
+        ]);
         expect(snapshots.last.$3, 0);
       },
     );
@@ -1870,9 +1871,16 @@ void main() {
         }
         return null;
       });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
-      );
+      // Odin backgrounds itself through its own channel (moveTaskToBack).
+      const transfers = MethodChannel('com.odin.odin/transfers');
+      messenger.setMockMethodCallHandler(transfers, (call) async {
+        if (call.method == 'background') pops.add(call.method);
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+        messenger.setMockMethodCallHandler(transfers, null);
+      });
       return pops;
     }
 
@@ -1962,7 +1970,7 @@ void main() {
         final claimedDuring = await sendPredictiveBack(tester, commit: true);
         await tester.pumpAndSettle();
         expect(claimedDuring, isFalse);
-        expect(systemPops, ['SystemNavigator.pop']);
+        expect(systemPops, ['background']);
         expect(cancelled, isFalse);
         expect(find.byType(UploadPage), findsOneWidget);
 
@@ -1975,7 +1983,7 @@ void main() {
         final claimedAfter = await sendPredictiveBack(tester, commit: true);
         await tester.pumpAndSettle();
         expect(claimedAfter, isTrue);
-        expect(systemPops, ['SystemNavigator.pop']);
+        expect(systemPops, ['background']);
         expect(find.byType(UploadPage), findsNothing);
         expect(find.byType(HomePage), findsOneWidget);
       },
@@ -2164,7 +2172,7 @@ void main() {
         final claimedActive = await sendPredictiveBack(tester, commit: true);
         await tester.pump();
         expect(claimedActive, isFalse);
-        expect(systemPops, ['SystemNavigator.pop']);
+        expect(systemPops, ['background']);
         expect(cancelled, isFalse);
         expect(find.byType(DownloadPage), findsOneWidget);
 
@@ -2172,7 +2180,7 @@ void main() {
         await tester.tap(find.byTooltip('Back'));
         await tester.pumpAndSettle();
         expect(cancelled, isTrue);
-        expect(systemPops, ['SystemNavigator.pop']);
+        expect(systemPops, ['background']);
         expect(find.byType(DownloadPage), findsNothing);
         expect(find.byType(HomePage), findsOneWidget);
 
@@ -2194,7 +2202,7 @@ void main() {
         final claimedDone = await sendPredictiveBack(tester, commit: true);
         await tester.pumpAndSettle();
         expect(claimedDone, isTrue);
-        expect(systemPops, ['SystemNavigator.pop']);
+        expect(systemPops, ['background']);
         expect(find.byType(DownloadPage), findsNothing);
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -2257,7 +2265,9 @@ void main() {
         final systemPops = captureSystemNavigatorPops(tester);
 
         await notifier.refreshPendingUploads();
-        final resumeFuture = notifier.resumeUpload(notifier.pendingItems.single);
+        final resumeFuture = notifier.resumeUpload(
+          notifier.pendingItems.single,
+        );
         await resumeStarted.future;
         expect(notifier.transfers.activeCount, 1);
         expect(notifier.hasForegroundTransfer, isFalse);
@@ -2292,5 +2302,191 @@ void main() {
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
+  });
+
+  group('cancel deletes, downloads move, cached copies expire', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      locator.registerSingleton<EnvironmentService>(
+        EnvironmentService()..setEnvironmentForTesting(
+          core.OdinEnvironment(
+            apiUrl: 'https://odin.prismwalls.com/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        ),
+      );
+      locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+    });
+
+    Directory tempDir(String prefix) {
+      final dir = Directory.systemTemp.createTempSync(prefix);
+      addTearDown(() {
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      return dir;
+    }
+
+    test('Cancel aborts the upload on the server and forgets it', () async {
+      final copies = tempDir('odin_copies_');
+      final picked = File('${copies.path}/note.txt')..writeAsStringSync('hi');
+      final started = Completer<void>();
+      final aborted = <String?>[];
+      final notifier = OdinNotifier(
+        cachedCopyRoots: [copies.path],
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onPrepareUpload: (paths, _) async => core.Success(
+            _makeJob(id: null, secret: _secret1, sourcePath: paths.first),
+          ),
+          onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+            job
+              ..id = _id1
+              ..ownerSecret = 'owner-1';
+            await onJobUpdate?.call(job);
+            started.complete();
+            await cancelToken!.whenCancel;
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.cancelled),
+            );
+          },
+          onAbortUpload: (job, _) async {
+            aborted.add(job.id);
+            return const core.Success(null);
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+
+      final upload = notifier.upload([picked]);
+      await started.future;
+      expect(notifier.pendingItems.map((u) => u.id), [_id1]);
+
+      await notifier.cancelUpload();
+      await upload;
+
+      expect(aborted, [_id1]);
+      expect(notifier.pendingItems, isEmpty);
+      expect(await locator<core.OdinStorage>().loadPendingUploads(), isEmpty);
+      expect(picked.existsSync(), isFalse, reason: 'cached copy is dropped');
+    });
+
+    test(
+      'a successful upload drops cached copies but never user files',
+      () async {
+        final copies = tempDir('odin_copies_');
+        final own = tempDir('odin_own_');
+        final copy = File('${copies.path}/a.txt')..writeAsStringSync('a');
+        final mine = File('${own.path}/b.txt')..writeAsStringSync('b');
+        final notifier = OdinNotifier(
+          cachedCopyRoots: [copies.path],
+          repositoryFactory: (_) => _FakeOdinRepository(),
+        );
+        addTearDown(notifier.dispose);
+
+        await notifier.upload([copy, mine]);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        expect(notifier.apiStatus, ApiStatus.success);
+        expect(copy.existsSync(), isFalse);
+        expect(mine.existsSync(), isTrue);
+      },
+    );
+
+    Future<OdinNotifier> downloadWith(
+      Directory saveDir,
+      Future<String?> Function(String path) publish,
+    ) async {
+      final notifier = OdinNotifier(
+        saveDirProvider: () async => saveDir.path,
+        publishDownload: publish,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onDownload: (code, dir, _, _, _) async {
+            final file = File('$dir/photo.jpg')..writeAsStringSync('jpg');
+            return core.Success(
+              core.DownloadResult(
+                path: file.path,
+                extracted: false,
+                info: _sampleFileInfo(),
+              ),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+      await notifier.lookUp(_sampleLink);
+      await notifier.download();
+      return notifier;
+    }
+
+    test('a finished download moves to the published path', () async {
+      final saveDir = tempDir('odin_save_');
+      final notifier = await downloadWith(
+        saveDir,
+        (path) async => '/storage/emulated/0/Download/photo.jpg',
+      );
+      expect(
+        notifier.downloadResult?.path,
+        '/storage/emulated/0/Download/photo.jpg',
+      );
+      expect(File('${saveDir.path}/photo.jpg').existsSync(), isFalse);
+    });
+
+    test('a download stays put when publishing is skipped or fails', () async {
+      final skipped = tempDir('odin_save_');
+      final a = await downloadWith(skipped, (_) async => null);
+      expect(a.downloadResult?.path, '${skipped.path}/photo.jpg');
+      expect(File('${skipped.path}/photo.jpg').existsSync(), isTrue);
+
+      final failed = tempDir('odin_save_');
+      final b = await downloadWith(
+        failed,
+        (_) async => throw Exception('MediaStore refused'),
+      );
+      expect(b.downloadResult?.path, '${failed.path}/photo.jpg');
+      expect(b.downloadFailure, isNull);
+      expect(File('${failed.path}/photo.jpg').existsSync(), isTrue);
+    });
+
+    test('sweepOldFiles deletes only old matching files', () async {
+      final dir = tempDir('odin_sweep_');
+      final now = DateTime.now();
+      File make(String name, Duration age) {
+        final f = File('${dir.path}/$name')..createSync(recursive: true);
+        f.setLastModifiedSync(now.subtract(age));
+        return f;
+      }
+
+      final old = make('sub/old.bin', const Duration(days: 3));
+      final fresh = make('fresh.bin', const Duration(hours: 1));
+      final oldPart = make('x.odin-part', const Duration(days: 3));
+      final oldNested = make('sub/y.odin-part', const Duration(days: 3));
+
+      expect(
+        await sweepOldFiles(
+          dir,
+          recursive: false,
+          where: (f) => f.path.endsWith('.odin-part'),
+        ),
+        1,
+      );
+      expect(oldPart.existsSync(), isFalse);
+      expect(oldNested.existsSync(), isTrue, reason: 'not recursive');
+      expect(old.existsSync(), isTrue, reason: 'filtered out');
+
+      expect(await sweepOldFiles(dir), 2);
+      expect(old.existsSync(), isFalse);
+      expect(oldNested.existsSync(), isFalse);
+      expect(fresh.existsSync(), isTrue);
+      expect(await sweepOldFiles(Directory('${dir.path}/missing')), 0);
+    });
+
+    test('isCachedCopy only matches files inside a copy root', () {
+      const roots = ['/data/cache/file_picker', '/data/cache/shared'];
+      expect(isCachedCopy('/data/cache/file_picker/1/a.txt', roots), isTrue);
+      expect(isCachedCopy('/data/cache/shared/u/b.txt', roots), isTrue);
+      expect(isCachedCopy('/data/cache/file_picker2/a.txt', roots), isFalse);
+      expect(isCachedCopy('/sdcard/Download/a.txt', roots), isFalse);
+      expect(isCachedCopy('/data/cache/file_picker', roots), isFalse);
+    });
   });
 }

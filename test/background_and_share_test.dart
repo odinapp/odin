@@ -38,6 +38,23 @@ class ScriptedTransferHost extends FakeTransferHost {
 }
 
 void main() {
+  testWidgets('sendToBackground falls back to SystemNavigator.pop', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      calls.add(call.method);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    // No native 'background' handler: MissingPluginException.
+    await AndroidTransferHost.sendToBackground();
+    expect(calls, contains('SystemNavigator.pop'));
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('KeepTransferOnBack', () {
@@ -95,36 +112,34 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
 
-    testWidgets(
-      'Back and predictive back with no transfer pop as usual',
-      (tester) async {
-        final (backgrounded1, popped1) = await _pumpTransferRoute(
-          tester,
-          android: true,
-          transferring: false,
-        );
-        await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
+    testWidgets('Back and predictive back with no transfer pop as usual', (
+      tester,
+    ) async {
+      final (backgrounded1, popped1) = await _pumpTransferRoute(
+        tester,
+        android: true,
+        transferring: false,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
 
-        expect(backgrounded1, isEmpty);
-        expect(popped1, [true]);
-        expect(find.text('home'), findsOneWidget);
+      expect(backgrounded1, isEmpty);
+      expect(popped1, [true]);
+      expect(find.text('home'), findsOneWidget);
 
-        final (backgrounded2, popped2) = await _pumpTransferRoute(
-          tester,
-          android: true,
-          transferring: false,
-        );
-        final claimed = await _predictiveBackSwipe(tester, commit: true);
-        await tester.pumpAndSettle();
+      final (backgrounded2, popped2) = await _pumpTransferRoute(
+        tester,
+        android: true,
+        transferring: false,
+      );
+      final claimed = await _predictiveBackSwipe(tester, commit: true);
+      await tester.pumpAndSettle();
 
-        expect(claimed, isTrue);
-        expect(backgrounded2, isEmpty);
-        expect(popped2, [true]);
-        expect(find.text('home'), findsOneWidget);
-      },
-      variant: TargetPlatformVariant.only(TargetPlatform.android),
-    );
+      expect(claimed, isTrue);
+      expect(backgrounded2, isEmpty);
+      expect(popped2, [true]);
+      expect(find.text('home'), findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
     testWidgets(
       'updates pop blocking dynamically when transfer state changes',
@@ -278,9 +293,10 @@ void main() {
         expect(popped, [true]);
         expect(find.text('home'), findsOneWidget);
       },
-      variant: TargetPlatformVariant(
-        const {TargetPlatform.iOS, TargetPlatform.macOS},
-      ),
+      variant: TargetPlatformVariant(const {
+        TargetPlatform.iOS,
+        TargetPlatform.macOS,
+      }),
     );
   });
 

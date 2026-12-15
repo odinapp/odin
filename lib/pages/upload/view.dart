@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:auto_route/auto_route.dart';
@@ -294,7 +295,7 @@ class _MobileLoadingBody extends StatelessWidget {
                 height: 52,
                 child: OutlinedButton(
                   onPressed: () {
-                    locator<OdinNotifier>().cancelCurrentRequest();
+                    unawaited(locator<OdinNotifier>().cancelUpload());
                     locator<AppRouter>().pop();
                   },
                   style: OutlinedButton.styleFrom(

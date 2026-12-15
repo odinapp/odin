@@ -1,0 +1,49 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+/// How long cached copies live. Unfinished uploads expire on the server after
+/// 24 hours, so nothing older can still be resumed.
+const cacheMaxAge = Duration(days: 2);
+
+/// Deletes files under [dir] last modified more than [maxAge] before [now].
+/// Only files that pass [where] go; folders stay. Set [recursive] to false
+/// for big shared folders (the user's Downloads, the system temp folder). Errors are swallowed: a
+/// cache sweep must never break boot. Returns how many files were deleted.
+Future<int> sweepOldFiles(
+  Directory dir, {
+  Duration maxAge = cacheMaxAge,
+  bool Function(File file)? where,
+  bool recursive = true,
+  DateTime? now,
+}) async {
+  final cutoff = (now ?? DateTime.now()).subtract(maxAge);
+  var deleted = 0;
+  try {
+    if (!await dir.exists()) return 0;
+    await for (final entity in dir.list(
+      recursive: recursive,
+      followLinks: false,
+    )) {
+      if (entity is! File || (where != null && !where(entity))) continue;
+      try {
+        if ((await entity.lastModified()).isBefore(cutoff)) {
+          await entity.delete();
+          deleted++;
+        }
+      } on FileSystemException {
+        // Gone or locked; the next sweep tries again.
+      }
+    }
+  } on FileSystemException {
+    // Unreadable folder.
+  }
+  return deleted;
+}
+
+/// True when [path] is a copy the app made of a picked or shared file (so it
+/// may be deleted), never a user's own file.
+bool isCachedCopy(String path, List<String> copyRoots) {
+  final normalized = p.normalize(path);
+  return copyRoots.any((root) => p.isWithin(p.normalize(root), normalized));
+}

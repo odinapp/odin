@@ -26,6 +26,16 @@ class AndroidTransferHost implements TransferHost {
 
   @override
   Future<void> stop() => _channel.invokeMethod('stop');
+
+  /// Moves Odin to the background without finishing it, so a running
+  /// transfer survives Back even if the foreground service was refused.
+  static Future<void> sendToBackground() async {
+    try {
+      await _channel.invokeMethod('background');
+    } on Object {
+      await SystemNavigator.pop(); // Older native side: the root handler.
+    }
+  }
 }
 
 class _Transfer {

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/transfer_tracker.dart';
 
 /// Android system Back on a transfer page: while a transfer runs, block the
 /// route pop (including predictive back gestures) and send Odin to the
@@ -34,8 +35,7 @@ class KeepTransferOnBack extends StatelessWidget {
     if (!android) return child;
 
     final source =
-        listenable ??
-        (isTransferring == null ? locator<OdinNotifier>() : null);
+        listenable ?? (isTransferring == null ? locator<OdinNotifier>() : null);
     if (source == null) return _buildScope(child);
     return ListenableBuilder(
       listenable: source,
@@ -46,8 +46,7 @@ class KeepTransferOnBack extends StatelessWidget {
 
   Widget _buildScope(Widget child) {
     final transferring =
-        isTransferring?.call() ??
-        locator<OdinNotifier>().hasForegroundTransfer;
+        isTransferring?.call() ?? locator<OdinNotifier>().hasForegroundTransfer;
     return PopScope(
       canPop: !transferring,
       onPopInvokedWithResult: (didPop, _) {
@@ -56,7 +55,7 @@ class KeepTransferOnBack extends StatelessWidget {
             isTransferring?.call() ??
             locator<OdinNotifier>().hasForegroundTransfer;
         if (!active) return;
-        unawaited((sendToBackground ?? SystemNavigator.pop)());
+        unawaited((sendToBackground ?? AndroidTransferHost.sendToBackground)());
       },
       child: child,
     );

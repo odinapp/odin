@@ -5,12 +5,15 @@ import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:odin/amenities/app_info/amenity.dart';
+import 'package:flutter/services.dart';
+import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
 import 'package:odin/services/transfer_tracker.dart';
 import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:rxdart/rxdart.dart';
 
@@ -25,8 +28,14 @@ class OdinNotifier with ChangeNotifier {
     repositoryFactory,
     Future<String> Function()? saveDirProvider,
     TransferHost? transferHost,
+    Future<String?> Function(String path)? publishDownload,
+    List<String>? cachedCopyRoots,
   }) : _repositoryFactory = repositoryFactory,
        _saveDirProvider = saveDirProvider,
+       _publishDownload =
+           publishDownload ??
+           (!kIsWeb && Platform.isAndroid ? _publishToDownloads : null),
+       _cachedCopyRoots = cachedCopyRoots,
        transfers = TransferTracker(
          transferHost ?? TransferTracker.platformHost(),
        );
@@ -34,6 +43,23 @@ class OdinNotifier with ChangeNotifier {
   final core.OdinRepository Function(core.OdinClientConfig config)?
   _repositoryFactory;
   final Future<String> Function()? _saveDirProvider;
+
+  /// Moves a finished download somewhere the user can find it (Android: the
+  /// public Downloads folder). Returns the new path, or null to keep it.
+  final Future<String?> Function(String path)? _publishDownload;
+
+  /// Folders holding app-made copies of picked or shared files.
+  final List<String>? _cachedCopyRoots;
+
+  static const _downloadsChannel = MethodChannel('com.odin.odin/downloads');
+
+  static Future<String?> _publishToDownloads(String path) =>
+      _downloadsChannel.invokeMethod<String>('publish', {'path': path});
+
+  /// The upload started from the upload page, so Cancel can delete it.
+  CancelToken? _foregroundUploadToken;
+  String? _foregroundUploadId;
+  Future<void>? _foregroundUploadDone;
 
   /// Keeps Android's foreground service up while anything transfers.
   final TransferTracker transfers;
@@ -223,6 +249,9 @@ class OdinNotifier with ChangeNotifier {
     _cancelToken.cancel();
     final cancel = _cancelToken = CancelToken();
     final done = Completer<void>();
+    _foregroundUploadToken = cancel;
+    _foregroundUploadId = null;
+    _foregroundUploadDone = done.future;
     _activeOp = _ForegroundOp.upload;
     selectedFiles = files;
     selectedFilesSize = 0;
@@ -304,6 +333,7 @@ class OdinNotifier with ChangeNotifier {
       case core.Success(:final value):
         uploadResult = value;
         apiStatus = ApiStatus.success;
+        unawaited(_dropCachedCopies(files));
       case core.Failure(:final value):
         uploadFailure = value;
         apiStatus = ApiStatus.failed;
@@ -361,6 +391,9 @@ class OdinNotifier with ChangeNotifier {
           if (_deletedIds.contains(j.id)) return null;
           final id = j.id!;
           trackedId = id;
+          if (identical(cancel, _foregroundUploadToken)) {
+            _foregroundUploadId = id;
+          }
           _running[id] = cancel;
           _runFutures[id] = trackedFuture;
           final itemCreated = j.createdAt ?? created;
@@ -551,6 +584,97 @@ class OdinNotifier with ChangeNotifier {
     }
   }
 
+  /// The upload page's Cancel button: stops the upload and deletes it on the
+  /// server and from "Your uploads", instead of leaving it paused.
+  Future<void> cancelUpload() async {
+    final files = selectedFiles;
+    final done = _foregroundUploadDone;
+    cancelCurrentRequest();
+    // Let the run settle, so its last job update has landed.
+    await done?.catchError((_) {});
+    final id = _foregroundUploadId;
+    if (id != null) {
+      final item = _pendingItems
+          .where((item) => item.id == id)
+          .cast<core.PendingUpload?>()
+          .firstWhere((_) => true, orElse: () => null);
+      if (item != null) await deletePendingUpload(item);
+    }
+    await _dropCachedCopies(files);
+  }
+
+  /// Moves a finished download with [_publishDownload] and removes the
+  /// original. On any failure the download stays where it is.
+  Future<core.DownloadResult> _publish(core.DownloadResult result) async {
+    final publish = _publishDownload;
+    if (publish == null) return result;
+    try {
+      final published = await publish(result.path);
+      if (published == null) return result;
+      await (result.extracted
+              ? Directory(result.path).delete(recursive: true)
+              : File(result.path).delete())
+          .catchError((Object _) => File(result.path));
+      return core.DownloadResult(
+        path: published,
+        extracted: result.extracted,
+        info: result.info,
+      );
+    } on Object catch (e) {
+      logger.w('[OdinNotifier]: could not move the download: $e');
+      return result;
+    }
+  }
+
+  Future<List<String>> _copyRoots() async {
+    final given = _cachedCopyRoots;
+    if (given != null) return given;
+    final roots = <String>[];
+    try {
+      final cache = (await getTemporaryDirectory()).path;
+      roots
+        ..add(p.join(cache, 'file_picker')) // Android picker copies
+        ..add(p.join(cache, 'shared')); // Android "Share -> Odin" copies
+    } on Object {
+      // No path_provider (tests, unsupported platform).
+    }
+    if (!kIsWeb && Platform.isIOS) {
+      roots.add(Directory.systemTemp.path); // iOS picker copies land in tmp/
+    }
+    return roots;
+  }
+
+  /// Deletes app-made copies among [files]; the user's own files are kept.
+  Future<void> _dropCachedCopies(List<File> files) async {
+    final roots = await _copyRoots();
+    for (final file in files) {
+      if (!isCachedCopy(file.path, roots)) continue;
+      await file.delete().catchError((Object _) => file);
+    }
+  }
+
+  /// Boot-time sweep: picked and shared copies, temp zips and abandoned
+  /// partial downloads older than [cacheMaxAge].
+  Future<void> sweepCaches() async {
+    try {
+      for (final root in await _copyRoots()) {
+        await sweepOldFiles(Directory(root));
+      }
+      await sweepOldFiles(
+        Directory.systemTemp,
+        recursive: false,
+        where: (f) => p.basename(f.path).startsWith('odin_upload_'),
+      );
+      await sweepOldFiles(
+        Directory(await getSaveDirectory()),
+        recursive: false,
+        where: (f) => f.path.endsWith('.odin-part'),
+      );
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: cache sweep failed: $e');
+    }
+  }
+
   /// Stops the active foreground upload or download.
   void cancelCurrentRequest() {
     final op = _activeOp;
@@ -681,6 +805,9 @@ class OdinNotifier with ChangeNotifier {
         },
         cancelToken: cancel,
       );
+      if (result case core.Success(:final value) when cancel == _cancelToken) {
+        result = core.Success(await _publish(value));
+      }
     } on Object catch (e) {
       logger.d('[OdinNotifier]: download setup failed: $e');
       if (cancel != _cancelToken) return;
