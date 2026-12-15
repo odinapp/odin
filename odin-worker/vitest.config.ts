@@ -22,7 +22,8 @@ export default defineWorkersConfig({
           },
           bindings: {
             UPLOAD_TOKEN_KEY: 'test-upload-token-key-not-for-production',
-            ANDROID_CERT_SHA256: 'AA:BB:CC, DD:EE:FF',
+            ANDROID_CERT_SHA256:
+              'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99, 11223344556677889900AABBCCDDEEFF11223344556677889900AABBCCDDEEFF',
           },
         },
       },

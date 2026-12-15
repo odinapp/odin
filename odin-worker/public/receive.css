@@ -42,7 +42,7 @@ input {
   flex: 1;
   min-width: 0;
   padding: 12px 14px;
-  border: 1px solid var(--border);
+  border: 1px solid #6b6b6b;
   border-radius: 12px;
   background: #111;
   color: var(--text);
@@ -110,5 +110,5 @@ progress::-moz-progress-bar { background: var(--primary); }
 #status.error, .error { color: var(--error); }
 
 @media (prefers-reduced-motion: reduce) {
-  * { transition: none !important; }
+  *, *::before, *::after, progress::-webkit-progress-value { transition: none !important; }
 }

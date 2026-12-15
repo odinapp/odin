@@ -21,7 +21,7 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 | `GET` | `/api/v3/config` | none | `{tiers, chunkSize, partSize}` |
 | `GET` | `/d/:id` | none | The receive page (`public/receive.html`). 404 unless `:id` is 8 letters or digits |
 | `GET` | `/receive.js`, `/receive.css`, `/odin-v3.js` | none | The page's script, style and decrypter. Nothing else in `public/` is served |
-| `GET` | `/.well-known/assetlinks.json` | none | Android App Links for `com.odin.odin`, from `ANDROID_CERT_SHA256`. 404 when it is empty |
+| `GET` | `/.well-known/assetlinks.json` | none | Android App Links for `com.odin.odin`, from `ANDROID_CERT_SHA256`. 404 when no valid fingerprints are configured |
 
 - `id` is 8 Crockford base32 symbols. `salt` is 16 bytes and `manifest` is the sealed manifest (at most 64 KiB), both base64url without padding. `expiresAt` is an ISO 8601 string.
 - Every part except the last is exactly `partSize` (8,388,736) bytes; the last is `ctSize - (partCount - 1) * partSize`. A missing `Content-Length` returns 411, a wrong one 400.
@@ -29,8 +29,8 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 - Init and complete need a `Content-Length` (411 without one) and a JSON body of at most 128 KiB (413 above it).
 - Complete is idempotent, including a retry that races the first call. Info and payload return 404 while uploading, after expiry and after delete.
 - A delete that races an in-flight complete can leave the record behind with no bytes: info returns 200 and payload 404 until it expires. Delete again to remove it.
-- The payload is served with `X-Content-Type-Options: nosniff`, because the uploader chooses its bytes.
-- Errors are `{"error": "..."}`. 429 responses carry `Retry-After`.
+- Every response sets baseline security headers: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` (`/d/:id` overrides the CSP with the page policy below).
+- Errors are `{"error": "..."}` with `Cache-Control: no-store`. 429 responses carry `Retry-After`.
 
 ## Receive page
 
@@ -39,9 +39,9 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 - With `showSaveFilePicker` (Chromium desktop, Chrome Android 132+), it streams to disk at any size.
 - Otherwise it decrypts into memory and saves a Blob, up to 250 MiB (`BLOB_MAX`). Larger files point to the app.
 
-The page is sent with `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. It loads nothing from other origins. Files come from the `ASSETS` binding (`[assets]` in `wrangler.toml.example`), with `run_worker_first` so the worker picks what is public and sets the headers.
+The page is sent with `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin` and `Cache-Control: no-store`. Every other route (static assets, JSON endpoints, payloads and 4xx/5xx responses) receives `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. The page loads nothing from other origins. Files come from the `ASSETS` binding (`[assets]` in `wrangler.toml.example`), with `run_worker_first` so the worker picks what is public and sets the headers.
 
-`ANDROID_CERT_SHA256` is a comma-separated list of SHA-256 cert fingerprints (`AA:BB:...`): the upload key and the Play App Signing key. Set it under `[vars]` in `wrangler.toml`, or in `.dev.vars` for `wrangler dev`.
+`ANDROID_CERT_SHA256` is a comma-separated list of 32-byte SHA-256 cert fingerprints (`AA:BB:...`, 64-char hex, or with an optional `SHA256:` prefix): the upload key and the Play App Signing key. Entries are normalized to uppercase colon-separated pairs, deduplicated, and invalid entries are dropped; `/.well-known/assetlinks.json` returns 404 when no valid fingerprints remain. Set it under `[vars]` in `wrangler.toml`, or in `.dev.vars` for `wrangler dev`.
 
 Tiers are in `src/lib/tier.ts`. Every upload is `free` (100 MiB, 1 day) until paid tiers exist.
 

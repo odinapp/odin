@@ -2,49 +2,76 @@ import type { Env } from '../types';
 import { jsonError } from '../lib/response';
 
 export const PAGE_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; " +
+  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 // The only files in public/ that are served. Everything else (dotfiles, future additions) stays private.
 export const STATIC_FILES = new Set(['/receive.js', '/receive.css', '/odin-v3.js']);
 
-async function asset(req: Request, env: Env, path: string): Promise<Response> {
-  if (!env.ASSETS) return jsonError(500, 'ASSETS binding missing: add the [assets] block from wrangler.toml.example');
-  const res = await env.ASSETS.fetch(new Request(new URL(path, req.url), req));
-  return new Response(res.body, res);
+const RAW_SHA256 = /^[0-9A-F]{64}$/;
+const COLON_SHA256 = /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/;
+
+export function parseFingerprints(raw: string | undefined): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of (raw ?? '').split(',')) {
+    let s = part.trim().replace(/^sha256:\s*/i, '').trim().toUpperCase();
+    if (!s) continue;
+    if (RAW_SHA256.test(s)) s = s.match(/../g)!.join(':');
+    if (!COLON_SHA256.test(s) || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
 }
 
 /** GET /d/:id. The page reads the secret from the fragment, which never reaches the server. */
 export async function handlePage(req: Request, env: Env): Promise<Response> {
+  if (!env.ASSETS) return jsonError(500, 'receive page unavailable');
   // "/receive" because the default html_handling serves receive.html there and redirects "/receive.html".
-  const res = await asset(req, env, '/receive');
-  if (res.status !== 200) return res;
-  res.headers.delete('ETag');
-  res.headers.set('Content-Security-Policy', PAGE_CSP);
-  res.headers.set('Referrer-Policy', 'no-referrer');
-  res.headers.set('X-Content-Type-Options', 'nosniff');
-  res.headers.set('Cache-Control', 'no-store');
-  return res;
+  const res = await env.ASSETS.fetch(new Request(new URL('/receive', req.url), { method: 'GET' }));
+  if (res.status !== 200) {
+    await res.body?.cancel();
+    return jsonError(500, 'receive page unavailable');
+  }
+  const out = new Response(res.body, res);
+  out.headers.delete('ETag');
+  out.headers.set('Content-Security-Policy', PAGE_CSP);
+  out.headers.set('Referrer-Policy', 'no-referrer');
+  out.headers.set('X-Content-Type-Options', 'nosniff');
+  out.headers.set('X-Frame-Options', 'DENY');
+  out.headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  out.headers.set('Cache-Control', 'no-store');
+  return out;
 }
 
 export async function handleStatic(req: Request, env: Env, path: string): Promise<Response> {
-  const res = await asset(req, env, path);
-  res.headers.set('X-Content-Type-Options', 'nosniff');
-  res.headers.set('Cache-Control', 'no-cache'); // revalidate, so a fixed decrypter reaches browsers on the next load
-  return res;
+  if (!env.ASSETS) return jsonError(500, 'asset unavailable');
+  const headers = new Headers();
+  for (const name of ['If-None-Match', 'If-Modified-Since']) {
+    const value = req.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  const res = await env.ASSETS.fetch(new Request(new URL(path, req.url), { method: 'GET', headers }));
+  const out = new Response(res.status === 304 ? null : res.body, res);
+  if (out.status === 200 || out.status === 304) {
+    out.headers.set('X-Content-Type-Options', 'nosniff');
+    out.headers.set('Cache-Control', 'no-cache'); // revalidate, so a fixed decrypter reaches browsers on the next load
+  }
+  return out;
 }
 
 /** Digital Asset Links for Android App Links. 404 until fingerprints are configured. */
 export function handleAssetLinks(env: Env): Response {
-  const fingerprints = (env.ANDROID_CERT_SHA256 ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const fingerprints = parseFingerprints(env.ANDROID_CERT_SHA256);
   if (fingerprints.length === 0) return jsonError(404, 'not found');
-  return Response.json([
-    {
-      relation: ['delegate_permission/common.handle_all_urls'],
-      target: { namespace: 'android_app', package_name: 'com.odin.odin', sha256_cert_fingerprints: fingerprints },
-    },
-  ]);
+  return Response.json(
+    [
+      {
+        relation: ['delegate_permission/common.handle_all_urls'],
+        target: { namespace: 'android_app', package_name: 'com.odin.odin', sha256_cert_fingerprints: fingerprints },
+      },
+    ],
+    { headers: { 'Cache-Control': 'public, max-age=300' } },
+  );
 }

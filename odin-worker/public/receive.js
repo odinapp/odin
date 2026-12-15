@@ -1,45 +1,129 @@
 // Odin receive page. Plain ES module, no build step. The secret is read from
 // location.hash, removed from the address bar, and only ever used here.
-import { parseShareCode, deriveKeys, openManifest, decryptStream } from './odin-v3.js';
+import { ctLen, parseShareCode, deriveKeys, openManifest, decryptStream } from './odin-v3.js';
 
 /** Largest file the in-memory Blob fallback saves (browsers without showSaveFilePicker). */
 export const BLOB_MAX = 250 * 1024 * 1024;
 const APP_URL = 'https://github.com/odinapp/odin/releases';
 const SHOWN_FILES = 5;
+const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\.|$)/i;
+const UTF8 = new TextEncoder();
 
 // ---- Pure helpers (tested in src/__tests__/receive_page.test.ts) ----------
 
 export function fromB64url(s) {
-  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+  if (typeof s !== 'string' || !/^[A-Za-z0-9_-]*={0,2}$/.test(s)) {
+    throw new Error('The file metadata is invalid.');
+  }
+  let bin;
+  try {
+    bin = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+  } catch {
+    throw new Error('The file metadata is invalid.');
+  }
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+export function validateFileMeta(info, manifest) {
+  if (!info || typeof info !== 'object' || info.v !== 3) {
+    throw new Error('The file metadata is invalid.');
+  }
+  if (!manifest || typeof manifest !== 'object') {
+    throw new Error('The manifest is invalid.');
+  }
+  if (!Number.isSafeInteger(info.ctSize) || info.ctSize < 16 || !Number.isSafeInteger(manifest.size) || manifest.size < 0) {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
+  let expectedCt;
+  try {
+    expectedCt = ctLen(manifest.size);
+  } catch {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
+  if (info.ctSize !== expectedCt) {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
 }
 
 /** Same units as the app's formatBytes: base 1024, labelled KB/MB/GB. */
 export function formatBytes(n) {
-  if (!(n > 0)) return '0 B';
+  if (!Number.isFinite(n) || !(n > 0)) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+  const i = Math.max(0, Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024))));
   return i === 0 ? `${n} B` : `${(n / 1024 ** i).toFixed(1)} ${units[i]}`;
+}
+
+export function sanitizeDisplayText(value) {
+  return String(value ?? '').replace(UNSAFE_TEXT, '');
+}
+
+function utf8Len(cp) {
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+function tailUtf8(s, maxBytes) {
+  if (UTF8.encode(s).length <= maxBytes) return s;
+  const chars = Array.from(s);
+  let bytes = 0;
+  let i = chars.length;
+  while (i > 0) {
+    const len = utf8Len(chars[i - 1].codePointAt(0));
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    i--;
+  }
+  return chars.slice(i).join('');
+}
+
+function neutralizeReserved(s, maxBytes) {
+  if (!WINDOWS_RESERVED.test(s)) return s;
+  return UTF8.encode(s).length < maxBytes ? `_${s}` : `_${tailUtf8(s, maxBytes - 1)}`;
 }
 
 /** A basename that is safe to save: no folders, control or bidi characters, or reserved symbols. */
 export function safeName(name, zipped = false) {
-  let s = String(name ?? '')
-    .split(/[\\/]/)
-    .pop()
-    .replace(/[\u0000-\u001f\u007f‎‏‪-‮⁦-⁩]/g, '')
+  const budget = zipped ? 196 : 200;
+  let s = sanitizeDisplayText(
+    String(name ?? '')
+      .split(/[\\/]+/)
+      .filter(Boolean)
+      .pop() ?? '',
+  )
     .replace(/[<>:"|?*]/g, '_')
-    .replace(/^[\s.]+|[\s.]+$/g, '')
-    .slice(-200); // keep the extension if it is long
-  if (!s) s = 'odin-download';
+    .replace(/^[\s.]+|[\s.]+$/g, '');
+  if (WINDOWS_RESERVED.test(s)) s = `_${s}`;
+  s = tailUtf8(s, budget).replace(/^[\s.]+|[\s.]+$/g, '');
+  s = neutralizeReserved(s, budget);
+  if (!s || s === '.' || s === '..') s = 'odin-download';
   if (zipped && !/\.zip$/i.test(s)) s += '.zip';
   return s;
 }
 
-/** 'picker' streams to disk, 'blob' buffers in memory, 'too-big' cannot be saved here. */
-export function savePath(size, hasPicker) {
+/**
+ * 'picker' streams to disk, 'blob' buffers in memory, 'too-big' cannot be saved here.
+ * @param {number} size
+ * @param {boolean} hasPicker
+ * @param {number} [ctSize]
+ */
+export function savePath(size, hasPicker, ctSize) {
+  if (!Number.isSafeInteger(size) || size < 0) {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
+  let expectedCt;
+  try {
+    expectedCt = ctLen(size);
+  } catch {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
+  if (ctSize !== undefined && (!Number.isSafeInteger(ctSize) || ctSize !== expectedCt)) {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
   if (hasPicker) return 'picker';
-  return size <= BLOB_MAX ? 'blob' : 'too-big';
+  return size <= BLOB_MAX && (ctSize ?? expectedCt) <= ctLen(BLOB_MAX) ? 'blob' : 'too-big';
 }
 
 export function expiresIn(iso, now = Date.now()) {
@@ -66,6 +150,19 @@ export function httpError(status) {
 const $ = (id) => document.getElementById(id);
 let share = null; // {id, info, keys, manifest}
 let ctrl = null;
+let activeBlobUrl = null;
+let activeBlobTimer = null;
+
+function revokeActiveBlob() {
+  if (activeBlobTimer !== null) {
+    clearTimeout(activeBlobTimer);
+    activeBlobTimer = null;
+  }
+  if (activeBlobUrl !== null) {
+    URL.revokeObjectURL(activeBlobUrl);
+    activeBlobUrl = null;
+  }
+}
 
 function setStatus(text, { error = false, link = null } = {}) {
   const el = $('status');
@@ -93,30 +190,39 @@ async function getJson(url) {
 }
 
 async function open(code) {
-  const button = $('code-form').querySelector('button');
+  const form = $('code-form');
+  const button = form.querySelector('button');
   button.disabled = true;
+  form.setAttribute('aria-busy', 'true');
   $('card').hidden = true;
   setStatus('Opening…');
   try {
     const info = await getJson(`/api/v3/files/${code.id}`);
+    if (!info || typeof info !== 'object' || info.v !== 3) {
+      throw new Error('The file metadata is invalid.');
+    }
     const keys = await deriveKeys(code.secret, fromB64url(info.salt));
     const manifest = await openManifest(keys, fromB64url(info.manifest));
+    validateFileMeta(info, manifest);
     share = { id: code.id, info, keys, manifest };
     showCard();
     setStatus('');
-    $('code-form').hidden = true;
+    $('code').removeAttribute('aria-invalid');
+    form.hidden = true;
     $('download').focus();
   } catch (e) {
-    $('code-form').hidden = false;
+    form.hidden = false;
+    $('code').setAttribute('aria-invalid', 'true');
     setStatus(e.message, { error: true });
   } finally {
+    form.removeAttribute('aria-busy');
     button.disabled = false;
   }
 }
 
 function showCard() {
   const m = share.manifest;
-  const count = Number.isInteger(m.fileCount) ? m.fileCount : 1;
+  const count = Number.isInteger(m.fileCount) && m.fileCount > 0 ? m.fileCount : 1;
   $('name').textContent = safeName(m.name, m.zipped);
   $('meta').textContent = [
     `${count} ${count === 1 ? 'file' : 'files'}`,
@@ -128,18 +234,21 @@ function showCard() {
   const list = $('files');
   list.replaceChildren();
   const files = m.zipped && Array.isArray(m.files) ? m.files : [];
+  let shown = 0;
   for (const f of files.slice(0, SHOWN_FILES)) {
+    if (!f || typeof f !== 'object') continue;
     const li = document.createElement('li');
     const path = document.createElement('span');
     const size = document.createElement('span');
-    path.textContent = String(f.path ?? '');
+    path.textContent = sanitizeDisplayText(f.path);
     size.textContent = formatBytes(f.size);
     li.append(path, size);
     list.append(li);
+    shown++;
   }
-  if (files.length && count > SHOWN_FILES) {
+  if (shown > 0 && count > shown) {
     const li = document.createElement('li');
-    li.textContent = `and ${count - SHOWN_FILES} more`;
+    li.textContent = `and ${count - shown} more`;
     list.append(li);
   }
   $('expiry').textContent = expiresIn(share.info.expiresAt);
@@ -152,87 +261,126 @@ function setProgress(done, total) {
 }
 
 async function download() {
-  const { id, info, keys, manifest } = share;
-  const name = safeName(manifest.name, manifest.zipped);
-  const path = savePath(manifest.size, typeof window.showSaveFilePicker === 'function');
-  if (path === 'too-big') {
-    setStatus(
-      'This file is too big to save in this browser. Open it in Chrome on a computer or Android, or in the Odin app.',
-      { error: true, link: { href: APP_URL, text: 'Get the Odin app' } },
-    );
-    return;
-  }
+  if (!share || $('download').disabled) return;
+  $('download').disabled = true;
+  $('card').setAttribute('aria-busy', 'true');
 
-  let writable = null;
-  if (path === 'picker') {
+  try {
+    const { id, info, keys, manifest } = share;
+    const name = safeName(manifest.name, manifest.zipped);
+    let path;
     try {
-      // Called before any other await so it still counts as the click's user gesture.
-      const handle = await window.showSaveFilePicker({ suggestedName: name });
-      writable = await handle.createWritable();
+      path = savePath(manifest.size, typeof window.showSaveFilePicker === 'function', info.ctSize);
     } catch (e) {
-      if (e.name !== 'AbortError') setStatus(`Couldn't save the file: ${e.message}`, { error: true });
+      setStatus(`Download failed. ${e.message}`, { error: true });
       return;
     }
-  }
-
-  ctrl = new AbortController();
-  $('download').disabled = true;
-  $('progress-row').hidden = false;
-  setProgress(0, manifest.size);
-  setStatus('Downloading and decrypting…');
-  try {
-    let res;
-    try {
-      res = await fetch(`/api/v3/files/${id}/payload`, { cache: 'no-store', signal: ctrl.signal });
-    } catch (e) {
-      if (e.name === 'AbortError') throw e;
-      throw new Error("Couldn't reach Odin. Check your connection and try again.");
-    }
-    const err = httpError(res.status);
-    if (err) throw new Error(err);
-
-    let done = 0;
-    const plain = res.body
-      .pipeThrough(decryptStream(keys, { ctSize: info.ctSize, plainSize: manifest.size }))
-      .pipeThrough(
-        new TransformStream({
-          transform(chunk, c) {
-            done += chunk.length;
-            setProgress(done, manifest.size);
-            c.enqueue(chunk);
-          },
-        }),
+    if (path === 'too-big') {
+      setStatus(
+        'This file is too big to save in this browser. Open it in Chrome on a computer or Android, or in the Odin app.',
+        { error: true, link: { href: APP_URL, text: 'Get the Odin app' } },
       );
-
-    if (writable) {
-      await plain.pipeTo(writable, { signal: ctrl.signal });
-      setStatus(`Saved ${name}.`);
-    } else {
-      const parts = [];
-      const reader = plain.getReader();
-      for (;;) {
-        const { done: end, value } = await reader.read();
-        if (end) break;
-        parts.push(value);
-      }
-      const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      document.body.append(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-      setStatus(`Done. ${name} is in your downloads.`);
+      return;
     }
-  } catch (e) {
-    if (writable) await writable.abort().catch(() => {});
-    if (ctrl.signal.aborted) setStatus('Download cancelled.');
-    else setStatus(`Download failed. ${e.message}`, { error: true });
+
+    let writable = null;
+    if (path === 'picker') {
+      let handle = null;
+      try {
+        // Called before any other await so it still counts as the click's user gesture.
+        handle = await window.showSaveFilePicker({ suggestedName: name });
+      } catch (e) {
+        if (e?.name === 'AbortError') return;
+        if (e?.name === 'SecurityError' && manifest.size <= BLOB_MAX && info.ctSize <= ctLen(BLOB_MAX)) {
+          handle = null;
+        } else {
+          setStatus(`Couldn't save the file: ${e?.message ?? e}`, { error: true });
+          return;
+        }
+      }
+      if (handle) {
+        try {
+          writable = await handle.createWritable();
+        } catch (e) {
+          setStatus(`Couldn't save the file: ${e?.message ?? e}`, { error: true });
+          return;
+        }
+      }
+    }
+
+    revokeActiveBlob();
+    ctrl = new AbortController();
+    $('progress-row').hidden = false;
+    setProgress(0, manifest.size);
+    setStatus('Downloading and decrypting…');
+    let res = null;
+    try {
+      try {
+        res = await fetch(`/api/v3/files/${id}/payload`, { cache: 'no-store', signal: ctrl.signal });
+      } catch (e) {
+        if (e.name === 'AbortError') throw e;
+        throw new Error("Couldn't reach Odin. Check your connection and try again.");
+      }
+      const err = httpError(res.status);
+      if (err) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(err);
+      }
+      if (!res.body) throw new Error('The download stream is unavailable.');
+
+      let done = 0;
+      const plain = res.body
+        .pipeThrough(decryptStream(keys, { ctSize: info.ctSize, plainSize: manifest.size }))
+        .pipeThrough(
+          new TransformStream({
+            transform(chunk, c) {
+              done += chunk.length;
+              setProgress(done, manifest.size);
+              c.enqueue(chunk);
+            },
+          }),
+        );
+
+      if (writable) {
+        await plain.pipeTo(writable, { signal: ctrl.signal });
+        setStatus(`Saved ${name}.`);
+      } else {
+        const parts = [];
+        const reader = plain.getReader();
+        for (;;) {
+          const { done: end, value } = await reader.read();
+          if (end) break;
+          parts.push(value);
+        }
+        revokeActiveBlob();
+        const blob = new Blob(parts, { type: 'application/octet-stream' });
+        parts.length = 0;
+        const url = URL.createObjectURL(blob);
+        activeBlobUrl = url;
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = name;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        activeBlobTimer = setTimeout(revokeActiveBlob, 60000);
+        setStatus(`Done. ${name} is in your downloads.`);
+      }
+    } catch (e) {
+      const aborted = ctrl.signal.aborted;
+      if (!aborted) ctrl.abort();
+      await res?.body?.cancel().catch(() => {});
+      if (writable) await writable.abort().catch(() => {});
+      if (aborted) setStatus('Download cancelled.');
+      else setStatus(`Download failed. ${e.message}`, { error: true });
+    }
   } finally {
     ctrl = null;
-    $('download').disabled = false;
+    const returnFocus = $('progress-row').contains(document.activeElement);
     $('progress-row').hidden = true;
+    $('card').removeAttribute('aria-busy');
+    $('download').disabled = false;
+    if (returnFocus) $('download').focus();
   }
 }
 
@@ -249,21 +397,25 @@ function main() {
     history.replaceState(null, '', location.pathname + location.search);
   }
 
+  $('code').addEventListener('input', () => $('code').removeAttribute('aria-invalid'));
   $('code-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
     let typed;
     try {
       typed = parseShareCode($('code').value.trim());
     } catch (e) {
+      $('code').setAttribute('aria-invalid', 'true');
       setStatus(e.message, { error: true });
       return;
     }
+    $('code').removeAttribute('aria-invalid');
     $('code').value = '';
     if (location.pathname !== `/d/${typed.id}`) history.replaceState(null, '', `/d/${typed.id}`);
     open(typed);
   });
   // A new link in the same tab only changes the hash, so start over from it.
   addEventListener('hashchange', () => location.reload());
+  addEventListener('pagehide', revokeActiveBlob);
   $('download').addEventListener('click', () => download());
   $('cancel').addEventListener('click', () => ctrl?.abort());
 
