@@ -1,0 +1,212 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart';
+
+const int chunkPt = 1 << 20;
+const int chunkCt = chunkPt + _tagLen;
+const int partChunks = 8;
+const int partSize = chunkCt * partChunks;
+const int manifestCtMax = 65536;
+
+const int _tagLen = 16;
+
+int _chunkCount(int plainLen) => max(1, (plainLen + chunkPt - 1) ~/ chunkPt);
+
+int ctLen(int plainLen) {
+  RangeError.checkNotNegative(plainLen, 'plainLen');
+  return plainLen + _tagLen * _chunkCount(plainLen);
+}
+
+int partCountFor(int ctSize) => max(1, (ctSize + partSize - 1) ~/ partSize);
+
+final class V3AuthException implements Exception {
+  const V3AuthException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'V3AuthException: $message';
+}
+
+final class V3Keys {
+  const V3Keys._(this.manifest, this.payload);
+
+  final SecretKeyData manifest;
+  final SecretKeyData payload;
+
+  static Future<V3Keys> derive(String secret, List<int> salt) async {
+    if (salt.length != 16) {
+      throw ArgumentError.value(salt.length, 'salt', 'must be 16 bytes');
+    }
+    final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+    final ikm = SecretKey(ascii.encode(secret));
+    Future<SecretKeyData> key(String info) =>
+        hkdf.deriveKey(secretKey: ikm, nonce: salt, info: ascii.encode(info));
+    return V3Keys._(
+      await key('odin/v3/manifest'),
+      await key('odin/v3/payload'),
+    );
+  }
+}
+
+final _aes = AesGcm.with256bits();
+
+// STREAM nonce: 11-byte big-endian chunk counter, then a flag byte that is 1
+// only on the final chunk. The flag is what makes truncation detectable.
+List<int> _nonce(int counter, bool last) {
+  final n = Uint8List(12);
+  for (var i = 10, c = counter; i >= 0 && c > 0; i--, c >>= 8) {
+    n[i] = c & 0xff;
+  }
+  n[11] = last ? 1 : 0;
+  return n;
+}
+
+Future<List<int>> _seal(
+  SecretKey key,
+  List<int> plain,
+  int i,
+  bool last,
+) async {
+  final box = await _aes.encrypt(plain, secretKey: key, nonce: _nonce(i, last));
+  return Uint8List(plain.length + _tagLen)
+    ..setAll(0, box.cipherText)
+    ..setAll(plain.length, box.mac.bytes);
+}
+
+Future<List<int>> _open(SecretKey key, List<int> ct, int i, bool last) async {
+  final split = ct.length - _tagLen;
+  try {
+    return await _aes.decrypt(
+      SecretBox(
+        ct.sublist(0, split),
+        nonce: _nonce(i, last),
+        mac: Mac(ct.sublist(split)),
+      ),
+      secretKey: key,
+    );
+  } on SecretBoxAuthenticationError {
+    throw V3AuthException('chunk $i failed authentication');
+  }
+}
+
+/// Encrypts the 1-based [part] of a [plainLen]-byte source. Every call yields
+/// the same bytes, so a failed part upload can be retried safely.
+Stream<List<int>> encryptPart(
+  V3Keys k,
+  RandomAccessFile src,
+  int plainLen,
+  int part,
+) async* {
+  final chunks = _chunkCount(plainLen);
+  RangeError.checkValueInInterval(
+    part,
+    1,
+    partCountFor(ctLen(plainLen)),
+    'part',
+  );
+  if (await src.length() != plainLen) {
+    throw StateError('Source file is no longer $plainLen bytes.');
+  }
+  final end = min(part * partChunks, chunks);
+  for (var i = (part - 1) * partChunks; i < end; i++) {
+    final offset = i * chunkPt;
+    final len = min(chunkPt, plainLen - offset);
+    await src.setPosition(offset);
+    final plain = await src.read(len);
+    if (plain.length != len) {
+      throw StateError('Source file is no longer $plainLen bytes.');
+    }
+    yield await _seal(k.payload, plain, i, i == chunks - 1);
+  }
+}
+
+/// Decrypts a payload body that starts at chunk [startChunk] (for a ranged
+/// resume). Plaintext is yielded only after its chunk's tag verifies. A
+/// [V3AuthException] mid-stream means everything already written must be
+/// discarded. Errors from [body] itself pass through unchanged.
+Stream<List<int>> decryptPayload(
+  V3Keys k,
+  Stream<List<int>> body, {
+  required int ctSize,
+  required int plainSize,
+  int startChunk = 0,
+}) async* {
+  if (plainSize < 0 || ctSize != ctLen(plainSize)) {
+    throw const V3AuthException('ciphertext size does not match the manifest');
+  }
+  final chunks = _chunkCount(plainSize);
+  RangeError.checkValueInInterval(startChunk, 0, chunks - 1, 'startChunk');
+  final lastLen = ctSize - (chunks - 1) * chunkCt;
+  final buf = Uint8List(chunkCt);
+  var fill = 0;
+  var i = startChunk;
+  await for (final piece in body) {
+    var at = 0;
+    while (at < piece.length) {
+      if (i == chunks) {
+        throw const V3AuthException('trailing bytes after the final chunk');
+      }
+      final want = (i == chunks - 1 ? lastLen : chunkCt) - fill;
+      final take = min(want, piece.length - at);
+      buf.setRange(fill, fill + take, piece, at);
+      fill += take;
+      at += take;
+      if (take == want) {
+        yield await _open(
+          k.payload,
+          Uint8List.sublistView(buf, 0, fill),
+          i,
+          i == chunks - 1,
+        );
+        fill = 0;
+        i++;
+      }
+    }
+  }
+  if (i != chunks) {
+    throw const V3AuthException('payload is truncated');
+  }
+}
+
+/// Seals [manifest] as one final chunk. If it would exceed [manifestCtMax],
+/// entries are dropped from the end of `files`; `fileCount` is left as given.
+Future<List<int>> sealManifest(V3Keys k, Map<String, Object?> manifest) async {
+  var bytes = utf8.encode(jsonEncode(manifest));
+  final files = manifest['files'];
+  if (bytes.length + _tagLen > manifestCtMax && files is List) {
+    var budget =
+        manifestCtMax -
+        _tagLen -
+        utf8.encode(jsonEncode({...manifest, 'files': []})).length;
+    var keep = 0;
+    for (final f in files) {
+      final cost = utf8.encode(jsonEncode(f)).length + (keep > 0 ? 1 : 0);
+      if (cost > budget) break;
+      budget -= cost;
+      keep++;
+    }
+    bytes = utf8.encode(
+      jsonEncode({...manifest, 'files': files.take(keep).toList()}),
+    );
+  }
+  if (bytes.length + _tagLen > manifestCtMax) {
+    throw ArgumentError('Manifest does not fit in $manifestCtMax bytes.');
+  }
+  return _seal(k.manifest, bytes, 0, true);
+}
+
+Future<Map<String, dynamic>> openManifest(V3Keys k, List<int> sealed) async {
+  if (sealed.length < _tagLen || sealed.length > manifestCtMax) {
+    throw const V3AuthException('manifest has an invalid size');
+  }
+  final plain = await _open(k.manifest, sealed, 0, true);
+  try {
+    return jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+  } on Object {
+    throw const V3AuthException('manifest is not valid JSON');
+  }
+}

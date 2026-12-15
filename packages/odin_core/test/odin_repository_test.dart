@@ -56,10 +56,7 @@ void main() {
       await uploadFile.writeAsString('hello');
 
       final result = await repository.uploadFilesAnonymous(
-        request: UploadFilesRequest(
-          files: <File>[uploadFile],
-          encrypt: false,
-        ),
+        request: UploadFilesRequest(files: <File>[uploadFile], encrypt: false),
       );
 
       expect(result.isSuccess(), isTrue);
@@ -92,10 +89,7 @@ void main() {
       await uploadFile.writeAsString('hello');
 
       final result = await repository.uploadFilesAnonymous(
-        request: UploadFilesRequest(
-          files: <File>[uploadFile],
-          encrypt: true,
-        ),
+        request: UploadFilesRequest(files: <File>[uploadFile], encrypt: true),
       );
 
       expect(result.isSuccess(), isTrue);
