@@ -28,21 +28,32 @@ class TransferService : Service() {
         /** False once Dart asked to stop, even if the service hasn't started yet. */
         private var wanted = false
         private var running: TransferService? = null
+        private var onActiveChanged: (() -> Unit)? = null
 
         /** True while Dart has a transfer going. */
         val active get() = wanted
 
+        fun setActiveListener(listener: (() -> Unit)?) {
+            onActiveChanged = listener
+        }
+
+        private fun setWanted(value: Boolean) {
+            if (wanted == value) return
+            wanted = value
+            onActiveChanged?.invoke()
+        }
+
         fun start(context: Context, text: String, upload: Boolean) {
             this.text = text
             this.upload = upload
-            wanted = true
+            setWanted(true)
             if (running == null) {
                 val intent = Intent(context, TransferService::class.java)
                 try {
                     if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
                     else context.startService(intent)
                 } catch (e: Exception) {
-                    if (running == null) wanted = false
+                    if (running == null) setWanted(false)
                     throw e
                 }
             } else {
@@ -57,7 +68,7 @@ class TransferService : Service() {
         }
 
         fun stop() {
-            wanted = false
+            setWanted(false)
             running?.finish()
         }
     }
@@ -70,15 +81,15 @@ class TransferService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // startForeground must follow startForegroundService, even if Dart
         // already asked to stop.
-        val notification = build()
         try {
+            val notification = build()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: Exception) {
-            wanted = false
+            setWanted(false)
             finish()
             return START_NOT_STICKY
         }
@@ -94,12 +105,15 @@ class TransferService : Service() {
 
     /** Android 15+: dataSync gets about 6 hours a day. Stop; uploads resume later. */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        wanted = false
+        setWanted(false)
         finish()
     }
 
     override fun onDestroy() {
-        if (running === this) running = null
+        if (running === this) {
+            running = null
+            setWanted(false)
+        }
         releaseLocks()
         super.onDestroy()
     }

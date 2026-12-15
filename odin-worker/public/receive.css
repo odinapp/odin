@@ -114,7 +114,7 @@ progress::-moz-progress-bar { background: var(--primary); }
 }
 
 .doc h2 { margin: 32px 0 8px; }
-.doc p, .doc li { color: var(--muted); }
+.doc p:not(.brand), .doc li { color: var(--muted); }
 .doc strong { color: var(--text); }
 .doc a { color: var(--primary-text); }
 .doc ul { padding-left: 20px; }

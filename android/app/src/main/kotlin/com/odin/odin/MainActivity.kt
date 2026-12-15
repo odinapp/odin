@@ -79,7 +79,19 @@ class MainActivity : FlutterActivity() {
                 authority.equals(pkg, ignoreCase = true) ||
                 authority.startsWith("$pkg.", ignoreCase = true)
             ) {
-                Log.w("OdinShare", "refused ${uri.scheme}://${uri.authority}")
+                val reason = when {
+                    uri.scheme?.equals("content", ignoreCase = true) != true -> {
+                        val label = when (val s = uri.scheme?.lowercase().orEmpty()) {
+                            "file", "http", "https", "android.resource" -> s
+                            "" -> "none"
+                            else -> "other"
+                        }
+                        "non-content ($label)"
+                    }
+                    authority.isEmpty() -> "empty authority"
+                    else -> "own authority"
+                }
+                Log.w("OdinShare", "refused: $reason")
                 return mapOf("error" to safeName(uri.lastPathSegment))
             }
             var name = safeName(uri.lastPathSegment)
@@ -131,18 +143,35 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /** Back on the last screen: keep a running transfer alive instead of closing. */
-    override fun popSystemNavigator(): Boolean {
-        if (!TransferService.active) return false
-        moveTaskToBack(true)
-        return true
+    private var shareChannel: MethodChannel? = null
+    private var transferChannel: MethodChannel? = null
+    private var frameworkHandlesBack = false
+    private val onTransferActiveChanged: () -> Unit = { syncBackHandling() }
+
+    private fun syncBackHandling() {
+        if (!isDestroyed) super.setFrameworkHandlesBack(frameworkHandlesBack || TransferService.active)
     }
 
-    private var shareChannel: MethodChannel? = null
+    // Keep predictive back (Android 16+ default) routed to Flutter while a
+    // transfer is active so root Back hits popSystemNavigator instead of finishing.
+    override fun setFrameworkHandlesBack(frameworkHandlesBack: Boolean) {
+        this.frameworkHandlesBack = frameworkHandlesBack
+        syncBackHandling()
+    }
+
+    /** Back on the last screen: keep a running transfer alive instead of closing. */
+    override fun popSystemNavigator(): Boolean =
+        TransferService.active && moveTaskToBack(true)
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+
+        // A fresh engine owns no transfers yet; clear any left behind by a dying activity.
+        TransferService.setActiveListener(null)
+        TransferService.stop()
+        TransferService.setActiveListener(onTransferActiveChanged)
+        syncBackHandling()
 
         shareChannel = MethodChannel(messenger, "com.odin.odin/share").apply {
             setMethodCallHandler { call, result ->
@@ -156,34 +185,44 @@ class MainActivity : FlutterActivity() {
         }
         activeShareChannel = shareChannel
 
-        MethodChannel(messenger, "com.odin.odin/transfers").setMethodCallHandler { call, result ->
-            try {
-                when (call.method) {
-                    "start" -> {
-                        askForNotificationsOnce()
-                        TransferService.start(this, call.argument("text")!!, call.argument("upload")!!)
-                    }
-                    "update" -> TransferService.update(call.argument("text")!!, call.argument("upload")!!)
-                    "stop" -> TransferService.stop()
-                    else -> return@setMethodCallHandler result.notImplemented()
+        transferChannel = MethodChannel(messenger, "com.odin.odin/transfers").apply {
+            setMethodCallHandler { call, result ->
+                if (activeShareChannel !== shareChannel) {
+                    result.success(null)
+                    return@setMethodCallHandler
                 }
-                result.success(null)
-            } catch (e: Exception) {
-                // Android 12+ refuses to start a foreground service from the
-                // background, and Android 15 after the dataSync time limit.
-                result.error("transfer_service", e.message, null)
+                try {
+                    when (call.method) {
+                        "start" -> {
+                            askForNotificationsOnce()
+                            TransferService.start(this@MainActivity, call.argument("text")!!, call.argument("upload")!!)
+                        }
+                        "update" -> TransferService.update(call.argument("text")!!, call.argument("upload")!!)
+                        "stop" -> TransferService.stop()
+                        else -> return@setMethodCallHandler result.notImplemented()
+                    }
+                    result.success(null)
+                } catch (e: Exception) {
+                    // Android 12+ refuses to start a foreground service from the
+                    // background, and Android 15 after the dataSync time limit.
+                    result.error("transfer_service", e.message, null)
+                }
             }
         }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         super.cleanUpFlutterEngine(flutterEngine)
+        shareChannel?.setMethodCallHandler(null)
+        transferChannel?.setMethodCallHandler(null)
         if (activeShareChannel === shareChannel) {
             activeShareChannel = null
+            TransferService.setActiveListener(null)
             // The transfer runs in the Dart engine; the service must not outlive it.
             TransferService.stop()
         }
         shareChannel = null
+        transferChannel = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

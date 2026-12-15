@@ -27,19 +27,51 @@ function expectBaselineHeaders(res: Response, csp = DEFAULT_CSP) {
 }
 
 describe('GET /privacy', () => {
-  it('serves the privacy policy with the page headers', async () => {
+  it('serves the privacy policy with the page headers and CSP-clean markup', async () => {
     const res = await SELF.fetch(`${BASE}/privacy`);
     expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toMatch(/^text\/html/);
     expectBaselineHeaders(res, PAGE_CSP);
+    expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+    expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('ETag')).toBeNull();
     const html = await res.text();
     expect(html).toContain('<h1>Privacy policy</h1>');
     expect(html).not.toContain('<script');
+    expect(html).not.toContain('<style');
+    expect(html).not.toMatch(/\sstyle\s*=/i);
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(html).toContain('two days');
+  });
+
+  it('supports HEAD /privacy with the page headers and no body', async () => {
+    const res = await SELF.fetch(`${BASE}/privacy`, { method: 'HEAD' });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toMatch(/^text\/html/);
+    expectBaselineHeaders(res, PAGE_CSP);
+    expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+    expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('ETag')).toBeNull();
+    expect(await res.text()).toBe('');
   });
 
   it('does not serve the raw privacy.html file', async () => {
     const res = await SELF.fetch(`${BASE}/privacy.html`);
     expect(res.status).toBe(404);
+    expectBaselineHeaders(res);
     await res.arrayBuffer();
+  });
+
+  it('returns 500 with a generic error when /privacy assets are unavailable', async () => {
+    const missing = await worker.fetch(new Request(`${BASE}/privacy`), {
+      ...env,
+      ASSETS: undefined as unknown as Fetcher,
+    });
+    expect(missing.status).toBe(500);
+    expectBaselineHeaders(missing);
+    expect(await missing.json()).toEqual({ error: 'page unavailable' });
   });
 });
 
@@ -161,6 +193,8 @@ describe('static files and baseline headers', () => {
     const css = await res.text();
     expect(css).toContain('border: 1px solid #6b6b6b;');
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*progress::-webkit-progress-value[\s\S]*\}/);
+    expect(css).toContain('.doc p:not(.brand)');
+    expect(css).not.toMatch(/\.doc p\s*,/);
   });
 
   it('sets baseline security headers on /api/v3/config', async () => {
