@@ -5,8 +5,8 @@ class EnvironmentService {
   late final core.OdinEnvironment environment;
 
   static const _defaults = <String, String>{
-    'API_URL': 'https://getodin.com/',
-    'API_VERSION': 'v1',
+    'API_URL': core.OdinEnvironment.defaultApiUrl,
+    'API_VERSION': core.OdinEnvironment.defaultApiVersion,
     'SUCCESSFUL_STATUS_CODE': '200',
   };
 

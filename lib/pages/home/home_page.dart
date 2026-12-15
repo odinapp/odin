@@ -170,7 +170,7 @@ class _MobileBody extends StatelessWidget {
   }
 
   void _onReceive() {
-    locator<AppRouter>().push(const DownloadRoute());
+    locator<AppRouter>().push(DownloadRoute());
   }
 
   @override
@@ -308,7 +308,7 @@ Future<void> showMobilePendingUploadsSheet(
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        'Delete early or copy a share token.',
+                        'Delete early or copy a share link.',
                         style: GoogleFonts.inter(
                           color: color.secondaryOnBackground,
                           fontSize: 13,

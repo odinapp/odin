@@ -98,7 +98,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
     if (ok != true || !context.mounted) return;
 
     final notifier = context.read<OdinNotifier>();
-    final success = await notifier.deleteUploadOnServer(upload);
+    final success = await notifier.deletePendingUpload(upload);
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -145,8 +145,9 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                 SizedBox(height: widget.compact ? 8 : 10),
             itemBuilder: (context, index) {
               final u = pending.pendingItems[index];
-              final rawTitle = u.fileSummary ?? u.shareToken;
-              final title = pendingUploadFileLabel(rawTitle);
+              final title = pendingUploadFileLabel(u.fileSummary ?? u.id);
+              final running = pending.isUploading(u);
+              final progress = pending.uploadProgressOf(u);
               return Container(
                 padding: EdgeInsets.symmetric(
                   horizontal: widget.compact ? 12 : 14,
@@ -177,60 +178,107 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                             ),
                           ),
                           SizedBox(height: widget.compact ? 4 : 6),
-                          Text(
-                            'Token: ${u.shareToken}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.inter(
-                              color: color.secondaryOnBackground,
-                              fontSize: tokenSize,
+                          if (u.isFinished) ...[
+                            if (u.code != null)
+                              Text(
+                                u.code!.typed,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.jetBrainsMono(
+                                  color: color.secondaryOnBackground,
+                                  fontSize: tokenSize,
+                                ),
+                              ),
+                            Text(
+                              OdinNotifier.timeRemainingLabel(u),
+                              style: GoogleFonts.inter(
+                                color: color.primary,
+                                fontSize: tokenSize,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
-                          Text(
-                            OdinNotifier.timeRemainingLabel(u),
-                            style: GoogleFonts.inter(
-                              color: color.primary,
-                              fontSize: tokenSize,
-                              fontWeight: FontWeight.w600,
+                          ] else ...[
+                            Text(
+                              running
+                                  ? 'Uploading ${((progress ?? 0) * 100).toInt()}%'
+                                  : 'Paused',
+                              style: GoogleFonts.inter(
+                                color: color.primary,
+                                fontSize: tokenSize,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
+                            const SizedBox(height: 6),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(4),
+                              child: LinearProgressIndicator(
+                                value: running ? progress : _doneShare(u),
+                                minHeight: 4,
+                                backgroundColor: color.borderSubtleOnBackground,
+                                valueColor: AlwaysStoppedAnimation(
+                                  color.primary,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
                     SizedBox(width: widget.compact ? 6 : 8),
-                    IconButton(
-                      tooltip: 'Copy token',
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        padding: const EdgeInsets.all(10),
-                        tapTargetSize: MaterialTapTargetSize.padded,
-                      ),
-                      onPressed: () {
-                        Clipboard.setData(ClipboardData(text: u.shareToken));
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              'Token copied',
-                              style: GoogleFonts.inter(
-                                color: color.secondary,
-                                fontSize: 14,
-                              ),
-                            ),
-                            backgroundColor: color.cardOnBackground,
-                            behavior: SnackBarBehavior.floating,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            duration: const Duration(seconds: 2),
+                    if (!u.isFinished && !running)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
+                        onPressed: () => pending.resumeUpload(u),
+                        child: Text(
+                          'Resume',
+                          style: GoogleFonts.inter(
+                            color: color.primary,
+                            fontSize: bodySize,
+                            fontWeight: FontWeight.w700,
                           ),
-                        );
-                      },
-                      icon: Icon(
-                        Icons.copy_rounded,
-                        size: widget.compact ? 18 : 20,
-                        color: color.secondaryOnBackground,
+                        ),
                       ),
-                    ),
+                    if (u.isFinished && u.code != null)
+                      IconButton(
+                        tooltip: 'Copy link',
+                        style: IconButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: const EdgeInsets.all(10),
+                          tapTargetSize: MaterialTapTargetSize.padded,
+                        ),
+                        onPressed: () {
+                          Clipboard.setData(
+                            ClipboardData(
+                              text: u.code!.link(pending.linkBase).toString(),
+                            ),
+                          );
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Link copied',
+                                style: GoogleFonts.inter(
+                                  color: color.secondary,
+                                  fontSize: 14,
+                                ),
+                              ),
+                              backgroundColor: color.cardOnBackground,
+                              behavior: SnackBarBehavior.floating,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              duration: const Duration(seconds: 2),
+                            ),
+                          );
+                        },
+                        icon: Icon(
+                          Icons.copy_rounded,
+                          size: widget.compact ? 18 : 20,
+                          color: color.secondaryOnBackground,
+                        ),
+                      ),
                     TextButton(
                       style: TextButton.styleFrom(
                         minimumSize: const Size(48, 48),
@@ -275,7 +323,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
             ),
             SizedBox(height: widget.compact ? 6 : 8),
             Text(
-              'Remove files from Odin before they expire. Copy the token to share again.',
+              'Remove files from Odin before they expire. Copy the link to share again.',
               style: GoogleFonts.inter(
                 color: color.secondaryOnBackground,
                 fontSize: tokenSize,
@@ -320,7 +368,7 @@ class _PendingUploadsSheetEmpty extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            'After you send files, they show up here so you can copy the token or delete early.',
+            'After you send files, they show up here so you can copy the link or delete early.',
             textAlign: TextAlign.center,
             style: GoogleFonts.inter(
               color: color.secondaryOnBackground,
@@ -332,4 +380,11 @@ class _PendingUploadsSheetEmpty extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Share of the parts already sent, for a paused upload.
+double _doneShare(core.PendingUpload u) {
+  final job = u.job;
+  if (job == null || job.partCount == 0) return 0;
+  return job.etags.length / job.partCount;
 }

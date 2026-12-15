@@ -90,16 +90,16 @@ Short screen captures of the same flows live in [`docs/videos/`](docs/videos/) (
 ## Current Features
 
 - Cross-platform Flutter app for send/receive flows
-- Cloudflare Workers backend with token-based upload/download APIs
+- Cloudflare Workers backend that only ever stores ciphertext
 - `odin_cli` terminal client with TUI and headless modes
-- Upload from files and directories (directories are zipped before upload)
-- End-to-end encrypted uploads by default:
-  - Payloads are encrypted client-side before upload
-  - Share token contains decryption key in URL fragment (`#k=...`), which is not sent to the server
-  - Legacy plaintext tokens/downloads remain supported
-- Metadata pre-check on download flow
-- Upload/download progress indicators
-- Expiring uploads and delete-token support
+- Upload from files and directories (several files or a folder are zipped first)
+- End-to-end encryption (AES-256-GCM, done on the device, using the platform's hardware AES in the app):
+  - Each share is a link (`https://odin.prismwalls.com/d/<ID>#<SECRET>`), a QR code of it, or a typed code (`ID-SSSS-SSSS-SSSS-SSSS-SSSS`)
+  - The secret is in the link's `#` fragment, so the server never sees it, nor any file name or content
+- Android App Links: a share link opens the app's download page with the code filled in
+- Preview of the decrypted file name, size and file list before downloading
+- Upload/download progress; an upload interrupted or killed resumes where it stopped
+- Uploads expire (24 hours on the free tier, max 100 MB) and can be deleted early from "Your uploads"
 
 ## Getting Started
 
@@ -122,7 +122,7 @@ Create the `.env` file:
 ```shell
 cat > .env <<'EOF'
 API_URL=https://<your-worker>.workers.dev/
-API_VERSION=v1
+API_VERSION=v3
 SUCCESSFUL_STATUS_CODE=200
 EOF
 ```
@@ -188,14 +188,12 @@ For Android: `fvm flutter build apk` (debug or release). For Linux desktop, inst
 - [x] `odin_core` package as shared upload/download logic
 - [x] `odin_cli` package with TUI + headless/script-friendly mode
 - [x] Directory upload support (zip-then-upload)
-- [x] End-to-end encrypted share tokens with key fragment support
-- [x] Backward-compatible plaintext token download support
+- [x] End-to-end encryption with share links, QR codes and typed codes
+- [x] Streaming, resumable uploads and downloads
 
 ### Next
 
-- [ ] Streaming/chunked encryption for very large files
-- [ ] Optional auto-extract after encrypted zip download
-- [ ] Clipboard + QR improvements for encrypted share tokens in CLI/TUI
+- [ ] Paid tiers (5 GB, 7 and 30 day expiry)
 - [ ] Optional web upload/download client that uses the same `odin_core` protocol
 - [ ] Better key rotation/revocation UX for shared links
 - [ ] Multi-recipient sharing with per-recipient key wrapping

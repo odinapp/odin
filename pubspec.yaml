@@ -33,6 +33,7 @@ dependencies:
   collection: ^1.19.1
   connectivity_plus: ^7.0.0
   cross_file: ^0.3.3+1
+  cryptography_flutter: ^2.3.4
   cupertino_icons: ^1.0.5
   device_info_plus: ^12.3.0
   dio: ^5.9.2
@@ -55,6 +56,7 @@ dependencies:
   path: ^1.8.2
   path_provider: ^2.0.11
   provider: ^6.0.3
+  qr_flutter: ^4.1.0
   rxdart: ^0.28.0
   open_filex: ^4.4.0
   share_plus: ^10.0.0

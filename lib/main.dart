@@ -3,6 +3,7 @@ import 'dart:io';
 
 // import 'package:better_open_file/better_open_file.dart';
 import 'package:bitsdojo_window/bitsdojo_window.dart';
+import 'package:cryptography_flutter/cryptography_flutter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:odin/constants/theme.dart';
@@ -22,6 +23,10 @@ void main() {
   runZonedGuarded(
     () async {
       WidgetsFlutterBinding.ensureInitialized();
+      // Platform AES-GCM (hardware on most devices) instead of pure Dart. The
+      // plugin also registers itself; this pins it so nothing swaps it out.
+      // ignore: deprecated_member_use
+      FlutterCryptography.enable();
       // Initialize the app
       setupLocator();
       await locator<EnvironmentService>().init();
@@ -80,6 +85,7 @@ class _MyAppState extends State<MyApp> {
       themeMode: ThemeMode.dark,
       routerConfig: appRouter.config(
         navigatorObservers: () => [AppRouteObserver()],
+        deepLinkBuilder: shareLinkDeepLink,
       ),
     );
   }

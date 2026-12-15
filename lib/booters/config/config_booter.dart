@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:odin/booters/booter.dart';
 import 'package:odin/constants/app.dart';
 import 'package:odin/providers/odin_notifier.dart';
@@ -15,10 +17,13 @@ class ConfigBooter implements Booter<void> {
     logger.d('ConfigBooter.bootUp');
 
     await locator<core.OdinStorage>().init();
-    await locator<OdinNotifier>().refreshPendingUploads();
+    final notifier = locator<OdinNotifier>();
+    await notifier.refreshPendingUploads();
+    // Uploads the app was killed in the middle of carry on in the background.
+    unawaited(notifier.resumePendingUploads());
 
-    await locator<OdinNotifier>().fetchConfig((p0, p1) {});
-    oApp.currentConfig = locator<OdinNotifier>().fetchedConfig;
+    await notifier.fetchConfig();
+    oApp.currentConfig = notifier.fetchedConfig;
   }
 
   @override
