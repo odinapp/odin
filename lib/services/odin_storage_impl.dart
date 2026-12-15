@@ -5,7 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// Flutter implementation of [core.OdinStorage] backed by [SharedPreferences].
 class OdinStorageImpl implements core.OdinStorage {
-  static const _pendingUploadsKey = 'pending_uploads_v1';
+  static const _pendingUploadsKey = 'pending_uploads_v3';
 
   SharedPreferences? _preferences;
 
@@ -19,13 +19,25 @@ class OdinStorageImpl implements core.OdinStorage {
     await init();
     final raw = _preferences!.getString(_pendingUploadsKey);
     if (raw == null || raw.isEmpty) return [];
-    final decoded = jsonDecode(raw) as List<dynamic>;
-    return decoded
-        .map(
-          (e) =>
-              core.PendingUpload.fromJson(Map<String, dynamic>.from(e as Map)),
-        )
-        .toList();
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } on Object {
+      return [];
+    }
+    if (decoded is! List) return [];
+    final items = <core.PendingUpload>[];
+    for (final entry in decoded) {
+      if (entry is! Map) continue;
+      try {
+        items.add(
+          core.PendingUpload.fromJson(Map<String, dynamic>.from(entry)),
+        );
+      } on Object {
+        // Skip corrupted or incompatible entries.
+      }
+    }
+    return items;
   }
 
   @override
@@ -35,21 +47,5 @@ class OdinStorageImpl implements core.OdinStorage {
       _pendingUploadsKey,
       jsonEncode(list.map((e) => e.toJson()).toList()),
     );
-  }
-
-  @override
-  bool getUniversalShare() {
-    if (_preferences == null) {
-      throw StateError('OdinStorageImpl.init() must be called first');
-    }
-    return _preferences!.getBool('universalShare') ?? false;
-  }
-
-  @override
-  void setUniversalShare(bool value) {
-    if (_preferences == null) {
-      throw StateError('OdinStorageImpl.init() must be called first');
-    }
-    _preferences!.setBool('universalShare', value);
   }
 }

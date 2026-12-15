@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/colors.dart';
+import 'package:odin/pages/upload/view.dart' show uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
@@ -37,6 +38,9 @@ class PendingUploadsHomeSection extends StatefulWidget {
 }
 
 class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
+  String? _noticeMessage;
+  bool _noticeIsError = false;
+
   @override
   void initState() {
     super.initState();
@@ -44,6 +48,93 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
       if (!mounted) return;
       context.read<OdinNotifier>().refreshPendingUploads();
     });
+  }
+
+  void _showFeedback(
+    BuildContext context,
+    String message, {
+    bool isError = false,
+  }) {
+    if (!mounted) return;
+    if (!widget.showHeader) {
+      setState(() {
+        _noticeMessage = message;
+        _noticeIsError = isError;
+      });
+      return;
+    }
+    final color = widget.color;
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          message,
+          style: GoogleFonts.inter(
+            color: color.secondary,
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        backgroundColor: color.cardOnBackground,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
+  Future<void> _resumeUpload(
+    BuildContext context,
+    core.PendingUpload upload,
+  ) async {
+    final failure = await context.read<OdinNotifier>().resumeUpload(upload);
+    if (failure == null || !context.mounted) return;
+    _showFeedback(context, uploadFailureMessage(failure), isError: true);
+  }
+
+  Widget? _buildNotice(OColor color) {
+    final message = _noticeMessage;
+    if (widget.showHeader || message == null) return null;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+        decoration: BoxDecoration(
+          color: color.cardOnBackground,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: (_noticeIsError ? color.error : color.primary).withValues(
+              alpha: 0.4,
+            ),
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                message,
+                style: GoogleFonts.inter(
+                  color: _noticeIsError ? color.error : color.secondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  height: 1.35,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Dismiss',
+              visualDensity: VisualDensity.compact,
+              onPressed: () => setState(() => _noticeMessage = null),
+              icon: Icon(
+                Icons.close_rounded,
+                size: 18,
+                color: color.secondaryOnBackground,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _confirmDelete(
@@ -100,22 +191,12 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
     final notifier = context.read<OdinNotifier>();
     final success = await notifier.deletePendingUpload(upload);
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          success
-              ? 'Upload removed from Odin.'
-              : 'Could not delete. Check your connection and try again.',
-          style: GoogleFonts.inter(
-            color: color.secondary,
-            fontSize: 14,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-        backgroundColor: color.cardOnBackground,
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      ),
+    _showFeedback(
+      context,
+      success
+          ? 'Upload removed from Odin.'
+          : 'Could not delete. Check your connection and try again.',
+      isError: !success,
     );
   }
 
@@ -128,9 +209,17 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
 
     return Consumer<OdinNotifier>(
       builder: (context, pending, _) {
+        final notice = _buildNotice(color);
         if (pending.pendingItems.isEmpty) {
           if (!widget.showHeader) {
-            return _PendingUploadsSheetEmpty(color: color);
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ?notice,
+                _PendingUploadsSheetEmpty(color: color),
+              ],
+            );
           }
           return const SizedBox.shrink();
         }
@@ -147,6 +236,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
               final u = pending.pendingItems[index];
               final title = pendingUploadFileLabel(u.fileSummary ?? u.id);
               final running = pending.isUploading(u);
+              final deleting = pending.isDeleting(u);
               final progress = pending.uploadProgressOf(u);
               return Container(
                 padding: EdgeInsets.symmetric(
@@ -199,7 +289,9 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                             ),
                           ] else ...[
                             Text(
-                              running
+                              deleting
+                                  ? 'Deleting...'
+                                  : running
                                   ? 'Uploading ${((progress ?? 0) * 100).toInt()}%'
                                   : 'Paused',
                               style: GoogleFonts.inter(
@@ -225,13 +317,13 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                       ),
                     ),
                     SizedBox(width: widget.compact ? 6 : 8),
-                    if (!u.isFinished && !running)
+                    if (!u.isFinished && !running && !deleting)
                       TextButton(
                         style: TextButton.styleFrom(
                           minimumSize: const Size(48, 48),
                           padding: const EdgeInsets.symmetric(horizontal: 12),
                         ),
-                        onPressed: () => pending.resumeUpload(u),
+                        onPressed: () => _resumeUpload(context, u),
                         child: Text(
                           'Resume',
                           style: GoogleFonts.inter(
@@ -249,30 +341,18 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                           padding: const EdgeInsets.all(10),
                           tapTargetSize: MaterialTapTargetSize.padded,
                         ),
-                        onPressed: () {
-                          Clipboard.setData(
-                            ClipboardData(
-                              text: u.code!.link(pending.linkBase).toString(),
-                            ),
-                          );
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                'Link copied',
-                                style: GoogleFonts.inter(
-                                  color: color.secondary,
-                                  fontSize: 14,
-                                ),
-                              ),
-                              backgroundColor: color.cardOnBackground,
-                              behavior: SnackBarBehavior.floating,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              duration: const Duration(seconds: 2),
-                            ),
-                          );
-                        },
+                        onPressed: deleting
+                            ? null
+                            : () {
+                                Clipboard.setData(
+                                  ClipboardData(
+                                    text: u.code!
+                                        .link(pending.linkBase)
+                                        .toString(),
+                                  ),
+                                );
+                                _showFeedback(context, 'Link copied');
+                              },
                         icon: Icon(
                           Icons.copy_rounded,
                           size: widget.compact ? 18 : 20,
@@ -287,11 +367,15 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                           vertical: 8,
                         ),
                       ),
-                      onPressed: () => _confirmDelete(context, u),
+                      onPressed: deleting
+                          ? null
+                          : () => _confirmDelete(context, u),
                       child: Text(
-                        'Delete',
+                        deleting ? 'Deleting...' : 'Delete',
                         style: GoogleFonts.inter(
-                          color: color.error,
+                          color: deleting
+                              ? color.secondaryOnBackground
+                              : color.error,
                           fontSize: bodySize,
                           fontWeight: FontWeight.w700,
                         ),
@@ -305,7 +389,12 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
         );
 
         if (!widget.showHeader) {
-          return list;
+          if (notice == null) return list;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [notice, list],
+          );
         }
 
         return Column(

@@ -1,0 +1,1216 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:odin/amenities/app_info/amenity.dart';
+import 'package:odin/booters/config/config_booter.dart';
+import 'package:odin/constants/app.dart';
+import 'package:odin/constants/colors.dart';
+import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/pages/download/view.dart';
+import 'package:odin/pages/home/home_page.dart';
+import 'package:odin/pages/upload/view.dart';
+import 'package:odin/providers/odin_notifier.dart';
+import 'package:odin/router/router.dart';
+import 'package:odin/services/environment_service.dart';
+import 'package:odin/services/locator.dart';
+import 'package:odin/services/logger.dart';
+import 'package:odin/services/odin_storage_impl.dart';
+import 'package:odin/utilities/networking.dart';
+import 'package:odin/widgets/pending_uploads_home_section.dart';
+import 'package:odin_core/odin_core.dart' as core;
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _id1 = 'K7QM3XPA';
+const _secret1 = '7XK2QF9MPR4TW8ZDH3NV';
+const _id2 = 'M8RN4YQB';
+const _secret2 = '8YM3RG0NQS5VX9AEJ4PW';
+const _sampleLink = 'https://odin.prismwalls.com/d/$_id1#$_secret1';
+
+core.UploadJob _makeJob({
+  String? id = _id1,
+  String secret = _secret1,
+  String? ownerSecret = 'owner-1',
+  String sourcePath = '/nonexistent/sample.txt',
+  int sourceSize = 128,
+  String fileSummary = 'sample.txt',
+}) {
+  return core.UploadJob(
+    sourcePath: sourcePath,
+    isTempZip: false,
+    sourceSize: sourceSize,
+    sourceMtimeMs: 1700000000000,
+    secret: secret,
+    salt: List<int>.filled(16, 7),
+    expiryDays: 1,
+    ctSize: sourceSize + 32,
+    partCount: 1,
+    manifest: {
+      'name': fileSummary,
+      'size': sourceSize,
+      'zipped': false,
+      'fileCount': 1,
+      'files': [
+        {'path': fileSummary, 'size': sourceSize},
+      ],
+    },
+    fileSummary: fileSummary,
+    id: id,
+    ownerSecret: ownerSecret,
+    uploadToken: 'upload-tok',
+  );
+}
+
+core.PendingUpload _makePending({
+  String id = _id1,
+  String secret = _secret1,
+  String ownerSecret = 'owner-1',
+  bool finished = false,
+  DateTime? expiresAt,
+  String fileSummary = 'sample.txt',
+}) {
+  final now = DateTime.now();
+  return core.PendingUpload(
+    id: id,
+    code: core.ShareCode(id, secret),
+    ownerSecret: ownerSecret,
+    expiresAt: expiresAt ?? now.add(const Duration(hours: 12)),
+    createdAt: now,
+    fileSummary: fileSummary,
+    job: finished
+        ? null
+        : _makeJob(
+            id: id,
+            secret: secret,
+            ownerSecret: ownerSecret,
+            fileSummary: fileSummary,
+          ),
+  );
+}
+
+core.FileInfo _sampleFileInfo({
+  String name = 'photo.jpg',
+  int size = 2048,
+  bool zipped = false,
+  int fileCount = 1,
+  List<core.FileEntry>? files,
+}) {
+  return core.FileInfo(
+    name: name,
+    size: size,
+    zipped: zipped,
+    fileCount: fileCount,
+    files: files ?? [core.FileEntry(path: name, size: size)],
+    ctSize: size + 32,
+    expiresAt: DateTime.utc(2026, 12, 20),
+  );
+}
+
+class _DelayedEnvironmentService extends EnvironmentService {
+  _DelayedEnvironmentService(this._completer);
+
+  final Completer<core.OdinEnvironment> _completer;
+  int initCalls = 0;
+
+  @override
+  Future<core.OdinEnvironment> init() {
+    initCalls++;
+    if (isInitialized) return Future.value(environment);
+    return _completer.future.then((env) {
+      setEnvironmentForTesting(env);
+      return env;
+    });
+  }
+}
+
+class _TestRouteInformationProvider extends RouteInformationProvider
+    with ChangeNotifier {
+  _TestRouteInformationProvider(this._value);
+
+  RouteInformation _value;
+
+  @override
+  RouteInformation get value => _value;
+
+  void pushRoute(Uri uri) {
+    _value = RouteInformation(uri: uri);
+    notifyListeners();
+  }
+}
+
+class _FakeOdinRepository implements core.OdinRepository {
+  _FakeOdinRepository({
+    this.onPrepareUpload,
+    this.onRunUpload,
+    this.onAbortUpload,
+    this.onFetchInfo,
+    this.onDownload,
+    this.onClose,
+  });
+
+  final Future<core.Result<core.UploadJob, core.OdinFailure>> Function(
+    List<String> inputPaths,
+    int expiryDays,
+  )?
+  onPrepareUpload;
+  final Future<core.Result<core.UploadResult, core.OdinFailure>> Function(
+    core.UploadJob job,
+    core.OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
+  )?
+  onRunUpload;
+  final Future<core.Result<void, core.OdinFailure>> Function(
+    core.UploadJob job,
+  )?
+  onAbortUpload;
+  final Future<core.Result<core.FileInfo, core.OdinFailure>> Function(
+    core.ShareCode code,
+    CancelToken? cancelToken,
+  )?
+  onFetchInfo;
+  final Future<core.Result<core.DownloadResult, core.OdinFailure>> Function(
+    core.ShareCode code,
+    String saveDir,
+    core.OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    bool autoExtract,
+  )?
+  onDownload;
+  final VoidCallback? onClose;
+
+  @override
+  Future<core.Result<core.UploadJob, core.OdinFailure>> prepareUpload(
+    List<String> inputPaths, {
+    int expiryDays = 1,
+    Directory? tempDirectory,
+  }) async {
+    if (onPrepareUpload != null) {
+      return onPrepareUpload!(inputPaths, expiryDays);
+    }
+    return core.Success(_makeJob(id: null));
+  }
+
+  @override
+  Future<core.Result<core.UploadResult, core.OdinFailure>> runUpload(
+    core.UploadJob job, {
+    core.OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
+  }) async {
+    if (onRunUpload != null) {
+      return onRunUpload!(job, onProgress, cancelToken, onJobUpdate);
+    }
+    job
+      ..id ??= _id1
+      ..ownerSecret ??= 'owner-1';
+    await onJobUpdate?.call(job);
+    return core.Success(
+      core.UploadResult(
+        code: core.ShareCode(job.id!, job.secret),
+        ownerSecret: job.ownerSecret!,
+        expiresAt: DateTime.now().add(const Duration(hours: 24)),
+      ),
+    );
+  }
+
+  @override
+  Future<core.Result<void, core.OdinFailure>> abortUpload(
+    core.UploadJob job,
+  ) async {
+    if (onAbortUpload != null) return onAbortUpload!(job);
+    return const core.Success(null);
+  }
+
+  @override
+  Future<core.Result<core.FileInfo, core.OdinFailure>> fetchInfo(
+    core.ShareCode code, {
+    CancelToken? cancelToken,
+  }) async {
+    if (onFetchInfo != null) return onFetchInfo!(code, cancelToken);
+    return core.Success(_sampleFileInfo());
+  }
+
+  @override
+  Future<core.Result<core.DownloadResult, core.OdinFailure>> download(
+    core.ShareCode code,
+    String saveDir, {
+    core.OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    bool autoExtract = true,
+  }) async {
+    if (onDownload != null) {
+      return onDownload!(code, saveDir, onProgress, cancelToken, autoExtract);
+    }
+    return core.Success(
+      core.DownloadResult(
+        path: '$saveDir/photo.jpg',
+        extracted: false,
+        info: _sampleFileInfo(),
+      ),
+    );
+  }
+
+  @override
+  Future<core.Result<void, core.OdinFailure>> delete(
+    String id,
+    String ownerSecret,
+  ) async {
+    return const core.Success(null);
+  }
+
+  @override
+  Future<core.Result<Map<String, dynamic>, core.OdinFailure>> fetchConfig({
+    CancelToken? cancelToken,
+  }) async {
+    return const core.Failure(
+      core.OdinFailure(core.OdinFailureReason.notFound, statusCode: 404),
+    );
+  }
+
+  @override
+  void close() => onClose?.call();
+}
+
+class _FakeFile extends Fake implements File {
+  _FakeFile(this.path, this._len);
+
+  @override
+  final String path;
+  final int _len;
+
+  @override
+  Future<int> length() async => _len;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  tearDown(() async {
+    oApp.currentConfig = null;
+    oApp.currentContext = null;
+    await locator.reset();
+  });
+
+  group('boot-order safety', () {
+    test('ConfigBooter and OdinNotifier wait for EnvironmentService.init and '
+        'AppInfoAmenity has a safe pre-boot default', () async {
+      SharedPreferences.setMockInitialValues({});
+      final envCompleter = Completer<core.OdinEnvironment>();
+      final envService = _DelayedEnvironmentService(envCompleter);
+
+      // Neither environment nor AppInfoAmenity throws before bootUp/init.
+      expect(envService.isInitialized, isFalse);
+      expect(envService.environment.apiUrl, core.OdinEnvironment.defaultApiUrl);
+      expect(AppInfoAmenity.instance.info.version, isNotEmpty);
+
+      core.OdinClientConfig? seenConfig;
+      var closeCount = 0;
+      final notifier = OdinNotifier(
+        repositoryFactory: (config) {
+          seenConfig = config;
+          return _FakeOdinRepository(onClose: () => closeCount++);
+        },
+      );
+      addTearDown(notifier.dispose);
+
+      locator.registerSingleton<EnvironmentService>(envService);
+      locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+      locator.registerSingleton<OdinNotifier>(notifier);
+
+      final bootFuture = ConfigBooter.instance.bootUp();
+      await Future<void>.delayed(Duration.zero);
+
+      // ConfigBooter must not create repositories before envService.init().
+      expect(seenConfig, isNull);
+
+      envCompleter.complete(
+        core.OdinEnvironment(
+          apiUrl: 'http://127.0.0.1:8787/',
+          apiVersion: 'v3',
+          successfulStatusCode: 200,
+        ),
+      );
+      await bootFuture;
+
+      expect(envService.isInitialized, isTrue);
+      expect(seenConfig?.environment.apiUrl, 'http://127.0.0.1:8787/');
+      expect(closeCount, greaterThanOrEqualTo(1));
+    });
+
+    test(
+      'direct OdinNotifier.fetchConfig waits for EnvironmentService.init',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final envCompleter = Completer<core.OdinEnvironment>();
+        final envService = _DelayedEnvironmentService(envCompleter);
+
+        core.OdinClientConfig? seenConfig;
+        final notifier = OdinNotifier(
+          repositoryFactory: (config) {
+            seenConfig = config;
+            return _FakeOdinRepository();
+          },
+        );
+        addTearDown(notifier.dispose);
+
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+
+        final fetchFuture = notifier.fetchConfig();
+        await Future<void>.delayed(Duration.zero);
+        expect(seenConfig, isNull);
+
+        envCompleter.complete(
+          core.OdinEnvironment(
+            apiUrl: 'http://127.0.0.1:9999/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        );
+        await fetchFuture;
+
+        expect(seenConfig?.environment.apiUrl, 'http://127.0.0.1:9999/');
+      },
+    );
+  });
+
+  group('App Links deep linking', () {
+    Future<(AppRouter, OdinNotifier, List<core.ShareCode>)>
+    setUpRouter() async {
+      SharedPreferences.setMockInitialValues({});
+      final envService = EnvironmentService()
+        ..setEnvironmentForTesting(
+          core.OdinEnvironment(
+            apiUrl: 'https://odin.prismwalls.com/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        );
+      final fetchedCodes = <core.ShareCode>[];
+      final notifier = OdinNotifier(
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onFetchInfo: (code, _) async {
+            fetchedCodes.add(code);
+            return core.Success(_sampleFileInfo());
+          },
+        ),
+      );
+      final router = AppRouter();
+      locator.registerSingleton<EnvironmentService>(envService);
+      locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+      locator.registerSingleton<OdinNotifier>(notifier);
+      locator.registerSingleton<AppRouter>(router);
+      return (router, notifier, fetchedCodes);
+    }
+
+    testWidgets(
+      'cold-start App Link opens DownloadPage with fragment preserved',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        final (router, notifier, fetchedCodes) = await setUpRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+
+        final provider = _TestRouteInformationProvider(
+          RouteInformation(uri: Uri.parse(_sampleLink)),
+        );
+        addTearDown(provider.dispose);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerDelegate: router.delegate(
+                deepLinkBuilder: shareLinkDeepLink,
+              ),
+              routeInformationParser: router.defaultRouteParser(),
+              routeInformationProvider: provider,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(DownloadPage), findsOneWidget);
+        final page = tester.widget<DownloadPage>(find.byType(DownloadPage));
+        expect(page.initialCode, _sampleLink);
+        expect(fetchedCodes, [core.ShareCode(_id1, _secret1)]);
+      },
+    );
+
+    testWidgets(
+      'warm-start App Link routes to DownloadPage with fragment preserved',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        final (router, notifier, fetchedCodes) = await setUpRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+
+        final provider = _TestRouteInformationProvider(
+          RouteInformation(uri: Uri.parse('/')),
+        );
+        addTearDown(provider.dispose);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerDelegate: router.delegate(
+                deepLinkBuilder: shareLinkDeepLink,
+              ),
+              routeInformationParser: router.defaultRouteParser(),
+              routeInformationProvider: provider,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(HomePage), findsOneWidget);
+        expect(find.byType(DownloadPage), findsNothing);
+
+        provider.pushRoute(Uri.parse(_sampleLink));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(DownloadPage), findsOneWidget);
+        final page = tester.widget<DownloadPage>(find.byType(DownloadPage));
+        expect(page.initialCode, _sampleLink);
+        expect(fetchedCodes, [core.ShareCode(_id1, _secret1)]);
+      },
+    );
+  });
+
+  group('OdinStorageImpl v1 -> v3 migration and resilience', () {
+    test(
+      'ignores legacy v1 key, skips malformed v3 entries, and keeps valid v3',
+      () async {
+        final valid = _makePending(id: _id1, secret: _secret1, finished: true);
+        SharedPreferences.setMockInitialValues({
+          'pending_uploads_v1': jsonEncode([
+            {'token': 'legacy-token', 'expiresAt': 'not-an-int'},
+          ]),
+          'pending_uploads_v3': jsonEncode([
+            {'id': 42, 'expiresAt': 'corrupted'},
+            'not-a-map',
+            valid.toJson(),
+          ]),
+        });
+
+        final storage = OdinStorageImpl();
+        final loaded = await storage.loadPendingUploads();
+
+        expect(loaded, hasLength(1));
+        expect(loaded.first.id, _id1);
+        expect(loaded.first.code, core.ShareCode(_id1, _secret1));
+      },
+    );
+
+    test('returns empty list when stored v3 JSON is unparseable', () async {
+      SharedPreferences.setMockInitialValues({
+        'pending_uploads_v3': '{not valid json',
+      });
+      final loaded = await OdinStorageImpl().loadPendingUploads();
+      expect(loaded, isEmpty);
+    });
+  });
+
+  group('OdinNotifier upload, cancel, resume, and download state', () {
+    late EnvironmentService envService;
+
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      envService = EnvironmentService()
+        ..setEnvironmentForTesting(
+          core.OdinEnvironment(
+            apiUrl: 'https://odin.prismwalls.com/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        );
+      locator.registerSingleton<EnvironmentService>(envService);
+      locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+    });
+
+    test(
+      'cancelling an active upload sets cancelled failure, shows paused copy, '
+      'and keeps job resumable',
+      () async {
+        final tmpDir = Directory.systemTemp.createTempSync('odin_cancel_');
+        addTearDown(() => tmpDir.deleteSync(recursive: true));
+        final file = File('${tmpDir.path}/note.txt')
+          ..writeAsStringSync('hello');
+
+        final started = Completer<void>();
+        var closes = 0;
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async =>
+                core.Success(_makeJob(id: null, sourcePath: paths.first)),
+            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+              job
+                ..id = _id1
+                ..ownerSecret = 'owner-1';
+              await onJobUpdate?.call(job);
+              started.complete();
+              await cancelToken!.whenCancel;
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.cancelled),
+              );
+            },
+            onClose: () => closes++,
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        final uploadFuture = notifier.upload([file]);
+        await started.future;
+
+        notifier.cancelCurrentRequest();
+        expect(notifier.apiStatus, ApiStatus.failed);
+        expect(
+          notifier.uploadFailure?.reason,
+          core.OdinFailureReason.cancelled,
+        );
+        expect(
+          uploadFailureMessage(notifier.uploadFailure),
+          'Upload paused. You can resume it from Your uploads.',
+        );
+        expect(
+          uploadFailureMessage(notifier.uploadFailure),
+          isNot(contains('Check your connection')),
+        );
+
+        await uploadFuture;
+        expect(notifier.pendingItems, hasLength(1));
+        expect(notifier.pendingItems.first.id, _id1);
+        expect(notifier.pendingItems.first.isFinished, isFalse);
+        expect(closes, 1);
+      },
+    );
+
+    test('concurrent resumeUpload calls only invoke runUpload once', () async {
+      final pending = _makePending(id: _id1, secret: _secret1);
+      await locator<core.OdinStorage>().savePendingUploads([pending]);
+
+      var runCalls = 0;
+      final gate = Completer<void>();
+      final notifier = OdinNotifier(
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onRunUpload: (job, _, _, _) async {
+            runCalls++;
+            await gate.future;
+            return core.Success(
+              core.UploadResult(
+                code: core.ShareCode(job.id!, job.secret),
+                ownerSecret: job.ownerSecret!,
+                expiresAt: DateTime.now().add(const Duration(hours: 24)),
+              ),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+
+      await notifier.refreshPendingUploads();
+      final item = notifier.pendingItems.single;
+
+      final f1 = notifier.resumeUpload(item);
+      final f2 = notifier.resumeUpload(item);
+      expect(notifier.isUploading(item), isTrue);
+
+      gate.complete();
+      await Future.wait([f1, f2]);
+
+      expect(runCalls, 1);
+    });
+
+    test(
+      'download waits for cancelled prior download and ignores stale failure',
+      () async {
+        final tmpDir = Directory.systemTemp.createTempSync('odin_dl_');
+        addTearDown(() => tmpDir.deleteSync(recursive: true));
+
+        final dl1Started = Completer<void>();
+        final dl1Release = Completer<void>();
+        var dl2Started = false;
+        var downloadCall = 0;
+        final result2 = core.DownloadResult(
+          path: '${tmpDir.path}/photo.jpg',
+          extracted: false,
+          info: _sampleFileInfo(),
+        );
+
+        final notifier = OdinNotifier(
+          saveDirProvider: () async => tmpDir.path,
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onDownload: (code, saveDir, _, cancelToken, _) async {
+              downloadCall++;
+              if (downloadCall == 1) {
+                dl1Started.complete();
+                await dl1Release.future;
+                return const core.Failure(
+                  core.OdinFailure(
+                    core.OdinFailureReason.unknown,
+                    message: 'late stale error',
+                  ),
+                );
+              }
+              dl2Started = true;
+              return core.Success(result2);
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        await notifier.lookUp(_sampleLink);
+        expect(notifier.miniApiStatus, ApiStatus.success);
+
+        final dl1 = notifier.download();
+        await dl1Started.future;
+
+        notifier.cancelCurrentRequest();
+        expect(notifier.apiStatus, ApiStatus.init);
+        expect(
+          notifier.downloadFailure?.reason,
+          core.OdinFailureReason.cancelled,
+        );
+
+        final dl2 = notifier.download();
+        await Future<void>.delayed(Duration.zero);
+        // Download 2 must wait until Download 1 closes its .odin-part handle.
+        expect(dl2Started, isFalse);
+
+        dl1Release.complete();
+        await Future.wait([dl1, dl2]);
+
+        expect(dl2Started, isTrue);
+        expect(notifier.downloadResult, same(result2));
+        expect(notifier.downloadFailure, isNull);
+        expect(notifier.apiStatus, ApiStatus.init);
+      },
+    );
+
+    test(
+      'permanent upload failures abort and remove item from pendingItems',
+      () async {
+        final tmpDir = Directory.systemTemp.createTempSync('odin_perm_');
+        addTearDown(() => tmpDir.deleteSync(recursive: true));
+        final file = File('${tmpDir.path}/bad.bin')..writeAsStringSync('data');
+
+        for (final reason in [
+          core.OdinFailureReason.invalidRequest,
+          core.OdinFailureReason.corrupted,
+          core.OdinFailureReason.notFound,
+          core.OdinFailureReason.tooLarge,
+          core.OdinFailureReason.sourceChanged,
+        ]) {
+          SharedPreferences.setMockInitialValues({});
+          var abortedId = '';
+          final notifier = OdinNotifier(
+            repositoryFactory: (_) => _FakeOdinRepository(
+              onPrepareUpload: (paths, _) async =>
+                  core.Success(_makeJob(id: null, sourcePath: paths.first)),
+              onRunUpload: (job, _, _, onJobUpdate) async {
+                job
+                  ..id = _id1
+                  ..ownerSecret = 'owner-1';
+                await onJobUpdate?.call(job);
+                return core.Failure(core.OdinFailure(reason));
+              },
+              onAbortUpload: (job) async {
+                abortedId = job.id ?? '';
+                return const core.Success(null);
+              },
+            ),
+          );
+
+          await notifier.upload([file]);
+          expect(abortedId, _id1, reason: 'should abort for $reason');
+          expect(
+            notifier.pendingItems,
+            isEmpty,
+            reason: 'should remove pending item for $reason',
+          );
+          notifier.dispose();
+        }
+      },
+    );
+  });
+
+  group('pending uploads deletion and persistence safety', () {
+    setUp(() {
+      SharedPreferences.setMockInitialValues({});
+      final envService = EnvironmentService()
+        ..setEnvironmentForTesting(
+          core.OdinEnvironment(
+            apiUrl: 'https://odin.prismwalls.com/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        );
+      locator.registerSingleton<EnvironmentService>(envService);
+      locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+    });
+
+    test(
+      'deletePendingUpload cancels active upload, awaits completion before '
+      'abortUpload, tracks isDeleting, and keeps item on abort failure',
+      () async {
+        final pending = _makePending(id: _id1, secret: _secret1);
+        await locator<core.OdinStorage>().savePendingUploads([pending]);
+
+        final events = <String>[];
+        final runStarted = Completer<void>();
+        final allowRunFinish = Completer<void>();
+        var abortShouldFail = true;
+
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onRunUpload: (job, _, cancelToken, _) async {
+              runStarted.complete();
+              await cancelToken!.whenCancel;
+              await allowRunFinish.future;
+              events.add('runUpload_finished');
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.cancelled),
+              );
+            },
+            onAbortUpload: (job) async {
+              events.add('abortUpload_called');
+              if (abortShouldFail) {
+                return const core.Failure(
+                  core.OdinFailure(core.OdinFailureReason.unknown),
+                );
+              }
+              return const core.Success(null);
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        await notifier.refreshPendingUploads();
+        final item = notifier.pendingItems.single;
+
+        final resumeFuture = notifier.resumeUpload(item);
+        await runStarted.future;
+
+        final deleteFuture = notifier.deletePendingUpload(item);
+        expect(notifier.isDeleting(item), isTrue);
+
+        // Concurrent duplicate delete is rejected.
+        expect(await notifier.deletePendingUpload(item), isFalse);
+        await Future<void>.delayed(Duration.zero);
+        expect(events, isEmpty);
+
+        allowRunFinish.complete();
+        expect(await deleteFuture, isFalse);
+        await resumeFuture;
+
+        expect(events, ['runUpload_finished', 'abortUpload_called']);
+        expect(notifier.isDeleting(item), isFalse);
+        expect(notifier.pendingItems.map((u) => u.id), [_id1]);
+
+        abortShouldFail = false;
+        expect(await notifier.deletePendingUpload(item), isTrue);
+        expect(notifier.isDeleting(item), isFalse);
+        expect(notifier.pendingItems, isEmpty);
+      },
+    );
+
+    test(
+      'resumePendingUploads skips an upload deleted while an earlier one ran',
+      () async {
+        final u1 = _makePending(id: _id1, secret: _secret1);
+        final u2 = _makePending(id: _id2, secret: _secret2);
+        await locator<core.OdinStorage>().savePendingUploads([u1, u2]);
+
+        final resumedIds = <String>[];
+        late OdinNotifier notifier;
+        notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onRunUpload: (job, _, _, _) async {
+              resumedIds.add(job.id!);
+              if (job.id == _id1) {
+                await notifier.deletePendingUpload(u2);
+              }
+              return core.Success(
+                core.UploadResult(
+                  code: core.ShareCode(job.id!, job.secret),
+                  ownerSecret: job.ownerSecret!,
+                  expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                ),
+              );
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        await notifier.refreshPendingUploads();
+        await notifier.resumePendingUploads();
+
+        expect(resumedIds, [_id1]);
+        expect(notifier.pendingItems.map((u) => u.id), [_id1]);
+      },
+    );
+
+    test('early upload before refreshPendingUploads preserves previously saved '
+        'uploads', () async {
+      final existing = _makePending(id: _id1, secret: _secret1, finished: true);
+      await locator<core.OdinStorage>().savePendingUploads([existing]);
+
+      final tmpDir = Directory.systemTemp.createTempSync('odin_early_');
+      addTearDown(() => tmpDir.deleteSync(recursive: true));
+      final file = File('${tmpDir.path}/new.txt')..writeAsStringSync('hi');
+
+      final notifier = OdinNotifier(
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onPrepareUpload: (paths, _) async => core.Success(
+            _makeJob(
+              id: null,
+              secret: _secret2,
+              sourcePath: paths.first,
+              sourceSize: 0,
+            ),
+          ),
+          onRunUpload: (job, _, _, onJobUpdate) async {
+            job
+              ..id = _id2
+              ..ownerSecret = 'owner-2';
+            await onJobUpdate?.call(job);
+            return core.Success(
+              core.UploadResult(
+                code: core.ShareCode(_id2, _secret2),
+                ownerSecret: 'owner-2',
+                expiresAt: DateTime.now().add(const Duration(hours: 24)),
+              ),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+
+      // Intentionally upload BEFORE calling refreshPendingUploads().
+      await notifier.upload([file]);
+
+      expect(notifier.pendingItems.map((u) => u.id), containsAll([_id1, _id2]));
+      final persisted = await locator<core.OdinStorage>().loadPendingUploads();
+      expect(persisted.map((u) => u.id), containsAll([_id1, _id2]));
+    });
+  });
+
+  group('logger secret redaction', () {
+    test('redacts share link fragments, bearer tokens, and typed codes', () {
+      expect(
+        sanitizeLogMessage('GET $_sampleLink failed'),
+        'GET https://odin.prismwalls.com/d/$_id1#[REDACTED] failed',
+      );
+      expect(
+        sanitizeLogMessage('Authorization: Bearer super_secret_token_99'),
+        'Authorization: Bearer [REDACTED]',
+      );
+      expect(
+        sanitizeLogMessage('Typed K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV in input'),
+        'Typed K7QM3XPA-[REDACTED] in input',
+      );
+      expect(
+        sanitizeLogMessage(
+          'Plain request id 550e8400-e29b-41d4-a716-446655440000',
+        ),
+        'Plain request id 550e8400-e29b-41d4-a716-446655440000',
+      );
+    });
+  });
+
+  group('SharingPolicy, download helpers, and UI guards', () {
+    test('SharingPolicy tiers match odin-worker tier definitions', () {
+      const mib = 1024 * 1024;
+      const gib = 1024 * mib;
+      expect(
+        SharingPolicy.tiers.keys,
+        unorderedEquals(['free', 'week', 'month']),
+      );
+      expect(SharingPolicy.free.maxBytes, 100 * mib);
+      expect(SharingPolicy.free.expiryDays, [1]);
+      expect(SharingPolicy.week.maxBytes, 5 * gib);
+      expect(SharingPolicy.week.expiryDays, [1, 7]);
+      expect(SharingPolicy.month.maxBytes, 5 * gib);
+      expect(SharingPolicy.month.expiryDays, [1, 7, 30]);
+    });
+
+    test('fileInfoSummary and downloadedFiles handle edge cases safely', () {
+      expect(
+        fileInfoSummary(
+          _sampleFileInfo(fileCount: 1, files: const [], size: 2048),
+        ),
+        '1 file · 2.0 KB',
+      );
+      expect(
+        fileInfoSummary(
+          _sampleFileInfo(
+            fileCount: 1,
+            files: const [
+              core.FileEntry(path: r'C:\Users\alice\report.pdf', size: 2048),
+            ],
+            size: 2048,
+          ),
+        ),
+        'report.pdf · 2.0 KB',
+      );
+      expect(
+        fileInfoSummary(
+          _sampleFileInfo(fileCount: 3, files: const [], size: 2048),
+        ),
+        '3 files · 2.0 KB',
+      );
+
+      final missingExtracted = core.DownloadResult(
+        path: '/nonexistent/odin_extracted_dir_for_test',
+        extracted: true,
+        info: _sampleFileInfo(zipped: true),
+      );
+      expect(downloadedFiles(missingExtracted), isEmpty);
+    });
+
+    testWidgets(
+      'UploadPage does not flash prior ApiStatus.success on frame 1',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final file = _FakeFile('/virtual/next.txt', 3);
+
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        final uploadStarted = Completer<void>();
+        final uploadGate = Completer<void>();
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async => core.Success(
+              _makeJob(
+                id: null,
+                secret: _secret2,
+                sourcePath: paths.first,
+                sourceSize: 0,
+              ),
+            ),
+            onRunUpload: (job, _, _, onJobUpdate) async {
+              if (!uploadStarted.isCompleted) uploadStarted.complete();
+              await uploadGate.future;
+              job
+                ..id = _id2
+                ..ownerSecret = 'owner-2';
+              await onJobUpdate?.call(job);
+              return core.Success(
+                core.UploadResult(
+                  code: core.ShareCode(_id2, _secret2),
+                  ownerSecret: 'owner-2',
+                  expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                ),
+              );
+            },
+          ),
+        );
+        final router = AppRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+
+        // Simulate stale success state from an earlier upload.
+        notifier.uploadResult = core.UploadResult(
+          code: core.ShareCode(_id1, _secret1),
+          ownerSecret: 'owner-1',
+          expiresAt: DateTime.utc(2026, 12, 20),
+        );
+        notifier.apiStatus = ApiStatus.success;
+
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(
+              theme: ThemeData.dark(),
+              home: UploadPage(uploadFiles: [file]),
+            ),
+          ),
+        );
+
+        // Frame 1 (before post-frame callback rebuilds): must show loading,
+        // NOT the previous upload's ShareDetails.
+        expect(find.byType(ShareDetails), findsNothing);
+        expect(find.text('Files uploaded!'), findsNothing);
+        expect(find.text('Uploading...'), findsOneWidget);
+
+        // Pump microtasks so the new upload starts, then complete it.
+        await tester.pump();
+        expect(uploadStarted.isCompleted, isTrue);
+        uploadGate.complete();
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ShareDetails), findsOneWidget);
+        expect(
+          find.text('https://odin.prismwalls.com/d/$_id2#$_secret2'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'mobile DownloadPage handles short keyboard viewport without overflow '
+      'and disables input while downloading',
+      (tester) async {
+        // Logical 390x320 simulates mobile screen with soft keyboard open.
+        tester.view.physicalSize = const Size(1170, 960);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        final dlGate = Completer<void>();
+        final notifier = OdinNotifier(
+          saveDirProvider: () async => Directory.systemTemp.path,
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onDownload: (code, saveDir, _, cancelToken, _) async {
+              await dlGate.future;
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.cancelled),
+              );
+            },
+          ),
+        );
+        final router = AppRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(
+              theme: ThemeData.dark(),
+              home: const DownloadPage(initialCode: _sampleLink),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        final dlFuture = notifier.download();
+        await tester.pump();
+
+        final field = tester.widget<TextField>(find.byType(TextField));
+        expect(field.enabled, isFalse);
+
+        notifier.cancelCurrentRequest();
+        dlGate.complete();
+        await dlFuture;
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'PendingUploadsHomeSection shows inline dismissible error notice in '
+      'sheet mode when manual resume fails',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        final storage = OdinStorageImpl();
+        await storage.savePendingUploads([
+          _makePending(id: _id1, secret: _secret1),
+        ]);
+
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onRunUpload: (job, _, _, _) async => const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.rateLimited),
+            ),
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(storage);
+        locator.registerSingleton<OdinNotifier>(notifier);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(
+              theme: ThemeData.dark(),
+              home: Scaffold(
+                body: PendingUploadsHomeSection(
+                  color: OColor(),
+                  showHeader: false,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Resume'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Too many uploads from this network'),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byTooltip('Dismiss'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.textContaining('Too many uploads from this network'),
+          findsNothing,
+        );
+      },
+    );
+  });
+}

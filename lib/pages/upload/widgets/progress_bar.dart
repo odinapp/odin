@@ -34,6 +34,9 @@ class _FileIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final files = Provider.of<OdinNotifier>(context).selectedFiles;
+    final baseName = files.isNotEmpty ? _fileBaseName(files.first.path) : '';
+    final initial = baseName.isNotEmpty ? baseName[0].toUpperCase() : '\$';
     return Padding(
       padding: EdgeInsets.symmetric(
         vertical: 20.toAutoScaledHeight,
@@ -49,11 +52,7 @@ class _FileIcon extends StatelessWidget {
         ),
         child: Center(
           child: Text(
-            Provider.of<OdinNotifier>(context).selectedFiles.isNotEmpty
-                ? Provider.of<OdinNotifier>(
-                    context,
-                  ).selectedFiles.first.path.split('/').last[0].toUpperCase()
-                : '\$',
+            initial,
             style: color.textStyle(
               color: color.secondaryOnBackground,
               fontSize: 28.toAutoScaledFont,
@@ -115,14 +114,14 @@ class _FileNameText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final files = Provider.of<OdinNotifier>(context).selectedFiles;
+    final label = files.isNotEmpty
+        ? files.length == 1
+              ? _fileBaseName(files.first.path)
+              : '${_fileBaseName(files.first.path)} + ${files.length - 1} more'
+        : 'File name does not exists.';
     return Text(
-      Provider.of<OdinNotifier>(context).selectedFiles.isNotEmpty
-          ? Provider.of<OdinNotifier>(context).selectedFiles.length == 1
-                ? Provider.of<OdinNotifier>(
-                    context,
-                  ).selectedFiles.first.path.split('/').last
-                : '${Provider.of<OdinNotifier>(context).selectedFiles.first.path.split('/').last} + ${Provider.of<OdinNotifier>(context).selectedFiles.length - 1} more'
-          : 'File name does not exists.',
+      label,
       style: color.textStyle(
         color: color.secondaryOnBackground,
         fontSize: 18.toAutoScaledFont,

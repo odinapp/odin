@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -15,6 +16,14 @@ const mib = 1024 * 1024;
 late FakeWorker worker;
 late Directory tmp;
 late OdinRepository repo;
+
+OdinClientConfig testConfig() => OdinClientConfig(
+  environment: OdinEnvironment(
+    apiUrl: worker.baseUri.toString(),
+    apiVersion: 'v3',
+    successfulStatusCode: 200,
+  ),
+);
 
 Uint8List bytes(int n, [int seed = 0]) =>
     Uint8List.fromList([for (var i = 0; i < n; i++) (i * 31 + seed) % 251]);
@@ -52,6 +61,7 @@ void main() {
   });
 
   tearDown(() async {
+    repo.close();
     await worker.close();
     await tmp.delete(recursive: true);
   });
@@ -332,5 +342,722 @@ void main() {
     expect(safeFileName('..'), 'download');
     expect(safeFileName(''), 'download');
     expect(safeFileName('a\u0000b:c.txt'), 'a_b_c.txt');
+  });
+
+  group('upload hardening & resume edge cases', () {
+    test(
+      'same-size in-place edit mid-upload triggers sourceChanged and aborts',
+      () async {
+        final src = await writeFile('edit.bin', bytes(16 * mib + 1, 1));
+        final job = ok(await repo.prepareUpload([src.path]));
+        expect(job.partCount, 3);
+
+        var mutated = false;
+        worker.onPartComplete = (id, n) async {
+          if (mutated) return;
+          mutated = true;
+          src.writeAsBytesSync(bytes(job.sourceSize, 99));
+          src.setLastModifiedSync(
+            DateTime.fromMillisecondsSinceEpoch(job.sourceMtimeMs + 5000),
+          );
+        };
+
+        final r = await repo.runUpload(job);
+        expect(err(r).reason, OdinFailureReason.sourceChanged);
+        expect(worker.log, contains('DELETE /api/v3/uploads/${job.id}'));
+        expect(worker.log.where((l) => l.endsWith('/complete')), isEmpty);
+        expect(worker.records, isEmpty);
+      },
+    );
+
+    test(
+      'resume after crash post-_complete with deleted temp zip succeeds',
+      () async {
+        final f1 = await writeFile('a.txt', utf8.encode('alpha'));
+        final f2 = await writeFile('b.txt', utf8.encode('beta'));
+        final job = ok(
+          await repo.prepareUpload([f1.path, f2.path], tempDirectory: tmp),
+        );
+        expect(job.isTempZip, isTrue);
+
+        final first = ok(await repo.runUpload(job));
+        expect(File(job.sourcePath).existsSync(), isFalse);
+        expect(job.etags.length, job.partCount);
+
+        final persisted = UploadJob.fromJson(
+          jsonDecode(jsonEncode(job.toJson())) as Map<String, dynamic>,
+        );
+        final resumed = ok(await repo.runUpload(persisted));
+        expect(resumed.code, first.code);
+        expect(worker.log.where((l) => l.startsWith('DELETE ')), isEmpty);
+
+        final down = ok(await repo.download(resumed.code, outDir()));
+        expect(File(p.join(down.path, 'a.txt')).readAsStringSync(), 'alpha');
+        expect(File(p.join(down.path, 'b.txt')).readAsStringSync(), 'beta');
+      },
+    );
+
+    test(
+      'server-side delete during upload returns 400 invalidRequest and stops',
+      () async {
+        final src = await writeFile('vanish.bin', bytes(32 * mib, 5));
+        final job = ok(await repo.prepareUpload([src.path]));
+        expect(job.partCount, 4);
+
+        var deleted = false;
+        worker.onPartComplete = (id, n) async {
+          if (deleted) return;
+          deleted = true;
+          worker.records.remove(id);
+        };
+
+        final r = await repo.runUpload(job);
+        final f = err(r);
+        expect(f.reason, OdinFailureReason.invalidRequest);
+        expect(f.statusCode, 400);
+        expect(f.message, 'part upload failed');
+        expect(worker.log.where((l) => l.endsWith('/complete')), isEmpty);
+      },
+    );
+
+    test(
+      'expired upload token maps 401 to notFound with friendly message',
+      () async {
+        final src = await writeFile('exp.bin', bytes(16 * mib, 2));
+        final job = ok(await repo.prepareUpload([src.path]));
+        final cancel = CancelToken();
+        await repo.runUpload(
+          job,
+          cancelToken: cancel,
+          onJobUpdate: (_) => cancel.cancel(),
+        );
+        expect(job.id, isNotNull);
+        worker.expireToken(job.id!);
+
+        final f = err(await repo.runUpload(job));
+        expect(f.reason, OdinFailureReason.notFound);
+        expect(f.statusCode, 401);
+        expect(f.message, 'The upload expired. Start it again.');
+      },
+    );
+
+    test('_complete retries 404 until KV catches up and succeeds', () async {
+      final fastRepo = OdinRepositoryImpl(
+        config: testConfig(),
+        completeRetryWindow: const Duration(seconds: 5),
+        completeRetryInitialWait: const Duration(milliseconds: 20),
+      );
+      addTearDown(fastRepo.close);
+
+      final src = await writeFile('kv.txt', utf8.encode('hello'));
+      final job = ok(await fastRepo.prepareUpload([src.path]));
+      worker.failCompleteNotFoundCount = 2;
+
+      final up = ok(await fastRepo.runUpload(job));
+      expect(
+        worker.log.where(
+          (l) => l == 'POST /api/v3/uploads/${up.code.id}/complete',
+        ),
+        hasLength(3),
+      );
+    });
+
+    test(
+      'cancelling during _complete 404 backoff returns immediately',
+      () async {
+        final slowBackoffRepo = OdinRepositoryImpl(
+          config: testConfig(),
+          completeRetryWindow: const Duration(seconds: 30),
+          completeRetryInitialWait: const Duration(seconds: 10),
+        );
+        addTearDown(slowBackoffRepo.close);
+
+        final src = await writeFile('cancel_backoff.txt', utf8.encode('hi'));
+        final job = ok(await slowBackoffRepo.prepareUpload([src.path]));
+        worker.failCompleteNotFoundCount = 10;
+
+        final cancel = CancelToken();
+        Timer? timer;
+        final sw = Stopwatch()..start();
+        final r = await slowBackoffRepo.runUpload(
+          job,
+          cancelToken: cancel,
+          onJobUpdate: (j) {
+            if (j.etags.length == j.partCount) {
+              timer ??= Timer(
+                const Duration(milliseconds: 80),
+                () => cancel.cancel(),
+              );
+            }
+          },
+        );
+        sw.stop();
+        timer?.cancel();
+
+        expect(err(r).reason, OdinFailureReason.cancelled);
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+      },
+    );
+
+    test(
+      'abortUpload preserves temp zip on server failure and deletes on success',
+      () async {
+        final f1 = await writeFile('k1.txt', utf8.encode('1'));
+        final f2 = await writeFile('k2.txt', utf8.encode('2'));
+        final job = ok(
+          await repo.prepareUpload([f1.path, f2.path], tempDirectory: tmp),
+        );
+        final cancel = CancelToken();
+        await repo.runUpload(
+          job,
+          cancelToken: cancel,
+          onJobUpdate: (_) => cancel.cancel(),
+        );
+        expect(job.id, isNotNull);
+        expect(File(job.sourcePath).existsSync(), isTrue);
+
+        worker.forceNextStatus = 500;
+        final failed = await repo.abortUpload(job);
+        expect(err(failed).statusCode, 500);
+        expect(File(job.sourcePath).existsSync(), isTrue);
+
+        ok(await repo.abortUpload(job));
+        expect(File(job.sourcePath).existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'onJobUpdate throwing on part 1 does not poison subsequent updates',
+      () async {
+        final src = await writeFile('resilient.bin', bytes(16 * mib + 1, 4));
+        final job = ok(await repo.prepareUpload([src.path]));
+        expect(job.partCount, 3);
+
+        var calls = 0;
+        var callsAfterThrow = 0;
+        var threwOnce = false;
+        final up = ok(
+          await repo.runUpload(
+            job,
+            onJobUpdate: (j) {
+              calls++;
+              if (calls == 2 && !threwOnce) {
+                threwOnce = true;
+                throw StateError('transient persistence error');
+              }
+              if (threwOnce) callsAfterThrow++;
+            },
+          ),
+        );
+        expect(threwOnce, isTrue);
+        expect(calls, 4);
+        expect(callsAfterThrow, 2);
+        expect(job.etags.length, 3);
+        final down = ok(await repo.download(up.code, outDir()));
+        expect(File(down.path).lengthSync(), 16 * mib + 1);
+      },
+    );
+
+    test(
+      'cancelled upload does not invoke late onJobUpdate callbacks',
+      () async {
+        final src = await writeFile('late.bin', bytes(32 * mib, 6));
+        final job = ok(await repo.prepareUpload([src.path]));
+        final cancel = CancelToken();
+        var updatesAfterCancel = 0;
+
+        final r = await repo.runUpload(
+          job,
+          cancelToken: cancel,
+          onJobUpdate: (j) {
+            if (cancel.isCancelled) {
+              updatesAfterCancel++;
+              return;
+            }
+            if (j.etags.isNotEmpty) {
+              cancel.cancel();
+            }
+          },
+        );
+        expect(err(r).reason, OdinFailureReason.cancelled);
+        expect(updatesAfterCancel, 0);
+      },
+    );
+
+    test('mismatched partSize in init response aborts server upload', () async {
+      final src = await writeFile('mismatch.txt', utf8.encode('abc'));
+      final job = ok(await repo.prepareUpload([src.path]));
+      worker.overrideInitPartSize = 12345;
+
+      final r = await repo.runUpload(job);
+      expect(err(r).reason, OdinFailureReason.unknown);
+      expect(worker.log.where((l) => l.startsWith('DELETE ')), hasLength(1));
+      expect(worker.records, isEmpty);
+    });
+  });
+
+  group('safeFileName, zip extraction, and path safety', () {
+    test(
+      'safeFileName neutralizes slashes, reserved names, BiDi, long names',
+      () {
+        expect(safeFileName('/'), 'download');
+        expect(safeFileName('///'), 'download');
+        expect(safeFileName(r'\'), 'download');
+        expect(safeFileName(r'\\\'), 'download');
+        expect(safeFileName('CON'), '_CON');
+        expect(safeFileName('CON.txt'), '_CON.txt');
+        expect(safeFileName('com1.zip'), '_com1.zip');
+        expect(safeFileName('nul'), '_nul');
+        expect(safeFileName('evil\u202Etxt.exe'), 'evil_txt.exe');
+        expect(safeFileName('foo.  '), 'foo');
+
+        final longName = '${'a' * 300}.txt';
+        final truncated = safeFileName(longName);
+        expect(utf8.encode(truncated).length, lessThanOrEqualTo(200));
+        expect(truncated, endsWith('.txt'));
+
+        final emojiLong = '${'🔥' * 100}.png';
+        final emojiTrunc = safeFileName(emojiLong);
+        expect(utf8.encode(emojiTrunc).length, lessThanOrEqualTo(200));
+        expect(emojiTrunc, endsWith('.png'));
+      },
+    );
+
+    test(
+      'hostile manifest names stay inside saveDir and avoid ENAMETOOLONG',
+      () async {
+        final content = utf8.encode('payload');
+        final src = await writeFile('hostile.bin', content);
+        for (final hostile in [
+          '/',
+          '///',
+          r'\',
+          'CON.txt',
+          'evil\u202Etxt.exe',
+          '${'x' * 300}.bin',
+        ]) {
+          final job = ok(await repo.prepareUpload([src.path]));
+          job.manifest['name'] = hostile;
+          final up = ok(await repo.runUpload(job));
+
+          final save = outDir('safe_${up.code.id}');
+          final down = ok(await repo.download(up.code, save));
+          expect(
+            p.isWithin(p.absolute(save), p.absolute(down.path)),
+            isTrue,
+            reason: hostile,
+          );
+          expect(File(down.path).readAsBytesSync(), content);
+        }
+
+        final archive = Archive()
+          ..add(ArchiveFile.bytes('ok.txt', utf8.encode('inside')));
+        final zip = await writeFile('dotzip.zip', ZipEncoder().encode(archive));
+        for (final hostileZip in ['..zip', '...zip']) {
+          final job = ok(await repo.prepareUpload([zip.path]));
+          job.manifest['name'] = hostileZip;
+          job.manifest['zipped'] = true;
+          final up = ok(await repo.runUpload(job));
+
+          final save = outDir('zip_${up.code.id}');
+          final down = ok(await repo.download(up.code, save));
+          expect(down.extracted, isTrue);
+          expect(
+            p.isWithin(p.absolute(save), p.absolute(down.path)),
+            isTrue,
+            reason: hostileZip,
+          );
+          expect(
+            File(p.join(down.path, 'ok.txt')).readAsStringSync(),
+            'inside',
+          );
+        }
+      },
+    );
+
+    test('extractZip rejects non-zip and truncated bytes', () async {
+      final notZip = await writeFile('bad.zip', utf8.encode('not a zip file'));
+      final dest = outDir('not_zip_out');
+      await expectLater(
+        () => extractZip(notZip.path, dest),
+        throwsA(isA<ArchiveException>()),
+      );
+      expect(Directory(dest).existsSync(), isFalse);
+
+      final valid = Archive()
+        ..add(ArchiveFile.bytes('a.txt', utf8.encode('hello world')));
+      final encoded = ZipEncoder().encode(valid);
+      final truncated = await writeFile(
+        'trunc.zip',
+        encoded.sublist(0, encoded.length - 10),
+      );
+      await expectLater(
+        () => extractZip(truncated.path, dest),
+        throwsA(isA<ArchiveException>()),
+      );
+      expect(Directory(dest).existsSync(), isFalse);
+    });
+
+    test(
+      'extractZip rejects backslashes, drive letters, null bytes, and symlinks',
+      () async {
+        final badCases = <String, Archive>{
+          'backslash': Archive()
+            ..add(ArchiveFile.bytes(r'..\evil.txt', utf8.encode('pwn'))),
+          'drive': Archive()
+            ..add(ArchiveFile.bytes('C:evil.txt', utf8.encode('pwn'))),
+          'null': Archive()
+            ..add(ArchiveFile.bytes('ok\x00.txt', utf8.encode('pwn'))),
+          'symlink': Archive()
+            ..add(
+              ArchiveFile.bytes('link', utf8.encode('/etc/passwd'))
+                ..mode = 0xa1ff,
+            ),
+        };
+        for (final entry in badCases.entries) {
+          final zip = await writeFile(
+            '${entry.key}.zip',
+            ZipEncoder().encode(entry.value),
+          );
+          final dest = outDir('bad_${entry.key}');
+          await expectLater(
+            () => extractZip(zip.path, dest),
+            throwsA(
+              isA<ArchiveException>().having(
+                (e) => e.message,
+                'message',
+                contains('Unsafe path'),
+              ),
+            ),
+            reason: entry.key,
+          );
+          expect(Directory(dest).existsSync(), isFalse, reason: entry.key);
+        }
+      },
+    );
+
+    test(
+      'extractZip allows benign ./ root and creates empty directories',
+      () async {
+        final archive = Archive()
+          ..add(ArchiveFile.directory('./'))
+          ..add(ArchiveFile.directory('empty/nested/'))
+          ..add(ArchiveFile.bytes('./sub/hello.txt', utf8.encode('world')));
+        final zip = await writeFile('benign.zip', ZipEncoder().encode(archive));
+        final dest = outDir('benign_out');
+
+        await extractZip(zip.path, dest);
+        expect(Directory(p.join(dest, 'empty', 'nested')).existsSync(), isTrue);
+        expect(
+          File(p.join(dest, 'sub', 'hello.txt')).readAsStringSync(),
+          'world',
+        );
+      },
+    );
+  });
+
+  group('download streaming, Range recovery, and _freePath', () {
+    test(
+      'mid-stream V3AuthException deletes .odin-part and aborts HTTP stream',
+      () async {
+        final content = bytes(8 * mib, 11);
+        final up = await upload([
+          (await writeFile('corrupt.bin', content)).path,
+        ]);
+        worker.corruptPayloadByte(up.code.id, 100);
+        worker.payloadChunkDelay = const Duration(milliseconds: 10);
+
+        final save = outDir('auth_fail');
+        final r = await repo.download(up.code, save);
+        expect(err(r).reason, OdinFailureReason.corrupted);
+        expect(Directory(save).listSync(), isEmpty);
+        expect(
+          worker.lastPayloadAborted || worker.lastPayloadBytesSent < 8 * mib,
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'download recovers from ignored Range (200), 416, and bad Content-Range',
+      () async {
+        final content = bytes(3 * mib + 7, 13);
+        final up = await upload([(await writeFile('range.bin', content)).path]);
+
+        Future<void> seedPartial(String dir) async {
+          await Directory(dir).create(recursive: true);
+          final part = File(p.join(dir, 'range.bin.${up.code.id}.odin-part'));
+          await part.writeAsBytes(bytes(chunkPt, 0));
+        }
+
+        // 1. Server ignores Range and responds 200 with full body.
+        final dir200 = outDir('range_200');
+        await seedPartial(dir200);
+        worker.ignoreRange = true;
+        final d200 = ok(await repo.download(up.code, dir200));
+        expect(File(d200.path).readAsBytesSync(), content);
+        worker.ignoreRange = false;
+
+        // 2. Server responds 416 on ranged request; client retries full download.
+        final dir416 = outDir('range_416');
+        await seedPartial(dir416);
+        worker.force416 = true;
+        final d416 = ok(await repo.download(up.code, dir416));
+        expect(File(d416.path).readAsBytesSync(), content);
+        worker.force416 = false;
+
+        // 3. Server responds 206 with mismatched Content-Range; client retries full.
+        final dirBadCr = outDir('range_bad_cr');
+        await seedPartial(dirBadCr);
+        worker.overrideContentRange = 'bytes 0-100/999';
+        final dBadCr = ok(await repo.download(up.code, dirBadCr));
+        expect(File(dBadCr.path).readAsBytesSync(), content);
+        worker.overrideContentRange = null;
+      },
+    );
+
+    test('download retries 404 on /payload after /info succeeded', () async {
+      final fastRepo = OdinRepositoryImpl(
+        config: testConfig(),
+        completeRetryWindow: const Duration(seconds: 5),
+        completeRetryInitialWait: const Duration(milliseconds: 20),
+      );
+      addTearDown(fastRepo.close);
+
+      final content = utf8.encode('eventually consistent');
+      final up = await upload([(await writeFile('lag.txt', content)).path]);
+      worker.failPayloadNotFoundCount = 2;
+
+      final down = ok(await fastRepo.download(up.code, outDir('lag_out')));
+      expect(File(down.path).readAsBytesSync(), content);
+    });
+
+    test(
+      'download never overwrites existing file or dangling symlink',
+      () async {
+        final content = utf8.encode('fresh');
+        final up = await upload([(await writeFile('note.txt', content)).path]);
+
+        final save = outDir('collision');
+        await Directory(save).create(recursive: true);
+        final existing = File(p.join(save, 'note.txt'))
+          ..writeAsStringSync('keep me');
+        final down1 = ok(await repo.download(up.code, save));
+        expect(p.basename(down1.path), 'note (1).txt');
+        expect(existing.readAsStringSync(), 'keep me');
+
+        final saveSym = outDir('dangling');
+        await Directory(saveSym).create(recursive: true);
+        final dangling = Link(p.join(saveSym, 'note.txt'))
+          ..createSync(p.join(tmp.path, 'does_not_exist'));
+        final down2 = ok(await repo.download(up.code, saveSym));
+        expect(p.basename(down2.path), 'note (1).txt');
+        expect(
+          FileSystemEntity.typeSync(dangling.path, followLinks: false),
+          FileSystemEntityType.link,
+        );
+        expect(File(down2.path).readAsBytesSync(), content);
+      },
+    );
+  });
+
+  group('error mapping, manifest validation, and secret hygiene', () {
+    test('HTTP status codes and Retry-After map cleanly', () async {
+      final code = ShareCode('ABCD1234', ShareCode.newSecret());
+      final cases = <(int, OdinFailureReason)>[
+        (400, OdinFailureReason.invalidRequest),
+        (401, OdinFailureReason.notFound),
+        (403, OdinFailureReason.wrongCode),
+        (411, OdinFailureReason.invalidRequest),
+        (413, OdinFailureReason.tooLarge),
+        (422, OdinFailureReason.corrupted),
+      ];
+      for (final (status, expectedReason) in cases) {
+        worker.forceNextStatus = status;
+        final f = err(await repo.fetchInfo(code));
+        expect(f.reason, expectedReason, reason: 'HTTP $status');
+        expect(f.statusCode, status);
+      }
+
+      worker.forceNextStatus = 429;
+      worker.forceNextError = 'too many requests';
+      worker.forceNextHeaders = {'Retry-After': '60'};
+      final rateLimit = err(await repo.fetchInfo(code));
+      expect(rateLimit.reason, OdinFailureReason.rateLimited);
+      expect(rateLimit.statusCode, 429);
+      expect(rateLimit.retryAfter, const Duration(seconds: 60));
+
+      final futureUtc = DateTime.now().toUtc().add(const Duration(seconds: 90));
+      worker.forceNextStatus = 429;
+      worker.forceNextHeaders = {'Retry-After': HttpDate.format(futureUtc)};
+      final dateLimit = err(await repo.fetchInfo(code));
+      expect(dateLimit.reason, OdinFailureReason.rateLimited);
+      expect(dateLimit.retryAfter, isNotNull);
+      expect(dateLimit.retryAfter!.inSeconds, inInclusiveRange(70, 95));
+    });
+
+    test('malformed metadata and manifests map to corrupted', () async {
+      expect(
+        () => FileInfo.fromManifest(
+          {
+            'name': 'a.txt',
+            'size': -1,
+            'zipped': false,
+            'fileCount': 1,
+            'files': [
+              {'path': 'a.txt', 'size': 0},
+            ],
+          },
+          ctSize: ctLen(0),
+          expiresAt: DateTime.now().toUtc(),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => FileInfo.fromManifest(
+          {
+            'name': 'a.txt',
+            'size': 0,
+            'zipped': false,
+            'fileCount': -1,
+            'files': <Object>[],
+          },
+          ctSize: ctLen(0),
+          expiresAt: DateTime.now().toUtc(),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => FileInfo.fromManifest(
+          {
+            'name': 'a.txt',
+            'size': 0,
+            'zipped': false,
+            'fileCount': 1,
+            'files': [
+              {'path': 'a.txt', 'size': -5},
+            ],
+          },
+          ctSize: ctLen(0),
+          expiresAt: DateTime.now().toUtc(),
+        ),
+        throwsFormatException,
+      );
+
+      final salt = List<int>.generate(16, (i) => i);
+      final secret = ShareCode.newSecret();
+      final code = ShareCode('MAKF1234', secret);
+      final keys = await V3Keys.derive(secret, salt);
+      final sealedBad = await sealManifest(keys, {
+        'name': 'a.txt',
+        'size': 0,
+        'zipped': false,
+        'fileCount': 1,
+        'files': [
+          {'path': 'a.txt', 'size': -1},
+        ],
+      });
+      worker.infoOverrides[code.id] = {
+        'v': 3,
+        'salt': base64Url.encode(salt).replaceAll('=', ''),
+        'manifest': base64Url.encode(sealedBad).replaceAll('=', ''),
+        'ctSize': ctLen(0),
+        'expiresAt': DateTime.now()
+            .toUtc()
+            .add(const Duration(days: 1))
+            .toIso8601String(),
+      };
+      expect(
+        err(await repo.fetchInfo(code)).reason,
+        OdinFailureReason.corrupted,
+      );
+
+      worker.infoOverrides[code.id] = {
+        'v': 2,
+        'salt': base64Url.encode(salt).replaceAll('=', ''),
+        'manifest': base64Url.encode(sealedBad).replaceAll('=', ''),
+        'ctSize': ctLen(0),
+        'expiresAt': DateTime.now()
+            .toUtc()
+            .add(const Duration(days: 1))
+            .toIso8601String(),
+      };
+      expect(
+        err(await repo.fetchInfo(code)).reason,
+        OdinFailureReason.corrupted,
+      );
+    });
+
+    test(
+      'secrets never leak via toString() or invalid header errors',
+      () async {
+        final secret = ShareCode.newSecret();
+        const ownerSecret = 'OWNER_SECRET_DO_NOT_LEAK';
+        const uploadToken = 'UPLOAD_TOKEN_DO_NOT_LEAK';
+        final salt = List<int>.generate(16, (i) => i + 1);
+        final job = UploadJob(
+          sourcePath: '/tmp/a',
+          isTempZip: false,
+          sourceSize: 1,
+          sourceMtimeMs: 1,
+          secret: secret,
+          salt: salt,
+          expiryDays: 1,
+          ctSize: ctLen(1),
+          partCount: 1,
+          manifest: const {
+            'name': 'a',
+            'size': 1,
+            'zipped': false,
+            'fileCount': 1,
+            'files': <Object>[],
+          },
+          id: 'K7QM3XPA',
+          ownerSecret: ownerSecret,
+          uploadToken: uploadToken,
+        );
+        final code = ShareCode('K7QM3XPA', secret);
+        final pending = PendingUpload(
+          id: 'K7QM3XPA',
+          code: code,
+          ownerSecret: ownerSecret,
+          expiresAt: DateTime.fromMillisecondsSinceEpoch(2000),
+          createdAt: DateTime.fromMillisecondsSinceEpoch(1000),
+          job: job,
+        );
+        final result = UploadResult(
+          code: code,
+          ownerSecret: ownerSecret,
+          expiresAt: DateTime.fromMillisecondsSinceEpoch(2000),
+        );
+
+        expect(job.toString(), 'UploadJob(K7QM3XPA)');
+        expect(pending.toString(), 'PendingUpload(K7QM3XPA)');
+        expect(result.toString(), 'UploadResult(K7QM3XPA)');
+        for (final s in [
+          job.toString(),
+          pending.toString(),
+          result.toString(),
+        ]) {
+          expect(s, isNot(contains(secret)));
+          expect(s, isNot(contains(ownerSecret)));
+          expect(s, isNot(contains(uploadToken)));
+        }
+
+        // Unpadded base64url salt is accepted by UploadJob.fromJson.
+        final json = job.toJson();
+        json['salt'] = base64Url.encode(salt).replaceAll('=', '');
+        final decoded = UploadJob.fromJson(
+          jsonDecode(jsonEncode(json)) as Map<String, dynamic>,
+        );
+        expect(decoded.salt, salt);
+
+        // Invalid header token must never leak secret into OdinFailure.message.
+        const badToken = 'SUPER_SECRET_OWNER\r\nINJECTED';
+        final del = err(await repo.delete('K7QM3XPA', badToken));
+        expect(del.message, isNot(contains('SUPER_SECRET_OWNER')));
+        expect(del.message, isNot(contains('Bearer ')));
+      },
+    );
   });
 }

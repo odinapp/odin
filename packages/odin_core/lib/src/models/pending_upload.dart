@@ -48,4 +48,7 @@ class PendingUpload {
       job: job == null ? null : UploadJob.fromJson(job.cast<String, dynamic>()),
     );
   }
+
+  @override
+  String toString() => 'PendingUpload($id)';
 }

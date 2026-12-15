@@ -10,7 +10,7 @@
 <a href="https://flutter.dev/"><img src="https://img.shields.io/badge/Flutter-stable-blue?logo=flutter"></a>
 <a href="https://github.com/odinapp/odin"><img src="https://img.shields.io/github/stars/odinapp/odin.svg?style=flat&logo=github&colorB=deeppink&label=stars"></a>
 <a href="https://github.com/odinapp/odin"><img src="https://img.shields.io/github/v/release/odinapp/odin.svg"></a>
-<a href="https://github.com/odinapp/odin"><img src="https://img.shields.io/github/license/odinapp/odin.svg" alt="License: AGPL"></a>
+<a href="https://github.com/odinapp/odin"><img src="https://img.shields.io/github/license/odinapp/odin.svg" alt="License: GPL-3.0"></a>
 <a href='https://t.me/odin_app'><img alt='Join us on Telegram' src='https://img.shields.io/badge/Telegram-Odin-blue?logo=telegram'/></a>
 
 </p>
@@ -96,10 +96,10 @@ Short screen captures of the same flows live in [`docs/videos/`](docs/videos/) (
 - End-to-end encryption (AES-256-GCM, done on the device, using the platform's hardware AES in the app):
   - Each share is a link (`https://odin.prismwalls.com/d/<ID>#<SECRET>`), a QR code of it, or a typed code (`ID-SSSS-SSSS-SSSS-SSSS-SSSS`)
   - The secret is in the link's `#` fragment, so the server never sees it, nor any file name or content
-- Android App Links: a share link opens the app's download page with the code filled in
+- Android App Links support in the app: `https://odin.prismwalls.com/d/<ID>#<SECRET>` opens the download page with the link prefilled (once the worker serves `/.well-known/assetlinks.json`)
 - Preview of the decrypted file name, size and file list before downloading
 - Upload/download progress; an upload interrupted or killed resumes where it stopped
-- Uploads expire (24 hours on the free tier, max 100 MB) and can be deleted early from "Your uploads"
+- Uploads expire (24 hours on the free tier, max 100 MiB) and can be deleted early from "Your uploads"
 
 ## Getting Started
 
@@ -117,13 +117,11 @@ git clone https://github.com/odinapp/odin.git
 cd odin
 ```
 
-Create the `.env` file:
+Create the `.env` file (leave it empty to use the default `https://odin.prismwalls.com/`, or point `API_URL` at your own worker):
 
 ```shell
 cat > .env <<'EOF'
 API_URL=https://<your-worker>.workers.dev/
-API_VERSION=v3
-SUCCESSFUL_STATUS_CODE=200
 EOF
 ```
 
@@ -183,13 +181,13 @@ For Android: `fvm flutter build apk` (debug or release). For Linux desktop, inst
 ### Done
 
 - [x] Flutter send/receive experience for mobile + desktop
-- [x] Cloudflare Worker backend (`upload`, `download`, `info`, `delete`)
+- [x] Cloudflare Worker v3 backend (multipart uploads, files, config)
 - [x] Upload/download progress in app and CLI
 - [x] `odin_core` package as shared upload/download logic
 - [x] `odin_cli` package with TUI + headless/script-friendly mode
 - [x] Directory upload support (zip-then-upload)
 - [x] End-to-end encryption with share links, QR codes and typed codes
-- [x] Streaming, resumable uploads and downloads
+- [x] Streaming uploads and downloads (upload resume in `odin_core` and the Flutter app; headless CLI aborts on failure; downloads resume everywhere)
 
 ### Next
 

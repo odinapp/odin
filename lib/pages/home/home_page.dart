@@ -357,7 +357,7 @@ class _MobilePendingUploadsAction extends StatelessWidget {
           size: 24,
           color: n > 0 ? color.primary : color.secondaryOnBackground,
         );
-        final button = mobileToolbarIconButton(
+        return mobileToolbarIconButton(
           context: context,
           tooltip: n == 0 ? 'Your uploads' : 'Your uploads, $n active',
           onPressed: () {
@@ -365,8 +365,6 @@ class _MobilePendingUploadsAction extends StatelessWidget {
           },
           icon: icon,
         );
-        if (n == 0) return button;
-        return button;
       },
     );
   }

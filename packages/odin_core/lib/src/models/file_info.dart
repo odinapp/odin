@@ -38,16 +38,37 @@ final class FileInfo {
     Map<String, dynamic> m, {
     required int ctSize,
     required DateTime expiresAt,
-  }) => FileInfo(
-    name: m['name'] as String,
-    size: m['size'] as int,
-    zipped: m['zipped'] as bool,
-    fileCount: m['fileCount'] as int,
-    files: [
-      for (final f in m['files'] as List)
-        FileEntry(path: f['path'] as String, size: f['size'] as int),
-    ],
-    ctSize: ctSize,
-    expiresAt: expiresAt,
-  );
+  }) {
+    final name = m['name'] as String;
+    final size = m['size'] as int;
+    final zipped = m['zipped'] as bool;
+    final fileCount = m['fileCount'] as int;
+    if (size < 0) {
+      throw const FormatException('Manifest size must not be negative.');
+    }
+    if (fileCount < 0) {
+      throw const FormatException('Manifest fileCount must not be negative.');
+    }
+    final files = <FileEntry>[];
+    for (final raw in m['files'] as List) {
+      final f = raw as Map;
+      final path = f['path'] as String;
+      final entrySize = f['size'] as int;
+      if (entrySize < 0) {
+        throw const FormatException(
+          'Manifest file entry size must not be negative.',
+        );
+      }
+      files.add(FileEntry(path: path, size: entrySize));
+    }
+    return FileInfo(
+      name: name,
+      size: size,
+      zipped: zipped,
+      fileCount: fileCount,
+      files: files,
+      ctSize: ctSize,
+      expiresAt: expiresAt,
+    );
+  }
 }

@@ -18,12 +18,45 @@ final class FakeWorker {
 
   final HttpServer _server;
   final records = <String, _Record>{};
+  final _issuedTokens = <String, _IssuedToken>{};
+  final expiredTokens = <String>{};
+  final infoOverrides = <String, Object>{};
   final log = <String>[];
   final ranges = <String?>[];
+
+  int failCompleteNotFoundCount = 0;
+  int failPayloadNotFoundCount = 0;
+  bool ignoreRange = false;
+  bool force416 = false;
+  String? overrideContentRange;
+  bool omitContentRange = false;
+  int? forceNextStatus;
+  String? forceNextError;
+  Map<String, String>? forceNextHeaders;
+  int? overrideInitPartSize;
+  Future<void> Function(String id, int partNumber)? onPartComplete;
+  Duration payloadChunkDelay = Duration.zero;
+  bool lastPayloadAborted = false;
+  int lastPayloadBytesSent = 0;
+
+  static const _maxManifestB64 = 87382;
 
   Uri get baseUri => Uri.parse('http://127.0.0.1:${_server.port}/');
 
   Future<void> close() => _server.close(force: true);
+
+  void expireToken(String id) => expiredTokens.add(id);
+
+  void corruptPayloadByte(String id, int index) {
+    final blob = records[id]!.blob!;
+    blob[index] ^= 0xff;
+  }
+
+  void expireRecord(String id) {
+    records[id]!.expiresAt = DateTime.now().toUtc().subtract(
+      const Duration(seconds: 1),
+    );
+  }
 
   List<int> partsPut(String id) => [
     for (final l in log)
@@ -44,6 +77,17 @@ final class FakeWorker {
     log.add('${req.method} $path');
     final res = req.response;
     try {
+      if (forceNextStatus != null) {
+        final status = forceNextStatus!;
+        final err = forceNextError ?? 'forced error';
+        final headers = forceNextHeaders;
+        forceNextStatus = null;
+        forceNextError = null;
+        forceNextHeaders = null;
+        await req.drain<void>();
+        headers?.forEach((k, v) => res.headers.set(k, v));
+        return _error(res, status, err);
+      }
       RegExpMatch? m;
       if (path == '/api/v3/config' && req.method == 'GET') {
         return _json(res, 200, {'partSize': partSize, 'chunkSize': chunkPt});
@@ -63,6 +107,9 @@ final class FakeWorker {
       if (m != null && req.method == 'DELETE') return _delete(req, m[1]!);
       m = RegExp(r'^/api/v3/files/([0-9A-Z]{8})$').firstMatch(path);
       if (m != null && req.method == 'GET') {
+        if (infoOverrides.containsKey(m[1]!)) {
+          return _json(res, 200, infoOverrides[m[1]!]!);
+        }
         final rec = _complete_(m[1]!);
         if (rec == null) return _error(res, 404, 'not found');
         return _json(res, 200, {
@@ -87,7 +134,9 @@ final class FakeWorker {
 
   _Record? _complete_(String id) {
     final rec = records[id];
-    return rec != null && rec.expiresAt != null ? rec : null;
+    if (rec == null || rec.expiresAt == null) return null;
+    if (!rec.expiresAt!.isAfter(DateTime.now().toUtc())) return null;
+    return rec;
   }
 
   String _bearer(HttpRequest req) {
@@ -129,7 +178,9 @@ final class FakeWorker {
     if (salt is! String || salt.length != 22 || !b64.hasMatch(salt)) {
       return _error(req.response, 400, 'invalid salt');
     }
-    if (manifest is! String || !b64.hasMatch(manifest)) {
+    if (manifest is! String ||
+        manifest.length > _maxManifestB64 ||
+        !b64.hasMatch(manifest)) {
       return _error(req.response, 400, 'invalid manifest');
     }
     if (ctSize > ctLen(100 * 1024 * 1024)) {
@@ -139,31 +190,40 @@ final class FakeWorker {
       return _error(req.response, 400, 'expiryDays not allowed for tier');
     }
     final id = _token(8);
+    final partCount = partCountFor(ctSize);
+    final uploadToken = _token(40);
     final rec = records[id] = _Record(
       ctSize: ctSize,
-      partCount: partCountFor(ctSize),
+      partCount: partCount,
       salt: salt,
       manifest: manifest,
       ownerSecret: _token(43),
-      uploadToken: _token(40),
+      uploadToken: uploadToken,
       expiryDays: 1,
+    );
+    _issuedTokens[id] = _IssuedToken(
+      uploadToken: uploadToken,
+      ctSize: ctSize,
+      partCount: partCount,
     );
     _json(req.response, 200, {
       'id': id,
       'ownerSecret': rec.ownerSecret,
       'uploadToken': rec.uploadToken,
-      'partSize': partSize,
+      'partSize': overrideInitPartSize ?? partSize,
       'partCount': rec.partCount,
     });
   }
 
   Future<void> _part(HttpRequest req, String id, int n) async {
-    final rec = records[id];
-    if (rec == null || _bearer(req) != rec.uploadToken) {
+    final token = _issuedTokens[id];
+    if (token == null ||
+        expiredTokens.contains(id) ||
+        _bearer(req) != token.uploadToken) {
       await req.drain<void>();
       return _error(req.response, 401, 'invalid upload token');
     }
-    if (n < 1 || n > rec.partCount) {
+    if (n < 1 || n > token.partCount) {
       await req.drain<void>();
       return _error(req.response, 400, 'invalid part number');
     }
@@ -171,9 +231,9 @@ final class FakeWorker {
       await req.drain<void>();
       return _error(req.response, 411, 'Content-Length required');
     }
-    final expected = n < rec.partCount
+    final expected = n < token.partCount
         ? partSize
-        : rec.ctSize - (rec.partCount - 1) * partSize;
+        : token.ctSize - (token.partCount - 1) * partSize;
     final builder = BytesBuilder(copy: false);
     await req.forEach(builder.add);
     if (req.contentLength != expected || builder.length != expected) {
@@ -183,16 +243,23 @@ final class FakeWorker {
         'part $n must be exactly $expected bytes',
       );
     }
+    final rec = records[id];
+    if (rec == null) {
+      return _error(req.response, 400, 'part upload failed');
+    }
     final bytes = builder.takeBytes();
     final etag =
         'etag-$n-${bytes.fold<int>(0, (a, b) => (a * 31 + b) & 0xffffff)}';
     rec.parts[n] = (bytes, etag);
+    await onPartComplete?.call(id, n);
     _json(req.response, 200, {'n': n, 'etag': etag});
   }
 
   Future<void> _complete(HttpRequest req, String id) async {
-    final rec = records[id];
-    if (rec == null || _bearer(req) != rec.uploadToken) {
+    final token = _issuedTokens[id];
+    if (token == null ||
+        expiredTokens.contains(id) ||
+        _bearer(req) != token.uploadToken) {
       await req.drain<void>();
       return _error(req.response, 401, 'invalid upload token');
     }
@@ -201,6 +268,14 @@ final class FakeWorker {
     final parts = body['parts'];
     if (parts is! List || parts.isEmpty) {
       return _error(req.response, 400, 'invalid parts');
+    }
+    if (failCompleteNotFoundCount > 0) {
+      failCompleteNotFoundCount--;
+      return _error(req.response, 404, 'not found');
+    }
+    final rec = records[id];
+    if (rec == null) {
+      return _error(req.response, 404, 'not found');
     }
     if (rec.expiresAt != null) {
       return _json(req.response, 200, {
@@ -243,6 +318,10 @@ final class FakeWorker {
   }
 
   Future<void> _payload(HttpRequest req, String id) async {
+    if (failPayloadNotFoundCount > 0) {
+      failPayloadNotFoundCount--;
+      return _error(req.response, 404, 'not found');
+    }
     final rec = _complete_(id);
     if (rec == null) return _error(req.response, 404, 'not found');
     final range = req.headers.value('range');
@@ -252,32 +331,43 @@ final class FakeWorker {
       ..headers.contentType = ContentType.binary
       ..headers.set('Accept-Ranges', 'bytes');
     var start = 0;
-    final m = range == null
+    final m = ignoreRange || range == null
         ? null
         : RegExp(r'^bytes=(\d+)-$').firstMatch(range);
     if (m != null) {
       start = int.parse(m[1]!);
-      if (start >= blob.length) {
+      if (force416 || start >= blob.length) {
         res
           ..statusCode = 416
           ..headers.set('Content-Range', 'bytes */${blob.length}');
         return res.close();
       }
-      res
-        ..statusCode = 206
-        ..headers.set(
+      res.statusCode = 206;
+      if (!omitContentRange) {
+        res.headers.set(
           'Content-Range',
-          'bytes $start-${blob.length - 1}/${blob.length}',
+          overrideContentRange ??
+              'bytes $start-${blob.length - 1}/${blob.length}',
         );
+      }
     }
     res.contentLength = blob.length - start;
-    for (var at = start; at < blob.length; at += 256 * 1024) {
-      res.add(
-        Uint8List.sublistView(blob, at, min(at + 256 * 1024, blob.length)),
-      );
-      await res.flush();
+    lastPayloadAborted = false;
+    lastPayloadBytesSent = 0;
+    try {
+      for (var at = start; at < blob.length; at += 256 * 1024) {
+        final end = min(at + 256 * 1024, blob.length);
+        res.add(Uint8List.sublistView(blob, at, end));
+        await res.flush();
+        lastPayloadBytesSent += end - at;
+        if (payloadChunkDelay > Duration.zero) {
+          await Future<void>.delayed(payloadChunkDelay);
+        }
+      }
+      await res.close();
+    } on Object {
+      lastPayloadAborted = true;
     }
-    await res.close();
   }
 
   void _json(HttpResponse res, int status, Object body) {
@@ -290,6 +380,18 @@ final class FakeWorker {
 
   void _error(HttpResponse res, int status, String message) =>
       _json(res, status, {'error': message});
+}
+
+final class _IssuedToken {
+  const _IssuedToken({
+    required this.uploadToken,
+    required this.ctSize,
+    required this.partCount,
+  });
+
+  final String uploadToken;
+  final int ctSize;
+  final int partCount;
 }
 
 final class _Record {

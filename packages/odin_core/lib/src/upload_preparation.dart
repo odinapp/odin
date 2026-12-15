@@ -8,6 +8,8 @@ import 'package:path/path.dart' as p;
 typedef PreparedSource = ({
   String path,
   bool isTempZip,
+  int size,
+  int mtimeMs,
   Map<String, Object?> manifest,
   String summary,
 });
@@ -23,17 +25,27 @@ Future<PreparedSource> prepareSource(
     throw ArgumentError.value(inputPaths, 'inputPaths', 'Must not be empty.');
   }
   final entries = <(File, String)>[];
+  final usedTop = <String>{};
   var single = inputPaths.length == 1;
   for (final raw in inputPaths) {
     final path = p.normalize(raw);
     switch (await FileSystemEntity.type(path)) {
       case FileSystemEntityType.file:
-        entries.add((File(path), p.basename(path)));
+        final base = _inputName(path);
+        final name = inputPaths.length > 1
+            ? _uniqueName(base, usedTop, isDirectory: false)
+            : base;
+        entries.add((File(path), name));
       case FileSystemEntityType.directory:
         single = false;
         // A lone folder extracts into a directory named after it already.
-        final root = [if (inputPaths.length > 1) p.basename(path)];
-        await for (final e in Directory(path).list(recursive: true)) {
+        final root = [
+          if (inputPaths.length > 1)
+            _uniqueName(_inputName(path), usedTop, isDirectory: true),
+        ];
+        await for (final e in Directory(
+          path,
+        ).list(recursive: true, followLinks: false)) {
           if (e is! File) continue;
           final rel = p.split(p.relative(e.path, from: path));
           entries.add((e, p.posix.joinAll([...root, ...rel])));
@@ -45,21 +57,31 @@ Future<PreparedSource> prepareSource(
     }
   }
 
-  final files = [
-    for (final (f, name) in entries) {'path': name, 'size': await f.length()},
-  ];
+  final files = <Map<String, Object?>>[];
+  FileStat? singleStat;
+  for (final (f, name) in entries) {
+    final stat = await f.stat();
+    if (stat.type != FileSystemEntityType.file) {
+      throw FileSystemException('Input path not found', f.path);
+    }
+    if (single) singleStat = stat;
+    files.add({'path': name, 'size': stat.size});
+  }
   final summary = inputPaths.length == 1
-      ? p.basename(p.normalize(inputPaths.first))
+      ? _inputName(inputPaths.first)
       : '${inputPaths.length} files';
 
   if (single) {
     final (file, name) = entries.single;
+    final stat = singleStat!;
     return (
       path: file.path,
       isTempZip: false,
+      size: stat.size,
+      mtimeMs: stat.modified.millisecondsSinceEpoch,
       manifest: {
         'name': name,
-        'size': files.single['size'],
+        'size': stat.size,
         'zipped': false,
         'fileCount': 1,
         'files': files,
@@ -75,7 +97,8 @@ Future<PreparedSource> prepareSource(
     'odin_upload_${DateTime.now().microsecondsSinceEpoch}_'
     '${Random.secure().nextInt(1 << 32).toRadixString(16)}.zip',
   );
-  final encoder = ZipFileEncoder()..create(zipPath);
+  final output = OutputFileStream(zipPath);
+  final encoder = ZipFileEncoder()..createWithStream(output);
   try {
     for (final (file, name) in entries) {
       final input = InputFileStream(file.path);
@@ -92,21 +115,53 @@ Future<PreparedSource> prepareSource(
     }
     await encoder.close();
   } catch (_) {
+    await output.close().catchError((_) {});
     await File(zipPath).delete().catchError((_) => File(zipPath));
     rethrow;
   }
 
+  final zipStat = await File(zipPath).stat();
   final onlyDir = inputPaths.length == 1;
   return (
     path: zipPath,
     isTempZip: true,
+    size: zipStat.size,
+    mtimeMs: zipStat.modified.millisecondsSinceEpoch,
     manifest: {
       'name': onlyDir ? '$summary.zip' : 'files.zip',
-      'size': await File(zipPath).length(),
+      'size': zipStat.size,
       'zipped': true,
       'fileCount': files.length,
       'files': files,
     },
     summary: summary,
   );
+}
+
+String _inputName(String path) {
+  var name = p.basename(p.normalize(path));
+  if (name.isEmpty ||
+      name == '.' ||
+      name == '..' ||
+      name == p.rootPrefix(path)) {
+    final abs = p.normalize(p.absolute(path));
+    name = p.basename(abs);
+    if (name.isEmpty ||
+        name == '.' ||
+        name == '..' ||
+        name == p.rootPrefix(abs)) {
+      return 'files';
+    }
+  }
+  return name;
+}
+
+String _uniqueName(String base, Set<String> used, {required bool isDirectory}) {
+  if (used.add(base)) return base;
+  final ext = isDirectory ? '' : p.posix.extension(base);
+  final stem = base.substring(0, base.length - ext.length);
+  for (var i = 1; ; i++) {
+    final candidate = '$stem ($i)$ext';
+    if (used.add(candidate)) return candidate;
+  }
 }

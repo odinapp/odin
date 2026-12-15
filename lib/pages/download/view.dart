@@ -63,7 +63,9 @@ String lookupFailureMessage(core.OdinFailure? failure) {
 String fileInfoSummary(core.FileInfo info) {
   final size = formatBytes(info.size, info.size < 1024 ? 0 : 1);
   final what = info.fileCount == 1 && info.files.isNotEmpty
-      ? info.files.first.path.split('/').last
+      ? _basename(info.files.first.path)
+      : info.fileCount == 1
+      ? '1 file'
       : '${info.fileCount} files';
   return '$what · $size';
 }
@@ -71,7 +73,9 @@ String fileInfoSummary(core.FileInfo info) {
 /// The files to share again after a download.
 List<share_plus.XFile> downloadedFiles(core.DownloadResult r) {
   if (!r.extracted) return [share_plus.XFile(r.path)];
-  return Directory(r.path)
+  final dir = Directory(r.path);
+  if (!dir.existsSync()) return const [];
+  return dir
       .listSync(recursive: true)
       .whereType<File>()
       .map((f) => share_plus.XFile(f.path))
@@ -97,27 +101,36 @@ class _DownloadPageState extends State<DownloadPage> {
     oApp.currentContext = context;
     final OColor color = OColor.withContext(context);
 
-    return Scaffold(
-      backgroundColor: color.background,
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [color.background, color.backgroundContainer],
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) return;
+        final notifier = locator<OdinNotifier>();
+        if (notifier.apiStatus == ApiStatus.loading) {
+          notifier.cancelCurrentRequest();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: color.background,
+        body: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: [color.background, color.backgroundContainer],
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+            ),
           ),
+          child: isMobileLayout(context)
+              ? _MobileDownloadBody(
+                  key: ValueKey(widget.initialCode),
+                  color: color,
+                  initialCode: widget.initialCode,
+                )
+              : _DesktopDownloadBody(
+                  key: ValueKey(widget.initialCode),
+                  color: color,
+                  initialCode: widget.initialCode,
+                ),
         ),
-        child: isMobileLayout(context)
-            ? _MobileDownloadBody(
-                key: ValueKey(widget.initialCode),
-                color: color,
-                initialCode: widget.initialCode,
-              )
-            : _DesktopDownloadBody(
-                key: ValueKey(widget.initialCode),
-                color: color,
-                initialCode: widget.initialCode,
-              ),
       ),
     );
   }
@@ -192,140 +205,149 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
     return mobileClampedTextScale(
       context,
       child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: 16),
-              mobileToolbarIconButton(
-                context: context,
-                onPressed: () {
-                  if (apiStatus == ApiStatus.loading) {
-                    notifier.cancelCurrentRequest();
-                  }
-                  locator<AppRouter>().pop();
-                },
-                tooltip: oApp.currentConfig?.token.backButtonText ?? 'Back',
-                icon: SvgPicture.asset(
-                  oImage.arrowLeft,
-                  width: 20,
-                  height: 20,
-                  colorFilter: ColorFilter.mode(
-                    color.secondaryOnBackground,
-                    BlendMode.srcIn,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 32),
-              Text(
-                oApp.currentConfig?.token.title ?? 'Receive files',
-                style: GoogleFonts.inter(
-                  color: color.secondary,
-                  fontSize: 36,
-                  fontWeight: FontWeight.w900,
-                  height: 1.1,
-                  letterSpacing: -0.5,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                'Paste the link or type the code someone sent you. '
-                'The file is decrypted on this device.',
-                style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w400,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 28),
-              _CodeInput(
-                color: color,
-                controller: _controller,
-                focusNode: _focusNode,
-                miniStatus: miniStatus,
-                onChanged: _onChanged,
-              ),
-              // Metadata / error hint
-              if (miniStatus == ApiStatus.success) ...[
-                const SizedBox(height: 10),
-                _MobileMetadataHint(color: color),
-              ] else if (miniStatus == ApiStatus.failed) ...[
-                const SizedBox(height: 8),
-                Text(
-                  lookupFailureMessage(notifier.fileInfoFailure),
-                  style: GoogleFonts.inter(
-                    color: color.error,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
-              ],
-              const Spacer(),
-              // Download progress
-              if (apiStatus == ApiStatus.loading) ...[
-                _MobileDownloadProgress(
-                  color: color,
-                  progress: notifier.progress,
-                  percentage: notifier.progressPercentage,
-                  onCancel: notifier.cancelCurrentRequest,
-                ),
-                const SizedBox(height: 12),
-              ],
-              // Download button
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  onPressed:
-                      miniStatus == ApiStatus.success &&
-                          apiStatus != ApiStatus.loading
-                      ? notifier.download
-                      : null,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: color.primary,
-                    disabledBackgroundColor: const Color(0xFF2A2A2A),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    elevation: 0,
-                  ),
-                  child: apiStatus == ApiStatus.loading
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ),
-                        )
-                      : Text(
-                          oApp.currentConfig?.token.primaryButtonText ??
-                              'Download files',
-                          style: GoogleFonts.inter(
-                            color: miniStatus == ApiStatus.success
-                                ? Colors.white
-                                : color.secondaryOnBackground,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                          ),
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: IntrinsicHeight(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SizedBox(height: 16),
+                    mobileToolbarIconButton(
+                      context: context,
+                      onPressed: () {
+                        if (apiStatus == ApiStatus.loading) {
+                          notifier.cancelCurrentRequest();
+                        }
+                        locator<AppRouter>().pop();
+                      },
+                      tooltip:
+                          oApp.currentConfig?.token.backButtonText ?? 'Back',
+                      icon: SvgPicture.asset(
+                        oImage.arrowLeft,
+                        width: 20,
+                        height: 20,
+                        colorFilter: ColorFilter.mode(
+                          color.secondaryOnBackground,
+                          BlendMode.srcIn,
                         ),
+                      ),
+                    ),
+                    const SizedBox(height: 32),
+                    Text(
+                      oApp.currentConfig?.token.title ?? 'Receive files',
+                      style: GoogleFonts.inter(
+                        color: color.secondary,
+                        fontSize: 36,
+                        fontWeight: FontWeight.w900,
+                        height: 1.1,
+                        letterSpacing: -0.5,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'Paste the link or type the code someone sent you. '
+                      'The file is decrypted on this device.',
+                      style: GoogleFonts.inter(
+                        color: color.secondaryOnBackground,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w400,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 28),
+                    _CodeInput(
+                      color: color,
+                      controller: _controller,
+                      focusNode: _focusNode,
+                      miniStatus: miniStatus,
+                      enabled: apiStatus != ApiStatus.loading,
+                      onChanged: _onChanged,
+                    ),
+                    // Metadata / error hint
+                    if (miniStatus == ApiStatus.success) ...[
+                      const SizedBox(height: 10),
+                      _MobileMetadataHint(color: color),
+                    ] else if (miniStatus == ApiStatus.failed) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        lookupFailureMessage(notifier.fileInfoFailure),
+                        style: GoogleFonts.inter(
+                          color: color.error,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w400,
+                        ),
+                      ),
+                    ],
+                    const Spacer(),
+                    // Download progress
+                    if (apiStatus == ApiStatus.loading) ...[
+                      _MobileDownloadProgress(
+                        color: color,
+                        progress: notifier.progress,
+                        percentage: notifier.progressPercentage,
+                        onCancel: notifier.cancelCurrentRequest,
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    // Download button
+                    SizedBox(
+                      width: double.infinity,
+                      height: 52,
+                      child: ElevatedButton(
+                        onPressed:
+                            miniStatus == ApiStatus.success &&
+                                apiStatus != ApiStatus.loading
+                            ? notifier.download
+                            : null,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: color.primary,
+                          disabledBackgroundColor: const Color(0xFF2A2A2A),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          elevation: 0,
+                        ),
+                        child: apiStatus == ApiStatus.loading
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : Text(
+                                oApp.currentConfig?.token.primaryButtonText ??
+                                    'Download files',
+                                style: GoogleFonts.inter(
+                                  color: miniStatus == ApiStatus.success
+                                      ? Colors.white
+                                      : color.secondaryOnBackground,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                      ),
+                    ),
+                    if (notifier.downloadFailure != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        downloadFailureMessage(notifier.downloadFailure),
+                        style: GoogleFonts.inter(
+                          color: color.error,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w400,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 24),
+                  ],
                 ),
               ),
-              if (notifier.downloadFailure != null) ...[
-                const SizedBox(height: 10),
-                Text(
-                  downloadFailureMessage(notifier.downloadFailure),
-                  style: GoogleFonts.inter(
-                    color: color.error,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
-              ],
-              const SizedBox(height: 24),
-            ],
+            ),
           ),
         ),
       ),
@@ -511,6 +533,14 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
         : box.localToGlobal(Offset.zero) & box.size;
 
     final xfiles = downloadedFiles(success);
+    if (xfiles.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('No files to share.')));
+      }
+      return;
+    }
 
     final result = await share_plus.Share.shareXFiles(
       xfiles,
@@ -684,6 +714,7 @@ class _CodeInput extends StatefulWidget {
     required this.focusNode,
     required this.miniStatus,
     required this.onChanged,
+    this.enabled = true,
     this.fontSize = 16,
   });
 
@@ -692,6 +723,7 @@ class _CodeInput extends StatefulWidget {
   final FocusNode focusNode;
   final ApiStatus? miniStatus;
   final ValueChanged<String> onChanged;
+  final bool enabled;
   final double fontSize;
 
   @override
@@ -740,7 +772,7 @@ class _CodeInputState extends State<_CodeInput>
 
   Future<void> _paste() async {
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim();
-    if (text == null || text.isEmpty) return;
+    if (!mounted || !widget.enabled || text == null || text.isEmpty) return;
     widget.controller.text = text;
     widget.onChanged(text);
   }
@@ -768,6 +800,7 @@ class _CodeInputState extends State<_CodeInput>
       child: TextField(
         controller: widget.controller,
         focusNode: widget.focusNode,
+        enabled: widget.enabled,
         onChanged: widget.onChanged,
         autocorrect: false,
         enableSuggestions: false,
@@ -796,6 +829,7 @@ class _CodeInputState extends State<_CodeInput>
             vertical: 18,
           ),
           enabledBorder: border(borderColor, 1),
+          disabledBorder: border(borderColor.withValues(alpha: 0.5), 1),
           focusedBorder: border(
             status == ApiStatus.failed ? color.error : color.primary,
             1.5,
@@ -814,7 +848,7 @@ class _CodeInputState extends State<_CodeInput>
                 )
               : IconButton(
                   tooltip: 'Paste',
-                  onPressed: _paste,
+                  onPressed: widget.enabled ? _paste : null,
                   icon: Icon(
                     Icons.content_paste_rounded,
                     color: color.secondaryOnBackground,

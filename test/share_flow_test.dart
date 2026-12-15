@@ -5,6 +5,7 @@ import 'package:odin/pages/download/view.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -85,7 +86,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
 
       expect(find.text('A code has 28 letters and numbers.'), findsOneWidget);
-      expect(notifier.miniApiStatus.toString(), contains('failed'));
+      expect(notifier.miniApiStatus, ApiStatus.failed);
     });
   });
 

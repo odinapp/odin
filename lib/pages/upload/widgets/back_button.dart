@@ -11,7 +11,13 @@ class _BackButton extends StatelessWidget {
       top: 4.toAutoScaledHeight,
       left: 19.toAutoScaledWidth,
       child: TextButton(
-        onPressed: () => locator<AppRouter>().pop(),
+        onPressed: () {
+          final notifier = locator<OdinNotifier>();
+          if (notifier.apiStatus == ApiStatus.loading) {
+            notifier.cancelCurrentRequest();
+          }
+          locator<AppRouter>().pop();
+        },
         style: ButtonStyle(
           overlayColor: WidgetStateProperty.all(Colors.transparent),
         ),

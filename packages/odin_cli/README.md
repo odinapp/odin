@@ -21,7 +21,7 @@ fvm dart pub get
 ## Usage
 
 ```bash
-# TUI mode (if the terminal is interactive)
+# TUI mode (if the terminal is interactive; pass --no-tui to force headless mode)
 fvm dart run bin/odin.dart
 
 # Headless upload (files and/or folders)
@@ -32,7 +32,8 @@ fvm dart run bin/odin.dart upload ./my-folder --expiry-days 1
 fvm dart run bin/odin.dart download 'https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV' -o ./downloads
 fvm dart run bin/odin.dart download K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV -o ./downloads
 
-# JSON output for scripts
+# JSON output for scripts (--json works before or after the subcommand)
+fvm dart run bin/odin.dart upload ./file.txt --json
 fvm dart run bin/odin.dart --json upload ./file.txt
 ```
 
@@ -67,6 +68,10 @@ both.
 
 ## Headless output
 
+Passing a subcommand, `--no-tui`, or running without an interactive terminal
+uses headless/plain output. `--json` works either before or after the
+subcommand (`odin upload ./file.txt --json` or `odin --json upload ./file.txt`).
+
 - `upload` prints the link and then the typed code. With `--json`:
   `{link, code, id, ownerSecret, expiresAt}`.
 - `download` prints the saved path. With `--json`:
@@ -77,7 +82,8 @@ both.
 ## Pending uploads
 
 Successful uploads are added to `~/.odin/pending_uploads.json`, with the code
-and the owner secret. The TUI's main menu shows **Pending uploads** when the
+and the owner secret (stored with owner-only `0600` permissions on Unix
+systems). The TUI's main menu shows **Pending uploads** when the
 list has entries that have not expired. On that screen, **`c`** copies the
 highlighted link (OSC 52) and **`d`** deletes the upload on the server with
 its owner secret and removes it from the file. `--no-color` uses a solid fill
@@ -92,5 +98,5 @@ for progress instead of a gradient.
 - `→` (right arrow) at the **end** of the download field: paste the first line of the clipboard (a link or a code)
 - `s`: upload flow = add current directory, download flow = choose output directory
 - `esc`: back/cancel
-- `?`: toggle help
-- `q` or `ctrl+c`: quit
+- `?`: toggle help (does not intercept typing in the download link/code field)
+- `q` or `ctrl+c`: quit (`q` does not intercept typing in the download link/code field; use `ctrl+c` to quit from the text input)

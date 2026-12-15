@@ -152,6 +152,8 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
                                             controller: _controller,
                                             focusNode: _focusNode,
                                             miniStatus: miniStatus,
+                                            enabled:
+                                                apiStatus != ApiStatus.loading,
                                             fontSize: 18,
                                             onChanged: _onChanged,
                                           ),
@@ -569,7 +571,7 @@ class _DesktopDownloadSuccessCardState
     if (Platform.isMacOS) {
       await Process.run('open', ['-R', path]);
     } else if (Platform.isWindows) {
-      await Process.run('explorer', ['/select,', path]);
+      await Process.run('explorer', ['/select,$path']);
     } else if (Platform.isLinux) {
       await Process.run('xdg-open', [File(path).parent.path]);
     }

@@ -16,10 +16,12 @@ Pure Dart client for the Odin v3 API, shared by the Flutter app and the CLI.
     and makes the secret and salt.
   - `runUpload` encrypts and sends 8 MiB parts, 3 at a time, and resumes from
     a persisted `UploadJob`.
+  - `abortUpload` deletes an in-progress upload on the server and removes its
+    temp zip.
   - `fetchInfo` decrypts the manifest.
   - `download` streams and decrypts to `<name>.<ID>.odin-part`, resumes with
     `Range`, and extracts archives safely.
-  - `delete` and `fetchConfig`.
+  - `delete`, `fetchConfig`, and `close` (releases the underlying HTTP client).
 - `Result<S, F>` with `OdinFailure` (an `OdinFailureReason` plus a message).
   Repository methods never throw.
 

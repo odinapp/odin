@@ -34,12 +34,11 @@ void main() {
       runApp(
         MultiProvider(
           providers: [
-            // ChangeNotifierProvider<FileNotifier>(create: (_) => FileNotifier()),
-            ChangeNotifierProvider<OdinNotifier>(
-              create: (_) => locator<OdinNotifier>(),
+            ChangeNotifierProvider<OdinNotifier>.value(
+              value: locator<OdinNotifier>(),
             ),
-            ChangeNotifierProvider<BooterNotifier>(
-              create: (_) => locator<BooterNotifier>(),
+            ChangeNotifierProvider<BooterNotifier>.value(
+              value: locator<BooterNotifier>(),
             ),
           ],
           child: const MyApp(),

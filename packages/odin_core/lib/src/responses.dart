@@ -28,11 +28,17 @@ enum OdinFailureReason {
 }
 
 final class OdinFailure {
-  const OdinFailure(this.reason, {this.message, this.statusCode});
+  const OdinFailure(
+    this.reason, {
+    this.message,
+    this.statusCode,
+    this.retryAfter,
+  });
 
   final OdinFailureReason reason;
   final String? message;
   final int? statusCode;
+  final Duration? retryAfter;
 
   @override
   String toString() => message ?? reason.name;
@@ -50,4 +56,7 @@ final class UploadResult {
   /// Deletes the file before it expires. Never leaves this device.
   final String ownerSecret;
   final DateTime expiresAt;
+
+  @override
+  String toString() => 'UploadResult(${code.id})';
 }

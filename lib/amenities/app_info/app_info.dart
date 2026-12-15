@@ -3,8 +3,10 @@ import 'package:odin/services/logger.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 class AppInfoAmenityImpl implements AppInfoAmenity {
+  OAppInfo _info = OAppInfo(name: 'Odin', version: '0.0.0', buildNumber: '0');
+
   @override
-  late final OAppInfo info;
+  OAppInfo get info => _info;
 
   @override
   Future<void> bootUp() async {
@@ -12,13 +14,13 @@ class AppInfoAmenityImpl implements AppInfoAmenity {
 
     final packageInfo = await PackageInfo.fromPlatform();
 
-    info = OAppInfo(
+    _info = OAppInfo(
       name: packageInfo.appName,
       version: packageInfo.version,
       buildNumber: packageInfo.buildNumber,
     );
 
-    logger.d('AppInfo $info');
+    logger.d('AppInfo $_info');
   }
 
   @override

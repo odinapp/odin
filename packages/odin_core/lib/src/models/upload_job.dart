@@ -72,7 +72,7 @@ final class UploadJob {
     sourceSize: j['sourceSize'] as int,
     sourceMtimeMs: j['sourceMtimeMs'] as int,
     secret: j['secret'] as String,
-    salt: base64Url.decode(j['salt'] as String),
+    salt: base64Url.decode(base64Url.normalize(j['salt'] as String)),
     expiryDays: j['expiryDays'] as int,
     ctSize: j['ctSize'] as int,
     partCount: j['partCount'] as int,
@@ -86,4 +86,7 @@ final class UploadJob {
         int.parse(e.key as String): e.value as String,
     },
   );
+
+  @override
+  String toString() => 'UploadJob($id)';
 }

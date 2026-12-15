@@ -17,6 +17,7 @@ class AppRouter extends RootStackRouter {
   @override
   List<AutoRoute> get routes => [
     RedirectRoute(path: '/home-page', redirectTo: '/'),
+    RedirectRoute(path: '/d/*', redirectTo: '/download'),
     AutoRoute(page: HomeRoute.page, initial: true),
     AutoRoute(path: '/upload', page: UploadRoute.page),
     AutoRoute(path: '/download', page: DownloadRoute.page),

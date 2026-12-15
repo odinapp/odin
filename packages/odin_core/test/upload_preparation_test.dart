@@ -80,5 +80,130 @@ void main() {
         throwsA(isA<FileSystemException>()),
       );
     });
+
+    test(
+      'deduplicates duplicate file and folder basenames across inputs',
+      () async {
+        final f1 = File(p.join(tempDir.path, 'a', 'photo.jpg'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('first');
+        final f2 = File(p.join(tempDir.path, 'b', 'photo.jpg'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('second');
+
+        final filesSrc = await prepareSource([
+          f1.path,
+          f2.path,
+        ], tempDirectory: tempDir);
+        final filesArchive = ZipDecoder().decodeBytes(
+          File(filesSrc.path).readAsBytesSync(),
+        );
+        expect(filesArchive.files.map((f) => f.name), [
+          'photo.jpg',
+          'photo (1).jpg',
+        ]);
+        expect(String.fromCharCodes(filesArchive.files[0].content), 'first');
+        expect(String.fromCharCodes(filesArchive.files[1].content), 'second');
+
+        final d1 = Directory(p.join(tempDir.path, 'x', 'docs'));
+        final d2 = Directory(p.join(tempDir.path, 'y', 'docs'));
+        File(p.join(d1.path, 'note.txt'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('from-x');
+        File(p.join(d2.path, 'note.txt'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('from-y');
+
+        final dirsSrc = await prepareSource([
+          d1.path,
+          d2.path,
+        ], tempDirectory: tempDir);
+        final dirsArchive = ZipDecoder().decodeBytes(
+          File(dirsSrc.path).readAsBytesSync(),
+        );
+        expect(dirsArchive.files.map((f) => f.name), [
+          'docs/note.txt',
+          'docs (1)/note.txt',
+        ]);
+        expect(String.fromCharCodes(dirsArchive.files[0].content), 'from-x');
+        expect(String.fromCharCodes(dirsArchive.files[1].content), 'from-y');
+      },
+    );
+
+    test('prepareSource(["."]) resolves folder name instead of .zip', () async {
+      final work = Directory(p.join(tempDir.path, 'my_project'))..createSync();
+      File(p.join(work.path, 'a.txt')).writeAsStringSync('hi');
+      final zipOut = Directory(p.join(tempDir.path, 'zips'))..createSync();
+
+      final prev = Directory.current;
+      Directory.current = work;
+      try {
+        final src = await prepareSource(['.'], tempDirectory: zipOut);
+        expect(src.manifest['name'], 'my_project.zip');
+        expect(src.manifest['name'], isNot('.zip'));
+        expect(src.summary, 'my_project');
+      } finally {
+        Directory.current = prev;
+      }
+    });
+
+    test('symlinks inside a directory are not followed', () async {
+      final outside = File(p.join(tempDir.path, 'secret.txt'))
+        ..writeAsStringSync('secret');
+      final folder = Directory(p.join(tempDir.path, 'folder'))..createSync();
+      File(p.join(folder.path, 'real.txt')).writeAsStringSync('ok');
+      Link(p.join(folder.path, 'escape.txt')).createSync(outside.path);
+      Link(p.join(folder.path, 'loop')).createSync(folder.path);
+
+      final src = await prepareSource([folder.path], tempDirectory: tempDir);
+      final archive = ZipDecoder().decodeBytes(
+        File(src.path).readAsBytesSync(),
+      );
+      expect(archive.files.map((f) => f.name), ['real.txt']);
+      expect(src.manifest['fileCount'], 1);
+    });
+
+    test(
+      'error during zip creation closes handle and deletes partial zip',
+      () async {
+        final okFile = File(p.join(tempDir.path, 'ok.txt'))
+          ..writeAsStringSync('ok');
+        final locked = File(p.join(tempDir.path, 'locked.txt'))
+          ..writeAsStringSync('nope');
+        final zipOut = Directory(p.join(tempDir.path, 'zip_out'))..createSync();
+
+        Process.runSync('chmod', ['000', locked.path]);
+        addTearDown(() => Process.runSync('chmod', ['644', locked.path]));
+
+        // Skip only if running as root where chmod 000 remains readable.
+        var readable = false;
+        try {
+          locked.readAsBytesSync();
+          readable = true;
+        } on FileSystemException {
+          readable = false;
+        }
+        if (readable) return;
+
+        await expectLater(
+          () =>
+              prepareSource([okFile.path, locked.path], tempDirectory: zipOut),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(zipOut.listSync(), isEmpty);
+      },
+      onPlatform: const {'windows': Skip('POSIX chmod permissions test')},
+    );
+
+    test('captures single-file size and mtimeMs consistently', () async {
+      final file = File(p.join(tempDir.path, 'snap.bin'))
+        ..writeAsBytesSync([1, 2, 3, 4]);
+      final stat = file.statSync();
+
+      final src = await prepareSource([file.path]);
+      expect(src.size, 4);
+      expect(src.manifest['size'], src.size);
+      expect(src.mtimeMs, stat.modified.millisecondsSinceEpoch);
+    });
   });
 }

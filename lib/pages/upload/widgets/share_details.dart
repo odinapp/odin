@@ -245,6 +245,8 @@ class _CopyButton extends StatelessWidget {
 /// Plain-language reason an upload stopped.
 String uploadFailureMessage(core.OdinFailure? failure) {
   return switch (failure?.reason) {
+    core.OdinFailureReason.cancelled =>
+      'Upload paused. You can resume it from Your uploads.',
     core.OdinFailureReason.tooLarge =>
       'That is over the ${SharingPolicy.maxUploadShortLabel} limit.',
     core.OdinFailureReason.rateLimited =>

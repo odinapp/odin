@@ -33,6 +33,8 @@ part 'widgets/success_body.dart';
 part 'widgets/failure_body.dart';
 part 'widgets/share_details.dart';
 
+String _fileBaseName(String path) => path.split(RegExp(r'[/\\]')).last;
+
 @RoutePage()
 class UploadPage extends StatefulWidget {
   const UploadPage({super.key, required this.uploadFiles});
@@ -44,10 +46,17 @@ class UploadPage extends StatefulWidget {
 }
 
 class _UploadPageState extends State<UploadPage> {
+  bool _started = false;
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _uploadFiles());
+    locator<OdinNotifier>().resetUpload(widget.uploadFiles);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      setState(() => _started = true);
+      _uploadFiles();
+    });
   }
 
   Future<void> _uploadFiles() async {
@@ -60,32 +69,55 @@ class _UploadPageState extends State<UploadPage> {
     final OColor color = OColor.withContext(context);
     final mobile = isMobileLayout(context);
 
-    return Scaffold(
-      backgroundColor: color.background,
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [color.background, color.backgroundContainer],
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) return;
+        final notifier = locator<OdinNotifier>();
+        if (notifier.apiStatus == ApiStatus.loading) {
+          notifier.cancelCurrentRequest();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: color.background,
+        body: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: [color.background, color.backgroundContainer],
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+            ),
           ),
-        ),
-        child: () {
-          switch (Provider.of<OdinNotifier>(context).apiStatus) {
-            case ApiStatus.init:
-            case ApiStatus.loading:
+          child: () {
+            final notifier = Provider.of<OdinNotifier>(context);
+            if (!_started) {
               return mobile ? _MobileLoadingBody(color: color) : const _Body();
-            case ApiStatus.failed:
-              return mobile
-                  ? _MobileFailedBody(color: color)
-                  : const _FailedBody();
-            case ApiStatus.success:
-              return mobile
-                  ? _MobileSuccessBody(color: color)
-                  : const _SuccessBody();
-            default:
-          }
-        }(),
+            }
+            switch (notifier.apiStatus) {
+              case ApiStatus.init:
+              case ApiStatus.loading:
+                return mobile
+                    ? _MobileLoadingBody(color: color)
+                    : const _Body();
+              case ApiStatus.failed:
+                return mobile
+                    ? _MobileFailedBody(color: color)
+                    : const _FailedBody();
+              case ApiStatus.success:
+                if (notifier.uploadResult == null) {
+                  return mobile
+                      ? _MobileLoadingBody(color: color)
+                      : const _Body();
+                }
+                return mobile
+                    ? _MobileSuccessBody(color: color)
+                    : const _SuccessBody();
+              default:
+                return mobile
+                    ? _MobileLoadingBody(color: color)
+                    : const _Body();
+            }
+          }(),
+        ),
       ),
     );
   }
@@ -135,8 +167,8 @@ class _MobileLoadingBody extends StatelessWidget {
     final notifier = Provider.of<OdinNotifier>(context);
     final fileName = notifier.selectedFiles.isNotEmpty
         ? (notifier.selectedFiles.length == 1
-              ? notifier.selectedFiles.first.path.split('/').last
-              : '${notifier.selectedFiles.first.path.split('/').last} + ${notifier.selectedFiles.length - 1} more')
+              ? _fileBaseName(notifier.selectedFiles.first.path)
+              : '${_fileBaseName(notifier.selectedFiles.first.path)} + ${notifier.selectedFiles.length - 1} more')
         : '';
     final fileSize = notifier.selectedFiles.isNotEmpty
         ? formatBytes(notifier.selectedFilesSize, 0)
