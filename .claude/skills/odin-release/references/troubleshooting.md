@@ -1,0 +1,31 @@
+# Odin release: known failure modes
+
+"Seen" means it happened on this Mac. "Expected" means it comes from Prism, SplitFast or the tool docs
+and has not happened on Odin yet.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Preflight `gplay: ... Error 403: The caller does not have permission` (seen 2026-12-15) | The service account has no access to `com.odin.odin` | Owner: Play Console > Users and permissions > invite `gplay-cli@prism-wallpapers.iam.gserviceaccount.com` with Release manager on Odin. Re-check with `gplay status --package com.odin.odin` (`"name":"tracks","ok":true`). Propagation takes a few minutes. Until then `--ios-only` / `--worker-only` still work |
+| `gplay status` vitals source: `Google Play Developer Reporting API has not been used in project 91450035905` (seen) | Reporting API disabled on the service account's GCP project | Harmless: the release only needs the `tracks` source |
+| `gplay release`: `Only releases with status draft may be created on draft app` (expected on the first production upload) | The Play app has never been published | Rerun once with `--status draft`; the owner finishes the first release (and the listing, Data safety and content rating) in Play Console |
+| `gplay release`: version code already used (expected) | A partial run already committed that versionCode; Play never reuses one, even on `internal` | Rerun without `--skip-bump`; `version.py plan` reads the higher number |
+| `gplay release`: release notes rejected (expected) | A locale's note is over 500 characters | Rewrite `build/release/notes.txt` to 500 or less (never cut mid-sentence) and rebuild `notes-play.json` |
+| Gradle: `Keystore file not found`, `Failed to read key odin`, or the "release key missing" error from `build.gradle.kts` | `android/key.properties` or `android/odin-release.keystore` missing in the worktree | Rerun `tool/release/worktree.sh`. If `$MAIN/android` lacks them, restore from the laptop backup `C:\Users\aksha\wsl-backup\local-secrets\odin.tar.gz` (`ssh rog-strix-ak`). Never generate a new keystore: Play rejects updates signed with another upload key |
+| Preflight `.env: API_URL=http://127.0.0.1:8787/ would ship` | A verify run left a local `.env` | `: > .env`. A release worktree from `worktree.sh` always has an empty `.env` |
+| Preflight `git: on branch ...` or `HEAD != origin/main` | Running outside the release worktree, or `main` moved | `WT=$(tool/release/worktree.sh | tail -1) && cd "$WT"` |
+| `worktree.sh: ... uncommitted pubspec.yaml bump` | A previous run bumped but did not publish | If a store accepted that build: `cd "$WT"` and finish with `--skip-bump`. If not: `git -C "$WT" checkout pubspec.yaml` |
+| Tracked files changed after the gates (`analysis_options.yaml`, `android/gradle.properties`, iOS SwiftPM files) | The Flutter tool rewrites them | Publish commits only `pubspec.yaml`; `worktree.sh` discards the rest on the next run |
+| `xcodebuild archive`: `No signing certificate` (expected) | No Apple Development identity for `X2955Z4CKQ` in the keychain | `security find-identity -v -p codesigning`; the owner signs in to Xcode > Settings > Accounts with the team account. Do not import a p12 |
+| `xcodebuild -exportArchive`: `No Accounts`, `No signing certificate "iOS Distribution"` (expected; SplitFast and Prism hit it) | Xcode has no Apple ID; `build_ipa.sh` avoids this by passing the API key | Make sure `~/.asc/keys/AuthKey_B3QRNA5QHB.p8` exists and `asc --profile prism auth issuer-id` works. Do not revoke certificates to chase it |
+| Export: `Cloud signing permission error` (expected) | The API key's role cannot use cloud-managed distribution certificates | The owner gives the `prism` key the Admin role, or signs in to Xcode with an Admin account |
+| `asc builds upload`: bundle version must be higher (expected) | That build number already exists on App Store Connect | Rerun without `--skip-bump`; `version.py plan` reads `asc builds next-build-number` |
+| Build stuck in `Missing Compliance` (expected) | `ITSAppUsesNonExemptEncryption` was removed from `ios/Runner/Info.plist` | Restore it, or answer once in App Store Connect. The owner decides the value (Odin encrypts user files) |
+| `asc versions create`: 409 / another version is in review (expected) | An earlier version is `WAITING_FOR_REVIEW`, `IN_REVIEW` or `PENDING_DEVELOPER_RELEASE` | Report it. Use `~/.claude/skills/asc-submission-health/SKILL.md` to inspect or cancel only when the owner asks |
+| `asc apps info edit --whats-new` refused (expected on the first version) | Apple has no What's New on an app's first version | Skip it; first-launch notes go nowhere |
+| `asc validate` blocking errors (seen: 37 on version 1.0, 2026-12-15) | First-launch listing incomplete: age rating, screenshots, description, keywords, support URL, copyright, content rights, category, price, availability, review details | Human-only. Leave the build attached and report the list |
+| `wrangler whoami` lists three accounts (seen) | The OAuth login sees several accounts | `account_id = "bc455bbb5c1264123e8565e360dd6da9"` in `odin-worker/wrangler.toml` pins the deploy. Preflight checks it |
+| Preflight `no odin-worker/wrangler.toml here or in $MAIN` | The gitignored config is missing | Copy it from a checkout that has it into `$MAIN/odin-worker/`, or rebuild it from `wrangler.toml.example` with the real bucket and KV ids (`npx wrangler r2 bucket list`, `npx wrangler kv namespace list`) |
+| `tool/release/smoke.sh` fails after a deploy | The new worker is broken in production | Stop before the stores. Roll back with `cd odin-worker && npx wrangler rollback` (unverified on Odin; check `npx wrangler rollback --help` first), rerun `tool/release/smoke.sh`, and report |
+| `git push origin HEAD:main` rejected (expected if someone merged mid-release) | `main` moved | `git fetch origin && git rebase origin/main && git push origin HEAD:main`. The tag already marks the shipped commit. Never force |
+| `gh release create` fails on the tag | The tag was not pushed | `git push origin "refs/tags/$TAG"` then retry; `gh release view "$TAG"` first so a retry never duplicates |
+| `apksigner` digest does not match the upload key | The APK was built without the release keystore | Do not publish it; rerun `worktree.sh` and rebuild |
