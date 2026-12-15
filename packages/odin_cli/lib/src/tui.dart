@@ -1,24 +1,15 @@
 import 'dart:io';
 
 import 'package:dart_tui/dart_tui.dart';
-import 'package:dio/dio.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:odin_core/odin_core.dart';
 import 'package:path/path.dart' as p;
 
 import 'cli_storage.dart';
 
-/// Turn clipboard text into an 8-char file code when possible (raw code, URL, or line paste).
-String _normalizeClipboardToToken(String raw) {
-  final line = raw.split(RegExp(r'[\r\n]+')).first.trim();
-  if (line.isEmpty) return '';
-  try {
-    return parseShareToken(line).fileCode;
-  } on FormatException {
-    final m = RegExp(r'[A-Za-z0-9]{8}').firstMatch(line);
-    if (m != null) return m.group(0)!;
-    return line;
-  }
-}
+/// The first line of pasted text: a link or a typed code.
+String _normalizeClipboardToToken(String raw) =>
+    raw.split(RegExp(r'[\r\n]+')).first.trim();
 
 String _pendingTimeLeft(PendingUpload u) {
   final d = u.expiresAt.difference(DateTime.now());
@@ -44,8 +35,9 @@ String _pendingLineLabel(PendingUpload u) {
       ? '${summary.substring(0, 37)}...'
       : summary;
   final time = _pendingTimeLeft(u);
-  if (short.isEmpty) return '${u.shareToken}  ($time)';
-  return '${u.shareToken}  ($time)  $short';
+  final code = u.code?.typed ?? '${u.id} (unfinished)';
+  if (short.isEmpty) return '$code  ($time)';
+  return '$code  ($time)  $short';
 }
 
 /// Determinate bar matching [ProgressModel] glyphs, with a gradient on the filled segment.
@@ -75,7 +67,7 @@ String _gradientProgressView({
   return '$labelPart$bar ${pctStyle.render('$pct%')}';
 }
 
-enum _Screen {
+enum TuiScreen {
   menu,
   uploadPick,
   uploadConfirm,
@@ -90,30 +82,35 @@ enum _Screen {
 }
 
 final class _UploadProgressMsg extends Msg {
-  _UploadProgressMsg(this.sent, this.total);
+  _UploadProgressMsg(this.opId, this.sent, this.total);
+  final int opId;
   final int sent;
   final int total;
 }
 
 final class _UploadCompletedMsg extends Msg {
-  _UploadCompletedMsg(this.result);
-  final Result<UploadFilesSuccess, UploadFilesFailure> result;
+  _UploadCompletedMsg(this.opId, this.result);
+  final int opId;
+  final Result<UploadResult, OdinFailure> result;
 }
 
 final class _MetadataCompletedMsg extends Msg {
-  _MetadataCompletedMsg(this.result);
-  final Result<FetchFilesMetadataSuccess, FetchFilesMetadataFailure> result;
+  _MetadataCompletedMsg(this.opId, this.result);
+  final int opId;
+  final Result<FileInfo, OdinFailure> result;
 }
 
 final class _DownloadProgressMsg extends Msg {
-  _DownloadProgressMsg(this.received, this.total);
+  _DownloadProgressMsg(this.opId, this.received, this.total);
+  final int opId;
   final int received;
   final int total;
 }
 
 final class _DownloadCompletedMsg extends Msg {
-  _DownloadCompletedMsg(this.result);
-  final Result<DownloadFileSuccess, DownloadFileFailure> result;
+  _DownloadCompletedMsg(this.opId, this.result);
+  final int opId;
+  final Result<DownloadResult, OdinFailure> result;
 }
 
 final class _PendingUploadsUpdatedMsg extends Msg {
@@ -122,7 +119,8 @@ final class _PendingUploadsUpdatedMsg extends Msg {
 }
 
 final class _PendingDeleteResultMsg extends Msg {
-  _PendingDeleteResultMsg({required this.ok, this.message});
+  _PendingDeleteResultMsg({required this.id, required this.ok, this.message});
+  final String id;
   final bool ok;
   final String? message;
 }
@@ -163,12 +161,12 @@ final class _TuiKeys implements KeyMap {
     help: (
       key: 'c',
       description:
-          'copy token (after upload / pending list) · clear pick (upload)',
+          'copy link (after upload / pending list) · clear pick (upload)',
     ),
   );
   static const pasteToken = KeyBinding(
     keys: <String>['right'],
-    help: (key: '→', description: 'paste clipboard at end of token field'),
+    help: (key: '→', description: 'paste clipboard at end of the code field'),
   );
   static const pendingDelete = KeyBinding(
     keys: <String>['d'],
@@ -190,10 +188,11 @@ final class _TuiKeys implements KeyMap {
   ];
 }
 
-final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
-  _OdinTuiModel({
+final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
+  OdinTuiModel({
     required this.repo,
-    required this.program,
+    required this.linkBase,
+    required this.send,
     required this.screen,
     required this.menu,
     required this.help,
@@ -204,13 +203,15 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     this.metadataError,
     this.selectedInputs = const <String>[],
     this.downloadToken = '',
-    this.lastToken,
+    this.lastCode,
     this.lastPath,
     this.errorMessage,
     this.uploadFraction = 0,
     this.downloadFraction = 0,
     SpinnerModel? spinner,
     this.cancelToken,
+    this.opId = 0,
+    this.deletingIds = const <String>{},
     this.outcome,
     this.plainUi = false,
     this.statusBanner,
@@ -234,28 +235,33 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     return SelectListModel(title: '', items: items, cursor: c);
   }
 
-  factory _OdinTuiModel.initial({
+  factory OdinTuiModel.initial({
     required OdinRepository repo,
-    required Program program,
+    required Uri linkBase,
+    required void Function(Msg) send,
     required OdinStorage storage,
     List<PendingUpload> pendingUploads = const <PendingUpload>[],
     bool plainUi = false,
   }) {
-    return _OdinTuiModel(
+    return OdinTuiModel(
       repo: repo,
-      program: program,
+      linkBase: linkBase,
+      send: send,
       storage: storage,
       pendingUploads: pendingUploads,
       plainUi: plainUi,
-      screen: _Screen.menu,
+      screen: TuiScreen.menu,
       menu: mainMenuFor(pendingUploads: pendingUploads),
       help: HelpModel.fromKeyMap(const _TuiKeys()),
     );
   }
 
   final OdinRepository repo;
-  final Program program;
-  final _Screen screen;
+
+  /// Share links are `<linkBase>/d/<id>#<secret>`.
+  final Uri linkBase;
+  final void Function(Msg) send;
+  final TuiScreen screen;
   final SelectListModel menu;
   final HelpModel help;
   final bool showHelp;
@@ -265,13 +271,15 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   final String? metadataError;
   final List<String> selectedInputs;
   final String downloadToken;
-  final String? lastToken;
+  final ShareCode? lastCode;
   final String? lastPath;
   final String? errorMessage;
   final double uploadFraction;
   final double downloadFraction;
   final SpinnerModel spinner;
   final CancelToken? cancelToken;
+  final int opId;
+  final Set<String> deletingIds;
 
   /// When true (e.g. `NO_COLOR`), skip RGB gradients in the view.
   final bool plainUi;
@@ -293,8 +301,8 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   @override
   final int? outcome;
 
-  _OdinTuiModel copyWith({
-    _Screen? screen,
+  OdinTuiModel copyWith({
+    TuiScreen? screen,
     SelectListModel? menu,
     HelpModel? help,
     bool? showHelp,
@@ -304,13 +312,15 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     String? metadataError,
     List<String>? selectedInputs,
     String? downloadToken,
-    String? lastToken,
+    ShareCode? lastCode,
     String? lastPath,
     String? errorMessage,
     double? uploadFraction,
     double? downloadFraction,
     SpinnerModel? spinner,
     CancelToken? cancelToken,
+    int? opId,
+    Set<String>? deletingIds,
     int? outcome,
     bool? plainUi,
     String? statusBanner,
@@ -325,30 +335,31 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     bool clearPendingList = false,
     bool clearPendingNotice = false,
   }) {
-    return _OdinTuiModel(
+    return OdinTuiModel(
       repo: repo,
-      program: program,
+      linkBase: linkBase,
+      send: send,
       screen: screen ?? this.screen,
       menu: menu ?? this.menu,
       help: help ?? this.help,
       showHelp: showHelp ?? this.showHelp,
       filePicker: clearFilePicker ? null : (filePicker ?? this.filePicker),
       tokenInput: clearTokenInput ? null : (tokenInput ?? this.tokenInput),
-      metadataTable: clearMetadata
-          ? null
-          : (metadataTable ?? this.metadataTable),
-      metadataError: clearMetadata
-          ? null
-          : (metadataError ?? this.metadataError),
+      metadataTable:
+          metadataTable ?? (clearMetadata ? null : this.metadataTable),
+      metadataError:
+          metadataError ?? (clearMetadata ? null : this.metadataError),
       selectedInputs: selectedInputs ?? this.selectedInputs,
       downloadToken: downloadToken ?? this.downloadToken,
-      lastToken: lastToken ?? this.lastToken,
+      lastCode: lastCode ?? this.lastCode,
       lastPath: lastPath ?? this.lastPath,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       uploadFraction: uploadFraction ?? this.uploadFraction,
       downloadFraction: downloadFraction ?? this.downloadFraction,
       spinner: spinner ?? this.spinner,
       cancelToken: cancelToken ?? this.cancelToken,
+      opId: opId ?? this.opId,
+      deletingIds: deletingIds ?? this.deletingIds,
       outcome: outcome ?? this.outcome,
       plainUi: plainUi ?? this.plainUi,
       statusBanner: clearStatusBanner
@@ -369,10 +380,12 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   @override
   (Model, Cmd?) update(Msg msg) {
     if (msg is KeyMsg) {
-      if (msg.key == 'ctrl+c' || msg.key == 'q') {
+      if (msg.key == 'ctrl+c' ||
+          (msg.key == 'q' && screen != TuiScreen.downloadToken)) {
+        cancelToken?.cancel('Cancelled by user');
         return (copyWith(outcome: 0), () => quit());
       }
-      if (msg.key == '?') {
+      if (msg.key == '?' && screen != TuiScreen.downloadToken) {
         return (copyWith(showHelp: !showHelp), null);
       }
     }
@@ -384,15 +397,15 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
     if (msg is _PendingUploadsUpdatedMsg) {
       final next = msg.items;
-      if (screen == _Screen.pendingPick) {
+      if (screen == TuiScreen.pendingPick) {
         if (next.isEmpty) {
           return (
             copyWith(
               pendingUploads: next,
-              screen: _Screen.menu,
+              screen: TuiScreen.menu,
               clearPendingList: true,
               clearPendingNotice: true,
-              menu: _OdinTuiModel.mainMenuFor(
+              menu: OdinTuiModel.mainMenuFor(
                 pendingUploads: next,
                 cursor: menu.cursor,
               ),
@@ -417,11 +430,11 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           null,
         );
       }
-      if (screen == _Screen.menu) {
+      if (screen == TuiScreen.menu) {
         return (
           copyWith(
             pendingUploads: next,
-            menu: _OdinTuiModel.mainMenuFor(
+            menu: OdinTuiModel.mainMenuFor(
               pendingUploads: next,
               cursor: menu.cursor,
             ),
@@ -433,41 +446,44 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     }
 
     if (msg is _PendingDeleteResultMsg) {
-      if (screen != _Screen.pendingPick) return (this, null);
-      return _updatePendingPick(msg);
+      final nextDeleting = deletingIds.where((id) => id != msg.id).toSet();
+      if (screen != TuiScreen.pendingPick) {
+        return (copyWith(deletingIds: nextDeleting), null);
+      }
+      return copyWith(deletingIds: nextDeleting)._updatePendingPick(msg);
     }
 
     switch (screen) {
-      case _Screen.menu:
+      case TuiScreen.menu:
         return _updateMenu(msg);
-      case _Screen.uploadPick:
+      case TuiScreen.uploadPick:
         return _updateUploadPick(msg);
-      case _Screen.uploadConfirm:
+      case TuiScreen.uploadConfirm:
         return _updateUploadConfirm(msg);
-      case _Screen.uploadRunning:
+      case TuiScreen.uploadRunning:
         return _updateUploadRunning(msg);
-      case _Screen.uploadDone:
+      case TuiScreen.uploadDone:
         return _updateUploadDone(msg);
-      case _Screen.pendingPick:
+      case TuiScreen.pendingPick:
         return _updatePendingPick(msg);
-      case _Screen.downloadToken:
+      case TuiScreen.downloadToken:
         return _updateDownloadToken(msg);
-      case _Screen.downloadPickDir:
+      case TuiScreen.downloadPickDir:
         return _updateDownloadPickDir(msg);
-      case _Screen.downloadRunning:
+      case TuiScreen.downloadRunning:
         return _updateDownloadRunning(msg);
-      case _Screen.downloadDone:
+      case TuiScreen.downloadDone:
         return _updateDownloadDone(msg);
-      case _Screen.error:
+      case TuiScreen.error:
         return _updateError(msg);
     }
   }
 
-  _OdinTuiModel _withMainMenu() => copyWith(
-    screen: _Screen.menu,
+  OdinTuiModel _withMainMenu() => copyWith(
+    screen: TuiScreen.menu,
     clearPendingList: true,
     clearPendingNotice: true,
-    menu: _OdinTuiModel.mainMenuFor(
+    menu: OdinTuiModel.mainMenuFor(
       pendingUploads: pendingUploads,
       cursor: menu.cursor,
     ),
@@ -487,7 +503,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         );
         return (
           copyWith(
-            screen: _Screen.uploadPick,
+            screen: TuiScreen.uploadPick,
             filePicker: picker,
             selectedInputs: const <String>[],
           ),
@@ -497,10 +513,10 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       if (menu.cursor == 1) {
         return (
           copyWith(
-            screen: _Screen.downloadToken,
+            screen: TuiScreen.downloadToken,
             tokenInput: TextInputModel(
-              label: 'Token:',
-              placeholder: 'Paste token and press enter',
+              label: 'Link or code:',
+              placeholder: 'Paste a link or type a code, then press enter',
               value: '',
               cursorPos: 0,
             ),
@@ -513,7 +529,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       if (pendingUploads.isNotEmpty && menu.cursor == 2) {
         return (
           copyWith(
-            screen: _Screen.pendingPick,
+            screen: TuiScreen.pendingPick,
             pendingList: SelectListModel(
               title: '',
               items: pendingUploads.map(_pendingLineLabel).toList(),
@@ -535,10 +551,10 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     if (pl == null || pendingUploads.isEmpty) {
       return (
         copyWith(
-          screen: _Screen.menu,
+          screen: TuiScreen.menu,
           clearPendingList: true,
           clearPendingNotice: true,
-          menu: _OdinTuiModel.mainMenuFor(
+          menu: OdinTuiModel.mainMenuFor(
             pendingUploads: pendingUploads,
             cursor: menu.cursor,
           ),
@@ -557,10 +573,10 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     if (msg is KeyMsg && msg.key == 'esc') {
       return (
         copyWith(
-          screen: _Screen.menu,
+          screen: TuiScreen.menu,
           clearPendingList: true,
           clearPendingNotice: true,
-          menu: _OdinTuiModel.mainMenuFor(
+          menu: OdinTuiModel.mainMenuFor(
             pendingUploads: pendingUploads,
             cursor: menu.cursor,
           ),
@@ -571,74 +587,78 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
     if (msg is KeyMsg && msg.key == 'c') {
       final i = pl.cursor.clamp(0, pendingUploads.length - 1);
-      final token = pendingUploads[i].shareToken;
+      final code = pendingUploads[i].code;
+      if (code == null) {
+        return (copyWith(pendingNotice: 'This upload did not finish.'), null);
+      }
       return (
-        copyWith(pendingNotice: 'Copied token $token'),
-        setClipboard(token),
+        copyWith(pendingNotice: 'Copied link for ${code.typed}'),
+        setClipboard(code.link(linkBase).toString()),
       );
     }
 
     if (msg is KeyMsg && msg.key == 'd') {
-      _deletePendingAtCursor();
-      return (this, null);
+      final i = pl.cursor.clamp(0, pendingUploads.length - 1);
+      final upload = pendingUploads[i];
+      if (deletingIds.contains(upload.id)) {
+        return (this, null);
+      }
+      _deletePendingOnServer(upload);
+      return (
+        copyWith(
+          deletingIds: <String>{...deletingIds, upload.id},
+          pendingNotice: 'Deleting ${upload.id}...',
+        ),
+        null,
+      );
     }
 
     final (nextList, cmd) = pl.update(msg);
     return (copyWith(pendingList: nextList as SelectListModel), cmd);
   }
 
-  void _deletePendingAtCursor() {
-    final pl = pendingList;
-    if (pl == null || pendingUploads.isEmpty) return;
-    final i = pl.cursor.clamp(0, pendingUploads.length - 1);
-    _deletePendingOnServer(pendingUploads[i]);
-  }
-
   void _deletePendingOnServer(PendingUpload upload) {
     Future<void>(() async {
       try {
-        if (upload.deleteUrl.isEmpty) {
-          program.send(
+        final ownerSecret = upload.ownerSecret;
+        if (ownerSecret == null) {
+          send(
             _PendingDeleteResultMsg(
+              id: upload.id,
               ok: false,
-              message: 'No delete URL stored for this upload.',
+              message: 'This upload never reached the server.',
             ),
           );
           return;
         }
-        final dio = Dio(
-          BaseOptions(
-            connectTimeout: const Duration(seconds: 25),
-            receiveTimeout: const Duration(seconds: 25),
-            validateStatus: (code) => code != null && code < 500,
-            followRedirects: true,
-            responseType: ResponseType.plain,
-          ),
-        );
-        final response = await dio.get<dynamic>(upload.deleteUrl);
-        final code = response.statusCode ?? 0;
-        final ok = code >= 200 && code < 400;
-        if (ok) {
+        final result = await repo.delete(upload.id, ownerSecret);
+        if (result case Failure(:final value)) {
+          send(
+            _PendingDeleteResultMsg(
+              id: upload.id,
+              ok: false,
+              message: '$value',
+            ),
+          );
+          return;
+        }
+        try {
           await storage.init();
           final list = (await storage.loadPendingUploads())
               .where((u) => u.id != upload.id)
               .toList();
           await storage.savePendingUploads(list);
-          final fresh = list
-              .where((u) => u.expiresAt.isAfter(DateTime.now()))
-              .toList();
-          program.send(_PendingUploadsUpdatedMsg(fresh));
-          program.send(_PendingDeleteResultMsg(ok: true));
-        } else {
-          program.send(
-            _PendingDeleteResultMsg(
-              ok: false,
-              message: 'Delete failed (HTTP $code)',
+          send(
+            _PendingUploadsUpdatedMsg(
+              list.where((u) => u.expiresAt.isAfter(DateTime.now())).toList(),
             ),
           );
+        } on Object {
+          // Deleted on the server; the local list is only a convenience.
         }
+        send(_PendingDeleteResultMsg(id: upload.id, ok: true));
       } on Object catch (e) {
-        program.send(_PendingDeleteResultMsg(ok: false, message: '$e'));
+        send(_PendingDeleteResultMsg(id: upload.id, ok: false, message: '$e'));
       }
     });
   }
@@ -655,7 +675,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     if (msg is KeyMsg) {
       if (msg.key == 'esc') return (_withMainMenu(), null);
       if (msg.key == 'd' && selectedInputs.isNotEmpty) {
-        return (copyWith(screen: _Screen.uploadConfirm), null);
+        return (copyWith(screen: TuiScreen.uploadConfirm), null);
       }
       if (msg.key == 's') {
         final currentDir = picker.currentDir;
@@ -699,15 +719,17 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   (Model, Cmd?) _updateUploadConfirm(Msg msg) {
     if (msg is! KeyMsg) return (this, null);
-    if (msg.key == 'esc') return (copyWith(screen: _Screen.uploadPick), null);
+    if (msg.key == 'esc') return (copyWith(screen: TuiScreen.uploadPick), null);
     if (msg.key == 'enter') {
+      final nextOpId = opId + 1;
       final token = CancelToken();
-      _startUpload(token);
+      _startUpload(token, nextOpId);
       return (
         copyWith(
-          screen: _Screen.uploadRunning,
+          screen: TuiScreen.uploadRunning,
           uploadFraction: 0,
           cancelToken: token,
+          opId: nextOpId,
           spinner: SpinnerModel(suffix: ' Uploading...'),
         ),
         null,
@@ -720,25 +742,35 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     if (msg is KeyMsg && msg.key == 'esc') {
       cancelToken?.cancel('Cancelled by user');
       return (
-        _withMainMenu().copyWith(clearError: true, cancelToken: CancelToken()),
+        _withMainMenu().copyWith(
+          clearError: true,
+          cancelToken: CancelToken(),
+          opId: opId + 1,
+        ),
         null,
       );
     }
 
-    if (msg case _UploadProgressMsg(:final sent, :final total)) {
+    if (msg case _UploadProgressMsg(
+      opId: final msgOpId,
+      :final sent,
+      :final total,
+    )) {
+      if (msgOpId != opId) return (this, null);
       if (total <= 0) return (this, null);
       final fraction = (sent / total).clamp(0, 1).toDouble();
       return (copyWith(uploadFraction: fraction), null);
     }
 
-    if (msg case _UploadCompletedMsg(:final result)) {
+    if (msg case _UploadCompletedMsg(opId: final msgOpId, :final result)) {
+      if (msgOpId != opId) return (this, null);
       return result.resolve(
         (success) {
           _persistPendingUpload(success);
           return (
             copyWith(
-              screen: _Screen.uploadDone,
-              lastToken: success.token,
+              screen: TuiScreen.uploadDone,
+              lastCode: success.code,
               clearError: true,
               cancelToken: CancelToken(),
             ),
@@ -748,8 +780,8 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         (failure) {
           return (
             copyWith(
-              screen: _Screen.error,
-              errorMessage: failure.message ?? 'Upload failed',
+              screen: TuiScreen.error,
+              errorMessage: 'Upload failed: $failure',
               cancelToken: CancelToken(),
             ),
             null,
@@ -763,10 +795,10 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   (Model, Cmd?) _updateUploadDone(Msg msg) {
     if (msg is! KeyMsg) return (this, null);
-    if (msg.key == 'c' && (lastToken?.isNotEmpty ?? false)) {
+    if (msg.key == 'c' && lastCode != null) {
       return (
-        copyWith(statusBanner: 'Token copied to clipboard.'),
-        setClipboard(lastToken!),
+        copyWith(statusBanner: 'Link copied to clipboard.'),
+        setClipboard(lastCode!.link(linkBase).toString()),
       );
     }
     if (msg.key == 'enter' || msg.key == 'esc') {
@@ -799,12 +831,12 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     }
     if (msg is KeyMsg && msg.key == 'enter') {
       final token = input.value.trim();
-      if (token.isEmpty) {
+      final ShareCode code;
+      try {
+        code = ShareCode.parse(token);
+      } on FormatException catch (e) {
         return (
-          copyWith(
-            screen: _Screen.error,
-            errorMessage: 'Token cannot be empty.',
-          ),
+          copyWith(screen: TuiScreen.error, errorMessage: e.message),
           null,
         );
       }
@@ -813,12 +845,14 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         allowedExtensions: const <String>[],
         height: 10,
       );
-      _startFetchMetadata(token);
+      final nextOpId = opId + 1;
+      _startFetchMetadata(code, nextOpId);
       return (
         copyWith(
-          screen: _Screen.downloadPickDir,
+          screen: TuiScreen.downloadPickDir,
           downloadToken: token,
           filePicker: picker,
+          opId: nextOpId,
           clearMetadata: true,
         ),
         picker.init(),
@@ -833,16 +867,16 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     final picker = filePicker;
     if (picker == null) return (_withMainMenu(), null);
 
-    if (msg case _MetadataCompletedMsg(:final result)) {
+    if (msg case _MetadataCompletedMsg(opId: final msgOpId, :final result)) {
+      if (msgOpId != opId) return (this, null);
       return result.resolve(
         (success) {
           final rows = <List<String>>[
-            for (final file
-                in success.filesMetadata.files ?? const <FileMetadata>[])
+            for (final file in success.files)
               <String>[
-                p.basename(file.path ?? ''),
-                file.path ?? '',
-                file.size == null ? '' : formatBytes(file.size!),
+                p.basename(file.path),
+                file.path,
+                formatBytes(file.size),
               ],
           ];
           final table = TableModel(
@@ -854,14 +888,11 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             rows: rows,
             height: 6,
           );
-          return (copyWith(metadataTable: table, metadataError: null), null);
+          return (copyWith(metadataTable: table, clearMetadata: true), null);
         },
         (failure) {
           return (
-            copyWith(
-              metadataError: failure.message ?? 'Could not load metadata',
-              clearMetadata: true,
-            ),
+            copyWith(metadataError: '$failure', clearMetadata: true),
             null,
           );
         },
@@ -869,19 +900,34 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     }
 
     if (msg is KeyMsg) {
-      if (msg.key == 'esc') return (_withMainMenu(), null);
+      if (msg.key == 'esc') {
+        return (_withMainMenu().copyWith(opId: opId + 1), null);
+      }
       if (msg.key == 's') return _beginDownloadFromDir(picker.currentDir);
-      if (msg.key == 'enter' && picker.selected != null) {
-        final selected = picker.selected!;
+    }
+
+    final (nextPickerModel, cmd) = picker.update(msg);
+    var nextPicker = nextPickerModel as FilePickerModel;
+
+    if (nextPicker.selected != null) {
+      if (msg is KeyMsg && msg.key == 'enter') {
+        final selected = nextPicker.selected!;
         final dir = FileSystemEntity.isDirectorySync(selected)
             ? selected
             : p.dirname(selected);
         return _beginDownloadFromDir(dir);
       }
+      nextPicker = FilePickerModel(
+        currentDir: nextPicker.currentDir,
+        entries: nextPicker.entries,
+        cursor: nextPicker.cursor,
+        scrollOffset: nextPicker.scrollOffset,
+        height: nextPicker.height,
+        showHidden: nextPicker.showHidden,
+        allowedExtensions: nextPicker.allowedExtensions,
+        loading: nextPicker.loading,
+      );
     }
-
-    final (nextPickerModel, cmd) = picker.update(msg);
-    final nextPicker = nextPickerModel as FilePickerModel;
 
     TableModel? nextTable = metadataTable;
     Cmd? nextCmd = cmd;
@@ -898,13 +944,15 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   }
 
   (Model, Cmd?) _beginDownloadFromDir(String dir) {
+    final nextOpId = opId + 1;
     final token = CancelToken();
-    _startDownload(dir, token);
+    _startDownload(dir, token, nextOpId);
     return (
       copyWith(
-        screen: _Screen.downloadRunning,
+        screen: TuiScreen.downloadRunning,
         downloadFraction: 0,
         cancelToken: token,
+        opId: nextOpId,
         spinner: SpinnerModel(suffix: ' Downloading...'),
       ),
       null,
@@ -914,21 +962,31 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   (Model, Cmd?) _updateDownloadRunning(Msg msg) {
     if (msg is KeyMsg && msg.key == 'esc') {
       cancelToken?.cancel('Cancelled by user');
-      return (_withMainMenu(), null);
+      return (
+        _withMainMenu().copyWith(cancelToken: CancelToken(), opId: opId + 1),
+        null,
+      );
     }
-    if (msg case _DownloadProgressMsg(:final received, :final total)) {
+    if (msg case _DownloadProgressMsg(
+      opId: final msgOpId,
+      :final received,
+      :final total,
+    )) {
+      if (msgOpId != opId) return (this, null);
       if (total <= 0) return (this, null);
       final fraction = (received / total).clamp(0, 1).toDouble();
       return (copyWith(downloadFraction: fraction), null);
     }
-    if (msg case _DownloadCompletedMsg(:final result)) {
+    if (msg case _DownloadCompletedMsg(opId: final msgOpId, :final result)) {
+      if (msgOpId != opId) return (this, null);
       return result.resolve(
         (success) {
           return (
             copyWith(
-              screen: _Screen.downloadDone,
-              lastPath: success.outputPath,
+              screen: TuiScreen.downloadDone,
+              lastPath: success.path,
               clearError: true,
+              cancelToken: CancelToken(),
             ),
             null,
           );
@@ -936,8 +994,9 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         (failure) {
           return (
             copyWith(
-              screen: _Screen.error,
-              errorMessage: failure.message ?? 'Download failed',
+              screen: TuiScreen.error,
+              errorMessage: 'Download failed: $failure',
+              cancelToken: CancelToken(),
             ),
             null,
           );
@@ -963,82 +1022,63 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     return (this, null);
   }
 
-  void _persistPendingUpload(UploadFilesSuccess success) {
-    final paths = List<String>.from(selectedInputs);
+  void _persistPendingUpload(UploadResult success) {
+    final summary = _fileSummaryFromPaths(selectedInputs);
     Future<void>(() async {
       try {
-        final deleteUrl = success.deleteToken ?? '';
-        await storage.init();
-        var list = await storage.loadPendingUploads();
-        list = list.where((u) => u.expiresAt.isAfter(DateTime.now())).toList();
-        if (deleteUrl.isNotEmpty) {
-          list = list.where((u) => u.deleteUrl != deleteUrl).toList();
-        }
-        final now = DateTime.now();
-        final summaryLabel = _fileSummaryFromPaths(paths);
-        list.insert(
-          0,
-          PendingUpload(
-            id: now.millisecondsSinceEpoch.toString(),
-            shareToken: success.token,
-            deleteUrl: deleteUrl,
-            expiresAt: now.add(Duration(hours: kPendingUploadTtlHours)),
-            createdAt: now,
-            fileSummary: summaryLabel.isEmpty ? null : summaryLabel,
-          ),
+        final fresh = await recordPendingUpload(
+          storage,
+          success,
+          summary.isEmpty ? null : summary,
         );
-        await storage.savePendingUploads(list);
-        final fresh = await storage.loadPendingUploads();
-        program.send(
-          _PendingUploadsUpdatedMsg(
-            fresh.where((u) => u.expiresAt.isAfter(DateTime.now())).toList(),
-          ),
-        );
+        send(_PendingUploadsUpdatedMsg(fresh));
       } on Object {
         // Ignore persistence failures (read-only home, etc.).
       }
     });
   }
 
-  void _startUpload(CancelToken token) {
+  void _startUpload(CancelToken token, int opId) {
     Future<void>(() async {
-      try {
-        final result = await repo.uploadFilesAnonymous(
-          request: UploadFilesRequest(
-            files: const <File>[],
-            inputPaths: selectedInputs,
-            cancelToken: token,
-            onSendProgress: (sent, total) =>
-                program.send(_UploadProgressMsg(sent, total)),
-          ),
-        );
-        program.send(_UploadCompletedMsg(result));
-      } on FileSystemException catch (e) {
-        program.send(
-          _UploadCompletedMsg(
-            Failure(
-              UploadFilesFailure(
-                message: 'Input error: ${e.path ?? ''} ${e.message}',
-              ),
-            ),
-          ),
-        );
-      } catch (e) {
-        program.send(
-          _UploadCompletedMsg(
-            Failure(UploadFilesFailure(message: e.toString())),
-          ),
-        );
+      final job = await repo.prepareUpload(selectedInputs);
+      final Result<UploadResult, OdinFailure> result;
+      switch (job) {
+        case Failure(:final value):
+          result = Failure<UploadResult, OdinFailure>(value);
+        case Success(:final value):
+          if (token.isCancelled) {
+            try {
+              await repo.abortUpload(value);
+            } on Object {
+              // Best-effort cleanup of temp zip / server record.
+            }
+            result = const Failure<UploadResult, OdinFailure>(
+              OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
+            );
+          } else {
+            final runResult = await repo.runUpload(
+              value,
+              cancelToken: token,
+              onProgress: (sent, total) =>
+                  send(_UploadProgressMsg(opId, sent, total)),
+            );
+            if (runResult is Failure) {
+              try {
+                await repo.abortUpload(value);
+              } on Object {
+                // Best-effort cleanup of temp zip / server record.
+              }
+            }
+            result = runResult;
+          }
       }
+      send(_UploadCompletedMsg(opId, result));
     });
   }
 
-  void _startFetchMetadata(String token) {
+  void _startFetchMetadata(ShareCode code, int opId) {
     Future<void>(() async {
-      final result = await repo.fetchFilesMetadata(
-        request: FetchFilesMetadataRequest(token: token),
-      );
-      program.send(_MetadataCompletedMsg(result));
+      send(_MetadataCompletedMsg(opId, await repo.fetchInfo(code)));
     });
   }
 
@@ -1059,18 +1099,16 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     return input.copyWith(value: newValue, cursorPos: newPos);
   }
 
-  void _startDownload(String dir, CancelToken token) {
+  void _startDownload(String dir, CancelToken token, int opId) {
     Future<void>(() async {
-      final result = await repo.downloadFile(
-        request: DownloadFileRequest(
-          token: downloadToken,
-          savePath: dir,
-          cancelToken: token,
-          onReceiveProgress: (received, total) =>
-              program.send(_DownloadProgressMsg(received, total)),
-        ),
+      final result = await repo.download(
+        ShareCode.parse(downloadToken),
+        dir,
+        cancelToken: token,
+        onProgress: (received, total) =>
+            send(_DownloadProgressMsg(opId, received, total)),
       );
-      program.send(_DownloadCompletedMsg(result));
+      send(_DownloadCompletedMsg(opId, result));
     });
   }
 
@@ -1103,7 +1141,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     final body = StringBuffer();
 
     switch (screen) {
-      case _Screen.menu:
+      case TuiScreen.menu:
         final tagline = const Style(
           isDim: true,
         ).render('Encrypted share · pick an action');
@@ -1119,11 +1157,11 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           body.writeln();
           body.writeln(
             const Style(isDim: true).render(
-              'Select "Pending uploads" to scroll, copy token (c), or delete on server (d).',
+              'Select "Pending uploads" to scroll, copy link (c), or delete on server (d).',
             ),
           );
         }
-      case _Screen.uploadPick:
+      case TuiScreen.uploadPick:
         body.writeln(_sectionTitle('Upload'));
         body.writeln(
           const Style(isDim: true).render(
@@ -1163,7 +1201,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             isDim: true,
           ).render('enter open · s dir · d done · c clear · esc back'),
         );
-      case _Screen.uploadConfirm:
+      case TuiScreen.uploadConfirm:
         final hasDirectory = selectedInputs.any(
           FileSystemEntity.isDirectorySync,
         );
@@ -1173,12 +1211,15 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         });
         body.writeln(_sectionTitle('Confirm upload'));
         body.writeln('Items: ${selectedInputs.length}');
-        if (hasDirectory) {
+        if (selectedInputs.length == 1 && hasDirectory) {
+          body.writeln(const Style(isDim: true).render('Folder → .zip'));
+        } else if (selectedInputs.length > 1) {
           body.writeln(
-            const Style(
-              isDim: true,
-            ).render('Folders → combined .zip (roots preserved)'),
+            const Style(isDim: true).render('Items → combined .zip'),
           );
+          if (!hasDirectory) {
+            body.writeln('Size: ${formatBytes(totalBytes)}');
+          }
         } else {
           body.writeln('Size: ${formatBytes(totalBytes)}');
         }
@@ -1186,7 +1227,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         body.writeln(
           const Style(isDim: true).render('enter upload · esc back'),
         );
-      case _Screen.uploadRunning:
+      case TuiScreen.uploadRunning:
         body.writeln(_sectionTitle('Uploading'));
         body.writeln();
         body.writeln(spinner.view().content);
@@ -1201,12 +1242,12 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         );
         body.writeln();
         body.writeln(const Style(isDim: true).render('esc cancel'));
-      case _Screen.uploadDone:
+      case TuiScreen.uploadDone:
         body.writeln(_sectionTitle('Upload complete'));
         body.writeln();
-        final tok = lastToken ?? '';
+        final tok = lastCode?.link(linkBase).toString() ?? '';
         final tokenLine = joinHorizontal(0.0, <String>[
-          const Style(isBold: true).render('Token  '),
+          const Style(isBold: true).render('Link  '),
           if (plainUi)
             Style(foregroundRgb: const RgbColor(166, 227, 161)).render(tok)
           else
@@ -1216,6 +1257,9 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             ]),
         ]);
         body.writeln(tokenLine);
+        body.writeln(
+          '${const Style(isBold: true).render('Code  ')}${lastCode?.typed ?? ''}',
+        );
         final banner = statusBanner;
         if (banner != null) {
           body.writeln();
@@ -1227,11 +1271,11 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         body.writeln(
           const Style(isDim: true).render('c copy · enter menu · esc menu'),
         );
-      case _Screen.pendingPick:
+      case TuiScreen.pendingPick:
         body.writeln(_sectionTitle('Pending uploads'));
         body.writeln(
           const Style(isDim: true).render(
-            '↑/↓ j/k move · c copy token · d delete on server · esc back',
+            '↑/↓ j/k move · c copy link · d delete on server · esc back',
           ),
         );
         body.writeln();
@@ -1245,11 +1289,11 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             const Style(foregroundRgb: RgbColor(166, 227, 161)).render(notice),
           );
         }
-      case _Screen.downloadToken:
+      case TuiScreen.downloadToken:
         body.writeln(_sectionTitle('Download'));
         body.writeln(
           const Style(isDim: true).render(
-            'Paste or type an 8-character code · → at end reads clipboard',
+            'Paste a link or type the 28-character code · → at end reads clipboard',
           ),
         );
         body.writeln();
@@ -1259,7 +1303,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         body.writeln(
           const Style(isDim: true).render('enter continue · esc menu'),
         );
-      case _Screen.downloadPickDir:
+      case TuiScreen.downloadPickDir:
         body.writeln(_sectionTitle('Save to folder'));
         body.writeln();
         body.write(filePicker?.view().content ?? '');
@@ -1277,7 +1321,7 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         body.writeln(
           const Style(isDim: true).render('s here · enter on file · esc back'),
         );
-      case _Screen.downloadRunning:
+      case TuiScreen.downloadRunning:
         body.writeln(_sectionTitle('Downloading'));
         body.writeln();
         body.writeln(spinner.view().content);
@@ -1292,13 +1336,13 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         );
         body.writeln();
         body.writeln(const Style(isDim: true).render('esc cancel'));
-      case _Screen.downloadDone:
+      case TuiScreen.downloadDone:
         body.writeln(_sectionTitle('Download complete'));
         body.writeln();
         body.writeln('Saved to: ${lastPath ?? ''}');
         body.writeln();
         body.writeln(const Style(isDim: true).render('enter · esc → menu'));
-      case _Screen.error:
+      case TuiScreen.error:
         body.writeln(
           const Style(
             foregroundRgb: RgbColor(243, 139, 168),
@@ -1329,9 +1373,11 @@ final class _OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
 Future<int> runTui({
   required OdinRepository repo,
+  required Uri linkBase,
   required bool isJson,
   required bool noColor,
   required bool verbose,
+  OdinStorage? storage,
 }) async {
   final options = <ProgramOption>[
     withCellRenderer(),
@@ -1345,17 +1391,18 @@ Future<int> runTui({
     ),
     programOptions: options,
   );
-  final storage = CliOdinStorage();
-  await storage.init();
-  final loaded = await storage.loadPendingUploads();
+  final activeStorage = storage ?? CliOdinStorage();
+  await activeStorage.init();
+  final loaded = await activeStorage.loadPendingUploads();
   final pending = loaded
       .where((u) => u.expiresAt.isAfter(DateTime.now()))
       .toList();
 
-  final model = _OdinTuiModel.initial(
+  final model = OdinTuiModel.initial(
     repo: repo,
-    program: program,
-    storage: storage,
+    linkBase: linkBase,
+    send: program.send,
+    storage: activeStorage,
     pendingUploads: pending,
     plainUi: noColor,
   );

@@ -14,7 +14,7 @@ class SecondaryButton extends StatelessWidget {
         height: 96.toAutoScaledHeight,
         child: ElevatedButton(
           onPressed: () {
-            locator<AppRouter>().push(const DownloadRoute());
+            locator<AppRouter>().push(DownloadRoute());
           },
           style:
               ElevatedButton.styleFrom(

@@ -10,7 +10,7 @@ Odin is an open-source file sharing app. It has three parts:
 - A Dart CLI (`packages/odin_cli`).
 - A Cloudflare Workers backend (`odin-worker/`).
 
-A user uploads files and gets a share code. No account is needed. Multiple files or folders are zipped first. The app and CLI still speak v1 (an 8-character token, 24-hour expiry) until they move to v3; the worker speaks only v3, where the code is an 8-symbol id plus a 20-symbol secret that never reaches the server. Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 100 MiB, 1 day; weekly pass: 5 GiB, up to 7 days; monthly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
+A user uploads files and gets a share code. No account is needed. Multiple files or folders are zipped first. The app, CLI, and worker all speak v3, where the code is an 8-symbol id plus a 20-symbol secret that never reaches the server. Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 100 MiB, 1 day; weekly pass: 5 GiB, up to 7 days; monthly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
 
 ## Flutter / Dart rule
 
@@ -20,8 +20,8 @@ Always use `fvm flutter` and `fvm dart`. Never bare `flutter` or `dart`. The ver
 
 ```
 lib/                 Flutter app
-packages/odin_core/  Shared Dart library (app + CLI): crypto container, share token,
-                     upload preparation, OdinRepository contract, Result<S,F>, models
+packages/odin_core/  Shared Dart library (app + CLI): odin_v3.dart codec, share_code.dart
+                     (ShareCode), upload_preparation.dart, OdinRepository, Result<S,F>, models
 packages/odin_cli/   CLI (bin/odin.dart)
 odin-worker/         Cloudflare Workers backend (TypeScript)
 ```
@@ -49,7 +49,7 @@ Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source 
 - HKDF-SHA256 turns the secret and a per-upload salt into a manifest key and a payload key. The payload is STREAM AES-256-GCM in 1 MiB chunks, and each 8 MiB upload part holds whole chunks (`packages/odin_core/lib/src/odin_v3.dart`). The browser decrypter is `odin-worker/public/odin-v3.js`.
 - `packages/odin_core/test/vectors/v3.json` pins the format. The Dart tests and `odin-worker/src/__tests__/v3_vectors.test.ts` both check against it. Change the format only by regenerating the vectors (`ODIN_WRITE_VECTORS=1`) and passing both test suites.
 - The worker stores and serves only ciphertext. Never add a server-side key or decrypt path.
-- Migration status: the worker speaks only v3. The app and CLI still use the old `crypto_container.dart` and `odin_repository.dart` v1 client until they move to v3 (spec slices 4 and 6), so don't deploy this worker before then.
+- Migration status: the worker, `odin_core`, CLI, and Flutter app all speak v3 (spec slices 1, 2, 3, 4, and 6 have landed); only slice 5 (web receive page `GET /d/:id` and `/.well-known/assetlinks.json`) remains before public web-link deploys.
 
 ## App architecture
 
@@ -58,10 +58,10 @@ lib/
   amenities/   Device capabilities: app info, auth, connectivity, device info
   booters/     Boot sequence (BooterService, AmenitiesBooter, ConfigBooter)
   constants/   Colors, theme, sizes, images, sharing policy
-  model/       App DTOs (Config, EncryptedFile)
+  model/       App DTOs (Config)
   pages/       Home, Upload, Download (each has widgets/)
   painters/    Custom painters
-  providers/   BooterNotifier, FileNotifier, OdinNotifier
+  providers/   BooterNotifier, OdinNotifier
   router/      auto_route (router.gr.dart is generated)
   services/    Locator, environment, file picker, toast, storage, booter, logger
   utilities/   byte_formatter, debounce, mobile_a11y, networking, responsive, persistent_storage
@@ -79,27 +79,25 @@ Use `locator<T>()`.
 
 - `OdinNotifier` (`ChangeNotifier`) owns upload, download, progress, cancellation, API status streams, config fetch and pending uploads. It builds a `core.OdinRepository` and calls the worker through it.
 - `BooterNotifier` owns the boot lifecycle.
-- `FileNotifier` exists in `lib/providers/` but is unregistered and unused.
 
 ### Boot
 
-`main()` calls `setupLocator()`, which eagerly creates `BooterNotifier` and starts `BooterService.bootUp()` asynchronously (`AmenitiesBooter`, then `ConfigBooter` to initialize `OdinStorage`, refresh pending uploads and fetch remote `Config`). `main()` then awaits `EnvironmentService.init()` and calls `runApp()` immediately without waiting for `AppBootStatus.booted`.
+`main()` calls `FlutterCryptography.enable()` (platform hardware AES-GCM) and `setupLocator()`, ensures `EnvironmentService.init()` is awaited before network calls, and calls `runApp()` immediately without waiting for `AppBootStatus.booted`. `BooterNotifier` starts `BooterService.bootUp()` asynchronously (`AmenitiesBooter`, then `ConfigBooter`, which also awaits `EnvironmentService.init()`, initializes `OdinStorage`, refreshes pending uploads, resumes unfinished uploads in the background, and fetches remote `Config`).
 
 ### Environment
 
 `.env` is a declared asset, so the file must exist; `make get` creates an empty one. Empty keys fall back to these defaults:
 
 ```
-API_URL=https://getodin.com/
-API_VERSION=v1
-SUCCESSFUL_STATUS_CODE=200
+API_URL=https://odin.prismwalls.com/
+API_VERSION=v3
 ```
 
-To point at your own worker, set `API_URL` in `.env`.
+`SUCCESSFUL_STATUS_CODE` (default `200`) is legacy and unused in v3. To point at your own worker, set `API_URL` in `.env`.
 
 ### Routes
 
-`/` HomePage, `/upload` UploadPage (takes `List<File>`), `/download` DownloadPage. Run `make codegen` after changing routes (`lib/model/config.dart` uses hand-written JSON serialization, not codegen).
+`/` HomePage, `/upload` UploadPage (takes `List<File>`), `/download` `DownloadPage(initialCode: ...)`. `/d/*` deep links (e.g. Android App Links) are handled via `shareLinkDeepLink` in `lib/router/router.dart`, which opens `DownloadRoute(initialCode: ...)` with the full URI (including `#<SECRET>`) prefilled. Run `make codegen` after changing routes (`lib/model/config.dart` uses hand-written JSON serialization, not codegen).
 
 ### Desktop
 
@@ -146,8 +144,9 @@ Release builds fail without `android/key.properties`. There is no debug-key fall
 
 ## Tests
 
-- `test/widget_test.dart`: Flutter app test.
+- `test/`: Flutter app tests (`test/widget_test.dart`, `test/share_flow_test.dart`, `test/odin_v3_app_test.dart`; `make test`).
 - `packages/odin_core/test/`: core tests (`make cli-test`).
+- `packages/odin_cli/test/`: CLI tests (`cd packages/odin_cli && fvm dart test`).
 - `odin-worker/src/__tests__/`: worker tests (`npm test`).
 
 Tests must not depend on external network, `.env` values or platform channels (`fvm flutter test` still requires the empty `.env` asset file created by `make get`; `odin_core` tests use a local loopback HTTP server).

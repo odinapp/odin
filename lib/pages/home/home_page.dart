@@ -170,7 +170,7 @@ class _MobileBody extends StatelessWidget {
   }
 
   void _onReceive() {
-    locator<AppRouter>().push(const DownloadRoute());
+    locator<AppRouter>().push(DownloadRoute());
   }
 
   @override
@@ -308,7 +308,7 @@ Future<void> showMobilePendingUploadsSheet(
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        'Delete early or copy a share token.',
+                        'Delete early or copy a share link.',
                         style: GoogleFonts.inter(
                           color: color.secondaryOnBackground,
                           fontSize: 13,
@@ -357,7 +357,7 @@ class _MobilePendingUploadsAction extends StatelessWidget {
           size: 24,
           color: n > 0 ? color.primary : color.secondaryOnBackground,
         );
-        final button = mobileToolbarIconButton(
+        return mobileToolbarIconButton(
           context: context,
           tooltip: n == 0 ? 'Your uploads' : 'Your uploads, $n active',
           onPressed: () {
@@ -365,8 +365,6 @@ class _MobilePendingUploadsAction extends StatelessWidget {
           },
           icon: icon,
         );
-        if (n == 0) return button;
-        return button;
       },
     );
   }

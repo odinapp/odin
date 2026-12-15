@@ -1,6 +1,10 @@
+/// Paths relative to `OdinClientConfig.baseUrl` (`<API_URL>api/v3/`).
 abstract final class OdinEndPoint {
-  static const String uploadFiles = 'file/upload/';
-  static const String downloadFiles = 'file/download/';
-  static const String fetchFilesMetadata = 'file/info/';
-  static const String config = 'config/';
+  static const String config = 'config';
+  static const String uploads = 'uploads';
+  static String part(String id, int n) => 'uploads/$id/parts/$n';
+  static String complete(String id) => 'uploads/$id/complete';
+  static String upload(String id) => 'uploads/$id';
+  static String info(String id) => 'files/$id';
+  static String payload(String id) => 'files/$id/payload';
 }

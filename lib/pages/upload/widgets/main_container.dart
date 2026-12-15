@@ -47,7 +47,8 @@ class MainContent extends StatelessWidget {
               color: color,
               text:
                   oApp.currentConfig?.upload.description ??
-                  'The files are protected with end to end AES-256 encryption and can only be accessed using a unique token.',
+                  'Your files are encrypted on this device before they leave. '
+                      'Only people with the link or code can open them.',
             ),
           ],
         ),

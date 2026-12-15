@@ -9,13 +9,28 @@ Logger? _logger;
 Logger get logger => _logger ??= Logger(
   level: Level.debug,
   printer: printer,
-  filter: kDebugMode
-      ? PassThroughFilter()
-      : PassThroughFilter(), //!ProductionFilter(), Add before final release
+  filter: kDebugMode ? PassThroughFilter() : ProductionFilter(),
 );
 
 LogOutputPrinter? _printer;
 LogOutputPrinter get printer => _printer ??= LogOutputPrinter();
+
+final _shareLinkSecretPattern = RegExp(r'(/d/[0-9A-Za-z]{8})#[^\s"\x27<>)\]]+');
+final _bearerTokenPattern = RegExp(
+  r'\b(Bearer)\s+[^\s,"\x27\}\])]+',
+  caseSensitive: false,
+);
+final _typedCodePattern = RegExp(
+  r'\b([0-9A-Za-z]{8})-(?:[0-9A-Za-z]{4}-){4}[0-9A-Za-z]{4}\b',
+);
+
+/// Redacts share link fragments, bearer tokens, and typed share code secrets.
+String sanitizeLogMessage(String input) {
+  return input
+      .replaceAllMapped(_shareLinkSecretPattern, (m) => '${m[1]}#[REDACTED]')
+      .replaceAllMapped(_bearerTokenPattern, (m) => '${m[1]} [REDACTED]')
+      .replaceAllMapped(_typedCodePattern, (m) => '${m[1]}-[REDACTED]');
+}
 
 class PassThroughFilter extends LogFilter {
   @override
@@ -29,7 +44,7 @@ class LogOutputPrinter extends PrettyPrinter {
   RandomAccessFile? _logFile;
 
   LogOutputPrinter() : super(dateTimeFormat: DateTimeFormat.onlyTime) {
-    if (!kIsWeb) {
+    if (kDebugMode && !kIsWeb) {
       _logFolderPath = join(Directory.systemTemp.path, 'odin_logs');
       try {
         Directory(_logFolderPath).createSync(recursive: true);
@@ -44,17 +59,22 @@ class LogOutputPrinter extends PrettyPrinter {
 
   @override
   List<String> log(LogEvent event) {
-    final logMsg = event.message;
+    final logMsg = sanitizeLogMessage('${event.message}');
     final logLvl = event.level;
     final logStrace = event.stackTrace;
-    final logError = event.error;
-    final color = PrettyPrinter.defaultLevelColors[logLvl]!;
-    final prefix = SimplePrinter.levelPrefixes[logLvl]!;
+    final logError = event.error == null
+        ? null
+        : sanitizeLogMessage('${event.error}');
+    final color =
+        PrettyPrinter.defaultLevelColors[logLvl] ?? const AnsiColor.none();
+    final prefix = SimplePrinter.levelPrefixes[logLvl] ?? '';
     final str =
         "---------------------------------------------------------------------------\nLEVEL : $logLvl\nMESSAGE : ${DateTime.now().toString().substring(11, 22)} :: $logMsg\nERROR : $logError\nSTACKTRACE : $logStrace";
-    Future.delayed(
-      const Duration(seconds: 1),
-    ).then((value) => _logFile?.writeStringSync('$str\n'));
+    if (kDebugMode && _logFile != null) {
+      try {
+        _logFile!.writeStringSync('$str\n');
+      } catch (_) {}
+    }
     final timeStr = getTime(event.time).substring(0, 12);
     if (logStrace != null) {
       developer.log(
@@ -65,7 +85,7 @@ class LogOutputPrinter extends PrettyPrinter {
       );
     } else {
       developer.log(
-        color('$logMsg'),
+        color(logMsg),
         name: "$timeStr :: ${prefix.replaceAll("[", "").replaceAll("]", "")}",
       );
     }
@@ -73,7 +93,7 @@ class LogOutputPrinter extends PrettyPrinter {
   }
 
   Future<void> setLogCapture(bool state) async {
-    if (kIsWeb || _logFolderPath.isEmpty) {
+    if (!kDebugMode || kIsWeb || _logFolderPath.isEmpty) {
       return;
     }
     if (state) {

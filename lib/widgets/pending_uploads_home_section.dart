@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/colors.dart';
+import 'package:odin/pages/upload/view.dart' show uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
@@ -37,6 +38,9 @@ class PendingUploadsHomeSection extends StatefulWidget {
 }
 
 class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
+  String? _noticeMessage;
+  bool _noticeIsError = false;
+
   @override
   void initState() {
     super.initState();
@@ -44,6 +48,93 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
       if (!mounted) return;
       context.read<OdinNotifier>().refreshPendingUploads();
     });
+  }
+
+  void _showFeedback(
+    BuildContext context,
+    String message, {
+    bool isError = false,
+  }) {
+    if (!mounted) return;
+    if (!widget.showHeader) {
+      setState(() {
+        _noticeMessage = message;
+        _noticeIsError = isError;
+      });
+      return;
+    }
+    final color = widget.color;
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          message,
+          style: GoogleFonts.inter(
+            color: color.secondary,
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        backgroundColor: color.cardOnBackground,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
+  Future<void> _resumeUpload(
+    BuildContext context,
+    core.PendingUpload upload,
+  ) async {
+    final failure = await context.read<OdinNotifier>().resumeUpload(upload);
+    if (failure == null || !context.mounted) return;
+    _showFeedback(context, uploadFailureMessage(failure), isError: true);
+  }
+
+  Widget? _buildNotice(OColor color) {
+    final message = _noticeMessage;
+    if (widget.showHeader || message == null) return null;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+        decoration: BoxDecoration(
+          color: color.cardOnBackground,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: (_noticeIsError ? color.error : color.primary).withValues(
+              alpha: 0.4,
+            ),
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                message,
+                style: GoogleFonts.inter(
+                  color: _noticeIsError ? color.error : color.secondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  height: 1.35,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Dismiss',
+              visualDensity: VisualDensity.compact,
+              onPressed: () => setState(() => _noticeMessage = null),
+              icon: Icon(
+                Icons.close_rounded,
+                size: 18,
+                color: color.secondaryOnBackground,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _confirmDelete(
@@ -98,24 +189,14 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
     if (ok != true || !context.mounted) return;
 
     final notifier = context.read<OdinNotifier>();
-    final success = await notifier.deleteUploadOnServer(upload);
+    final success = await notifier.deletePendingUpload(upload);
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          success
-              ? 'Upload removed from Odin.'
-              : 'Could not delete. Check your connection and try again.',
-          style: GoogleFonts.inter(
-            color: color.secondary,
-            fontSize: 14,
-            fontWeight: FontWeight.w500,
-          ),
-        ),
-        backgroundColor: color.cardOnBackground,
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      ),
+    _showFeedback(
+      context,
+      success
+          ? 'Upload removed from Odin.'
+          : 'Could not delete. Check your connection and try again.',
+      isError: !success,
     );
   }
 
@@ -128,9 +209,17 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
 
     return Consumer<OdinNotifier>(
       builder: (context, pending, _) {
+        final notice = _buildNotice(color);
         if (pending.pendingItems.isEmpty) {
           if (!widget.showHeader) {
-            return _PendingUploadsSheetEmpty(color: color);
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ?notice,
+                _PendingUploadsSheetEmpty(color: color),
+              ],
+            );
           }
           return const SizedBox.shrink();
         }
@@ -145,8 +234,10 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                 SizedBox(height: widget.compact ? 8 : 10),
             itemBuilder: (context, index) {
               final u = pending.pendingItems[index];
-              final rawTitle = u.fileSummary ?? u.shareToken;
-              final title = pendingUploadFileLabel(rawTitle);
+              final title = pendingUploadFileLabel(u.fileSummary ?? u.id);
+              final running = pending.isUploading(u);
+              final deleting = pending.isDeleting(u);
+              final progress = pending.uploadProgressOf(u);
               return Container(
                 padding: EdgeInsets.symmetric(
                   horizontal: widget.compact ? 12 : 14,
@@ -177,60 +268,97 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                             ),
                           ),
                           SizedBox(height: widget.compact ? 4 : 6),
-                          Text(
-                            'Token: ${u.shareToken}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.inter(
-                              color: color.secondaryOnBackground,
-                              fontSize: tokenSize,
+                          if (u.isFinished) ...[
+                            if (u.code != null)
+                              Text(
+                                u.code!.typed,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: GoogleFonts.jetBrainsMono(
+                                  color: color.secondaryOnBackground,
+                                  fontSize: tokenSize,
+                                ),
+                              ),
+                            Text(
+                              OdinNotifier.timeRemainingLabel(u),
+                              style: GoogleFonts.inter(
+                                color: color.primary,
+                                fontSize: tokenSize,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
-                          Text(
-                            OdinNotifier.timeRemainingLabel(u),
-                            style: GoogleFonts.inter(
-                              color: color.primary,
-                              fontSize: tokenSize,
-                              fontWeight: FontWeight.w600,
+                          ] else ...[
+                            Text(
+                              deleting
+                                  ? 'Deleting...'
+                                  : running
+                                  ? 'Uploading ${((progress ?? 0) * 100).toInt()}%'
+                                  : 'Paused',
+                              style: GoogleFonts.inter(
+                                color: color.primary,
+                                fontSize: tokenSize,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
+                            const SizedBox(height: 6),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(4),
+                              child: LinearProgressIndicator(
+                                value: running ? progress : _doneShare(u),
+                                minHeight: 4,
+                                backgroundColor: color.borderSubtleOnBackground,
+                                valueColor: AlwaysStoppedAnimation(
+                                  color.primary,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
                     SizedBox(width: widget.compact ? 6 : 8),
-                    IconButton(
-                      tooltip: 'Copy token',
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        padding: const EdgeInsets.all(10),
-                        tapTargetSize: MaterialTapTargetSize.padded,
-                      ),
-                      onPressed: () {
-                        Clipboard.setData(ClipboardData(text: u.shareToken));
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              'Token copied',
-                              style: GoogleFonts.inter(
-                                color: color.secondary,
-                                fontSize: 14,
-                              ),
-                            ),
-                            backgroundColor: color.cardOnBackground,
-                            behavior: SnackBarBehavior.floating,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            duration: const Duration(seconds: 2),
+                    if (!u.isFinished && !running && !deleting)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
+                        onPressed: () => _resumeUpload(context, u),
+                        child: Text(
+                          'Resume',
+                          style: GoogleFonts.inter(
+                            color: color.primary,
+                            fontSize: bodySize,
+                            fontWeight: FontWeight.w700,
                           ),
-                        );
-                      },
-                      icon: Icon(
-                        Icons.copy_rounded,
-                        size: widget.compact ? 18 : 20,
-                        color: color.secondaryOnBackground,
+                        ),
                       ),
-                    ),
+                    if (u.isFinished && u.code != null)
+                      IconButton(
+                        tooltip: 'Copy link',
+                        style: IconButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: const EdgeInsets.all(10),
+                          tapTargetSize: MaterialTapTargetSize.padded,
+                        ),
+                        onPressed: deleting
+                            ? null
+                            : () {
+                                Clipboard.setData(
+                                  ClipboardData(
+                                    text: u.code!
+                                        .link(pending.linkBase)
+                                        .toString(),
+                                  ),
+                                );
+                                _showFeedback(context, 'Link copied');
+                              },
+                        icon: Icon(
+                          Icons.copy_rounded,
+                          size: widget.compact ? 18 : 20,
+                          color: color.secondaryOnBackground,
+                        ),
+                      ),
                     TextButton(
                       style: TextButton.styleFrom(
                         minimumSize: const Size(48, 48),
@@ -239,11 +367,15 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                           vertical: 8,
                         ),
                       ),
-                      onPressed: () => _confirmDelete(context, u),
+                      onPressed: deleting
+                          ? null
+                          : () => _confirmDelete(context, u),
                       child: Text(
-                        'Delete',
+                        deleting ? 'Deleting...' : 'Delete',
                         style: GoogleFonts.inter(
-                          color: color.error,
+                          color: deleting
+                              ? color.secondaryOnBackground
+                              : color.error,
                           fontSize: bodySize,
                           fontWeight: FontWeight.w700,
                         ),
@@ -257,7 +389,12 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
         );
 
         if (!widget.showHeader) {
-          return list;
+          if (notice == null) return list;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [notice, list],
+          );
         }
 
         return Column(
@@ -275,7 +412,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
             ),
             SizedBox(height: widget.compact ? 6 : 8),
             Text(
-              'Remove files from Odin before they expire. Copy the token to share again.',
+              'Remove files from Odin before they expire. Copy the link to share again.',
               style: GoogleFonts.inter(
                 color: color.secondaryOnBackground,
                 fontSize: tokenSize,
@@ -320,7 +457,7 @@ class _PendingUploadsSheetEmpty extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            'After you send files, they show up here so you can copy the token or delete early.',
+            'After you send files, they show up here so you can copy the link or delete early.',
             textAlign: TextAlign.center,
             style: GoogleFonts.inter(
               color: color.secondaryOnBackground,
@@ -332,4 +469,11 @@ class _PendingUploadsSheetEmpty extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Share of the parts already sent, for a paused upload.
+double _doneShare(core.PendingUpload u) {
+  final job = u.job;
+  if (job == null || job.partCount == 0) return 0;
+  return job.etags.length / job.partCount;
 }

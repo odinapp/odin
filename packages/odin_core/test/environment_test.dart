@@ -5,51 +5,26 @@ import 'package:test/test.dart';
 
 void main() {
   group('OdinEnvironment.resolveForCli', () {
-    test('fails with both keys when nothing is set', () {
-      final r = OdinEnvironment.resolveForCli(environmentForTesting: const {});
-      expect(r.isSuccess(), isFalse);
-      r.resolve((_) => fail('expected failure'), (e) {
-        expect(e.missingVariables, containsAll(['API_URL', 'API_VERSION']));
-        expect(e.message, contains('API_URL'));
-        expect(e.message, contains('API_VERSION'));
-        expect(e.message, contains('export API_URL'));
-      });
-    });
-
-    test('fails when only API_URL is set', () {
-      final r = OdinEnvironment.resolveForCli(
-        environmentForTesting: const {'API_URL': 'https://a.example/'},
+    test('defaults to the production v3 worker', () {
+      final env = OdinEnvironment.resolveForCli(
+        environmentForTesting: const {},
       );
-      r.resolve(
-        (_) => fail('expected failure'),
-        (e) => expect(e.missingVariables, ['API_VERSION']),
+      expect(env.apiUrl, 'https://odin.prismwalls.com/');
+      expect(env.apiVersion, 'v3');
+      expect(env.successfulStatusCode, 200);
+      expect(
+        OdinClientConfig(environment: env).baseUrl,
+        'https://odin.prismwalls.com/api/v3/',
       );
-    });
-
-    test('succeeds when both are set in process env map', () {
-      final r = OdinEnvironment.resolveForCli(
-        environmentForTesting: const {
-          'API_URL': 'https://a.example/',
-          'API_VERSION': 'v2',
-        },
-      );
-      r.resolve((env) {
-        expect(env.apiUrl, 'https://a.example/');
-        expect(env.apiVersion, 'v2');
-        expect(env.successfulStatusCode, 200);
-      }, (_) => fail('expected success'));
     });
 
     test('CLI overrides fill missing env', () {
-      final r = OdinEnvironment.resolveForCli(
+      final env = OdinEnvironment.resolveForCli(
         environmentForTesting: const {'API_URL': 'https://a.example/'},
         apiVersionOverride: 'v9',
       );
-      expect(r.isSuccess(), isTrue);
-      r.resolve((env) {
-        expect(env.apiUrl, 'https://a.example/');
-        expect(env.apiVersion, 'v9');
-      }, (_) => fail('expected success'));
+      expect(env.apiUrl, 'https://a.example/');
+      expect(env.apiVersion, 'v9');
     });
 
     test('process env overrides file values', () async {
@@ -57,34 +32,22 @@ void main() {
       final path = '${dir.path}/.env';
       File(path).writeAsStringSync('''
 API_URL=https://from-file.example/
-API_VERSION=v1
+API_VERSION=v3
 ''');
-      final r = OdinEnvironment.resolveForCli(
+      final env = OdinEnvironment.resolveForCli(
         envFilePath: path,
-        environmentForTesting: const {
-          'API_URL': 'https://from-shell.example/',
-          'API_VERSION': 'v1',
-        },
+        environmentForTesting: const {'API_URL': 'https://from-shell.example/'},
       );
       await dir.delete(recursive: true);
-      r.resolve((env) {
-        expect(env.apiUrl, 'https://from-shell.example/');
-        expect(env.apiVersion, 'v1');
-      }, (_) => fail('expected success'));
+      expect(env.apiUrl, 'https://from-shell.example/');
+      expect(env.apiVersion, 'v3', reason: 'from the file');
     });
 
     test('SUCCESSFUL_STATUS_CODE from env is applied', () {
-      final r = OdinEnvironment.resolveForCli(
-        environmentForTesting: const {
-          'API_URL': 'https://a.example/',
-          'API_VERSION': 'v1',
-          'SUCCESSFUL_STATUS_CODE': '201',
-        },
+      final env = OdinEnvironment.resolveForCli(
+        environmentForTesting: const {'SUCCESSFUL_STATUS_CODE': '201'},
       );
-      r.resolve(
-        (env) => expect(env.successfulStatusCode, 201),
-        (_) => fail('expected success'),
-      );
+      expect(env.successfulStatusCode, 201);
     });
   });
 }

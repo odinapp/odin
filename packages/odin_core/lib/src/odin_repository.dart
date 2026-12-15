@@ -1,495 +1,1171 @@
-import 'dart:io';
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:dio/dio.dart';
 import 'package:path/path.dart' as p;
 
-import 'crypto_container.dart';
 import 'end_points.dart';
 import 'environment.dart';
-import 'models/files_metadata.dart';
-import 'requests.dart';
+import 'models/file_info.dart';
+import 'models/upload_job.dart';
+import 'odin_v3.dart';
 import 'responses.dart';
 import 'result.dart';
-import 'share_token.dart';
+import 'share_code.dart';
 import 'upload_preparation.dart';
-import 'utils/random_service.dart';
+
+typedef OdinProgress = void Function(int done, int total);
+
+final class DownloadResult {
+  const DownloadResult({
+    required this.path,
+    required this.extracted,
+    required this.info,
+  });
+
+  /// The saved file, or the folder an archive was extracted into.
+  final String path;
+  final bool extracted;
+  final FileInfo info;
+}
 
 abstract class OdinRepository {
-  Future<Result<UploadFilesSuccess, UploadFilesFailure>> uploadFilesAnonymous({
-    required UploadFilesRequest request,
+  /// Zips (STORE) several inputs or a folder into a temp file, and makes a
+  /// fresh secret and salt. Nothing is sent yet.
+  Future<Result<UploadJob, OdinFailure>> prepareUpload(
+    List<String> inputPaths, {
+    int expiryDays = 1,
+    Directory? tempDirectory,
   });
 
-  Future<Result<FetchFilesMetadataSuccess, FetchFilesMetadataFailure>>
-  fetchFilesMetadata({required FetchFilesMetadataRequest request});
-
-  Future<Result<DownloadFileSuccess, DownloadFileFailure>> downloadFile({
-    required DownloadFileRequest request,
+  /// Starts or resumes [job]. [onJobUpdate] runs after init and after each
+  /// part, one call at a time; persist the job there. On `cancelled` or a
+  /// network error the job stays resumable; call this again with it.
+  Future<Result<UploadResult, OdinFailure>> runUpload(
+    UploadJob job, {
+    OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    FutureOr<void> Function(UploadJob job)? onJobUpdate,
   });
 
-  Future<Result<FetchConfigSuccess, FetchConfigFailure>> fetchConfig({
-    required FetchConfigRequest request,
+  /// Gives up on [job]: deletes it on the server and removes its temp zip.
+  Future<Result<void, OdinFailure>> abortUpload(UploadJob job);
+
+  Future<Result<FileInfo, OdinFailure>> fetchInfo(
+    ShareCode code, {
+    CancelToken? cancelToken,
   });
+
+  /// Saves into [saveDir]. A call after a cancel or a dropped connection
+  /// resumes from the `.odin-part` file it left.
+  Future<Result<DownloadResult, OdinFailure>> download(
+    ShareCode code,
+    String saveDir, {
+    OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    bool autoExtract = true,
+  });
+
+  /// Deletes an upload or a finished file. Already gone counts as success.
+  Future<Result<void, OdinFailure>> delete(String id, String ownerSecret);
+
+  Future<Result<Map<String, dynamic>, OdinFailure>> fetchConfig({
+    CancelToken? cancelToken,
+  });
+
+  /// Releases underlying HTTP clients owned by this repository.
+  void close();
 }
 
 class OdinRepositoryImpl implements OdinRepository {
   OdinRepositoryImpl({
     required OdinClientConfig config,
     Dio? dio,
-    RandomService? randomService,
+    Duration completeRetryWindow = _defaultCompleteRetryWindow,
+    Duration completeRetryInitialWait = const Duration(seconds: 1),
   }) : _config = config,
-       _dio = dio ?? _buildDio(config, ResponseType.json),
-       _randomService = randomService ?? RandomService();
+       _ownsDio = dio == null,
+       _completeRetryWindow = completeRetryWindow,
+       _completeRetryInitialWait = completeRetryInitialWait,
+       _dio =
+           dio ??
+           Dio(
+             BaseOptions(
+               baseUrl: config.baseUrl,
+               validateStatus: (_) => true,
+               connectTimeout: config.connectTimeout,
+               headers: {'X-App-Version': config.appVersion},
+             ),
+           );
 
   final OdinClientConfig _config;
+  final bool _ownsDio;
+  final Duration _completeRetryWindow;
+  final Duration _completeRetryInitialWait;
   final Dio _dio;
-  final RandomService _randomService;
+  HttpClient? _httpClient;
 
-  static Dio _buildDio(OdinClientConfig config, ResponseType responseType) {
-    return Dio(
-      BaseOptions(
-        baseUrl: config.baseUrl,
-        responseType: responseType,
-        validateStatus: (_) => true,
-        connectTimeout: config.connectTimeout,
-        headers: <String, String>{
-          'Content-Type': 'application/json',
-          'X-App-Version': config.appVersion,
-          'X-Device-OS': Platform.operatingSystem,
-          'X-Device-OS-Version': Platform.operatingSystemVersion,
-          'Timezone': config.timezone,
-        },
+  static const _parallelParts = 3;
+  static const _defaultCompleteRetryWindow = Duration(seconds: 90);
+
+  HttpClient _client() => _httpClient ??= HttpClient()
+    ..connectionTimeout = _config.connectTimeout
+    ..idleTimeout = const Duration(seconds: 3)
+    ..autoUncompress = false;
+
+  @override
+  void close() {
+    if (_ownsDio) _dio.close(force: true);
+    _httpClient?.close(force: true);
+    _httpClient = null;
+  }
+
+  @override
+  Future<Result<UploadJob, OdinFailure>> prepareUpload(
+    List<String> inputPaths, {
+    int expiryDays = 1,
+    Directory? tempDirectory,
+  }) async {
+    try {
+      final src = await prepareSource(inputPaths, tempDirectory: tempDirectory);
+      final ctSize = ctLen(src.size);
+      return Success(
+        UploadJob(
+          sourcePath: src.path,
+          isTempZip: src.isTempZip,
+          sourceSize: src.size,
+          sourceMtimeMs: src.mtimeMs,
+          secret: ShareCode.newSecret(),
+          salt: _randomBytes(16),
+          expiryDays: expiryDays,
+          ctSize: ctSize,
+          partCount: partCountFor(ctSize),
+          manifest: src.manifest,
+          fileSummary: src.summary,
+        ),
+      );
+    } on Object catch (e) {
+      return Failure(
+        OdinFailure(OdinFailureReason.invalidRequest, message: '$e'),
+      );
+    }
+  }
+
+  @override
+  Future<Result<UploadResult, OdinFailure>> runUpload(
+    UploadJob job, {
+    OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    FutureOr<void> Function(UploadJob job)? onJobUpdate,
+  }) async {
+    var updates = Future<void>.value();
+    Future<void> jobChanged() => updates = updates
+        .catchError((_) {})
+        .then((_) async {
+          if (cancelToken?.isCancelled ?? false) return;
+          await onJobUpdate?.call(job);
+        })
+        .catchError((_) {});
+
+    try {
+      final needsParts = job.id == null || !_allPartsUploaded(job);
+      if (needsParts) {
+        // Never re-encrypt changed bytes under the old secret: the nonces would
+        // repeat with different plaintext.
+        if (await _sourceChanged(job)) return await _abortChanged(job);
+
+        final keys = await V3Keys.derive(job.secret, job.salt);
+
+        if (job.id == null) {
+          final r = await _dio.post<Object?>(
+            OdinEndPoint.uploads,
+            data: {
+              'ctSize': job.ctSize,
+              'expiryDays': job.expiryDays,
+              'salt': _b64(job.salt),
+              'manifest': _b64(await sealManifest(keys, job.manifest)),
+            },
+            options: Options(contentType: Headers.jsonContentType),
+            cancelToken: cancelToken,
+          );
+          if (r.statusCode != 200) return Failure(_httpFailure(r));
+          final body = _map(r);
+          if (body['partSize'] != partSize ||
+              body['partCount'] != job.partCount) {
+            final serverId = body['id'];
+            final serverOwner = body['ownerSecret'];
+            if (serverId is String && serverOwner is String) {
+              await delete(serverId, serverOwner);
+            }
+            return const Failure(
+              OdinFailure(
+                OdinFailureReason.unknown,
+                message: 'The server expects a different part layout.',
+              ),
+            );
+          }
+          job
+            ..id = body['id'] as String
+            ..ownerSecret = body['ownerSecret'] as String
+            ..uploadToken = body['uploadToken'] as String;
+          await jobChanged();
+        }
+
+        final failure = await _putMissingParts(
+          job,
+          keys: keys,
+          onProgress: onProgress,
+          cancelToken: cancelToken,
+          jobChanged: jobChanged,
+        );
+        if (failure != null) {
+          if (failure.reason == OdinFailureReason.sourceChanged ||
+              (failure.reason != OdinFailureReason.cancelled &&
+                  await _sourceChanged(job))) {
+            return await _abortChanged(job);
+          }
+          return Failure(failure);
+        }
+
+        if (await _sourceChanged(job)) return await _abortChanged(job);
+      } else {
+        onProgress?.call(job.ctSize, job.ctSize);
+      }
+
+      final done = await _complete(job, cancelToken);
+      if (done is Failure) return done;
+      await updates.catchError((_) {});
+      if (job.isTempZip) await _deleteQuietly(job.sourcePath);
+      return done;
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    } finally {
+      await updates.catchError((_) {});
+    }
+  }
+
+  Future<OdinFailure?> _putMissingParts(
+    UploadJob job, {
+    required V3Keys keys,
+    required OdinProgress? onProgress,
+    required CancelToken? cancelToken,
+    required Future<void> Function() jobChanged,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      return const OdinFailure(
+        OdinFailureReason.cancelled,
+        message: 'Cancelled',
+      );
+    }
+    final queue = [
+      for (var n = 1; n <= job.partCount; n++)
+        if (!job.etags.containsKey(n)) n,
+    ];
+    var doneBytes = 0;
+    for (final n in job.etags.keys) {
+      if (n >= 1 && n <= job.partCount) {
+        doneBytes += _partLength(job, n);
+      }
+    }
+    final inFlight = <int, int>{};
+    void report() => onProgress?.call(
+      doneBytes + inFlight.values.fold(0, (a, b) => a + b),
+      job.ctSize,
+    );
+    report();
+
+    // One failure stops the other parts too.
+    final inner = CancelToken();
+    cancelToken?.whenCancel.then((e) {
+      if (!inner.isCancelled) inner.cancel(e.error);
+    });
+    OdinFailure? failure;
+
+    Future<void> worker() async {
+      while (queue.isNotEmpty &&
+          failure == null &&
+          !(cancelToken?.isCancelled ?? false)) {
+        final n = queue.removeAt(0);
+        if (await _sourceChanged(job)) {
+          failure ??= const OdinFailure(
+            OdinFailureReason.sourceChanged,
+            message: 'The file changed during the upload. Start it again.',
+          );
+          if (!inner.isCancelled) inner.cancel();
+          break;
+        }
+        final len = _partLength(job, n);
+        try {
+          final r = await _dio.put<Object?>(
+            OdinEndPoint.part(job.id!, n),
+            data: encryptPart(keys, File(job.sourcePath), job.sourceSize, n),
+            options: Options(
+              contentType: 'application/octet-stream',
+              headers: {
+                Headers.contentLengthHeader: '$len',
+                'Authorization': 'Bearer ${job.uploadToken}',
+              },
+            ),
+            cancelToken: inner,
+            onSendProgress: (sent, _) {
+              if (cancelToken?.isCancelled ?? false) return;
+              inFlight[n] = sent;
+              report();
+            },
+          );
+          inFlight.remove(n);
+          if (cancelToken?.isCancelled ?? false) {
+            failure ??= const OdinFailure(
+              OdinFailureReason.cancelled,
+              message: 'Cancelled',
+            );
+            break;
+          }
+          if (r.statusCode != 200) {
+            failure ??= _httpFailure(r);
+          } else if (await _sourceChanged(job)) {
+            failure ??= const OdinFailure(
+              OdinFailureReason.sourceChanged,
+              message: 'The file changed during the upload. Start it again.',
+            );
+          } else {
+            if (cancelToken?.isCancelled ?? false) {
+              failure ??= const OdinFailure(
+                OdinFailureReason.cancelled,
+                message: 'Cancelled',
+              );
+              break;
+            }
+            job.etags[n] = _map(r)['etag'] as String;
+            doneBytes += len;
+            report();
+            await jobChanged();
+          }
+        } on Object catch (e) {
+          inFlight.remove(n);
+          failure ??= _failureFrom(e, cancelToken);
+        }
+        if (failure != null && !inner.isCancelled) inner.cancel();
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < _parallelParts; i++) worker()]);
+    if (failure == null && (cancelToken?.isCancelled ?? false)) {
+      return const OdinFailure(
+        OdinFailureReason.cancelled,
+        message: 'Cancelled',
+      );
+    }
+    return failure;
+  }
+
+  Future<Result<UploadResult, OdinFailure>> _complete(
+    UploadJob job,
+    CancelToken? cancelToken,
+  ) async {
+    final parts = [
+      for (var n = 1; n <= job.partCount; n++) {'n': n, 'etag': job.etags[n]},
+    ];
+    final deadline = DateTime.now().add(_completeRetryWindow);
+    var wait = _completeRetryInitialWait;
+    while (true) {
+      if (cancelToken?.isCancelled ?? false) {
+        return const Failure(
+          OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
+        );
+      }
+      final r = await _dio.post<Object?>(
+        OdinEndPoint.complete(job.id!),
+        data: {'parts': parts},
+        options: Options(
+          contentType: Headers.jsonContentType,
+          headers: {'Authorization': 'Bearer ${job.uploadToken}'},
+        ),
+        cancelToken: cancelToken,
+      );
+      if (r.statusCode == 200) {
+        return Success(
+          UploadResult(
+            code: ShareCode(job.id!, job.secret),
+            ownerSecret: job.ownerSecret!,
+            expiresAt: DateTime.parse(_map(r)['expiresAt'] as String),
+          ),
+        );
+      }
+      // KV is eventually consistent: right after init, another location may
+      // not see the record yet.
+      if (r.statusCode != 404 || !DateTime.now().isBefore(deadline)) {
+        return Failure(_httpFailure(r));
+      }
+      final remaining = deadline.difference(DateTime.now());
+      final sleep = wait < remaining ? wait : remaining;
+      if (sleep > Duration.zero && !await _delayOrCancel(sleep, cancelToken)) {
+        return const Failure(
+          OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
+        );
+      }
+      wait = Duration(
+        microseconds: min(
+          wait.inMicroseconds * 2,
+          const Duration(seconds: 10).inMicroseconds,
+        ),
+      );
+    }
+  }
+
+  @override
+  Future<Result<void, OdinFailure>> abortUpload(UploadJob job) async {
+    Result<void, OdinFailure> result = const Success(null);
+    if (job.id != null && job.ownerSecret != null) {
+      result = await delete(job.id!, job.ownerSecret!);
+    }
+    if (result is Success && job.isTempZip) {
+      await _deleteQuietly(job.sourcePath);
+    }
+    return result;
+  }
+
+  Future<Result<UploadResult, OdinFailure>> _abortChanged(UploadJob job) async {
+    await abortUpload(job);
+    return const Failure(
+      OdinFailure(
+        OdinFailureReason.sourceChanged,
+        message: 'The file changed during the upload. Start it again.',
       ),
     );
   }
 
+  Future<bool> _sourceChanged(UploadJob job) async {
+    final stat = await File(job.sourcePath).stat();
+    return stat.type != FileSystemEntityType.file ||
+        stat.size != job.sourceSize ||
+        stat.modified.millisecondsSinceEpoch != job.sourceMtimeMs;
+  }
+
   @override
-  Future<Result<UploadFilesSuccess, UploadFilesFailure>> uploadFilesAnonymous({
-    required UploadFilesRequest request,
+  Future<Result<FileInfo, OdinFailure>> fetchInfo(
+    ShareCode code, {
+    CancelToken? cancelToken,
   }) async {
-    final hasInputPaths = request.inputPaths?.isNotEmpty == true;
-    if (request.files.isEmpty && !hasInputPaths) {
-      return Failure(
-        UploadFilesFailure(
-          message: 'No files to upload.',
-          reason: OdinFailureReason.invalidRequest,
+    try {
+      return switch (await _open(code, cancelToken)) {
+        Success(:final value) => Success(value.$2),
+        Failure(:final value) => Failure(value),
+      };
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  Future<Result<(V3Keys, FileInfo), OdinFailure>> _open(
+    ShareCode code,
+    CancelToken? cancelToken,
+  ) async {
+    final r = await _dio.get<Object?>(
+      OdinEndPoint.info(code.id),
+      cancelToken: cancelToken,
+    );
+    if (r.statusCode != 200) return Failure(_httpFailure(r));
+
+    final V3Keys keys;
+    final List<int> sealedManifest;
+    final int ctSize;
+    final DateTime expiresAt;
+    try {
+      final body = _map(r);
+      if (body['v'] != 3) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'Unsupported share format version.',
+          ),
+        );
+      }
+      final salt = base64Url.decode(
+        base64Url.normalize(body['salt'] as String),
+      );
+      keys = await V3Keys.derive(code.secret, salt);
+      sealedManifest = base64Url.decode(
+        base64Url.normalize(body['manifest'] as String),
+      );
+      ctSize = body['ctSize'] as int;
+      expiresAt = DateTime.parse(body['expiresAt'] as String);
+    } on Object {
+      return const Failure(
+        OdinFailure(
+          OdinFailureReason.corrupted,
+          message: 'The server returned malformed file metadata.',
         ),
       );
     }
 
-    PreparedUpload? prepared;
-    EncryptedUploadArtifact? encryptedArtifact;
-
+    final Map<String, dynamic> manifest;
     try {
-      final candidateInputs =
-          request.inputPaths ??
-          request.files.map((file) => file.path).toList(growable: false);
-      prepared = await prepareUploadInputs(
-        inputPaths: candidateInputs,
-        zipIfMultiple: true,
+      manifest = await openManifest(keys, sealedManifest);
+    } on V3AuthException {
+      return const Failure(
+        OdinFailure(
+          OdinFailureReason.wrongCode,
+          message: "That code doesn't match.",
+        ),
       );
+    }
 
-      final filesToUpload = <File>[...prepared.filesToUpload];
-      var totalFileSize = prepared.totalFileSize;
-      var encrypted = false;
+    final FileInfo info;
+    try {
+      info = FileInfo.fromManifest(
+        manifest,
+        ctSize: ctSize,
+        expiresAt: expiresAt,
+      );
+    } on Object {
+      return const Failure(
+        OdinFailure(
+          OdinFailureReason.corrupted,
+          message: 'The file manifest is malformed.',
+        ),
+      );
+    }
+    if (info.size < 0 || info.ctSize != ctLen(info.size)) {
+      return const Failure(
+        OdinFailure(
+          OdinFailureReason.corrupted,
+          message: 'The file size does not match its manifest.',
+        ),
+      );
+    }
+    return Success((keys, info));
+  }
 
-      if (request.encrypt) {
-        encryptedArtifact = await encryptUploadFile(
-          sourceFile: prepared.filesToUpload.first,
-          zipped: prepared.usedCombinedZip,
-          outputFileName: prepared.downloadFileName,
-          originalFiles: prepared.originalFiles
-              .map((entry) => entry.toJson())
-              .toList(growable: false),
-          originalTotalFileSize: prepared.originalTotalFileSize,
-          tempDirectory: Directory.systemTemp,
-        );
-        filesToUpload
-          ..clear()
-          ..add(encryptedArtifact.file);
-        totalFileSize = await encryptedArtifact.file.length();
-        encrypted = true;
+  Future<_PayloadStream> _openPayloadStream(
+    String id, {
+    int? rangeStart,
+    CancelToken? cancelToken,
+  }) async {
+    if (cancelToken?.cancelError case final e?) throw e;
+    final uri = Uri.parse(_config.baseUrl).resolve(OdinEndPoint.payload(id));
+    final req = await _client().getUrl(uri);
+    var done = false;
+    void abortReq() {
+      if (done) return;
+      done = true;
+      try {
+        req.abort();
+      } on Object {
+        // Already closed or aborted.
+      }
+    }
+
+    if (cancelToken?.cancelError case final e?) {
+      abortReq();
+      throw e;
+    }
+    cancelToken?.whenCancel.then((_) => abortReq());
+    req.headers.set('X-App-Version', _config.appVersion);
+    if (rangeStart != null && rangeStart > 0) {
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
+    }
+    final resp = await req.close();
+    if (cancelToken?.cancelError case final e?) {
+      final sub = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
+      abortReq();
+      await sub.cancel().catchError((_) {});
+      throw e;
+    }
+    return _PayloadStream(
+      statusCode: resp.statusCode,
+      stream: resp,
+      contentRange: resp.headers.value(HttpHeaders.contentRangeHeader),
+      retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
+      abort: abortReq,
+      onDone: () => done = true,
+    );
+  }
+
+  @override
+  Future<Result<DownloadResult, OdinFailure>> download(
+    ShareCode code,
+    String saveDir, {
+    OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    bool autoExtract = true,
+  }) async {
+    RandomAccessFile? out;
+    File? partFile;
+    try {
+      final V3Keys keys;
+      final FileInfo info;
+      switch (await _open(code, cancelToken)) {
+        case Success(:final value):
+          (keys, info) = value;
+        case Failure(:final value):
+          return Failure(value);
       }
 
-      final formData = FormData();
-      for (final file in filesToUpload) {
-        final uploadName = encrypted
-            ? '${_randomService.getRandomString(12)}.odin'
-            : p.basename(file.path);
-        formData.files.add(
-          MapEntry<String, MultipartFile>(
-            'file',
-            await MultipartFile.fromFile(file.path, filename: uploadName),
+      final saveRoot = p.normalize(p.absolute(saveDir));
+      final name = safeFileName(info.name);
+      await Directory(saveDir).create(recursive: true);
+      // The id is in the name so a resume never splices another share's bytes.
+      partFile = File(p.join(saveDir, '$name.${code.id}.odin-part'));
+      if (!p.isWithin(saveRoot, p.normalize(p.absolute(partFile.path)))) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'Unsafe file name in manifest.',
           ),
         );
       }
+      final have = await partFile.exists() ? await partFile.length() : 0;
+      final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
+      var startChunk = min(have ~/ chunkPt, chunks - 1);
 
-      formData.fields
-        ..add(
-          MapEntry<String, String>(
-            'directoryName',
-            _randomService.getRandomString(10),
-          ),
-        )
-        ..add(
-          MapEntry<String, String>('totalFileSize', totalFileSize.toString()),
-        )
-        ..add(
-          MapEntry<String, String>(
-            'fileCount',
-            prepared.originalFiles.length.toString(),
-          ),
-        )
-        ..add(
-          MapEntry<String, String>(
-            'originalTotalFileSize',
-            prepared.originalTotalFileSize.toString(),
-          ),
-        )
-        ..add(
-          MapEntry<String, String>(
-            'isArchive',
-            prepared.usedCombinedZip.toString(),
-          ),
-        );
-      if (encryptedArtifact != null) {
-        formData.fields
-          ..add(
-            MapEntry<String, String>(
-              'manifestPreview',
-              encryptedArtifact.manifestPreviewJson,
-            ),
-          )
-          ..add(
-            MapEntry<String, String>(
-              'encryptionKey',
-              _encodeBase64UrlNoPadding(encryptedArtifact.key),
-            ),
+      final deadline = DateTime.now().add(_completeRetryWindow);
+      var wait = _completeRetryInitialWait;
+      var retriedFull = false;
+      late _PayloadStream payload;
+      while (true) {
+        if (cancelToken?.isCancelled ?? false) {
+          return const Failure(
+            OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
           );
-      }
-
-      final response = await _dio.post<dynamic>(
-        OdinEndPoint.uploadFiles,
-        data: formData,
-        cancelToken: request.cancelToken,
-        onSendProgress: request.onSendProgress,
-      );
-
-      if (response.statusCode.isSuccess) {
-        final data = (response.data is Map)
-            ? (response.data as Map).cast<String, dynamic>()
-            : <String, dynamic>{};
-        final rawToken = data['token']?.toString() ?? '';
-        final shareToken = _extractTokenCode(rawToken);
-
-        return Success(
-          UploadFilesSuccess(
-            token: shareToken,
-            fileCode: shareToken,
-            deleteToken: data['deleteToken'] as String?,
-            encrypted: request.encrypt,
-          ),
+        }
+        final resp = await _openPayloadStream(
+          code.id,
+          rangeStart: startChunk > 0 ? startChunk * chunkCt : null,
+          cancelToken: cancelToken,
         );
-      }
-
-      final data = response.data;
-      final message = data is Map
-          ? (data['error']?.toString() ?? 'Upload failed')
-          : (data?.toString() ?? 'Upload failed');
-      return Failure(
-        UploadFilesFailure(
-          statusCode: response.statusCode,
-          message: message,
-          data: data,
-        ),
-      );
-    } on DioException catch (e) {
-      return Failure(
-        UploadFilesFailure(
-          statusCode: e.response?.statusCode,
-          message: e.response?.toString() ?? e.message,
-          data: e.response?.data,
-        ),
-      );
-    } catch (e) {
-      return Failure(UploadFilesFailure(message: e.toString()));
-    } finally {
-      await encryptedArtifact?.cleanup();
-      await prepared?.cleanupTempArtifacts();
-    }
-  }
-
-  @override
-  Future<Result<FetchFilesMetadataSuccess, FetchFilesMetadataFailure>>
-  fetchFilesMetadata({required FetchFilesMetadataRequest request}) async {
-    final ParsedShareToken token;
-    try {
-      token = parseShareToken(request.token);
-    } on FormatException catch (e) {
-      return Failure(
-        FetchFilesMetadataFailure(
-          message: e.message,
-          reason: OdinFailureReason.invalidRequest,
-        ),
-      );
-    }
-
-    try {
-      final response = await _dio.get<dynamic>(
-        OdinEndPoint.fetchFilesMetadata,
-        queryParameters: <String, dynamic>{'token': token.fileCode},
-        cancelToken: request.cancelToken,
-        onReceiveProgress: request.onReceiveProgress,
-      );
-
-      if (response.statusCode.isSuccess) {
-        final data = (response.data is Map)
-            ? (response.data as Map).cast<String, dynamic>()
-            : <String, dynamic>{};
-        return Success(
-          FetchFilesMetadataSuccess(
-            filesMetadata: FilesMetadata.fromJson(data),
-          ),
-        );
-      }
-
-      final data = response.data;
-      final message = data is Map
-          ? (data['error']?.toString() ?? 'Token not found or expired')
-          : (data?.toString() ?? 'Token not found or expired');
-      return Failure(
-        FetchFilesMetadataFailure(
-          statusCode: response.statusCode,
-          message: message,
-          data: data,
-        ),
-      );
-    } on DioException catch (e) {
-      final data = e.response?.data;
-      final message = data is Map
-          ? (data['error']?.toString() ?? 'Token not found or expired')
-          : (data?.toString() ?? 'Token not found or expired');
-      return Failure(
-        FetchFilesMetadataFailure(
-          statusCode: e.response?.statusCode,
-          message: message,
-          data: data,
-        ),
-      );
-    } catch (_) {
-      return Failure(
-        FetchFilesMetadataFailure(message: 'Something went wrong. Try again.'),
-      );
-    }
-  }
-
-  @override
-  Future<Result<DownloadFileSuccess, DownloadFileFailure>> downloadFile({
-    required DownloadFileRequest request,
-  }) async {
-    final ParsedShareToken token;
-    try {
-      token = parseShareToken(request.token);
-    } on FormatException catch (e) {
-      return Failure(
-        DownloadFileFailure(
-          message: e.message,
-          reason: OdinFailureReason.invalidRequest,
-        ),
-      );
-    }
-
-    final downloadDio = _buildDio(_config, ResponseType.bytes);
-    try {
-      final response = await downloadDio.get<dynamic>(
-        OdinEndPoint.downloadFiles,
-        queryParameters: <String, dynamic>{'token': token.fileCode},
-        cancelToken: request.cancelToken,
-        onReceiveProgress: request.onReceiveProgress,
-      );
-
-      if (response.statusCode.isSuccess) {
-        final bytes = (response.data as List<dynamic>).cast<int>();
-        final encryptedPayload = isEncryptedContainer(bytes);
-
-        if (request.requireEncrypted && !encryptedPayload) {
-          return Failure(
-            DownloadFileFailure(
-              message:
-                  'Server returned plaintext data, but encrypted payload is required.',
-              reason: OdinFailureReason.encryptedPayloadRequired,
+        if (resp.statusCode == 200) {
+          startChunk = 0; // The server returned the full payload.
+          payload = resp;
+          break;
+        }
+        if (resp.statusCode == 206 && startChunk > 0) {
+          final expected =
+              'bytes ${startChunk * chunkCt}-${info.ctSize - 1}/${info.ctSize}';
+          if (resp.contentRange?.trim() == expected) {
+            payload = resp;
+            break;
+          }
+          await _discardPayload(resp);
+          if (!retriedFull) {
+            retriedFull = true;
+            startChunk = 0;
+            continue;
+          }
+          return const Failure(
+            OdinFailure(
+              OdinFailureReason.corrupted,
+              message: 'The server returned an invalid Content-Range.',
             ),
           );
         }
-
-        final fileName = _safeFileName(
-          response.headers.value('Filename'),
-          fallback: 'download.bin',
-        );
-        final isArchive = response.headers.value('X-Odin-Archive') == 'true';
-        final wasEncrypted =
-            response.headers.value('X-Odin-Encrypted') == 'true';
-
-        if (request.autoExtractArchives && isArchive) {
-          try {
-            final extracted = await _extractArchive(
-              archiveBytes: bytes,
-              saveRootPath: request.savePath,
-              tokenCode: token.fileCode,
-              archiveName: fileName,
-            );
-            return Success(
-              DownloadFileSuccess(
-                directory: extracted.$1,
-                extractedFiles: extracted.$2,
-                encrypted: wasEncrypted,
-              ),
-            );
-          } on ArchiveException catch (e) {
-            return Failure(
-              DownloadFileFailure(
-                message: 'Failed to extract archive: ${e.message}',
-                reason: OdinFailureReason.decryptionFailed,
-              ),
+        if (resp.statusCode == 416 && startChunk > 0 && !retriedFull) {
+          await _discardPayload(resp);
+          retriedFull = true;
+          startChunk = 0;
+          continue;
+        }
+        if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
+          await _discardPayload(resp);
+          final remaining = deadline.difference(DateTime.now());
+          final sleep = wait < remaining ? wait : remaining;
+          if (sleep > Duration.zero &&
+              !await _delayOrCancel(sleep, cancelToken)) {
+            return const Failure(
+              OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
             );
           }
+          wait = Duration(
+            microseconds: min(
+              wait.inMicroseconds * 2,
+              const Duration(seconds: 10).inMicroseconds,
+            ),
+          );
+          continue;
         }
-
-        final output = File(p.join(request.savePath, fileName));
-        await output.parent.create(recursive: true);
-        await output.writeAsBytes(bytes, flush: true);
-        return Success(
-          DownloadFileSuccess(
-            file: output,
-            encrypted: wasEncrypted || encryptedPayload,
+        final errBody = await _readErrorBody(resp);
+        return Failure(
+          _statusFailure(
+            resp.statusCode,
+            body: errBody,
+            retryAfterHeader: resp.retryAfterHeader,
           ),
         );
       }
 
-      final bodyMessage = response.data is List
-          ? utf8.decode(
-              (response.data as List).cast<int>(),
-              allowMalformed: true,
-            )
-          : response.data?.toString();
-      return Failure(
-        DownloadFileFailure(
-          statusCode: response.statusCode,
-          message: bodyMessage,
-          data: response.data,
-        ),
-      );
-    } on DioException catch (e) {
-      return Failure(
-        DownloadFileFailure(
-          statusCode: e.response?.statusCode,
-          message: e.response?.toString() ?? e.message,
-          data: e.response?.data,
-        ),
-      );
-    } catch (e) {
-      return Failure(DownloadFileFailure(message: e.toString()));
+      var streamDone = false;
+      try {
+        out = await partFile.open(mode: FileMode.append);
+        await out.truncate(startChunk * chunkPt);
+        await out.setPosition(startChunk * chunkPt);
+
+        var received = startChunk * chunkCt;
+        final body = payload.stream.map((b) {
+          if (cancelToken?.cancelError case final e?) throw e;
+          received += b.length;
+          onProgress?.call(received, info.ctSize);
+          return b;
+        });
+        try {
+          await for (final plain in decryptPayload(
+            keys,
+            body,
+            ctSize: info.ctSize,
+            plainSize: info.size,
+            startChunk: startChunk,
+          )) {
+            await out.writeFrom(plain);
+          }
+          streamDone = true;
+        } on V3AuthException catch (e) {
+          payload.abort();
+          try {
+            await out.close();
+          } finally {
+            out = null;
+            await _deleteQuietly(partFile.path);
+          }
+          return Failure(
+            OdinFailure(OdinFailureReason.corrupted, message: e.message),
+          );
+        }
+        await out.flush();
+        await out.close();
+        out = null;
+      } finally {
+        if (streamDone) {
+          payload.onDone();
+        } else {
+          payload.abort();
+        }
+      }
+
+      if (!(info.zipped && autoExtract)) {
+        final dest = await _freePath(p.join(saveDir, name));
+        if (!p.isWithin(saveRoot, p.normalize(p.absolute(dest)))) {
+          await _deleteQuietly(partFile.path);
+          return const Failure(
+            OdinFailure(
+              OdinFailureReason.corrupted,
+              message: 'Unsafe file name in manifest.',
+            ),
+          );
+        }
+        await partFile.rename(dest);
+        return Success(
+          DownloadResult(path: dest, extracted: false, info: info),
+        );
+      }
+      final dirName = safeFileName(p.basenameWithoutExtension(name));
+      final outDir = await _freePath(p.join(saveDir, dirName));
+      if (!p.isWithin(saveRoot, p.normalize(p.absolute(outDir)))) {
+        await _deleteQuietly(partFile.path);
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'Unsafe archive name in manifest.',
+          ),
+        );
+      }
+      try {
+        await extractZip(partFile.path, outDir);
+      } on Object catch (e) {
+        await _deleteQuietly(outDir);
+        await _deleteQuietly(partFile.path);
+        return Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'Could not extract the archive: $e',
+          ),
+        );
+      }
+      await _deleteQuietly(partFile.path);
+      return Success(DownloadResult(path: outDir, extracted: true, info: info));
+    } on Object catch (e) {
+      // The .odin-part file stays: the next call resumes from it.
+      return Failure(_failureFrom(e, cancelToken));
+    } finally {
+      await out?.close().catchError((_) {});
     }
   }
 
   @override
-  Future<Result<FetchConfigSuccess, FetchConfigFailure>> fetchConfig({
-    required FetchConfigRequest request,
+  Future<Result<void, OdinFailure>> delete(
+    String id,
+    String ownerSecret,
+  ) async {
+    try {
+      final r = await _dio.delete<Object?>(
+        OdinEndPoint.upload(id),
+        options: Options(headers: {'Authorization': 'Bearer $ownerSecret'}),
+      );
+      if (r.statusCode == 204 || r.statusCode == 404) {
+        return const Success(null);
+      }
+      return Failure(_httpFailure(r));
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, null));
+    }
+  }
+
+  @override
+  Future<Result<Map<String, dynamic>, OdinFailure>> fetchConfig({
+    CancelToken? cancelToken,
   }) async {
     try {
-      final response = await _dio.get<dynamic>(
+      final r = await _dio.get<Object?>(
         OdinEndPoint.config,
-        cancelToken: request.cancelToken,
-        onReceiveProgress: request.onReceiveProgress,
+        cancelToken: cancelToken,
       );
+      if (r.statusCode != 200) return Failure(_httpFailure(r));
+      return Success(_map(r));
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+}
 
-      if (response.statusCode.isSuccess) {
-        final data = (response.data is Map)
-            ? (response.data as Map).cast<String, dynamic>()
-            : <String, dynamic>{};
-        return Success(FetchConfigSuccess(config: data));
+final class _PayloadStream {
+  const _PayloadStream({
+    required this.statusCode,
+    required this.stream,
+    required this.contentRange,
+    required this.retryAfterHeader,
+    required this.abort,
+    required this.onDone,
+  });
+
+  final int statusCode;
+  final Stream<List<int>> stream;
+  final String? contentRange;
+  final String? retryAfterHeader;
+  final void Function() abort;
+  final void Function() onDone;
+}
+
+bool _allPartsUploaded(UploadJob job) {
+  for (var n = 1; n <= job.partCount; n++) {
+    if (!job.etags.containsKey(n)) return false;
+  }
+  return true;
+}
+
+Future<bool> _delayOrCancel(Duration delay, CancelToken? cancelToken) {
+  if (cancelToken?.isCancelled ?? false) return Future.value(false);
+  if (cancelToken == null) {
+    return Future<void>.delayed(delay).then((_) => true);
+  }
+  final completer = Completer<bool>();
+  final timer = Timer(delay, () {
+    if (!completer.isCompleted) completer.complete(true);
+  });
+  cancelToken.whenCancel.then((_) {
+    timer.cancel();
+    if (!completer.isCompleted) completer.complete(false);
+  });
+  return completer.future;
+}
+
+Future<void> _discardPayload(_PayloadStream payload) async {
+  final sub = payload.stream.listen(
+    (_) {},
+    onError: (_) {},
+    cancelOnError: true,
+  );
+  payload.abort();
+  await sub.cancel().catchError((_) {});
+}
+
+Future<String?> _readErrorBody(_PayloadStream payload) async {
+  const limit = 64 * 1024;
+  final buf = BytesBuilder(copy: false);
+  var completed = false;
+  try {
+    await for (final chunk in payload.stream) {
+      final take = min(chunk.length, limit - buf.length);
+      if (take > 0) {
+        buf.add(take == chunk.length ? chunk : chunk.sublist(0, take));
       }
-
-      return Failure(
-        FetchConfigFailure(
-          statusCode: response.statusCode,
-          message: response.data?.toString(),
-          data: response.data,
-        ),
-      );
-    } on DioException catch (e) {
-      return Failure(
-        FetchConfigFailure(
-          statusCode: e.response?.statusCode,
-          message: e.response?.toString() ?? e.message,
-          data: e.response?.data,
-        ),
-      );
-    } catch (e) {
-      return Failure(FetchConfigFailure(message: e.toString()));
+      if (buf.length >= limit) break;
     }
+    completed = buf.length < limit;
+  } on Object {
+    // Return whatever was read so far.
+  } finally {
+    if (completed) {
+      payload.onDone();
+    } else {
+      payload.abort();
+    }
+  }
+  if (buf.isEmpty) return null;
+  return utf8.decode(buf.takeBytes(), allowMalformed: true);
+}
+
+/// Extracts the zip at [zipPath] into [outDir], streaming from the file.
+/// Every entry is checked before anything is written: one that would land
+/// outside [outDir] (`..`, an absolute path) or is a symlink fails the whole
+/// archive.
+Future<void> extractZip(String zipPath, String outDir) async {
+  final zipSize = await File(zipPath).length();
+  final input = InputFileStream(zipPath);
+  try {
+    final decoder = ZipDecoder();
+    final archive = decoder.decodeStream(input);
+    final dir = decoder.directory;
+    final eocdMinEnd = dir.filePosition + 22;
+    final cdEnd = dir.centralDirectoryOffset + dir.centralDirectorySize;
+    if (dir.filePosition < 0 ||
+        eocdMinEnd > zipSize ||
+        dir.centralDirectoryOffset < 0 ||
+        dir.centralDirectorySize < 0 ||
+        cdEnd > dir.filePosition ||
+        dir.fileHeaders.length != dir.totalCentralDirectoryEntries) {
+      throw ArchiveException('Invalid or truncated zip archive');
+    }
+    final root = p.normalize(p.absolute(outDir));
+    final dirs = <String>[];
+    final targets = <(ArchiveFile, String)>[];
+    for (final entry in archive) {
+      if (entry.isSymbolicLink || (entry.mode & 0xf000) == 0xa000) {
+        throw ArchiveException('Unsafe path in archive: ${entry.name}');
+      }
+      final name = entry.name.replaceAll('\\', '/');
+      if (entry.isDirectory && (name.isEmpty || name == '.' || name == './')) {
+        continue;
+      }
+      if (name.isEmpty ||
+          name.contains('\x00') ||
+          name.startsWith('/') ||
+          name.contains(':') ||
+          p.isAbsolute(name) ||
+          p.posix.isAbsolute(name)) {
+        throw ArchiveException('Unsafe path in archive: ${entry.name}');
+      }
+      final target = p.normalize(p.join(root, name));
+      if (!p.isWithin(root, target)) {
+        throw ArchiveException('Unsafe path in archive: ${entry.name}');
+      }
+      if (entry.isDirectory) {
+        dirs.add(target);
+      } else if (entry.isFile) {
+        targets.add((entry, target));
+      }
+    }
+    await Directory(root).create(recursive: true);
+    for (final dir in dirs) {
+      await Directory(dir).create(recursive: true);
+    }
+    for (final (entry, target) in targets) {
+      await Directory(p.dirname(target)).create(recursive: true);
+      final output = OutputFileStream(target);
+      try {
+        entry.writeContent(output);
+      } finally {
+        await output.close();
+      }
+    }
+  } finally {
+    await input.close();
   }
 }
 
-Future<(Directory, List<File>)> _extractArchive({
-  required List<int> archiveBytes,
-  required String saveRootPath,
-  required String tokenCode,
-  required String archiveName,
-}) async {
-  final safeDirName = _safeExtractDirectoryName(tokenCode, archiveName);
-  final outDir = Directory(p.join(saveRootPath, safeDirName));
-  await outDir.create(recursive: true);
+final _unsafeNameChars = RegExp(
+  r'[\x00-\x1f\x7f<>:"|?*\u202A-\u202E\u2066-\u2069]',
+);
+final _windowsReserved = RegExp(
+  r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\.|$)',
+  caseSensitive: false,
+);
 
-  final archive = ZipDecoder().decodeBytes(archiveBytes, verify: true);
-  final files = <File>[];
-  for (final entry in archive) {
-    final name = entry.name.replaceAll('\\', '/');
-    if (name.isEmpty || name.endsWith('/')) {
-      continue;
-    }
-    final rel = p.normalize(name).replaceFirst(RegExp(r'^(\.\.[/\\])+'), '');
-    final outputPath = p.join(outDir.path, rel);
-    final outputFile = File(outputPath);
-    await outputFile.parent.create(recursive: true);
-    await outputFile.writeAsBytes(entry.content, flush: true);
-    files.add(outputFile);
+/// The sender's name reduced to one safe file name.
+String safeFileName(String raw) {
+  final segments = raw.split(RegExp(r'[/\\]+')).where((s) => s.isNotEmpty);
+  if (segments.isEmpty) return 'download';
+  var name = segments.last
+      .replaceAll(_unsafeNameChars, '_')
+      .replaceAll(RegExp(r'[. ]+$'), '');
+  if (name.isEmpty || name == '.' || name == '..') return 'download';
+  if (_windowsReserved.hasMatch(name)) {
+    name = '_$name';
   }
-  return (outDir, files);
+  return _truncateUtf8(name, 200);
 }
 
-String _safeFileName(String? raw, {required String fallback}) {
-  final name = (raw ?? '').trim();
-  if (name.isEmpty) return fallback;
-  return p.basename(name);
+String _truncateUtf8(String name, int maxBytes) {
+  if (utf8.encode(name).length <= maxBytes) return name;
+  final ext = p.posix.extension(name);
+  final extBytes = utf8.encode(ext).length;
+  final keepExt = ext.isNotEmpty && extBytes <= 32 && extBytes < maxBytes;
+  final suffix = keepExt ? ext : '';
+  final budget = maxBytes - (keepExt ? extBytes : 0);
+  final stem = keepExt ? name.substring(0, name.length - ext.length) : name;
+
+  final out = StringBuffer();
+  var used = 0;
+  for (final rune in stem.runes) {
+    final char = String.fromCharCode(rune);
+    final len = utf8.encode(char).length;
+    if (used + len > budget) break;
+    out.write(char);
+    used += len;
+  }
+  var result = '${out.toString().replaceAll(RegExp(r'[. ]+$'), '')}$suffix'
+      .replaceAll(RegExp(r'[. ]+$'), '');
+  if (result.isEmpty || result == '.' || result == '..') return 'download';
+  if (_windowsReserved.hasMatch(result)) {
+    result = '_$result';
+    if (utf8.encode(result).length > maxBytes) {
+      return _truncateUtf8(result, maxBytes);
+    }
+  }
+  return result;
 }
 
-String _safeExtractDirectoryName(String tokenCode, String archiveName) {
-  final stem = p.basenameWithoutExtension(archiveName).trim();
-  final raw = stem.isEmpty ? 'files_$tokenCode' : stem;
-  final cleaned = raw.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-  return cleaned.isEmpty ? 'files_$tokenCode' : cleaned;
+/// [path] if it is free, otherwise `name (1).ext`, `name (2).ext`, ...
+Future<String> _freePath(String path) async {
+  final ext = p.extension(path);
+  final stem = path.substring(0, path.length - ext.length);
+  var candidate = path;
+  for (
+    var i = 1;
+    await FileSystemEntity.type(candidate, followLinks: false) !=
+        FileSystemEntityType.notFound;
+    i++
+  ) {
+    candidate = '$stem ($i)$ext';
+  }
+  return candidate;
 }
 
-/// Extracts the bare token code from either a plain code or a full URL.
-/// e.g. "https://odin.example.com/d/WtkNajDg" → "WtkNajDg"
-///      "WtkNajDg" → "WtkNajDg"
-String _extractTokenCode(String raw) {
+int _partLength(UploadJob job, int n) =>
+    n < job.partCount ? partSize : job.ctSize - (job.partCount - 1) * partSize;
+
+String _b64(List<int> bytes) => base64Url.encode(bytes).replaceAll('=', '');
+
+Uint8List _randomBytes(int n) {
+  final r = Random.secure();
+  return Uint8List.fromList(List.generate(n, (_) => r.nextInt(256)));
+}
+
+Map<String, dynamic> _map(Response<Object?> r) {
+  final data = r.data;
+  if (data is Map) return data.cast<String, dynamic>();
+  if (data is String) return (jsonDecode(data) as Map).cast<String, dynamic>();
+  throw FormatException('Unexpected response from the server.');
+}
+
+Duration? _parseRetryAfter(String? raw) {
+  if (raw == null) return null;
   final trimmed = raw.trim();
-  final uri = Uri.tryParse(trimmed);
-  if (uri != null && uri.hasScheme) {
-    final segments = uri.pathSegments;
-    if (segments.length >= 2 && segments[segments.length - 2] == 'd') {
-      return segments.last;
-    }
-    if (segments.isNotEmpty) {
-      return segments.last;
-    }
+  if (trimmed.isEmpty) return null;
+  final seconds = int.tryParse(trimmed);
+  if (seconds != null) {
+    return seconds <= 0 ? Duration.zero : Duration(seconds: seconds);
   }
-  return trimmed;
+  try {
+    final at = HttpDate.parse(trimmed);
+    final diff = at.difference(DateTime.now().toUtc());
+    return diff.isNegative ? Duration.zero : diff;
+  } on Object {
+    return null;
+  }
 }
 
-String _encodeBase64UrlNoPadding(List<int> bytes) {
-  return base64Url.encode(bytes).replaceAll('=', '');
+String? _extractErrorMessage(Object? data) {
+  if (data is Map) return data['error']?.toString();
+  if (data is String && data.isNotEmpty) {
+    try {
+      final decoded = jsonDecode(data);
+      if (decoded is Map) return decoded['error']?.toString();
+    } on Object {
+      // Non-JSON error body.
+    }
+  }
+  return null;
+}
+
+OdinFailure _statusFailure(
+  int? statusCode, {
+  Object? body,
+  String? retryAfterHeader,
+}) {
+  var message = _extractErrorMessage(body);
+  if (statusCode == 401 && message == 'invalid upload token') {
+    message = 'The upload expired. Start it again.';
+  }
+  final reason = switch (statusCode) {
+    // 401 is an expired upload token: the upload is gone.
+    401 || 404 => OdinFailureReason.notFound,
+    400 || 411 => OdinFailureReason.invalidRequest,
+    403 => OdinFailureReason.wrongCode,
+    413 => OdinFailureReason.tooLarge,
+    422 => OdinFailureReason.corrupted,
+    429 => OdinFailureReason.rateLimited,
+    _ => OdinFailureReason.unknown,
+  };
+  return OdinFailure(
+    reason,
+    statusCode: statusCode,
+    message: message ?? 'HTTP $statusCode',
+    retryAfter: _parseRetryAfter(retryAfterHeader),
+  );
+}
+
+OdinFailure _httpFailure(Response<Object?> r) => _statusFailure(
+  r.statusCode,
+  body: r.data,
+  retryAfterHeader: r.headers.value(HttpHeaders.retryAfterHeader),
+);
+
+String _sanitizeMessage(String message) {
+  if (message.contains('Bearer ') || message.contains('Authorization')) {
+    return 'Invalid authorization credentials.';
+  }
+  return message;
+}
+
+OdinFailure _failureFrom(Object e, CancelToken? cancelToken) {
+  if ((e is DioException && e.type == DioExceptionType.cancel) ||
+      (cancelToken?.isCancelled ?? false)) {
+    return const OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled');
+  }
+  if (e is FormatException) {
+    return OdinFailure(
+      OdinFailureReason.invalidRequest,
+      message: _sanitizeMessage('$e'),
+    );
+  }
+  if (e is DioException) {
+    final inner = e.error;
+    if (inner is FormatException) {
+      return OdinFailure(
+        OdinFailureReason.invalidRequest,
+        message: _sanitizeMessage('$inner'),
+      );
+    }
+    final raw = e.message ?? inner?.toString() ?? e.type.name;
+    return OdinFailure(
+      OdinFailureReason.unknown,
+      message: _sanitizeMessage(raw),
+    );
+  }
+  return OdinFailure(
+    OdinFailureReason.unknown,
+    message: _sanitizeMessage('$e'),
+  );
+}
+
+Future<void> _deleteQuietly(String path) async {
+  try {
+    await (FileSystemEntity.isDirectorySync(path)
+        ? Directory(path).delete(recursive: true)
+        : File(path).delete());
+  } on FileSystemException {
+    // Already gone.
+  }
 }

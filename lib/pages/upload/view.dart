@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/svg.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:intl/intl.dart';
 import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
@@ -19,6 +20,8 @@ import 'package:odin/utilities/networking.dart';
 import 'package:odin/utilities/mobile_a11y.dart';
 import 'package:odin/utilities/responsive.dart';
 import 'package:provider/provider.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:share_plus/share_plus.dart' as share_plus;
 
 part 'widgets/main_container.dart';
 part 'widgets/back_button.dart';
@@ -28,6 +31,9 @@ part 'widgets/info_text.dart';
 part 'widgets/progress_bar.dart';
 part 'widgets/success_body.dart';
 part 'widgets/failure_body.dart';
+part 'widgets/share_details.dart';
+
+String _fileBaseName(String path) => path.split(RegExp(r'[/\\]')).last;
 
 @RoutePage()
 class UploadPage extends StatefulWidget {
@@ -40,18 +46,21 @@ class UploadPage extends StatefulWidget {
 }
 
 class _UploadPageState extends State<UploadPage> {
+  bool _started = false;
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _uploadFiles());
+    locator<OdinNotifier>().resetUpload(widget.uploadFiles);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      setState(() => _started = true);
+      _uploadFiles();
+    });
   }
 
   Future<void> _uploadFiles() async {
-    final dioNotifier = locator<OdinNotifier>();
-    await dioNotifier.uploadFilesAnonymous(
-      widget.uploadFiles,
-      (count, total) {},
-    );
+    await locator<OdinNotifier>().upload(widget.uploadFiles);
   }
 
   @override
@@ -60,32 +69,55 @@ class _UploadPageState extends State<UploadPage> {
     final OColor color = OColor.withContext(context);
     final mobile = isMobileLayout(context);
 
-    return Scaffold(
-      backgroundColor: color.background,
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [color.background, color.backgroundContainer],
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) return;
+        final notifier = locator<OdinNotifier>();
+        if (notifier.apiStatus == ApiStatus.loading) {
+          notifier.cancelCurrentRequest();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: color.background,
+        body: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: [color.background, color.backgroundContainer],
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+            ),
           ),
-        ),
-        child: () {
-          switch (Provider.of<OdinNotifier>(context).apiStatus) {
-            case ApiStatus.init:
-            case ApiStatus.loading:
+          child: () {
+            final notifier = Provider.of<OdinNotifier>(context);
+            if (!_started) {
               return mobile ? _MobileLoadingBody(color: color) : const _Body();
-            case ApiStatus.failed:
-              return mobile
-                  ? _MobileFailedBody(color: color)
-                  : const _FailedBody();
-            case ApiStatus.success:
-              return mobile
-                  ? _MobileSuccessBody(color: color)
-                  : const _SuccessBody();
-            default:
-          }
-        }(),
+            }
+            switch (notifier.apiStatus) {
+              case ApiStatus.init:
+              case ApiStatus.loading:
+                return mobile
+                    ? _MobileLoadingBody(color: color)
+                    : const _Body();
+              case ApiStatus.failed:
+                return mobile
+                    ? _MobileFailedBody(color: color)
+                    : const _FailedBody();
+              case ApiStatus.success:
+                if (notifier.uploadResult == null) {
+                  return mobile
+                      ? _MobileLoadingBody(color: color)
+                      : const _Body();
+                }
+                return mobile
+                    ? _MobileSuccessBody(color: color)
+                    : const _SuccessBody();
+              default:
+                return mobile
+                    ? _MobileLoadingBody(color: color)
+                    : const _Body();
+            }
+          }(),
+        ),
       ),
     );
   }
@@ -109,10 +141,7 @@ class _FailedBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final OColor color = OColor.withContext(context);
-    final failure = Provider.of<OdinNotifier>(context).uploadFilesFailure;
-    return Center(
-      child: FailedBody(color: color, uploadFilesFailure: failure!),
-    );
+    return Center(child: FailedBody(color: color));
   }
 }
 
@@ -122,10 +151,7 @@ class _SuccessBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final OColor color = OColor.withContext(context);
-    final success = Provider.of<OdinNotifier>(context).uploadFilesSuccess;
-    return Center(
-      child: SuccessBody(color: color, uploadFilesSuccess: success!),
-    );
+    return Center(child: SuccessBody(color: color));
   }
 }
 
@@ -141,8 +167,8 @@ class _MobileLoadingBody extends StatelessWidget {
     final notifier = Provider.of<OdinNotifier>(context);
     final fileName = notifier.selectedFiles.isNotEmpty
         ? (notifier.selectedFiles.length == 1
-              ? notifier.selectedFiles.first.path.split('/').last
-              : '${notifier.selectedFiles.first.path.split('/').last} + ${notifier.selectedFiles.length - 1} more')
+              ? _fileBaseName(notifier.selectedFiles.first.path)
+              : '${_fileBaseName(notifier.selectedFiles.first.path)} + ${notifier.selectedFiles.length - 1} more')
         : '';
     final fileSize = notifier.selectedFiles.isNotEmpty
         ? formatBytes(notifier.selectedFilesSize, 0)
@@ -216,7 +242,8 @@ class _MobileLoadingBody extends StatelessWidget {
               // Description
               Text(
                 oApp.currentConfig?.upload.description ??
-                    'Protected with end-to-end AES-256 encryption.',
+                    'Encrypted on this device before it leaves. Only people '
+                        'with the link or code can open it.',
                 style: GoogleFonts.inter(
                   color: color.secondaryOnBackground,
                   fontSize: 14,
@@ -303,36 +330,13 @@ class _MobileSuccessBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final success = Provider.of<OdinNotifier>(context).uploadFilesSuccess;
-    final token = success?.token ?? '';
-    final deleteToken = success?.deleteToken;
-
-    void copyShareToken() {
-      Clipboard.setData(ClipboardData(text: token));
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Token copied',
-            style: GoogleFonts.inter(
-              color: color.secondary,
-              fontSize: 14,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          backgroundColor: color.cardOnBackground,
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          duration: const Duration(seconds: 2),
-        ),
-      );
-    }
+    final notifier = Provider.of<OdinNotifier>(context);
+    final result = notifier.uploadResult!;
 
     return mobileClampedTextScale(
       context,
       child: SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 24),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -352,177 +356,31 @@ class _MobileSuccessBody extends StatelessWidget {
                   ),
                 ),
               ),
-              const Spacer(),
-              // Success illustration
-              Center(
-                child: Image.asset(
-                  oImage.success,
-                  width: 120,
-                  height: 120,
-                  excludeFromSemantics: true,
+              const SizedBox(height: 16),
+              Text(
+                'Files uploaded!',
+                style: GoogleFonts.inter(
+                  color: color.secondary,
+                  fontSize: 28,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: -0.3,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Send the link, show the QR code, or read out the code.',
+                style: GoogleFonts.inter(
+                  color: color.secondaryOnBackground,
+                  fontSize: 14,
+                  height: 1.45,
                 ),
               ),
               const SizedBox(height: 24),
-              Center(
-                child: Text(
-                  'Files uploaded!',
-                  style: GoogleFonts.inter(
-                    color: color.secondary,
-                    fontSize: 28,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: -0.3,
-                  ),
-                ),
+              ShareDetails(
+                color: color,
+                result: result,
+                linkBase: notifier.linkBase,
               ),
-              const Spacer(),
-              // Token label
-              Center(
-                child: Text(
-                  'SHARE TOKEN',
-                  style: GoogleFonts.inter(
-                    color: color.primary,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 2.5,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              // Token — bold and large, tap to copy
-              Semantics(
-                button: true,
-                label: 'Copy share token',
-                hint: 'Copies the token to the clipboard',
-                value: token,
-                onTap: copyShareToken,
-                child: GestureDetector(
-                  onTap: copyShareToken,
-                  behavior: HitTestBehavior.opaque,
-                  child: Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(vertical: 22),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1A1A1A),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: color.primary.withOpacity(0.25),
-                        width: 1,
-                      ),
-                    ),
-                    child: Column(
-                      children: [
-                        Text(
-                          token,
-                          style: GoogleFonts.inter(
-                            color: color.secondary,
-                            fontSize: 38,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: 6,
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.touch_app_rounded,
-                              color: color.secondaryOnBackground,
-                              size: 13,
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              'Tap to copy',
-                              style: GoogleFonts.inter(
-                                color: color.secondaryOnBackground,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Center(
-                child: Text(
-                  'Send this token to anyone you want to share with.',
-                  textAlign: TextAlign.center,
-                  style: GoogleFonts.inter(
-                    color: color.secondaryOnBackground,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w400,
-                    height: 1.5,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              // Copy button
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  onPressed: copyShareToken,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: color.primary,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    elevation: 0,
-                  ),
-                  child: Text(
-                    'Copy token',
-                    style: GoogleFonts.inter(
-                      color: Colors.white,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ),
-              if (deleteToken != null) ...[
-                const SizedBox(height: 20),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: color.cardOnBackground,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: color.secondaryOnBackground.withValues(
-                        alpha: 0.14,
-                      ),
-                    ),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(
-                        Icons.info_outline_rounded,
-                        color: color.primary,
-                        size: 22,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'These files are removed automatically after '
-                          '${SharingPolicy.fileLifetimeHours} hours. To delete '
-                          'them sooner, go to Home and open Your uploads.',
-                          style: GoogleFonts.inter(
-                            color: color.secondaryOnBackground,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w400,
-                            height: 1.45,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
               const SizedBox(height: 24),
             ],
           ),
@@ -541,9 +399,9 @@ class _MobileFailedBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final message =
-        Provider.of<OdinNotifier>(context).uploadFilesFailure?.message ??
-        'Something went wrong.';
+    final message = uploadFailureMessage(
+      Provider.of<OdinNotifier>(context).uploadFailure,
+    );
 
     return mobileClampedTextScale(
       context,

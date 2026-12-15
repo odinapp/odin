@@ -1,14 +1,9 @@
 part of '../view.dart';
 
 class FailedBody extends StatelessWidget {
-  const FailedBody({
-    super.key,
-    required this.color,
-    required this.uploadFilesFailure,
-  });
+  const FailedBody({super.key, required this.color});
 
   final OColor color;
-  final core.UploadFilesFailure uploadFilesFailure;
 
   @override
   Widget build(BuildContext context) {
@@ -53,11 +48,9 @@ class _FailureContent extends StatelessWidget {
             ),
             _InfoText(
               color: color,
-              text:
-                  Provider.of<OdinNotifier>(
-                    context,
-                  ).uploadFilesFailure?.message ??
-                  'Oops! Something went wrong.',
+              text: uploadFailureMessage(
+                Provider.of<OdinNotifier>(context).uploadFailure,
+              ),
               center: true,
             ),
           ],

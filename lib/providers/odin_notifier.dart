@@ -1,11 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter_timezone/flutter_timezone.dart';
+import 'package:flutter/foundation.dart';
 import 'package:odin/amenities/app_info/amenity.dart';
-import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/model/config.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
@@ -15,38 +14,76 @@ import 'package:odin_core/odin_core.dart' as core;
 import 'package:path_provider/path_provider.dart';
 import 'package:rxdart/rxdart.dart';
 
+/// How long the worker keeps an unfinished upload (its KV TTL).
+const _uploadingLifetime = Duration(hours: 24);
+
+enum _ForegroundOp { none, upload, download }
+
 class OdinNotifier with ChangeNotifier {
+  OdinNotifier({
+    core.OdinRepository Function(core.OdinClientConfig config)?
+    repositoryFactory,
+    Future<String> Function()? saveDirProvider,
+  }) : _repositoryFactory = repositoryFactory,
+       _saveDirProvider = saveDirProvider;
+
+  final core.OdinRepository Function(core.OdinClientConfig config)?
+  _repositoryFactory;
+  final Future<String> Function()? _saveDirProvider;
+
   double _progress = 0;
   int _progressPercentage = 0;
 
   List<File> selectedFiles = [];
   int selectedFilesSize = 0;
 
-  final CancelToken _cancelToken = CancelToken();
+  // A cancelled token stays cancelled, so each operation gets a new one.
+  CancelToken _cancelToken = CancelToken();
+  CancelToken _lookupToken = CancelToken();
+  _ForegroundOp _activeOp = _ForegroundOp.none;
+  Future<void>? _activeDownload;
+  bool _disposed = false;
 
   double get progress => _progress;
   int get progressPercentage => _progressPercentage;
-  CancelToken get cancelToken => _cancelToken;
 
   // Upload
-  core.UploadFilesSuccess? uploadFilesSuccess;
-  core.UploadFilesFailure? uploadFilesFailure;
+  core.UploadResult? uploadResult;
+  core.OdinFailure? uploadFailure;
 
-  // Metadata
-  core.FetchFilesMetadataSuccess? fetchFilesMetadataSuccess;
-  core.FetchFilesMetadataFailure? fetchFilesMetadataFailure;
+  // Lookup (the decrypted manifest)
+  core.ShareCode? _code;
+  core.FileInfo? fileInfo;
+  core.OdinFailure? fileInfoFailure;
 
   // Config
   Config? fetchedConfig;
-  core.FetchConfigFailure? fetchConfigFailure;
+  core.OdinFailure? fetchConfigFailure;
 
   // Download
-  core.DownloadFileSuccess? downloadFileSuccess;
-  core.DownloadFileFailure? downloadFileFailure;
+  core.DownloadResult? downloadResult;
+  core.OdinFailure? downloadFailure;
 
   // Pending uploads
-  List<core.PendingUpload> _pendingItems = [];
+  final List<core.PendingUpload> _pendingItems = [];
+  bool _pendingLoaded = false;
+  Future<void>? _loadFuture;
+  Future<void> _saveQueue = Future<void>.value();
+  final _deletedIds = <String>{};
+  final _deletingIds = <String>{};
   List<core.PendingUpload> get pendingItems => List.unmodifiable(_pendingItems);
+
+  /// Server id to the cancel token of an upload running now.
+  final _running = <String, CancelToken>{};
+  final _runningProgress = <String, double>{};
+  final _runFutures = <String, Future<void>>{};
+
+  bool isUploading(core.PendingUpload u) => _running.containsKey(u.id);
+
+  bool isDeleting(core.PendingUpload u) => _deletingIds.contains(u.id);
+
+  /// 0..1 for an upload running now, otherwise null.
+  double? uploadProgressOf(core.PendingUpload u) => _runningProgress[u.id];
 
   // Status streams
   final _apiStatusSubject = BehaviorSubject<ApiStatus>.seeded(ApiStatus.init);
@@ -61,26 +98,56 @@ class OdinNotifier with ChangeNotifier {
   ApiStatus? get miniApiStatus => _miniApiStatusSubject.valueOrNull;
 
   set apiStatus(ApiStatus? value) {
+    if (_disposed) return;
     _apiStatusSubject.add(value ?? ApiStatus.init);
     notifyListeners();
   }
 
   set miniApiStatus(ApiStatus? value) {
+    if (_disposed) return;
     _miniApiStatusSubject.add(value ?? ApiStatus.init);
     notifyListeners();
   }
 
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _cancelToken.cancel();
+    _lookupToken.cancel();
+    for (final token in List.of(_running.values)) {
+      token.cancel();
+    }
+    _apiStatusSubject.close();
+    _miniApiStatusSubject.close();
+    super.dispose();
+  }
+
+  /// The site that serves `/d/<id>` links: the worker itself.
+  Uri get linkBase =>
+      Uri.parse(locator<EnvironmentService>().environment.apiUrl);
+
   Future<core.OdinRepository> _createRepository() async {
-    final timezone = (await FlutterTimezone.getLocalTimezone()).identifier;
+    final envService = locator<EnvironmentService>();
+    if (!envService.isInitialized) {
+      await envService.init();
+    }
     final config = core.OdinClientConfig(
-      environment: locator<EnvironmentService>().environment,
+      environment: envService.environment,
       appVersion: AppInfoAmenity.instance.info.version,
-      timezone: timezone,
     );
-    return core.OdinRepositoryImpl(config: config);
+    return _repositoryFactory?.call(config) ??
+        core.OdinRepositoryImpl(config: config);
   }
 
   Future<String> getSaveDirectory() async {
+    if (_saveDirProvider != null) {
+      return _saveDirProvider();
+    }
     if (Platform.isAndroid) {
       // External app-specific storage is visible to file managers and
       // openable by other apps, unlike internal app documents storage.
@@ -104,306 +171,706 @@ class OdinNotifier with ChangeNotifier {
     return docs.path;
   }
 
-  Future<File> createDummyFile() async {
-    const exampleString = 'Example file contents';
-    final tempDir = await getTemporaryDirectory();
-    final exampleFile = File('${tempDir.path}/example.txt')
-      ..createSync()
-      ..writeAsStringSync(exampleString);
-    return exampleFile;
+  void _updateProgressState(int done, int total) {
+    if (total <= 0) return;
+    _progress = (done / total).clamp(0.0, 1.0);
+    _progressPercentage = (_progress * 100).toInt();
   }
 
-  // --- Network calls ---
+  void _setProgress(int done, int total) {
+    if (total <= 0) return;
+    _updateProgressState(done, total);
+    notifyListeners();
+  }
 
-  Future<void> uploadFilesAnonymous(
-    List<File> files,
-    void Function(int, int)? onSendProgress,
-  ) async {
+  // --- Upload ---
+
+  /// Clears stale upload fields before starting a new upload (no notification,
+  /// safe to call from `initState`).
+  void resetUpload(List<File> files) {
     selectedFiles = files;
+    selectedFilesSize = 0;
     _progress = 0;
     _progressPercentage = 0;
-    apiStatus = ApiStatus.loading;
-    notifyListeners();
+    uploadResult = null;
+    uploadFailure = null;
+  }
 
-    final repo = await _createRepository();
+  Future<void> upload(List<File> files) async {
+    _cancelToken.cancel();
+    final cancel = _cancelToken = CancelToken();
+    final done = Completer<void>();
+    _activeOp = _ForegroundOp.upload;
+    selectedFiles = files;
     selectedFilesSize = 0;
-    for (final file in files) {
-      selectedFilesSize += await file.length();
-    }
-    notifyListeners();
+    _progress = 0;
+    _progressPercentage = 0;
+    uploadResult = null;
+    uploadFailure = null;
+    apiStatus = ApiStatus.loading;
 
-    final result = await repo.uploadFilesAnonymous(
-      request: core.UploadFilesRequest(
-        files: files,
-        onSendProgress: (count, total) {
-          if (total > 0) {
-            _progress = count / total;
-            _progressPercentage = (_progress * 100).toInt();
+    core.OdinRepository? repo;
+    core.UploadJob? preparedJob;
+    core.Result<core.UploadResult, core.OdinFailure> result;
+    try {
+      var totalSize = 0;
+      for (final file in files) {
+        totalSize += await file.length();
+      }
+      if (cancel != _cancelToken || cancel.isCancelled) return;
+      selectedFilesSize = totalSize;
+      notifyListeners();
+
+      repo = await _createRepository();
+      if (cancel != _cancelToken || cancel.isCancelled) return;
+
+      final prepared = await repo.prepareUpload([
+        for (final f in files) f.path,
+      ]);
+      switch (prepared) {
+        case core.Success(:final value):
+          preparedJob = value;
+          if (cancel != _cancelToken || cancel.isCancelled) {
+            await repo.abortUpload(value); // Removes a temp zip.
+            return;
           }
-          onSendProgress?.call(count, total);
+          result = await _run(
+            repo,
+            value,
+            cancel,
+            runFuture: done.future,
+            onProgress: (sent, total) {
+              if (cancel == _cancelToken) {
+                _updateProgressState(sent, total);
+              }
+            },
+          );
+        case core.Failure(:final value):
+          result = core.Failure(value);
+      }
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: upload setup failed: $e');
+      if (cancel != _cancelToken) return;
+      result = const core.Failure(
+        core.OdinFailure(
+          core.OdinFailureReason.invalidRequest,
+          message: 'Could not read the selected files.',
+        ),
+      );
+    } finally {
+      repo?.close();
+      final id = preparedJob?.id;
+      if (id != null && _runFutures[id] == done.future) {
+        _runFutures.remove(id);
+      }
+      if (!done.isCompleted) done.complete();
+      if (cancel == _cancelToken && _activeOp == _ForegroundOp.upload) {
+        _activeOp = _ForegroundOp.none;
+      }
+    }
+
+    // The user left this upload; it lives on in "Your uploads".
+    if (cancel != _cancelToken) return;
+
+    switch (result) {
+      case core.Success(:final value):
+        uploadResult = value;
+        apiStatus = ApiStatus.success;
+      case core.Failure(:final value):
+        uploadFailure = value;
+        apiStatus = ApiStatus.failed;
+        logger.d('[OdinNotifier]: upload failed: ${value.reason} $value');
+    }
+  }
+
+  static bool _isPermanentUploadFailure(core.OdinFailureReason reason) =>
+      switch (reason) {
+        core.OdinFailureReason.notFound ||
+        core.OdinFailureReason.sourceChanged ||
+        core.OdinFailureReason.tooLarge ||
+        core.OdinFailureReason.invalidRequest ||
+        core.OdinFailureReason.corrupted => true,
+        _ => false,
+      };
+
+  /// Runs [job] to the end, persisting it after every step so a killed app
+  /// can resume it.
+  Future<core.Result<core.UploadResult, core.OdinFailure>> _run(
+    core.OdinRepository repo,
+    core.UploadJob job,
+    CancelToken cancel, {
+    DateTime? createdAt,
+    Future<void>? runFuture,
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final created = createdAt ?? DateTime.now();
+    final ownCompleter = runFuture == null ? Completer<void>() : null;
+    final trackedFuture = runFuture ?? ownCompleter!.future;
+    var trackedId = job.id;
+    if (trackedId != null) {
+      _running[trackedId] = cancel;
+      _runFutures[trackedId] = trackedFuture;
+    }
+    final stopwatch = Stopwatch()..start();
+    int? firstDone;
+
+    try {
+      final result = await repo.runUpload(
+        job,
+        cancelToken: cancel,
+        onProgress: (done, total) {
+          firstDone ??= done;
+          final id = job.id;
+          if (id != null && total > 0) {
+            _runningProgress[id] = (done / total).clamp(0.0, 1.0);
+          }
+          onProgress?.call(done, total);
           notifyListeners();
         },
-        cancelToken: _cancelToken,
-      ),
-    );
+        onJobUpdate: (j) {
+          if (_deletedIds.contains(j.id)) return null;
+          final id = j.id!;
+          trackedId = id;
+          _running[id] = cancel;
+          _runFutures[id] = trackedFuture;
+          return _upsertPending(
+            core.PendingUpload(
+              id: id,
+              code: core.ShareCode(id, j.secret),
+              ownerSecret: j.ownerSecret,
+              expiresAt: created.add(_uploadingLifetime),
+              createdAt: created,
+              fileSummary: j.fileSummary,
+              job: j,
+            ),
+          );
+        },
+      );
+      stopwatch.stop();
 
-    result.resolve(
-      (success) {
-        apiStatus = ApiStatus.success;
-        uploadFilesSuccess = success;
-        uploadFilesFailure = null;
-        notifyListeners();
-        logger.d('[OdinNotifier]: UploadFilesSuccess ${success.message}');
-        final delete = success.deleteToken;
-        if (delete != null && delete.isNotEmpty) {
-          unawaited(_persistPendingUpload(success, delete));
+      switch (result) {
+        case core.Success(:final value):
+          _logThroughput(job, job.ctSize - (firstDone ?? 0), stopwatch.elapsed);
+          if (_deletedIds.contains(value.code.id)) break;
+          await _upsertPending(
+            core.PendingUpload(
+              id: value.code.id,
+              code: value.code,
+              ownerSecret: value.ownerSecret,
+              expiresAt: value.expiresAt,
+              createdAt: created,
+              fileSummary: job.fileSummary,
+            ),
+          );
+        case core.Failure(:final value):
+          if (job.id == null) {
+            // It never reached the server, so there is nothing to resume.
+            await repo.abortUpload(job);
+          } else if (_isPermanentUploadFailure(value.reason)) {
+            await repo.abortUpload(job);
+            await _removePending(job.id!);
+          }
+        // Retryable failures (cancelled, unknown, rateLimited) stay saved.
+      }
+      return result;
+    } finally {
+      stopwatch.stop();
+      final id = trackedId ?? job.id;
+      if (id != null) {
+        if (_running[id] == cancel) {
+          _running.remove(id);
+          _runningProgress.remove(id);
         }
-      },
-      (failure) {
-        apiStatus = ApiStatus.failed;
-        uploadFilesSuccess = null;
-        uploadFilesFailure = failure;
-        notifyListeners();
-        logger.d('[OdinNotifier]: UploadFilesFailure ${failure.message}');
-      },
-    );
+        if (ownCompleter != null && _runFutures[id] == trackedFuture) {
+          _runFutures.remove(id);
+        }
+      }
+      if (ownCompleter != null && !ownCompleter.isCompleted) {
+        ownCompleter.complete();
+      }
+      notifyListeners();
+    }
   }
 
-  Future<void> fetchFilesMetadata(
-    String token,
-    void Function(int, int)? onReceiveProgress,
-  ) async {
-    miniApiStatus = ApiStatus.loading;
+  void _logThroughput(core.UploadJob job, int bytes, Duration elapsed) {
+    final seconds = elapsed.inMicroseconds / 1e6;
+    if (bytes <= 0 || seconds <= 0) return;
+    logger.i(
+      '[upload] encrypt+send: ${_mibPerSecond(bytes, seconds)} MiB/s '
+      '($bytes bytes in ${seconds.toStringAsFixed(2)} s)',
+    );
+    if (kDebugMode) {
+      unawaited(_logEncryptThroughput(job));
+    }
+  }
+
+  /// Encrypts the first part of the source again with a throwaway key, off the
+  /// network, to log the cipher speed alone. A temp zip is already deleted.
+  Future<void> _logEncryptThroughput(core.UploadJob job) async {
+    try {
+      final source = File(job.sourcePath);
+      if (!await source.exists() || job.sourceSize == 0) return;
+      final random = Random.secure();
+      final keys = await core.V3Keys.derive(
+        core.ShareCode.newSecret(),
+        List.generate(16, (_) => random.nextInt(256)),
+      );
+      final stopwatch = Stopwatch()..start();
+      var bytes = 0;
+      await for (final chunk in core.encryptPart(
+        keys,
+        source,
+        job.sourceSize,
+        1,
+      )) {
+        bytes += chunk.length;
+      }
+      final seconds = stopwatch.elapsedMicroseconds / 1e6;
+      logger.i(
+        '[upload] encrypt only: ${_mibPerSecond(bytes, seconds)} MiB/s '
+        '($bytes bytes in ${seconds.toStringAsFixed(3)} s)',
+      );
+    } catch (e) {
+      logger.d('[upload] encrypt benchmark skipped: $e');
+    }
+  }
+
+  static String _mibPerSecond(int bytes, double seconds) =>
+      (bytes / (1 << 20) / seconds).toStringAsFixed(1);
+
+  /// Resumes every unfinished upload, one at a time.
+  Future<void> resumePendingUploads() async {
+    await _ensurePendingLoaded();
+    for (final u in List.of(_pendingItems)) {
+      if (_disposed) return;
+      final current = _pendingItems.cast<core.PendingUpload?>().firstWhere(
+        (item) => item?.id == u.id,
+        orElse: () => null,
+      );
+      if (current == null ||
+          current.job == null ||
+          _deletedIds.contains(current.id) ||
+          isDeleting(current) ||
+          isUploading(current)) {
+        continue;
+      }
+      await resumeUpload(current);
+    }
+  }
+
+  Future<core.OdinFailure?> resumeUpload(core.PendingUpload u) async {
+    final job = u.job;
+    if (job == null ||
+        isUploading(u) ||
+        isDeleting(u) ||
+        _deletedIds.contains(u.id)) {
+      return null;
+    }
+    final cancel = CancelToken();
+    final done = Completer<void>();
+    _running[u.id] = cancel;
+    _runFutures[u.id] = done.future;
     notifyListeners();
 
-    final repo = await _createRepository();
-    final result = await repo.fetchFilesMetadata(
-      request: core.FetchFilesMetadataRequest(
-        token: token,
-        onReceiveProgress: (count, total) {
-          if (total > 0) {
-            _progress = count / total;
-            _progressPercentage = (_progress * 100).toInt();
-            notifyListeners();
-          }
-          onReceiveProgress?.call(count, total);
-        },
-        cancelToken: _cancelToken,
-      ),
-    );
+    core.OdinRepository? repo;
+    try {
+      repo = await _createRepository();
+      if (cancel.isCancelled || _deletedIds.contains(u.id)) {
+        return null;
+      }
+      final result = await _run(
+        repo,
+        job,
+        cancel,
+        createdAt: u.createdAt,
+        runFuture: done.future,
+      );
+      if (result case core.Failure(:final value)) {
+        logger.d('[OdinNotifier]: resume ${u.id} stopped: ${value.reason}');
+        return value;
+      }
+      return null;
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: resume ${u.id} failed: $e');
+      return core.OdinFailure(core.OdinFailureReason.unknown, message: '$e');
+    } finally {
+      repo?.close();
+      if (_running[u.id] == cancel) {
+        _running.remove(u.id);
+        _runningProgress.remove(u.id);
+      }
+      if (_runFutures[u.id] == done.future) {
+        _runFutures.remove(u.id);
+      }
+      if (!done.isCompleted) done.complete();
+      notifyListeners();
+    }
+  }
 
-    result.resolve(
-      (success) {
+  /// Stops the active foreground upload or download.
+  void cancelCurrentRequest() {
+    final op = _activeOp;
+    _activeOp = _ForegroundOp.none;
+    _cancelToken.cancel();
+    _cancelToken = CancelToken();
+    switch (op) {
+      case _ForegroundOp.upload:
+        uploadFailure = const core.OdinFailure(
+          core.OdinFailureReason.cancelled,
+          message: 'Cancelled',
+        );
+        apiStatus = ApiStatus.failed;
+      case _ForegroundOp.download:
+        downloadFailure = const core.OdinFailure(
+          core.OdinFailureReason.cancelled,
+          message: 'Cancelled',
+        );
+        apiStatus = ApiStatus.init;
+      case _ForegroundOp.none:
+        break;
+    }
+  }
+
+  // --- Download ---
+
+  /// Parses [input] and fetches the share's decrypted manifest. While the
+  /// input is still too short to be a code, it clears the lookup instead of
+  /// showing an error.
+  Future<void> lookUp(String input) async {
+    _lookupToken.cancel();
+    final token = _lookupToken = CancelToken();
+    fileInfo = null;
+    fileInfoFailure = null;
+    downloadFailure = null;
+    _code = null;
+
+    final core.ShareCode code;
+    try {
+      code = core.ShareCode.parse(input);
+    } on FormatException catch (e) {
+      if (!_looksFinished(input)) {
+        miniApiStatus = ApiStatus.init;
+        return;
+      }
+      fileInfoFailure = core.OdinFailure(
+        core.OdinFailureReason.invalidRequest,
+        message: e.message,
+      );
+      miniApiStatus = ApiStatus.failed;
+      return;
+    }
+
+    miniApiStatus = ApiStatus.loading;
+    core.OdinRepository? repo;
+    final core.Result<core.FileInfo, core.OdinFailure> result;
+    try {
+      repo = await _createRepository();
+      result = await repo.fetchInfo(code, cancelToken: token);
+    } on Object catch (e) {
+      if (token != _lookupToken) return;
+      fileInfoFailure = core.OdinFailure(
+        core.OdinFailureReason.unknown,
+        message: '$e',
+      );
+      miniApiStatus = ApiStatus.failed;
+      logger.d('[OdinNotifier]: lookup failed: $e');
+      return;
+    } finally {
+      repo?.close();
+    }
+    if (token != _lookupToken) return; // The input changed meanwhile.
+    switch (result) {
+      case core.Success(:final value):
+        _code = code;
+        fileInfo = value;
         miniApiStatus = ApiStatus.success;
-        fetchFilesMetadataSuccess = success;
-        fetchFilesMetadataFailure = null;
-        notifyListeners();
-        logger.d(
-          '[OdinNotifier]: FetchFilesMetadataSuccess ${success.message}',
-        );
-      },
-      (failure) {
+      case core.Failure(:final value):
+        fileInfoFailure = value;
         miniApiStatus = ApiStatus.failed;
-        fetchFilesMetadataSuccess = null;
-        fetchFilesMetadataFailure = failure;
-        notifyListeners();
-        logger.d(
-          '[OdinNotifier]: FetchFilesMetadataFailure ${failure.message}',
-        );
-      },
-    );
+        logger.d('[OdinNotifier]: lookup failed: ${value.reason} $value');
+    }
   }
 
-  Future<void> fetchConfig(void Function(int, int)? onReceiveProgress) async {
-    final repo = await _createRepository();
-    final result = await repo.fetchConfig(
-      request: core.FetchConfigRequest(
-        onReceiveProgress: onReceiveProgress,
-        cancelToken: _cancelToken,
-      ),
-    );
-
-    result.resolve(
-      (success) {
-        fetchedConfig = Config.fromJson(success.config);
-        fetchConfigFailure = null;
-        notifyListeners();
-        logger.d('[OdinNotifier]: FetchConfigSuccess');
-      },
-      (failure) {
-        fetchedConfig = null;
-        fetchConfigFailure = failure;
-        notifyListeners();
-        logger.d('[OdinNotifier]: FetchConfigFailure ${failure.message}');
-      },
-    );
+  static bool _looksFinished(String input) {
+    final symbols = input.replaceAll(RegExp('[^0-9A-Za-z]'), '');
+    return input.contains('/d/') ||
+        symbols.length >= 28 ||
+        symbols.toUpperCase().contains('U');
   }
 
-  Future<void> downloadFile(
-    String token,
-    String savePath,
-    void Function(int, int)? onReceiveProgress,
-  ) async {
+  /// Downloads the share found by [lookUp].
+  Future<void> download() async {
+    final code = _code;
+    if (code == null) return;
+    _cancelToken.cancel();
+    final cancel = _cancelToken = CancelToken();
+    final priorDownload = _activeDownload;
+    final currentDone = Completer<void>();
+    _activeDownload = currentDone.future;
+
+    _activeOp = _ForegroundOp.download;
     _progress = 0;
     _progressPercentage = 0;
-    downloadFileSuccess = null;
-    downloadFileFailure = null;
+    downloadResult = null;
+    downloadFailure = null;
     apiStatus = ApiStatus.loading;
-    notifyListeners();
 
-    final repo = await _createRepository();
-    final result = await repo.downloadFile(
-      request: core.DownloadFileRequest(
-        token: token,
-        savePath: savePath,
-        onReceiveProgress: (count, total) {
-          if (total > 0) {
-            _progress = count / total;
-            _progressPercentage = (_progress * 100).toInt();
-            notifyListeners();
-          }
-          onReceiveProgress?.call(count, total);
+    core.OdinRepository? repo;
+    try {
+      if (priorDownload != null) {
+        await priorDownload.catchError((_) {});
+      }
+      if (cancel != _cancelToken || cancel.isCancelled) return;
+
+      repo = await _createRepository();
+      final saveDir = await getSaveDirectory();
+      if (cancel != _cancelToken || cancel.isCancelled) return;
+
+      final result = await repo.download(
+        code,
+        saveDir,
+        onProgress: (done, total) {
+          if (cancel == _cancelToken) _setProgress(done, total);
         },
-        cancelToken: _cancelToken,
-      ),
-    );
-
-    result.resolve(
-      (success) {
-        downloadFileSuccess = success;
-        downloadFileFailure = null;
-        apiStatus = ApiStatus.init;
-        notifyListeners();
-        logger.d('[OdinNotifier]: DownloadFileSuccess ${success.message}');
-      },
-      (failure) {
-        downloadFileSuccess = null;
-        downloadFileFailure = failure;
-        apiStatus = ApiStatus.init;
-        notifyListeners();
-        logger.d('[OdinNotifier]: DownloadFileFailure ${failure.message}');
-      },
-    );
+        cancelToken: cancel,
+      );
+      if (cancel != _cancelToken) return;
+      switch (result) {
+        case core.Success(:final value):
+          downloadResult = value;
+        case core.Failure(:final value):
+          downloadFailure = value;
+          logger.d('[OdinNotifier]: download failed: ${value.reason} $value');
+      }
+      // Never success here: that would swap desktop into another layout.
+      apiStatus = ApiStatus.init;
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: download setup failed: $e');
+      if (cancel != _cancelToken) return;
+      downloadFailure = core.OdinFailure(
+        core.OdinFailureReason.unknown,
+        message: '$e',
+      );
+      apiStatus = ApiStatus.init;
+    } finally {
+      repo?.close();
+      if (cancel == _cancelToken && _activeOp == _ForegroundOp.download) {
+        _activeOp = _ForegroundOp.none;
+      }
+      if (_activeDownload == currentDone.future) {
+        _activeDownload = null;
+      }
+      if (!currentDone.isCompleted) currentDone.complete();
+    }
   }
 
-  Future<void> cancelCurrentRequest() async {
-    apiStatus = ApiStatus.failed;
-    _cancelToken.cancel();
-    notifyListeners();
+  void resetDownload() {
+    _lookupToken.cancel();
+    _lookupToken = CancelToken();
+    if (_activeOp == _ForegroundOp.download) {
+      _activeOp = _ForegroundOp.none;
+      _cancelToken.cancel();
+      _cancelToken = CancelToken();
+    }
+    _code = null;
+    fileInfo = null;
+    fileInfoFailure = null;
+    downloadResult = null;
+    downloadFailure = null;
   }
 
-  Future<void> cancelMiniRequest() async {
-    miniApiStatus = ApiStatus.failed;
-    _cancelToken.cancel();
+  // --- Config ---
+
+  Future<void> fetchConfig() async {
+    core.OdinRepository? repo;
+    final core.Result<Map<String, dynamic>, core.OdinFailure> result;
+    try {
+      repo = await _createRepository();
+      result = await repo.fetchConfig();
+    } on Object catch (e) {
+      fetchedConfig = null;
+      fetchConfigFailure = core.OdinFailure(
+        core.OdinFailureReason.unknown,
+        message: '$e',
+      );
+      logger.d('[OdinNotifier]: FetchConfigFailure $e');
+      notifyListeners();
+      return;
+    } finally {
+      repo?.close();
+    }
+    switch (result) {
+      case core.Success(:final value):
+        try {
+          fetchedConfig = Config.fromJson(value);
+          fetchConfigFailure = null;
+        } on Object catch (e) {
+          fetchedConfig = null;
+          logger.d('[OdinNotifier]: config has an unexpected shape: $e');
+        }
+      case core.Failure(:final value):
+        fetchedConfig = null;
+        fetchConfigFailure = value;
+        logger.d('[OdinNotifier]: FetchConfigFailure $value');
+    }
     notifyListeners();
   }
 
   // --- Pending uploads ---
 
-  Future<void> refreshPendingUploads() async {
-    final storage = locator<core.OdinStorage>();
-    await storage.init();
-    final list = await storage.loadPendingUploads();
-    final now = DateTime.now();
-    final fresh = list.where((u) => u.expiresAt.isAfter(now)).toList();
-    if (fresh.length != list.length) {
-      await storage.savePendingUploads(fresh);
-    }
-    _pendingItems = fresh;
-    notifyListeners();
+  Future<void> _ensurePendingLoaded() {
+    if (_pendingLoaded) return Future<void>.value();
+    return _loadFuture ??= _loadPendingFromStorage();
   }
 
-  Future<void> recordPendingUpload({
-    required String shareToken,
-    required String deleteUrl,
-    String? fileSummary,
-  }) async {
-    final storage = locator<core.OdinStorage>();
-    await storage.init();
-    var list = await storage.loadPendingUploads();
-    list = list.where((u) => u.deleteUrl != deleteUrl).toList();
-    final now = DateTime.now();
-    list.insert(
-      0,
-      core.PendingUpload(
-        id: now.millisecondsSinceEpoch.toString(),
-        shareToken: shareToken,
-        deleteUrl: deleteUrl,
-        expiresAt: now.add(Duration(hours: SharingPolicy.fileLifetimeHours)),
-        createdAt: now,
-        fileSummary: fileSummary,
-      ),
-    );
-    await storage.savePendingUploads(list);
-    _pendingItems = list
-        .where((u) => u.expiresAt.isAfter(DateTime.now()))
-        .toList();
-    notifyListeners();
-  }
-
-  Future<bool> deleteUploadOnServer(core.PendingUpload upload) async {
+  Future<void> _loadPendingFromStorage() async {
     try {
-      final dio = Dio(
-        BaseOptions(
-          connectTimeout: const Duration(seconds: 25),
-          receiveTimeout: const Duration(seconds: 25),
-          validateStatus: (code) => code != null && code < 500,
-          followRedirects: true,
-          responseType: ResponseType.plain,
-        ),
-      );
-      final response = await dio.get<dynamic>(upload.deleteUrl);
-      final code = response.statusCode ?? 0;
-      final ok = code >= 200 && code < 400;
-      if (ok) {
-        final storage = locator<core.OdinStorage>();
-        await storage.init();
-        final list = (await storage.loadPendingUploads())
-            .where((u) => u.id != upload.id)
-            .toList();
-        await storage.savePendingUploads(list);
-        _pendingItems = list
-            .where((u) => u.expiresAt.isAfter(DateTime.now()))
-            .toList();
-        notifyListeners();
+      final storage = locator<core.OdinStorage>();
+      await storage.init();
+      final stored = await storage.loadPendingUploads();
+      final existingIds = {for (final u in _pendingItems) u.id};
+      for (final u in stored) {
+        if (!_deletedIds.contains(u.id) && !existingIds.contains(u.id)) {
+          _pendingItems.add(u);
+        }
       }
-      return ok;
-    } catch (e, st) {
-      logger.e('deleteUploadOnServer', error: e, stackTrace: st);
+      _pendingLoaded = true;
+    } catch (_) {
+      _loadFuture = null;
+      rethrow;
+    }
+  }
+
+  Future<void> _enqueueSave() {
+    final storage = locator<core.OdinStorage>();
+    final next = _saveQueue.then((_) async {
+      await storage.init();
+      await storage.savePendingUploads(List.of(_pendingItems));
+    });
+    _saveQueue = next.catchError((_) {});
+    return next;
+  }
+
+  Future<void> _abortStaleUploads(List<core.UploadJob> stale) async {
+    core.OdinRepository? repo;
+    try {
+      repo = await _createRepository();
+      for (final job in stale) {
+        await repo.abortUpload(job);
+      }
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: stale upload cleanup failed: $e');
+    } finally {
+      repo?.close();
+    }
+  }
+
+  /// Loads the saved uploads once, then drops expired ones. After the first
+  /// load the in-memory list is the source of truth: every change saves it.
+  Future<void> refreshPendingUploads() async {
+    await _ensurePendingLoaded();
+    final now = DateTime.now();
+    final expiredIds = <String>{};
+    final stale = <core.UploadJob>[];
+    for (final u in _pendingItems) {
+      if (!u.expiresAt.isAfter(now)) {
+        expiredIds.add(u.id);
+        if (u.job != null) stale.add(u.job!);
+      }
+    }
+    if (expiredIds.isNotEmpty) {
+      _pendingItems.removeWhere((u) => expiredIds.contains(u.id));
+      notifyListeners();
+      await _enqueueSave();
+      // An expired unfinished upload may still hold a temp zip.
+      if (stale.isNotEmpty) {
+        unawaited(_abortStaleUploads(stale));
+      }
+    } else {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _upsertPending(core.PendingUpload upload) async {
+    await _ensurePendingLoaded();
+    if (_deletedIds.contains(upload.id)) return;
+    final i = _pendingItems.indexWhere((u) => u.id == upload.id);
+    if (i >= 0) {
+      _pendingItems[i] = upload;
+    } else {
+      _pendingItems.insert(0, upload);
+    }
+    notifyListeners();
+    await _enqueueSave();
+  }
+
+  Future<void> _removePending(String id) async {
+    await _ensurePendingLoaded();
+    _pendingItems.removeWhere((u) => u.id == id);
+    notifyListeners();
+    await _enqueueSave();
+  }
+
+  /// Deletes [upload] on the server (finished or not) and forgets it.
+  Future<bool> deletePendingUpload(core.PendingUpload upload) async {
+    if (_deletingIds.contains(upload.id)) return false;
+    _deletingIds.add(upload.id);
+    _deletedIds.add(upload.id);
+    notifyListeners();
+
+    _running[upload.id]?.cancel();
+    final inFlight = _runFutures[upload.id];
+    if (inFlight != null) {
+      await inFlight.catchError((_) {});
+    }
+
+    final latest = _pendingItems.cast<core.PendingUpload?>().firstWhere(
+      (item) => item?.id == upload.id,
+      orElse: () => upload,
+    )!;
+
+    core.OdinRepository? repo;
+    try {
+      repo = await _createRepository();
+      final job = latest.job;
+      final secret = latest.ownerSecret;
+      final result = job != null
+          ? await repo.abortUpload(job)
+          : secret != null
+          ? await repo.delete(latest.id, secret)
+          : const core.Success<void, core.OdinFailure>(null);
+      if (result case core.Failure(:final value)) {
+        _deletingIds.remove(upload.id);
+        _deletedIds.remove(upload.id);
+        logger.d('[OdinNotifier]: delete failed: $value');
+        notifyListeners();
+        return false;
+      }
+      await _removePending(upload.id);
+      _deletingIds.remove(upload.id);
+      _deletedIds.remove(upload.id);
+      notifyListeners();
+      return true;
+    } on Object catch (e) {
+      _deletingIds.remove(upload.id);
+      _deletedIds.remove(upload.id);
+      logger.d('[OdinNotifier]: delete failed: $e');
+      notifyListeners();
       return false;
+    } finally {
+      repo?.close();
     }
   }
 
   static String timeRemainingLabel(core.PendingUpload u) {
     final d = u.expiresAt.difference(DateTime.now());
     if (d.isNegative) return 'Expired';
-    final h = d.inHours;
+    final days = d.inDays;
+    final h = d.inHours.remainder(24);
     final m = d.inMinutes.remainder(60);
+    if (days > 0) return '${days}d ${h}h left';
     if (h > 0) return '${h}h ${m}m left';
     if (m > 0) return '${m}m left';
     return 'Soon';
-  }
-
-  Future<void> _persistPendingUpload(
-    core.UploadFilesSuccess success,
-    String deleteUrl,
-  ) async {
-    try {
-      await recordPendingUpload(
-        shareToken: success.token,
-        deleteUrl: deleteUrl,
-        fileSummary: _selectedFilesSummaryLabel(),
-      );
-    } catch (e, st) {
-      logger.e('recordPendingUpload', error: e, stackTrace: st);
-    }
-  }
-
-  String? _selectedFilesSummaryLabel() {
-    if (selectedFiles.isEmpty) return null;
-    if (selectedFiles.length == 1) {
-      return selectedFiles.first.path.split(RegExp(r'[/\\]')).last;
-    }
-    return '${selectedFiles.length} files';
   }
 }

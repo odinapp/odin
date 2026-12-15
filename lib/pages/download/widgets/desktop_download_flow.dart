@@ -1,11 +1,16 @@
 part of '../view.dart';
 
-// ── Desktop: scaled card + token entry uses same 8-box control as mobile ─────
+// ── Desktop: scaled card + the same link-or-code field as mobile ────────────
 
 class _DesktopDownloadBody extends StatefulWidget {
-  const _DesktopDownloadBody({required this.color});
+  const _DesktopDownloadBody({
+    super.key,
+    required this.color,
+    this.initialCode,
+  });
 
   final OColor color;
+  final String? initialCode;
 
   @override
   State<_DesktopDownloadBody> createState() => _DesktopDownloadBodyState();
@@ -14,28 +19,26 @@ class _DesktopDownloadBody extends StatefulWidget {
 class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
   late final TextEditingController _controller;
   late final FocusNode _focusNode;
-  String _token = '';
   final ODebounce _debounce = ODebounce(const Duration(milliseconds: 400));
 
   OColor get color => widget.color;
 
-  /// Match mobile `_TokenBoxInput` defaults so the control looks identical.
-  static const double _kBoxW = 36;
-  static const double _kBoxH = 54;
-  static const double _kGap = 10;
+  static const double _kInputW = 520;
 
   @override
   void initState() {
     super.initState();
-    _controller = TextEditingController();
+    _controller = TextEditingController(text: widget.initialCode);
     _focusNode = FocusNode();
-    final n = locator<OdinNotifier>();
-    n.downloadFileSuccess = null;
-    n.downloadFileFailure = null;
+    locator<OdinNotifier>().resetDownload();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        locator<OdinNotifier>().apiStatus = ApiStatus.init;
-        locator<OdinNotifier>().miniApiStatus = ApiStatus.init;
+      if (!mounted) return;
+      final n = locator<OdinNotifier>();
+      n.apiStatus = ApiStatus.init;
+      n.miniApiStatus = ApiStatus.init;
+      if (_controller.text.isNotEmpty) {
+        n.lookUp(_controller.text);
+      } else {
         _focusNode.requestFocus();
       }
     });
@@ -49,15 +52,8 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
     super.dispose();
   }
 
-  Future<void> _fetchMetadata() async {
-    await locator<OdinNotifier>().fetchFilesMetadata(_token, (c, t) {});
-  }
-
-  Future<void> _download() async {
-    final filePath = await locator<OdinNotifier>().getSaveDirectory();
-    await locator<OdinNotifier>().downloadFile(_token, filePath, (c, t) {
-      logger.d('Downloaded $c/$t');
-    });
+  void _onChanged(String value) {
+    _debounce.call(() => locator<OdinNotifier>().lookUp(value));
   }
 
   @override
@@ -66,14 +62,11 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
     final miniStatus = notifier.miniApiStatus;
     final apiStatus = notifier.apiStatus;
 
-    if (notifier.downloadFileSuccess != null) {
+    if (notifier.downloadResult != null) {
       return _DesktopDownloadSuccessCard(color: color);
     }
 
-    final tokenRowWidth = _TokenBoxInput.totalRowWidth(
-      boxWidth: _kBoxW,
-      gap: _kGap,
-    );
+    const tokenRowWidth = _kInputW;
 
     return desktopClampedTextScale(
       context,
@@ -95,7 +88,15 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
                   Positioned(
                     top: 4.toAutoScaledHeight,
                     left: 19.toAutoScaledWidth,
-                    child: _DesktopCardBackLink(color: color),
+                    child: _DesktopCardBackLink(
+                      color: color,
+                      onBack: () {
+                        if (apiStatus == ApiStatus.loading) {
+                          notifier.cancelCurrentRequest();
+                        }
+                        locator<AppRouter>().pop();
+                      },
+                    ),
                   ),
                   Positioned.fill(
                     child: Padding(
@@ -128,10 +129,9 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
                                       maxWidth: 640.toAutoScaledWidth,
                                     ),
                                     child: Text(
-                                      oApp.currentConfig?.token.description ??
-                                          'Paste the token someone sent you. '
-                                              'We verify it before '
-                                              'you download.',
+                                      'Paste the link or type the code '
+                                      'someone sent you. The file is '
+                                      'decrypted on this device.',
                                       style: color.textStyle(
                                         color: color.secondaryOnBackground,
                                         fontSize: 22.toAutoScaledFont,
@@ -147,26 +147,15 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
                                       builder: (context, constraints) {
                                         final token = SizedBox(
                                           width: tokenRowWidth,
-                                          child: _TokenBoxInput(
+                                          child: _CodeInput(
                                             color: color,
                                             controller: _controller,
                                             focusNode: _focusNode,
                                             miniStatus: miniStatus,
-                                            boxWidth: _kBoxW,
-                                            boxHeight: _kBoxH,
-                                            boxGap: _kGap,
-                                            glyphFontSize: 20,
-                                            boxRadius: 10,
-                                            onChanged: (value) {
-                                              setState(() => _token = value);
-                                              if (value.length >= 6) {
-                                                _debounce.call(_fetchMetadata);
-                                              } else {
-                                                locator<OdinNotifier>()
-                                                        .miniApiStatus =
-                                                    ApiStatus.init;
-                                              }
-                                            },
+                                            enabled:
+                                                apiStatus != ApiStatus.loading,
+                                            fontSize: 18,
+                                            onChanged: _onChanged,
                                           ),
                                         );
                                         final cta = _DesktopDownloadCta(
@@ -175,7 +164,7 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
                                               miniStatus == ApiStatus.success,
                                           loading:
                                               apiStatus == ApiStatus.loading,
-                                          onPressed: _download,
+                                          onPressed: notifier.download,
                                         );
                                         final gap = 32.toAutoScaledWidth;
                                         if (constraints.maxWidth <
@@ -214,21 +203,22 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
                                       color: color,
                                       progress: notifier.progress,
                                       percentage: notifier.progressPercentage,
+                                      onCancel: notifier.cancelCurrentRequest,
                                     ),
                                     SizedBox(height: 16.toAutoScaledHeight),
                                   ],
                                   _DesktopCardMetadataLine(
                                     color: color,
                                     miniStatus: miniStatus,
-                                    errorMessage: notifier
-                                        .fetchFilesMetadataFailure
-                                        ?.message,
+                                    errorMessage: lookupFailureMessage(
+                                      notifier.fileInfoFailure,
+                                    ),
                                   ),
-                                  if (notifier.downloadFileFailure != null) ...[
+                                  if (notifier.downloadFailure != null) ...[
                                     SizedBox(height: 12.toAutoScaledHeight),
                                     Text(
-                                      friendlyDownloadError(
-                                        notifier.downloadFileFailure?.message,
+                                      downloadFailureMessage(
+                                        notifier.downloadFailure,
                                       ),
                                       style: color.textStyle(
                                         color: color.error,
@@ -257,14 +247,15 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
 }
 
 class _DesktopCardBackLink extends StatelessWidget {
-  const _DesktopCardBackLink({required this.color});
+  const _DesktopCardBackLink({required this.color, required this.onBack});
 
   final OColor color;
+  final VoidCallback onBack;
 
   @override
   Widget build(BuildContext context) {
     return TextButton(
-      onPressed: () => locator<AppRouter>().pop(),
+      onPressed: onBack,
       style: ButtonStyle(
         overlayColor: WidgetStateProperty.all(Colors.transparent),
       ),
@@ -391,11 +382,13 @@ class _DesktopDownloadProgress extends StatelessWidget {
     required this.color,
     required this.progress,
     required this.percentage,
+    required this.onCancel,
   });
 
   final OColor color;
   final double progress;
   final int percentage;
+  final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -415,6 +408,7 @@ class _DesktopDownloadProgress extends StatelessWidget {
                 height: 1.4,
               ),
             ),
+            const Spacer(),
             if (hasProgress)
               Text(
                 '$percentage%',
@@ -425,6 +419,17 @@ class _DesktopDownloadProgress extends StatelessWidget {
                   height: 1.4,
                 ),
               ),
+            TextButton(
+              onPressed: onCancel,
+              child: Text(
+                'Cancel',
+                style: color.textStyle(
+                  color: color.secondaryOnBackground,
+                  fontSize: 14.toAutoScaledFont,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
           ],
         ),
         SizedBox(height: 8.toAutoScaledHeight),
@@ -456,22 +461,13 @@ class _DesktopCardMetadataLine extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (miniStatus == ApiStatus.success) {
-      final metadata = Provider.of<OdinNotifier>(
-        context,
-      ).fetchFilesMetadataSuccess?.filesMetadata;
-      if (metadata == null) return SizedBox(height: 24.toAutoScaledHeight);
+      final info = Provider.of<OdinNotifier>(context).fileInfo;
+      if (info == null) return SizedBox(height: 24.toAutoScaledHeight);
 
-      final fileCount =
-          metadata.fileCount ?? metadata.displayFiles?.length ?? 0;
-      final totalSize = formatDownloadTotalFileSize(
-        metadata.displayTotalFileSize,
-      );
-      final fileLabel = fileCount == 1 ? '1 file' : '$fileCount files';
-      final names = (metadata.displayFiles ?? const [])
-          .map((file) => file.path ?? '')
-          .where((path) => path.isNotEmpty)
-          .take(5)
-          .toList(growable: false);
+      final fileCount = info.fileCount;
+      final names = info.fileCount == 1
+          ? const <String>[]
+          : info.files.map((f) => f.path).take(5).toList(growable: false);
 
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -483,7 +479,7 @@ class _DesktopCardMetadataLine extends StatelessWidget {
               SizedBox(width: 10.toAutoScaledWidth),
               Expanded(
                 child: Text(
-                  '$fileLabel · $totalSize — ready to download',
+                  '${fileInfoSummary(info)} — ready to download',
                   style: color.textStyle(
                     color: color.primary,
                     fontSize: 18.toAutoScaledFont,
@@ -531,7 +527,7 @@ class _DesktopCardMetadataLine extends StatelessWidget {
     }
     if (miniStatus == ApiStatus.failed) {
       return Text(
-        friendlyDownloadMetadataError(errorMessage),
+        errorMessage ?? '',
         style: color.textStyle(
           color: color.error,
           fontSize: 18.toAutoScaledFont,
@@ -558,35 +554,24 @@ class _DesktopDownloadSuccessCardState
     extends State<_DesktopDownloadSuccessCard> {
   OColor get color => widget.color;
 
-  String _subtitle(core.DownloadFileSuccess success) {
-    if (success.extracted) {
-      final count = success.extractedFiles.length;
-      final dirName = success.directory!.path.split(RegExp(r'[/\\]')).last;
-      return count == 1
-          ? 'Extracted 1 file to $dirName'
-          : 'Extracted $count files to $dirName';
-    }
-    if (success.file != null) {
-      return 'Saved as ${success.file!.path.split(RegExp(r'[/\\]')).last}';
-    }
-    return 'Your files are saved on this device.';
+  String _subtitle(core.DownloadResult r) {
+    if (!r.extracted) return 'Saved as ${_basename(r.path)}';
+    final count = r.info.fileCount;
+    return count == 1
+        ? 'Extracted 1 file to ${_basename(r.path)}'
+        : 'Extracted $count files to ${_basename(r.path)}';
   }
 
-  Future<void> _openFile(core.DownloadFileSuccess success) async {
-    final path = success.extracted
-        ? success.directory!.path
-        : success.file!.path;
-    await OpenFilex.open(path);
+  Future<void> _openFile(core.DownloadResult success) async {
+    await OpenFilex.open(success.path);
   }
 
-  Future<void> _showInFolder(core.DownloadFileSuccess success) async {
-    final path = success.extracted
-        ? success.directory!.path
-        : success.file!.path;
+  Future<void> _showInFolder(core.DownloadResult success) async {
+    final path = success.path;
     if (Platform.isMacOS) {
       await Process.run('open', ['-R', path]);
     } else if (Platform.isWindows) {
-      await Process.run('explorer', ['/select,', path]);
+      await Process.run('explorer', ['/select,$path']);
     } else if (Platform.isLinux) {
       await Process.run('xdg-open', [File(path).parent.path]);
     }
@@ -594,7 +579,7 @@ class _DesktopDownloadSuccessCardState
 
   @override
   Widget build(BuildContext context) {
-    final success = Provider.of<OdinNotifier>(context).downloadFileSuccess;
+    final success = Provider.of<OdinNotifier>(context).downloadResult;
 
     return desktopClampedTextScale(
       context,
@@ -690,7 +675,7 @@ class _DesktopDownloadSuccessCardState
                         if (success != null) ...[
                           SizedBox(height: 6.toAutoScaledHeight),
                           Text(
-                            success.outputPath,
+                            success.path,
                             textAlign: TextAlign.center,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,

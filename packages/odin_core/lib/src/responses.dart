@@ -1,109 +1,62 @@
-import 'dart:io';
-
-import 'models/files_metadata.dart';
-import 'result.dart';
+import 'share_code.dart';
 
 enum OdinFailureReason {
   unknown,
+
+  /// Bad input: no files, an unreadable path, or a malformed code.
   invalidRequest,
-  missingDecryptionKey,
-  invalidDecryptionKey,
-  decryptionFailed,
-  encryptedPayloadRequired,
+
+  /// The id exists but the secret does not open its manifest.
+  wrongCode,
+
+  /// 404: the id is unknown, still uploading, expired, or deleted.
+  notFound,
+
+  /// 413: the upload is over the tier's size limit.
+  tooLarge,
+
+  /// 429: too many requests from this address.
+  rateLimited,
+
+  /// The source file changed since the upload started; it was aborted.
+  sourceChanged,
+
+  cancelled,
+
+  /// The payload or archive failed authentication or is unsafe to extract.
+  corrupted,
 }
 
-class UploadFilesSuccess extends RepositorySuccess {
-  UploadFilesSuccess({
-    required this.token,
-    required this.fileCode,
-    this.deleteToken,
-    this.encrypted = false,
-    super.message,
-  });
-
-  /// Share token for users (8-character code).
-  final String token;
-
-  /// Backend file code used by API calls.
-  final String fileCode;
-  final String? deleteToken;
-  final bool encrypted;
-}
-
-class UploadFilesFailure extends RepositoryFailure {
-  UploadFilesFailure({
-    super.statusCode,
-    super.message,
-    super.data,
-    this.reason = OdinFailureReason.unknown,
-  });
-
-  final OdinFailureReason reason;
-}
-
-class FetchFilesMetadataSuccess extends RepositorySuccess {
-  FetchFilesMetadataSuccess({required this.filesMetadata, super.message});
-
-  final FilesMetadata filesMetadata;
-}
-
-class FetchFilesMetadataFailure extends RepositoryFailure {
-  FetchFilesMetadataFailure({
-    super.statusCode,
-    super.message,
-    super.data,
-    this.reason = OdinFailureReason.unknown,
+final class OdinFailure {
+  const OdinFailure(
+    this.reason, {
+    this.message,
+    this.statusCode,
+    this.retryAfter,
   });
 
   final OdinFailureReason reason;
+  final String? message;
+  final int? statusCode;
+  final Duration? retryAfter;
+
+  @override
+  String toString() => message ?? reason.name;
 }
 
-class DownloadFileSuccess extends RepositorySuccess {
-  DownloadFileSuccess({
-    this.file,
-    this.directory,
-    this.extractedFiles = const <File>[],
-    this.encrypted = false,
-    super.message,
-  }) : assert(
-         file != null || directory != null,
-         'Either file or directory must be provided.',
-       );
-
-  final File? file;
-  final Directory? directory;
-  final List<File> extractedFiles;
-  final bool encrypted;
-
-  bool get extracted => directory != null;
-
-  String get outputPath => file?.path ?? directory!.path;
-}
-
-class DownloadFileFailure extends RepositoryFailure {
-  DownloadFileFailure({
-    super.statusCode,
-    super.message,
-    super.data,
-    this.reason = OdinFailureReason.unknown,
+final class UploadResult {
+  const UploadResult({
+    required this.code,
+    required this.ownerSecret,
+    required this.expiresAt,
   });
 
-  final OdinFailureReason reason;
-}
+  final ShareCode code;
 
-class FetchConfigSuccess extends RepositorySuccess {
-  FetchConfigSuccess({required this.config, super.message});
+  /// Deletes the file before it expires. Never leaves this device.
+  final String ownerSecret;
+  final DateTime expiresAt;
 
-  final Map<String, dynamic> config;
-}
-
-class FetchConfigFailure extends RepositoryFailure {
-  FetchConfigFailure({
-    super.statusCode,
-    super.message,
-    super.data,
-    this.reason = OdinFailureReason.unknown,
-  });
-
-  final OdinFailureReason reason;
+  @override
+  String toString() => 'UploadResult(${code.id})';
 }

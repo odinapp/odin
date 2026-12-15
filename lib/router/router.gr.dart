@@ -12,18 +12,48 @@ part of 'router.dart';
 
 /// generated route for
 /// [DownloadPage]
-class DownloadRoute extends PageRouteInfo<void> {
-  const DownloadRoute({List<PageRouteInfo>? children})
-    : super(DownloadRoute.name, initialChildren: children);
+class DownloadRoute extends PageRouteInfo<DownloadRouteArgs> {
+  DownloadRoute({Key? key, String? initialCode, List<PageRouteInfo>? children})
+    : super(
+        DownloadRoute.name,
+        args: DownloadRouteArgs(key: key, initialCode: initialCode),
+        initialChildren: children,
+      );
 
   static const String name = 'DownloadRoute';
 
   static PageInfo page = PageInfo(
     name,
     builder: (data) {
-      return const DownloadPage();
+      final args = data.argsAs<DownloadRouteArgs>(
+        orElse: () => const DownloadRouteArgs(),
+      );
+      return DownloadPage(key: args.key, initialCode: args.initialCode);
     },
   );
+}
+
+class DownloadRouteArgs {
+  const DownloadRouteArgs({this.key, this.initialCode});
+
+  final Key? key;
+
+  final String? initialCode;
+
+  @override
+  String toString() {
+    return 'DownloadRouteArgs{key: $key, initialCode: $initialCode}';
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! DownloadRouteArgs) return false;
+    return key == other.key && initialCode == other.initialCode;
+  }
+
+  @override
+  int get hashCode => key.hashCode ^ initialCode.hashCode;
 }
 
 /// generated route for

@@ -13,7 +13,6 @@ import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/constants/size.dart';
-import 'package:odin/services/logger.dart';
 import 'package:odin/utilities/byte_formatter.dart';
 import 'package:odin/utilities/debounce.dart';
 import 'package:odin/utilities/networking.dart';
@@ -25,58 +24,72 @@ import 'package:share_plus/share_plus.dart' as share_plus;
 
 part 'widgets/desktop_download_flow.dart';
 
-/// Plain-language hint for download failures (mobile + desktop).
-String friendlyDownloadError(String? raw) {
-  if (raw == null || raw.isEmpty) {
-    return 'Download failed. Please try again.';
-  }
-  final lower = raw.toLowerCase();
-  if (lower.contains('1102') ||
-      lower.contains('not found') ||
-      lower.contains('expired')) {
-    return 'This file is no longer available. It may have expired.';
-  }
-  if (lower.contains('503') ||
-      lower.contains('502') ||
-      lower.contains('unavailable') ||
-      lower.contains('service')) {
-    return 'Server is temporarily unavailable. Please try again later.';
-  }
-  if (lower.contains('network') || lower.contains('connection')) {
-    return 'No internet connection. Check your network and try again.';
-  }
-  if (lower.contains('cancel')) {
-    return 'Download was cancelled.';
-  }
-  return 'Download failed. Please try again.';
+/// Plain-language reason a download stopped (mobile + desktop).
+String downloadFailureMessage(core.OdinFailure? failure) {
+  return switch (failure?.reason) {
+    null => '',
+    core.OdinFailureReason.cancelled =>
+      'Download paused. Tap Download to carry on where it stopped.',
+    core.OdinFailureReason.corrupted =>
+      'The file failed its integrity check, so nothing was saved.',
+    core.OdinFailureReason.notFound =>
+      'This file is no longer available. It may have expired.',
+    core.OdinFailureReason.rateLimited =>
+      'Too many requests from this network. Wait a minute and try again.',
+    _ =>
+      'The download stopped. Check your connection and tap Download to carry '
+          'on.',
+  };
 }
 
-/// Plain-language hint for token lookup failures (mobile + desktop).
-String friendlyDownloadMetadataError(String? raw) {
-  if (raw == null || raw.isEmpty) {
-    return 'That token does not match anything we have. Check for typos and try again.';
-  }
-  final lower = raw.toLowerCase();
-  if (lower.contains('not found') || lower.contains('expired')) {
-    return 'This link or token is wrong or has expired. Ask the sender for a new one.';
-  }
-  if (lower.contains('network') || lower.contains('connection')) {
-    return 'No internet connection. Check your network and try again.';
-  }
-  return raw;
+/// Plain-language reason a link or code could not be opened.
+String lookupFailureMessage(core.OdinFailure? failure) {
+  return switch (failure?.reason) {
+    null => '',
+    core.OdinFailureReason.invalidRequest =>
+      failure?.message ?? 'That is not a valid link or code.',
+    core.OdinFailureReason.wrongCode => "That code doesn't match this file.",
+    core.OdinFailureReason.notFound =>
+      'No file uses this code. It may have expired, or the code has a typo.',
+    core.OdinFailureReason.rateLimited =>
+      'Too many tries from this network. Wait a minute and try again.',
+    core.OdinFailureReason.corrupted =>
+      'This file looks damaged. Ask the sender to share it again.',
+    _ => 'Could not reach Odin. Check your connection and try again.',
+  };
 }
 
-/// [totalFileSize] from the API is a byte count as a string; formats for display.
-String formatDownloadTotalFileSize(String? totalFileSize) {
-  if (totalFileSize == null || totalFileSize.isEmpty) return '';
-  final bytes = int.tryParse(totalFileSize);
-  if (bytes == null) return totalFileSize;
-  return formatBytes(bytes, bytes < 1024 ? 0 : 1);
+/// One line about a share, e.g. `3 files · 12.4 MB` or `photo.jpg · 2 MB`.
+String fileInfoSummary(core.FileInfo info) {
+  final size = formatBytes(info.size, info.size < 1024 ? 0 : 1);
+  final what = info.fileCount == 1 && info.files.isNotEmpty
+      ? _basename(info.files.first.path)
+      : info.fileCount == 1
+      ? '1 file'
+      : '${info.fileCount} files';
+  return '$what · $size';
 }
+
+/// The files to share again after a download.
+List<share_plus.XFile> downloadedFiles(core.DownloadResult r) {
+  if (!r.extracted) return [share_plus.XFile(r.path)];
+  final dir = Directory(r.path);
+  if (!dir.existsSync()) return const [];
+  return dir
+      .listSync(recursive: true)
+      .whereType<File>()
+      .map((f) => share_plus.XFile(f.path))
+      .toList();
+}
+
+String _basename(String path) => path.split(RegExp(r'[/\\]')).last;
 
 @RoutePage()
 class DownloadPage extends StatefulWidget {
-  const DownloadPage({super.key});
+  const DownloadPage({super.key, this.initialCode});
+
+  /// A link or code to open right away, e.g. from an App Link.
+  final String? initialCode;
 
   @override
   State<DownloadPage> createState() => _DownloadPageState();
@@ -88,19 +101,36 @@ class _DownloadPageState extends State<DownloadPage> {
     oApp.currentContext = context;
     final OColor color = OColor.withContext(context);
 
-    return Scaffold(
-      backgroundColor: color.background,
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [color.background, color.backgroundContainer],
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) return;
+        final notifier = locator<OdinNotifier>();
+        if (notifier.apiStatus == ApiStatus.loading) {
+          notifier.cancelCurrentRequest();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: color.background,
+        body: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: [color.background, color.backgroundContainer],
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+            ),
           ),
+          child: isMobileLayout(context)
+              ? _MobileDownloadBody(
+                  key: ValueKey(widget.initialCode),
+                  color: color,
+                  initialCode: widget.initialCode,
+                )
+              : _DesktopDownloadBody(
+                  key: ValueKey(widget.initialCode),
+                  color: color,
+                  initialCode: widget.initialCode,
+                ),
         ),
-        child: isMobileLayout(context)
-            ? _MobileDownloadBody(color: color)
-            : _DesktopDownloadBody(color: color),
       ),
     );
   }
@@ -109,9 +139,10 @@ class _DownloadPageState extends State<DownloadPage> {
 // ── Mobile: single stateful body handles all states ─────────────────────────
 
 class _MobileDownloadBody extends StatefulWidget {
-  const _MobileDownloadBody({required this.color});
+  const _MobileDownloadBody({super.key, required this.color, this.initialCode});
 
   final OColor color;
+  final String? initialCode;
 
   @override
   State<_MobileDownloadBody> createState() => _MobileDownloadBodyState();
@@ -120,7 +151,6 @@ class _MobileDownloadBody extends StatefulWidget {
 class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
   late final TextEditingController _controller;
   late final FocusNode _focusNode;
-  String _token = '';
   final ODebounce _debounce = ODebounce(const Duration(milliseconds: 400));
 
   OColor get color => widget.color;
@@ -128,19 +158,21 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
   @override
   void initState() {
     super.initState();
-    _controller = TextEditingController();
+    _controller = TextEditingController(text: widget.initialCode);
     _focusNode = FocusNode();
     // Clear download result immediately so the first frame never shows a stale
     // success UI from a prior session on the same [OdinNotifier].
-    final n = locator<OdinNotifier>();
-    n.downloadFileSuccess = null;
-    n.downloadFileFailure = null;
+    locator<OdinNotifier>().resetDownload();
     // Reset stale status from a previous upload/download — deferred to avoid
     // calling notifyListeners() during an ongoing build.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        locator<OdinNotifier>().apiStatus = ApiStatus.init;
-        locator<OdinNotifier>().miniApiStatus = ApiStatus.init;
+      if (!mounted) return;
+      final n = locator<OdinNotifier>();
+      n.apiStatus = ApiStatus.init;
+      n.miniApiStatus = ApiStatus.init;
+      if (_controller.text.isNotEmpty) {
+        n.lookUp(_controller.text);
+      } else {
         _focusNode.requestFocus();
       }
     });
@@ -154,15 +186,8 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
     super.dispose();
   }
 
-  Future<void> _fetchMetadata() async {
-    await locator<OdinNotifier>().fetchFilesMetadata(_token, (c, t) {});
-  }
-
-  Future<void> _download() async {
-    final filePath = await locator<OdinNotifier>().getSaveDirectory();
-    await locator<OdinNotifier>().downloadFile(_token, filePath, (c, t) {
-      logger.d('Downloaded $c/$t');
-    });
+  void _onChanged(String value) {
+    _debounce.call(() => locator<OdinNotifier>().lookUp(value));
   }
 
   @override
@@ -171,150 +196,158 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
     final miniStatus = notifier.miniApiStatus;
     final apiStatus = notifier.apiStatus;
 
-    // Download completed — [downloadFile] never sets [apiStatus.success] (that
+    // Download completed — [download] never sets [apiStatus.success] (that
     // would swap desktop into the metadata success layout); use result state.
-    if (notifier.downloadFileSuccess != null) {
+    if (notifier.downloadResult != null) {
       return _MobileDownloadSuccess(color: color);
     }
 
     return mobileClampedTextScale(
       context,
       child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: 16),
-              mobileToolbarIconButton(
-                context: context,
-                onPressed: () => locator<AppRouter>().pop(),
-                tooltip: oApp.currentConfig?.token.backButtonText ?? 'Back',
-                icon: SvgPicture.asset(
-                  oImage.arrowLeft,
-                  width: 20,
-                  height: 20,
-                  colorFilter: ColorFilter.mode(
-                    color.secondaryOnBackground,
-                    BlendMode.srcIn,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 32),
-              Text(
-                oApp.currentConfig?.token.title ?? 'Receive files',
-                style: GoogleFonts.inter(
-                  color: color.secondary,
-                  fontSize: 36,
-                  fontWeight: FontWeight.w900,
-                  height: 1.1,
-                  letterSpacing: -0.5,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                oApp.currentConfig?.token.description ??
-                    'Paste the token someone sent you. '
-                        'We verify it before you download.',
-                style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w400,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 28),
-              // Token input — 8-box OTP style
-              _TokenBoxInput(
-                color: color,
-                controller: _controller,
-                focusNode: _focusNode,
-                miniStatus: miniStatus,
-                onChanged: (value) {
-                  setState(() => _token = value);
-                  if (value.length >= 6) {
-                    _debounce.call(_fetchMetadata);
-                  } else {
-                    locator<OdinNotifier>().miniApiStatus = ApiStatus.init;
-                  }
-                },
-              ),
-              // Metadata / error hint
-              if (miniStatus == ApiStatus.success) ...[
-                const SizedBox(height: 10),
-                _MobileMetadataHint(color: color),
-              ] else if (miniStatus == ApiStatus.failed) ...[
-                const SizedBox(height: 8),
-                Text(
-                  friendlyDownloadMetadataError(
-                    notifier.fetchFilesMetadataFailure?.message,
-                  ),
-                  style: GoogleFonts.inter(
-                    color: color.error,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
-              ],
-              const Spacer(),
-              // Download progress
-              if (apiStatus == ApiStatus.loading) ...[
-                _MobileDownloadProgress(
-                  color: color,
-                  progress: notifier.progress,
-                  percentage: notifier.progressPercentage,
-                ),
-                const SizedBox(height: 12),
-              ],
-              // Download button
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  onPressed: miniStatus == ApiStatus.success ? _download : null,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: color.primary,
-                    disabledBackgroundColor: const Color(0xFF2A2A2A),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    elevation: 0,
-                  ),
-                  child: apiStatus == ApiStatus.loading
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ),
-                        )
-                      : Text(
-                          oApp.currentConfig?.token.primaryButtonText ??
-                              'Download files',
-                          style: GoogleFonts.inter(
-                            color: miniStatus == ApiStatus.success
-                                ? Colors.white
-                                : color.secondaryOnBackground,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                          ),
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: IntrinsicHeight(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SizedBox(height: 16),
+                    mobileToolbarIconButton(
+                      context: context,
+                      onPressed: () {
+                        if (apiStatus == ApiStatus.loading) {
+                          notifier.cancelCurrentRequest();
+                        }
+                        locator<AppRouter>().pop();
+                      },
+                      tooltip:
+                          oApp.currentConfig?.token.backButtonText ?? 'Back',
+                      icon: SvgPicture.asset(
+                        oImage.arrowLeft,
+                        width: 20,
+                        height: 20,
+                        colorFilter: ColorFilter.mode(
+                          color.secondaryOnBackground,
+                          BlendMode.srcIn,
                         ),
+                      ),
+                    ),
+                    const SizedBox(height: 32),
+                    Text(
+                      oApp.currentConfig?.token.title ?? 'Receive files',
+                      style: GoogleFonts.inter(
+                        color: color.secondary,
+                        fontSize: 36,
+                        fontWeight: FontWeight.w900,
+                        height: 1.1,
+                        letterSpacing: -0.5,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'Paste the link or type the code someone sent you. '
+                      'The file is decrypted on this device.',
+                      style: GoogleFonts.inter(
+                        color: color.secondaryOnBackground,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w400,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 28),
+                    _CodeInput(
+                      color: color,
+                      controller: _controller,
+                      focusNode: _focusNode,
+                      miniStatus: miniStatus,
+                      enabled: apiStatus != ApiStatus.loading,
+                      onChanged: _onChanged,
+                    ),
+                    // Metadata / error hint
+                    if (miniStatus == ApiStatus.success) ...[
+                      const SizedBox(height: 10),
+                      _MobileMetadataHint(color: color),
+                    ] else if (miniStatus == ApiStatus.failed) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        lookupFailureMessage(notifier.fileInfoFailure),
+                        style: GoogleFonts.inter(
+                          color: color.error,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w400,
+                        ),
+                      ),
+                    ],
+                    const Spacer(),
+                    // Download progress
+                    if (apiStatus == ApiStatus.loading) ...[
+                      _MobileDownloadProgress(
+                        color: color,
+                        progress: notifier.progress,
+                        percentage: notifier.progressPercentage,
+                        onCancel: notifier.cancelCurrentRequest,
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    // Download button
+                    SizedBox(
+                      width: double.infinity,
+                      height: 52,
+                      child: ElevatedButton(
+                        onPressed:
+                            miniStatus == ApiStatus.success &&
+                                apiStatus != ApiStatus.loading
+                            ? notifier.download
+                            : null,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: color.primary,
+                          disabledBackgroundColor: const Color(0xFF2A2A2A),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          elevation: 0,
+                        ),
+                        child: apiStatus == ApiStatus.loading
+                            ? const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : Text(
+                                oApp.currentConfig?.token.primaryButtonText ??
+                                    'Download files',
+                                style: GoogleFonts.inter(
+                                  color: miniStatus == ApiStatus.success
+                                      ? Colors.white
+                                      : color.secondaryOnBackground,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                      ),
+                    ),
+                    if (notifier.downloadFailure != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        downloadFailureMessage(notifier.downloadFailure),
+                        style: GoogleFonts.inter(
+                          color: color.error,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w400,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 24),
+                  ],
                 ),
               ),
-              if (notifier.downloadFileFailure != null) ...[
-                const SizedBox(height: 10),
-                Text(
-                  friendlyDownloadError(notifier.downloadFileFailure?.message),
-                  style: GoogleFonts.inter(
-                    color: color.error,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
-              ],
-              const SizedBox(height: 24),
-            ],
+            ),
           ),
         ),
       ),
@@ -329,11 +362,13 @@ class _MobileDownloadProgress extends StatelessWidget {
     required this.color,
     required this.progress,
     required this.percentage,
+    required this.onCancel,
   });
 
   final OColor color;
   final double progress;
   final int percentage;
+  final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -352,6 +387,7 @@ class _MobileDownloadProgress extends StatelessWidget {
                 fontWeight: FontWeight.w500,
               ),
             ),
+            const Spacer(),
             if (hasProgress)
               Text(
                 '$percentage%',
@@ -361,6 +397,17 @@ class _MobileDownloadProgress extends StatelessWidget {
                   fontWeight: FontWeight.w600,
                 ),
               ),
+            TextButton(
+              onPressed: onCancel,
+              child: Text(
+                'Cancel',
+                style: GoogleFonts.inter(
+                  color: color.secondaryOnBackground,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
           ],
         ),
         const SizedBox(height: 6),
@@ -387,21 +434,13 @@ class _MobileMetadataHint extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final metadata = Provider.of<OdinNotifier>(
-      context,
-    ).fetchFilesMetadataSuccess?.filesMetadata;
-    if (metadata == null) return const SizedBox.shrink();
+    final info = Provider.of<OdinNotifier>(context).fileInfo;
+    if (info == null) return const SizedBox.shrink();
 
-    final fileCount = metadata.fileCount ?? metadata.displayFiles?.length ?? 0;
-    final totalSize = formatDownloadTotalFileSize(
-      metadata.displayTotalFileSize,
-    );
-    final fileLabel = fileCount == 1 ? '1 file' : '$fileCount files';
-    final names = (metadata.displayFiles ?? const [])
-        .map((file) => file.path ?? '')
-        .where((path) => path.isNotEmpty)
-        .take(3)
-        .toList(growable: false);
+    final fileCount = info.fileCount;
+    final names = info.fileCount == 1
+        ? const <String>[]
+        : info.files.map((f) => f.path).take(3).toList(growable: false);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -410,12 +449,16 @@ class _MobileMetadataHint extends StatelessWidget {
           children: [
             Icon(Icons.check_circle_rounded, color: color.primary, size: 14),
             const SizedBox(width: 6),
-            Text(
-              '$fileLabel · $totalSize — ready to download',
-              style: GoogleFonts.inter(
-                color: color.primary,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
+            Expanded(
+              child: Text(
+                '${fileInfoSummary(info)} — ready to download',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.inter(
+                  color: color.primary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ],
@@ -463,25 +506,16 @@ class _MobileDownloadSuccess extends StatefulWidget {
 class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
   OColor get color => widget.color;
 
-  String _subtitle(core.DownloadFileSuccess success) {
-    if (success.extracted) {
-      final count = success.extractedFiles.length;
-      final dirName = success.directory!.path.split(RegExp(r'[/\\]')).last;
-      return count == 1
-          ? 'Extracted 1 file to $dirName'
-          : 'Extracted $count files to $dirName';
-    }
-    if (success.file != null) {
-      return 'Saved as ${success.file!.path.split(RegExp(r'[/\\]')).last}';
-    }
-    return 'Your files are saved on this device.';
+  String _subtitle(core.DownloadResult r) {
+    if (!r.extracted) return 'Saved as ${_basename(r.path)}';
+    final count = r.info.fileCount;
+    return count == 1
+        ? 'Extracted 1 file to ${_basename(r.path)}'
+        : 'Extracted $count files to ${_basename(r.path)}';
   }
 
-  Future<void> _openFile(core.DownloadFileSuccess success) async {
-    final path = success.extracted
-        ? success.directory!.path
-        : success.file!.path;
-    final result = await OpenFilex.open(path);
+  Future<void> _openFile(core.DownloadResult success) async {
+    final result = await OpenFilex.open(success.path);
     if (result.type != ResultType.done && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not open: ${result.message}')),
@@ -490,7 +524,7 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
   }
 
   Future<void> _share(
-    core.DownloadFileSuccess success,
+    core.DownloadResult success,
     BuildContext btnContext,
   ) async {
     final box = btnContext.findRenderObject() as RenderBox?;
@@ -498,9 +532,15 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
         ? null
         : box.localToGlobal(Offset.zero) & box.size;
 
-    final xfiles = success.extracted
-        ? success.extractedFiles.map((f) => share_plus.XFile(f.path)).toList()
-        : [share_plus.XFile(success.file!.path)];
+    final xfiles = downloadedFiles(success);
+    if (xfiles.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('No files to share.')));
+      }
+      return;
+    }
 
     final result = await share_plus.Share.shareXFiles(
       xfiles,
@@ -518,7 +558,7 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
 
   @override
   Widget build(BuildContext context) {
-    final success = Provider.of<OdinNotifier>(context).downloadFileSuccess;
+    final success = Provider.of<OdinNotifier>(context).downloadResult;
 
     return mobileClampedTextScale(
       context,
@@ -665,20 +705,17 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
   }
 }
 
-// ── Token box input ───────────────────────────────────────────────────────────
+// ── Link or code input ───────────────────────────────────────────────────────
 
-class _TokenBoxInput extends StatefulWidget {
-  const _TokenBoxInput({
+class _CodeInput extends StatefulWidget {
+  const _CodeInput({
     required this.color,
     required this.controller,
     required this.focusNode,
     required this.miniStatus,
     required this.onChanged,
-    this.boxWidth = 36,
-    this.boxHeight = 54,
-    this.glyphFontSize = 20,
-    this.boxRadius = 10,
-    this.boxGap = 10,
+    this.enabled = true,
+    this.fontSize = 16,
   });
 
   final OColor color;
@@ -686,25 +723,17 @@ class _TokenBoxInput extends StatefulWidget {
   final FocusNode focusNode;
   final ApiStatus? miniStatus;
   final ValueChanged<String> onChanged;
-  final double boxWidth;
-  final double boxHeight;
-  final double glyphFontSize;
-  final double boxRadius;
-  final double boxGap;
-
-  static double totalRowWidth({required double boxWidth, required double gap}) {
-    return 8 * boxWidth + 7 * gap;
-  }
+  final bool enabled;
+  final double fontSize;
 
   @override
-  State<_TokenBoxInput> createState() => _TokenBoxInputState();
+  State<_CodeInput> createState() => _CodeInputState();
 }
 
-class _TokenBoxInputState extends State<_TokenBoxInput>
+class _CodeInputState extends State<_CodeInput>
     with SingleTickerProviderStateMixin {
   late final AnimationController _shakeController;
   late final Animation<double> _shakeAnim;
-  ApiStatus? _prevStatus;
 
   @override
   void initState() {
@@ -726,14 +755,13 @@ class _TokenBoxInputState extends State<_TokenBoxInput>
   }
 
   @override
-  void didUpdateWidget(_TokenBoxInput oldWidget) {
+  void didUpdateWidget(_CodeInput oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.miniStatus == ApiStatus.failed &&
-        _prevStatus != ApiStatus.failed &&
+        oldWidget.miniStatus != ApiStatus.failed &&
         !MediaQuery.disableAnimationsOf(context)) {
       _shakeController.forward(from: 0);
     }
-    _prevStatus = widget.miniStatus;
   }
 
   @override
@@ -742,12 +770,26 @@ class _TokenBoxInputState extends State<_TokenBoxInput>
     super.dispose();
   }
 
+  Future<void> _paste() async {
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim();
+    if (!mounted || !widget.enabled || text == null || text.isEmpty) return;
+    widget.controller.text = text;
+    widget.onChanged(text);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final text = widget.controller.text;
-    final isSuccess = widget.miniStatus == ApiStatus.success;
-    final isFailed = widget.miniStatus == ApiStatus.failed;
-    final isLoading = widget.miniStatus == ApiStatus.loading;
+    final color = widget.color;
+    final status = widget.miniStatus;
+    final borderColor = switch (status) {
+      ApiStatus.success => color.primary,
+      ApiStatus.failed => color.error,
+      _ => color.borderSubtleOnBackground,
+    };
+    OutlineInputBorder border(Color c, double w) => OutlineInputBorder(
+      borderRadius: BorderRadius.circular(12),
+      borderSide: BorderSide(color: c, width: w),
+    );
 
     return AnimatedBuilder(
       animation: _shakeAnim,
@@ -755,176 +797,64 @@ class _TokenBoxInputState extends State<_TokenBoxInput>
         offset: Offset(_shakeAnim.value, 0),
         child: child,
       ),
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          // Visual boxes only — taps hit the real TextField layered above.
-          ExcludeSemantics(
-            child: IgnorePointer(
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: List.generate(8, (i) {
-                  final hasChar = i < text.length;
-                  final isActive =
-                      i == text.length && !isSuccess && !isFailed && !isLoading;
-
-                  final Color borderColor;
-                  if (isSuccess) {
-                    borderColor = widget.color.primary;
-                  } else if (isFailed) {
-                    borderColor = widget.color.error;
-                  } else if (isActive) {
-                    borderColor = widget.color.primary.withValues(alpha: 0.55);
-                  } else if (hasChar) {
-                    borderColor = widget.color.borderSubtleOnBackground;
-                  } else {
-                    borderColor = widget.color.secondaryContainerOnBackground;
-                  }
-
-                  final Color bgColor = hasChar
-                      ? isSuccess
-                            ? widget.color.primary.withValues(alpha: 0.1)
-                            : widget.color.secondaryContainerOnBackground
-                      : widget.color.cardOnBackground;
-
-                  return AnimatedContainer(
-                    duration: const Duration(milliseconds: 120),
-                    curve: Curves.easeOut,
-                    width: widget.boxWidth,
-                    height: widget.boxHeight,
-                    decoration: BoxDecoration(
-                      color: bgColor,
-                      borderRadius: BorderRadius.circular(widget.boxRadius),
-                      border: Border.all(
-                        color: borderColor,
-                        width: isActive || isSuccess ? 1.5 : 1,
-                      ),
-                    ),
-                    alignment: Alignment.center,
-                    child: hasChar
-                        ? Text(
-                            text[i],
-                            style: GoogleFonts.inter(
-                              color: isSuccess
-                                  ? widget.color.primary
-                                  : widget.color.secondary,
-                              fontSize: widget.glyphFontSize,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          )
-                        : isActive
-                        ? _BlinkingCursor(color: widget.color.primary)
-                        : isLoading && i < 8
-                        ? null
-                        : null,
-                  );
-                }),
-              ),
-            ),
+      child: TextField(
+        controller: widget.controller,
+        focusNode: widget.focusNode,
+        enabled: widget.enabled,
+        onChanged: widget.onChanged,
+        autocorrect: false,
+        enableSuggestions: false,
+        keyboardType: TextInputType.url,
+        textCapitalization: TextCapitalization.characters,
+        inputFormatters: [LengthLimitingTextInputFormatter(1024)],
+        style: GoogleFonts.jetBrainsMono(
+          color: status == ApiStatus.success ? color.primary : color.secondary,
+          fontSize: widget.fontSize,
+          fontWeight: FontWeight.w600,
+        ),
+        cursorColor: color.primary,
+        decoration: InputDecoration(
+          labelText: 'Link or code',
+          labelStyle: GoogleFonts.inter(color: color.secondaryOnBackground),
+          floatingLabelStyle: GoogleFonts.inter(color: color.primary),
+          hintText: 'Paste a link or type a code',
+          hintStyle: GoogleFonts.inter(
+            color: color.secondaryOnBackground.withValues(alpha: 0.5),
+            fontSize: widget.fontSize,
           ),
-          Positioned(
-            left: 0,
-            right: 0,
-            top: 0,
-            height: widget.boxHeight,
-            child: Opacity(
-              opacity: 0,
-              child: Semantics(
-                textField: true,
-                label: oApp.currentConfig?.token.title ?? 'Share token',
-                hint: 'Paste token',
-                value: text,
-                child: ExcludeSemantics(
-                  child: TextField(
-                    controller: widget.controller,
-                    focusNode: widget.focusNode,
-                    textCapitalization: TextCapitalization.none,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    showCursor: false,
-                    style: const TextStyle(
-                      color: Colors.transparent,
-                      fontSize: 1,
+          filled: true,
+          fillColor: color.cardOnBackground,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: 18,
+          ),
+          enabledBorder: border(borderColor, 1),
+          disabledBorder: border(borderColor.withValues(alpha: 0.5), 1),
+          focusedBorder: border(
+            status == ApiStatus.failed ? color.error : color.primary,
+            1.5,
+          ),
+          suffixIcon: status == ApiStatus.loading
+              ? Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: color.primary,
                     ),
-                    decoration: const InputDecoration.collapsed(hintText: ''),
-                    inputFormatters: [
-                      LengthLimitingTextInputFormatter(1024),
-                      FilteringTextInputFormatter.allow(
-                        RegExp(r'[a-zA-Z0-9:/?&=#._-]'),
-                      ),
-                    ],
-                    onChanged: widget.onChanged,
+                  ),
+                )
+              : IconButton(
+                  tooltip: 'Paste',
+                  onPressed: widget.enabled ? _paste : null,
+                  icon: Icon(
+                    Icons.content_paste_rounded,
+                    color: color.secondaryOnBackground,
+                    size: 20,
                   ),
                 ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _BlinkingCursor extends StatefulWidget {
-  const _BlinkingCursor({required this.color});
-  final Color color;
-
-  @override
-  State<_BlinkingCursor> createState() => _BlinkingCursorState();
-}
-
-class _BlinkingCursorState extends State<_BlinkingCursor>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 530),
-    );
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _controller.stop();
-    } else if (!_controller.isAnimating) {
-      _controller.repeat(reverse: true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (MediaQuery.disableAnimationsOf(context)) {
-      return Container(
-        width: 2,
-        height: 22,
-        decoration: BoxDecoration(
-          color: widget.color,
-          borderRadius: BorderRadius.circular(1),
-        ),
-      );
-    }
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (_, _) => Opacity(
-        opacity: _controller.value > 0.5 ? 1.0 : 0.0,
-        child: Container(
-          width: 2,
-          height: 22,
-          decoration: BoxDecoration(
-            color: widget.color,
-            borderRadius: BorderRadius.circular(1),
-          ),
         ),
       ),
     );

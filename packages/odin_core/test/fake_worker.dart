@@ -1,0 +1,420 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:odin_core/odin_core.dart';
+
+/// An in-memory stand-in for `odin-worker`'s v3 routes, with the same paths,
+/// bearer auth, status codes and JSON. Every request is logged as
+/// `METHOD path` in [log]; payload `Range` headers go to [ranges].
+final class FakeWorker {
+  FakeWorker._(this._server) {
+    _server.listen(_handle);
+  }
+
+  static Future<FakeWorker> start() async =>
+      FakeWorker._(await HttpServer.bind(InternetAddress.loopbackIPv4, 0));
+
+  final HttpServer _server;
+  final records = <String, _Record>{};
+  final _issuedTokens = <String, _IssuedToken>{};
+  final expiredTokens = <String>{};
+  final infoOverrides = <String, Object>{};
+  final log = <String>[];
+  final ranges = <String?>[];
+
+  int failCompleteNotFoundCount = 0;
+  int failPayloadNotFoundCount = 0;
+  bool ignoreRange = false;
+  bool force416 = false;
+  String? overrideContentRange;
+  bool omitContentRange = false;
+  int? forceNextStatus;
+  String? forceNextError;
+  Map<String, String>? forceNextHeaders;
+  int? overrideInitPartSize;
+  Future<void> Function(String id, int partNumber)? onPartComplete;
+  Duration payloadChunkDelay = Duration.zero;
+  bool lastPayloadAborted = false;
+  int lastPayloadBytesSent = 0;
+
+  static const _maxManifestB64 = 87382;
+
+  Uri get baseUri => Uri.parse('http://127.0.0.1:${_server.port}/');
+
+  Future<void> close() => _server.close(force: true);
+
+  void expireToken(String id) => expiredTokens.add(id);
+
+  void corruptPayloadByte(String id, int index) {
+    final blob = records[id]!.blob!;
+    blob[index] ^= 0xff;
+  }
+
+  void expireRecord(String id) {
+    records[id]!.expiresAt = DateTime.now().toUtc().subtract(
+      const Duration(seconds: 1),
+    );
+  }
+
+  List<int> partsPut(String id) => [
+    for (final l in log)
+      if (RegExp('^PUT /api/v3/uploads/$id/parts/(\\d+)\$').firstMatch(l)
+          case final m?)
+        int.parse(m[1]!),
+  ];
+
+  static const _alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  final _random = Random();
+
+  String _token(int n) => String.fromCharCodes(
+    List.generate(n, (_) => _alphabet.codeUnitAt(_random.nextInt(32))),
+  );
+
+  Future<void> _handle(HttpRequest req) async {
+    final path = req.uri.path;
+    log.add('${req.method} $path');
+    final res = req.response;
+    try {
+      if (forceNextStatus != null) {
+        final status = forceNextStatus!;
+        final err = forceNextError ?? 'forced error';
+        final headers = forceNextHeaders;
+        forceNextStatus = null;
+        forceNextError = null;
+        forceNextHeaders = null;
+        await req.drain<void>();
+        headers?.forEach((k, v) => res.headers.set(k, v));
+        return _error(res, status, err);
+      }
+      RegExpMatch? m;
+      if (path == '/api/v3/config' && req.method == 'GET') {
+        return _json(res, 200, {'partSize': partSize, 'chunkSize': chunkPt});
+      }
+      if (path == '/api/v3/uploads' && req.method == 'POST') {
+        return await _init(req);
+      }
+      m = RegExp(
+        r'^/api/v3/uploads/([0-9A-Z]{8})/parts/(\d+)$',
+      ).firstMatch(path);
+      if (m != null && req.method == 'PUT') {
+        return await _part(req, m[1]!, int.parse(m[2]!));
+      }
+      m = RegExp(r'^/api/v3/uploads/([0-9A-Z]{8})/complete$').firstMatch(path);
+      if (m != null && req.method == 'POST') return await _complete(req, m[1]!);
+      m = RegExp(r'^/api/v3/uploads/([0-9A-Z]{8})$').firstMatch(path);
+      if (m != null && req.method == 'DELETE') return _delete(req, m[1]!);
+      m = RegExp(r'^/api/v3/files/([0-9A-Z]{8})$').firstMatch(path);
+      if (m != null && req.method == 'GET') {
+        if (infoOverrides.containsKey(m[1]!)) {
+          return _json(res, 200, infoOverrides[m[1]!]!);
+        }
+        final rec = _complete_(m[1]!);
+        if (rec == null) return _error(res, 404, 'not found');
+        return _json(res, 200, {
+          'v': 3,
+          'salt': rec.salt,
+          'manifest': rec.manifest,
+          'ctSize': rec.ctSize,
+          'expiresAt': rec.expiresAt!.toIso8601String(),
+        });
+      }
+      m = RegExp(r'^/api/v3/files/([0-9A-Z]{8})/payload$').firstMatch(path);
+      if (m != null && req.method == 'GET') return await _payload(req, m[1]!);
+      return _error(res, 404, 'not found');
+    } on Object catch (e) {
+      try {
+        _error(res, 500, '$e');
+      } on Object {
+        // The client went away.
+      }
+    }
+  }
+
+  _Record? _complete_(String id) {
+    final rec = records[id];
+    if (rec == null || rec.expiresAt == null) return null;
+    if (!rec.expiresAt!.isAfter(DateTime.now().toUtc())) return null;
+    return rec;
+  }
+
+  String _bearer(HttpRequest req) {
+    final h = req.headers.value('authorization') ?? '';
+    return h.startsWith('Bearer ') ? h.substring(7).trim() : '';
+  }
+
+  /// Mirrors the worker's 128 KiB JSON cap, checked before the body is read.
+  Future<Map<String, dynamic>?> _jsonBody(HttpRequest req) async {
+    if (req.contentLength < 0) {
+      await req.drain<void>();
+      _error(req.response, 411, 'Content-Length required');
+      return null;
+    }
+    if (req.contentLength > 128 * 1024) {
+      await req.drain<void>();
+      _error(req.response, 413, 'request body too large');
+      return null;
+    }
+    try {
+      final text = await utf8.decodeStream(req);
+      return jsonDecode(text) as Map<String, dynamic>;
+    } on Object {
+      _error(req.response, 400, 'invalid JSON');
+      return null;
+    }
+  }
+
+  Future<void> _init(HttpRequest req) async {
+    final body = await _jsonBody(req);
+    if (body == null) return;
+    final ctSize = body['ctSize'];
+    final salt = body['salt'];
+    final manifest = body['manifest'];
+    final b64 = RegExp(r'^[A-Za-z0-9_-]+$');
+    if (ctSize is! int || ctSize < 16) {
+      return _error(req.response, 400, 'invalid ctSize');
+    }
+    if (salt is! String || salt.length != 22 || !b64.hasMatch(salt)) {
+      return _error(req.response, 400, 'invalid salt');
+    }
+    if (manifest is! String ||
+        manifest.length > _maxManifestB64 ||
+        !b64.hasMatch(manifest)) {
+      return _error(req.response, 400, 'invalid manifest');
+    }
+    if (ctSize > ctLen(100 * 1024 * 1024)) {
+      return _error(req.response, 413, 'file too large for tier');
+    }
+    if (body['expiryDays'] != 1) {
+      return _error(req.response, 400, 'expiryDays not allowed for tier');
+    }
+    final id = _token(8);
+    final partCount = partCountFor(ctSize);
+    final uploadToken = _token(40);
+    final rec = records[id] = _Record(
+      ctSize: ctSize,
+      partCount: partCount,
+      salt: salt,
+      manifest: manifest,
+      ownerSecret: _token(43),
+      uploadToken: uploadToken,
+      expiryDays: 1,
+    );
+    _issuedTokens[id] = _IssuedToken(
+      uploadToken: uploadToken,
+      ctSize: ctSize,
+      partCount: partCount,
+    );
+    _json(req.response, 200, {
+      'id': id,
+      'ownerSecret': rec.ownerSecret,
+      'uploadToken': rec.uploadToken,
+      'partSize': overrideInitPartSize ?? partSize,
+      'partCount': rec.partCount,
+    });
+  }
+
+  Future<void> _part(HttpRequest req, String id, int n) async {
+    final token = _issuedTokens[id];
+    if (token == null ||
+        expiredTokens.contains(id) ||
+        _bearer(req) != token.uploadToken) {
+      await req.drain<void>();
+      return _error(req.response, 401, 'invalid upload token');
+    }
+    if (n < 1 || n > token.partCount) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'invalid part number');
+    }
+    if (req.contentLength < 0) {
+      await req.drain<void>();
+      return _error(req.response, 411, 'Content-Length required');
+    }
+    final expected = n < token.partCount
+        ? partSize
+        : token.ctSize - (token.partCount - 1) * partSize;
+    final builder = BytesBuilder(copy: false);
+    await req.forEach(builder.add);
+    if (req.contentLength != expected || builder.length != expected) {
+      return _error(
+        req.response,
+        400,
+        'part $n must be exactly $expected bytes',
+      );
+    }
+    final rec = records[id];
+    if (rec == null) {
+      return _error(req.response, 400, 'part upload failed');
+    }
+    final bytes = builder.takeBytes();
+    final etag =
+        'etag-$n-${bytes.fold<int>(0, (a, b) => (a * 31 + b) & 0xffffff)}';
+    rec.parts[n] = (bytes, etag);
+    await onPartComplete?.call(id, n);
+    _json(req.response, 200, {'n': n, 'etag': etag});
+  }
+
+  Future<void> _complete(HttpRequest req, String id) async {
+    final token = _issuedTokens[id];
+    if (token == null ||
+        expiredTokens.contains(id) ||
+        _bearer(req) != token.uploadToken) {
+      await req.drain<void>();
+      return _error(req.response, 401, 'invalid upload token');
+    }
+    final body = await _jsonBody(req);
+    if (body == null) return;
+    final parts = body['parts'];
+    if (parts is! List || parts.isEmpty) {
+      return _error(req.response, 400, 'invalid parts');
+    }
+    if (failCompleteNotFoundCount > 0) {
+      failCompleteNotFoundCount--;
+      return _error(req.response, 404, 'not found');
+    }
+    final rec = records[id];
+    if (rec == null) {
+      return _error(req.response, 404, 'not found');
+    }
+    if (rec.expiresAt != null) {
+      return _json(req.response, 200, {
+        'id': id,
+        'expiresAt': rec.expiresAt!.toIso8601String(),
+      });
+    }
+    final blob = BytesBuilder(copy: false);
+    for (final p in parts.cast<Map<String, dynamic>>()) {
+      final stored = rec.parts[p['n']];
+      if (stored == null || stored.$2 != p['etag']) {
+        return _error(req.response, 400, 'could not complete upload');
+      }
+      blob.add(stored.$1);
+    }
+    if (blob.length != rec.ctSize) {
+      records.remove(id);
+      return _error(req.response, 422, 'stored ${blob.length} bytes');
+    }
+    rec
+      ..blob = blob.takeBytes()
+      ..parts.clear()
+      ..expiresAt = DateTime.now().toUtc().add(Duration(days: rec.expiryDays));
+    _json(req.response, 200, {
+      'id': id,
+      'expiresAt': rec.expiresAt!.toIso8601String(),
+    });
+  }
+
+  void _delete(HttpRequest req, String id) {
+    final rec = records[id];
+    if (rec == null) return _error(req.response, 404, 'not found');
+    if (_bearer(req) != rec.ownerSecret) {
+      return _error(req.response, 403, 'invalid owner secret');
+    }
+    records.remove(id);
+    req.response
+      ..statusCode = 204
+      ..close();
+  }
+
+  Future<void> _payload(HttpRequest req, String id) async {
+    if (failPayloadNotFoundCount > 0) {
+      failPayloadNotFoundCount--;
+      return _error(req.response, 404, 'not found');
+    }
+    final rec = _complete_(id);
+    if (rec == null) return _error(req.response, 404, 'not found');
+    final range = req.headers.value('range');
+    ranges.add(range);
+    final blob = rec.blob!;
+    final res = req.response
+      ..headers.contentType = ContentType.binary
+      ..headers.set('Accept-Ranges', 'bytes');
+    var start = 0;
+    final m = ignoreRange || range == null
+        ? null
+        : RegExp(r'^bytes=(\d+)-$').firstMatch(range);
+    if (m != null) {
+      start = int.parse(m[1]!);
+      if (force416 || start >= blob.length) {
+        res
+          ..statusCode = 416
+          ..headers.set('Content-Range', 'bytes */${blob.length}');
+        return res.close();
+      }
+      res.statusCode = 206;
+      if (!omitContentRange) {
+        res.headers.set(
+          'Content-Range',
+          overrideContentRange ??
+              'bytes $start-${blob.length - 1}/${blob.length}',
+        );
+      }
+    }
+    res.contentLength = blob.length - start;
+    lastPayloadAborted = false;
+    lastPayloadBytesSent = 0;
+    try {
+      for (var at = start; at < blob.length; at += 256 * 1024) {
+        final end = min(at + 256 * 1024, blob.length);
+        res.add(Uint8List.sublistView(blob, at, end));
+        await res.flush();
+        lastPayloadBytesSent += end - at;
+        if (payloadChunkDelay > Duration.zero) {
+          await Future<void>.delayed(payloadChunkDelay);
+        }
+      }
+      await res.close();
+    } on Object {
+      lastPayloadAborted = true;
+    }
+  }
+
+  void _json(HttpResponse res, int status, Object body) {
+    res
+      ..statusCode = status
+      ..headers.contentType = ContentType.json
+      ..write(jsonEncode(body))
+      ..close();
+  }
+
+  void _error(HttpResponse res, int status, String message) =>
+      _json(res, status, {'error': message});
+}
+
+final class _IssuedToken {
+  const _IssuedToken({
+    required this.uploadToken,
+    required this.ctSize,
+    required this.partCount,
+  });
+
+  final String uploadToken;
+  final int ctSize;
+  final int partCount;
+}
+
+final class _Record {
+  _Record({
+    required this.ctSize,
+    required this.partCount,
+    required this.salt,
+    required this.manifest,
+    required this.ownerSecret,
+    required this.uploadToken,
+    required this.expiryDays,
+  });
+
+  final int ctSize;
+  final int partCount;
+  final String salt;
+  final String manifest;
+  final String ownerSecret;
+  final String uploadToken;
+  final int expiryDays;
+  final parts = <int, (Uint8List, String)>{};
+  Uint8List? blob;
+
+  /// Set at complete; null while uploading.
+  DateTime? expiresAt;
+}
