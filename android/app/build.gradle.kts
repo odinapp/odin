@@ -11,9 +11,8 @@ val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
     keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
 }
-val requiredKeystoreKeys = listOf("storePassword", "keyPassword", "keyAlias", "storeFile")
-val missingKeystoreKeys = requiredKeystoreKeys.filter { keystoreProperties.getProperty(it).isNullOrBlank() }
-val keystoreStoreFile = keystoreProperties.getProperty("storeFile")?.trim()?.takeIf { it.isNotEmpty() }?.let { rootProject.file(it) }
+val signingKeys = listOf("storePassword", "keyPassword", "keyAlias", "storeFile")
+val hasReleaseKey = signingKeys.all { !keystoreProperties.getProperty(it).isNullOrBlank() }
 
 android {
     namespace = "com.odin.odin"
@@ -38,11 +37,11 @@ android {
     }
 
     signingConfigs {
-        if (keystorePropertiesFile.exists() && missingKeystoreKeys.isEmpty()) {
+        if (hasReleaseKey) {
             create("release") {
                 keyAlias = keystoreProperties.getProperty("keyAlias").trim()
                 keyPassword = keystoreProperties.getProperty("keyPassword").trim()
-                storeFile = keystoreStoreFile
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile").trim())
                 storePassword = keystoreProperties.getProperty("storePassword").trim()
             }
         }
@@ -59,22 +58,10 @@ flutter {
     source = "../.."
 }
 
-val releaseArtifactTaskPatterns = listOf(
-    Regex("^(assemble|bundle|install|package|sign|publish|validateSigning).*Release$"),
-    Regex("^(package|sign|publish).*Release(Bundle|Apk|UniversalApk)$"),
-    Regex("^(makeApkFromBundle|extractApks|extractApksFromBundle|zipApks)For.*Release$"),
-)
+val releasePackagingTask = Regex("^(assemble|bundle|package)\\w*Release$")
 
 gradle.taskGraph.whenReady {
-    if (allTasks.any { task -> task.project == project && releaseArtifactTaskPatterns.any { it.matches(task.name) } }) {
-        if (!keystorePropertiesFile.exists()) {
-            throw GradleException("android/key.properties is missing. Release builds must be signed with the upload key.")
-        }
-        if (missingKeystoreKeys.isNotEmpty()) {
-            throw GradleException("android/key.properties is missing required properties: ${missingKeystoreKeys.joinToString(", ")}.")
-        }
-        if (keystoreStoreFile == null || !keystoreStoreFile.exists()) {
-            throw GradleException("Keystore file not found: ${keystoreStoreFile?.path ?: "<unset>"} (from android/key.properties storeFile).")
-        }
+    if (!hasReleaseKey && allTasks.any { it.project == project && releasePackagingTask.matches(it.name) }) {
+        throw GradleException("android/key.properties is missing or lacks ${signingKeys.joinToString()}. Release builds must be signed with the upload key.")
     }
 }
