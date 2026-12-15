@@ -14,6 +14,7 @@ import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:odin/router/router.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
 import 'package:odin/utilities/byte_formatter.dart';
 import 'package:odin/utilities/networking.dart';
@@ -69,54 +70,58 @@ class _UploadPageState extends State<UploadPage> {
     final OColor color = OColor.withContext(context);
     final mobile = isMobileLayout(context);
 
-    return PopScope(
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) return;
-        final notifier = locator<OdinNotifier>();
-        if (notifier.apiStatus == ApiStatus.loading) {
-          notifier.cancelCurrentRequest();
-        }
-      },
-      child: Scaffold(
-        backgroundColor: color.background,
-        body: Container(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [color.background, color.backgroundContainer],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
+    return KeepTransferOnBack(
+      child: PopScope(
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) return;
+          final notifier = locator<OdinNotifier>();
+          if (notifier.apiStatus == ApiStatus.loading) {
+            notifier.cancelCurrentRequest();
+          }
+        },
+        child: Scaffold(
+          backgroundColor: color.background,
+          body: Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [color.background, color.backgroundContainer],
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+              ),
             ),
-          ),
-          child: () {
-            final notifier = Provider.of<OdinNotifier>(context);
-            if (!_started) {
-              return mobile ? _MobileLoadingBody(color: color) : const _Body();
-            }
-            switch (notifier.apiStatus) {
-              case ApiStatus.init:
-              case ApiStatus.loading:
+            child: () {
+              final notifier = Provider.of<OdinNotifier>(context);
+              if (!_started) {
                 return mobile
                     ? _MobileLoadingBody(color: color)
                     : const _Body();
-              case ApiStatus.failed:
-                return mobile
-                    ? _MobileFailedBody(color: color)
-                    : const _FailedBody();
-              case ApiStatus.success:
-                if (notifier.uploadResult == null) {
+              }
+              switch (notifier.apiStatus) {
+                case ApiStatus.init:
+                case ApiStatus.loading:
                   return mobile
                       ? _MobileLoadingBody(color: color)
                       : const _Body();
-                }
-                return mobile
-                    ? _MobileSuccessBody(color: color)
-                    : const _SuccessBody();
-              default:
-                return mobile
-                    ? _MobileLoadingBody(color: color)
-                    : const _Body();
-            }
-          }(),
+                case ApiStatus.failed:
+                  return mobile
+                      ? _MobileFailedBody(color: color)
+                      : const _FailedBody();
+                case ApiStatus.success:
+                  if (notifier.uploadResult == null) {
+                    return mobile
+                        ? _MobileLoadingBody(color: color)
+                        : const _Body();
+                  }
+                  return mobile
+                      ? _MobileSuccessBody(color: color)
+                      : const _SuccessBody();
+                default:
+                  return mobile
+                      ? _MobileLoadingBody(color: color)
+                      : const _Body();
+              }
+            }(),
+          ),
         ),
       ),
     );

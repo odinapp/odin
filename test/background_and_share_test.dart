@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/services/share_intake.dart';
 import 'package:odin/services/transfer_tracker.dart';
 
@@ -36,6 +38,40 @@ class ScriptedTransferHost extends FakeTransferHost {
 }
 
 void main() {
+  group('KeepTransferOnBack', () {
+    testWidgets('Android Back during a transfer backgrounds the app', (
+      tester,
+    ) async {
+      final (delegate, backgrounded) = await _pumpBack(
+        tester,
+        android: true,
+        transferring: true,
+      );
+      expect(backgrounded, [1]);
+      expect(delegate.pops, 0);
+    });
+
+    testWidgets('Back with no transfer pops as usual', (tester) async {
+      final (delegate, backgrounded) = await _pumpBack(
+        tester,
+        android: true,
+        transferring: false,
+      );
+      expect(backgrounded, isEmpty);
+      expect(delegate.pops, 1);
+    });
+
+    testWidgets('iOS Back is unaffected during a transfer', (tester) async {
+      final (delegate, backgrounded) = await _pumpBack(
+        tester,
+        android: false,
+        transferring: true,
+      );
+      expect(backgrounded, isEmpty);
+      expect(delegate.pops, 1);
+    });
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('TransferTracker', () {
@@ -422,4 +458,44 @@ void main() {
       expect(takes, 1);
     });
   });
+}
+
+class _RootDelegate extends RouterDelegate<Object> with ChangeNotifier {
+  _RootDelegate(this.child);
+  final Widget child;
+  int pops = 0;
+  @override
+  Widget build(BuildContext context) => child;
+  @override
+  Future<bool> popRoute() async {
+    pops++;
+    return true;
+  }
+
+  @override
+  Future<void> setNewRoutePath(Object configuration) async {}
+}
+
+Future<(_RootDelegate, List<int>)> _pumpBack(
+  WidgetTester tester, {
+  required bool android,
+  required bool transferring,
+}) async {
+  final backgrounded = <int>[];
+  final delegate = _RootDelegate(
+    KeepTransferOnBack(
+      isAndroid: android,
+      isTransferring: () => transferring,
+      sendToBackground: () async => backgrounded.add(1),
+      child: const SizedBox(),
+    ),
+  );
+  await tester.pumpWidget(
+    MaterialApp.router(
+      routerDelegate: delegate,
+      backButtonDispatcher: RootBackButtonDispatcher(),
+    ),
+  );
+  await tester.binding.handlePopRoute();
+  return (delegate, backgrounded);
 }

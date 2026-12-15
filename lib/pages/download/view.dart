@@ -12,6 +12,7 @@ import 'package:odin/constants/images.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
 import 'package:odin/utilities/byte_formatter.dart';
 import 'package:odin/utilities/debounce.dart';
@@ -101,35 +102,37 @@ class _DownloadPageState extends State<DownloadPage> {
     oApp.currentContext = context;
     final OColor color = OColor.withContext(context);
 
-    return PopScope(
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) return;
-        final notifier = locator<OdinNotifier>();
-        if (notifier.apiStatus == ApiStatus.loading) {
-          notifier.cancelCurrentRequest();
-        }
-      },
-      child: Scaffold(
-        backgroundColor: color.background,
-        body: Container(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [color.background, color.backgroundContainer],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
+    return KeepTransferOnBack(
+      child: PopScope(
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) return;
+          final notifier = locator<OdinNotifier>();
+          if (notifier.apiStatus == ApiStatus.loading) {
+            notifier.cancelCurrentRequest();
+          }
+        },
+        child: Scaffold(
+          backgroundColor: color.background,
+          body: Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [color.background, color.backgroundContainer],
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+              ),
             ),
+            child: isMobileLayout(context)
+                ? _MobileDownloadBody(
+                    key: ValueKey(widget.initialCode),
+                    color: color,
+                    initialCode: widget.initialCode,
+                  )
+                : _DesktopDownloadBody(
+                    key: ValueKey(widget.initialCode),
+                    color: color,
+                    initialCode: widget.initialCode,
+                  ),
           ),
-          child: isMobileLayout(context)
-              ? _MobileDownloadBody(
-                  key: ValueKey(widget.initialCode),
-                  color: color,
-                  initialCode: widget.initialCode,
-                )
-              : _DesktopDownloadBody(
-                  key: ValueKey(widget.initialCode),
-                  color: color,
-                  initialCode: widget.initialCode,
-                ),
         ),
       ),
     );
