@@ -38,6 +38,31 @@ class ScriptedTransferHost extends FakeTransferHost {
 }
 
 void main() {
+  testWidgets('sendToBackground invokes transfers background directly', (
+    tester,
+  ) async {
+    final platformCalls = <String>[];
+    final transferCalls = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      platformCalls.add(call.method);
+      return null;
+    });
+    const transfers = MethodChannel('com.odin.odin/transfers');
+    messenger.setMockMethodCallHandler(transfers, (call) async {
+      transferCalls.add(call.method);
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+      messenger.setMockMethodCallHandler(transfers, null);
+    });
+
+    await AndroidTransferHost.sendToBackground();
+    expect(transferCalls, ['background']);
+    expect(platformCalls, isEmpty);
+  });
+
   testWidgets('sendToBackground falls back to SystemNavigator.pop', (
     tester,
   ) async {

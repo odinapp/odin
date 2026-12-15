@@ -518,6 +518,18 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
   }
 
   Future<void> _openFile(core.DownloadResult success) async {
+    final published = await OdinNotifier.openPublishedDownload(
+      success.path,
+      extracted: success.extracted,
+    );
+    if (published != null) {
+      if (published.isNotEmpty && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not open: $published')));
+      }
+      return;
+    }
     final result = await OpenFilex.open(success.path);
     if (result.type != ResultType.done && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -530,6 +542,12 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
     core.DownloadResult success,
     BuildContext btnContext,
   ) async {
+    if (await OdinNotifier.sharePublishedDownload(
+      success.path,
+      extracted: success.extracted,
+    )) {
+      return;
+    }
     final box = btnContext.findRenderObject() as RenderBox?;
     final sharePositionOrigin = box == null
         ? null

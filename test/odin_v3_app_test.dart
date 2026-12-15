@@ -2482,11 +2482,654 @@ void main() {
 
     test('isCachedCopy only matches files inside a copy root', () {
       const roots = ['/data/cache/file_picker', '/data/cache/shared'];
+      const direct = ['/var/mobile/app/tmp'];
       expect(isCachedCopy('/data/cache/file_picker/1/a.txt', roots), isTrue);
       expect(isCachedCopy('/data/cache/shared/u/b.txt', roots), isTrue);
       expect(isCachedCopy('/data/cache/file_picker2/a.txt', roots), isFalse);
       expect(isCachedCopy('/sdcard/Download/a.txt', roots), isFalse);
       expect(isCachedCopy('/data/cache/file_picker', roots), isFalse);
+      expect(
+        isCachedCopy('/var/mobile/app/tmp/doc.pdf', roots, directRoots: direct),
+        isTrue,
+      );
+      expect(
+        isCachedCopy(
+          '/var/mobile/app/tmp/sub/doc.pdf',
+          roots,
+          directRoots: direct,
+        ),
+        isFalse,
+      );
+      expect(
+        isCachedCopy('/var/mobile/app/tmp', roots, directRoots: direct),
+        isFalse,
+      );
     });
+
+    test(
+      'Cancel after completion or resetUpload does not delete a finished share',
+      () async {
+        final deleted = <String>[];
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onDelete: (id, _, _) async {
+              deleted.add(id);
+              return const core.Success(null);
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        final own = tempDir('odin_own_');
+        final f1 = File('${own.path}/a.txt')..writeAsStringSync('a');
+        final f2 = File('${own.path}/b.txt')..writeAsStringSync('b');
+
+        await notifier.upload([f1]);
+        expect(notifier.apiStatus, ApiStatus.success);
+        expect(notifier.pendingItems.map((u) => u.id), [_id1]);
+
+        await notifier.cancelUpload();
+        expect(deleted, isEmpty);
+        expect(notifier.pendingItems.map((u) => u.id), [_id1]);
+
+        notifier.resetUpload([f2]);
+        await notifier.cancelUpload();
+        expect(deleted, isEmpty);
+        expect(notifier.pendingItems.map((u) => u.id), [_id1]);
+      },
+    );
+
+    test(
+      'Cancel at 100% while complete wins the race deletes the share',
+      () async {
+        final copies = tempDir('odin_copies_');
+        final picked = File('${copies.path}/done.txt')..writeAsStringSync('hi');
+        final completing = Completer<void>();
+        final releaseComplete = Completer<void>();
+        final deleted = <String>[];
+        final notifier = OdinNotifier(
+          cachedCopyRoots: [copies.path],
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async => core.Success(
+              _makeJob(id: null, secret: _secret1, sourcePath: paths.first),
+            ),
+            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+              job
+                ..id = _id1
+                ..ownerSecret = 'owner-1';
+              await onJobUpdate?.call(job);
+              completing.complete();
+              await releaseComplete.future;
+              return core.Success(
+                core.UploadResult(
+                  code: core.ShareCode(_id1, _secret1),
+                  ownerSecret: 'owner-1',
+                  expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                ),
+              );
+            },
+            onDelete: (id, _, _) async {
+              deleted.add(id);
+              return const core.Success(null);
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        final upload = notifier.upload([picked]);
+        await completing.future;
+
+        final cancel = notifier.cancelUpload();
+        releaseComplete.complete();
+        await Future.wait([upload, cancel]);
+
+        expect(notifier.apiStatus, isNot(ApiStatus.success));
+        expect(deleted, [_id1]);
+        expect(notifier.pendingItems, isEmpty);
+        expect(await locator<core.OdinStorage>().loadPendingUploads(), isEmpty);
+        expect(picked.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'double-tap Cancel and a new upload starting while Cancel settles do not touch the new upload',
+      () async {
+        final own = tempDir('odin_own_');
+        final f1 = File('${own.path}/1.txt')..writeAsStringSync('1');
+        final f2 = File('${own.path}/2.txt')..writeAsStringSync('2');
+        final firstStarted = Completer<void>();
+        final releaseFirst = Completer<void>();
+        final secondStarted = Completer<void>();
+        final releaseSecond = Completer<void>();
+        final aborted = <String?>[];
+        var runCount = 0;
+
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async {
+              final first = paths.first == f1.path;
+              return core.Success(
+                _makeJob(
+                  id: null,
+                  secret: first ? _secret1 : _secret2,
+                  sourcePath: paths.first,
+                ),
+              );
+            },
+            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+              final n = ++runCount;
+              job
+                ..id = n == 1 ? _id1 : _id2
+                ..ownerSecret = 'owner-$n';
+              await onJobUpdate?.call(job);
+              if (n == 1) {
+                firstStarted.complete();
+                await cancelToken!.whenCancel;
+                await releaseFirst.future;
+                return const core.Failure(
+                  core.OdinFailure(core.OdinFailureReason.cancelled),
+                );
+              }
+              secondStarted.complete();
+              await releaseSecond.future;
+              return core.Success(
+                core.UploadResult(
+                  code: core.ShareCode(_id2, _secret2),
+                  ownerSecret: 'owner-2',
+                  expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                ),
+              );
+            },
+            onAbortUpload: (job, _) async {
+              aborted.add(job.id);
+              return const core.Success(null);
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        final upload1 = notifier.upload([f1]);
+        await firstStarted.future;
+
+        final cancel1 = notifier.cancelUpload();
+        final cancelDoubleTap = notifier.cancelUpload();
+
+        // Start Upload #2 before Upload #1's cancel finishes unwinding.
+        final upload2 = notifier.upload([f2]);
+        await secondStarted.future;
+
+        releaseFirst.complete();
+        await Future.wait([upload1, cancel1, cancelDoubleTap]);
+
+        expect(aborted, [_id1]);
+        expect(notifier.pendingItems.map((u) => u.id), [_id2]);
+        expect(notifier.apiStatus, ApiStatus.loading);
+
+        releaseSecond.complete();
+        await upload2;
+        expect(notifier.apiStatus, ApiStatus.success);
+        expect(notifier.pendingItems.map((u) => u.id), [_id2]);
+      },
+    );
+
+    test(
+      'Cancel during init after server assigns an id (without onJobUpdate) aborts and cleans temp zip',
+      () async {
+        final copies = tempDir('odin_copies_');
+        final picked = File('${copies.path}/a.txt')..writeAsStringSync('a');
+        final zip = File('${copies.path}/odin_upload_temp.zip')
+          ..writeAsStringSync('zip');
+        final inInit = Completer<void>();
+        final aborted = <String?>[];
+
+        final notifier = OdinNotifier(
+          cachedCopyRoots: [copies.path],
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async => core.Success(
+              core.UploadJob(
+                sourcePath: zip.path,
+                isTempZip: true,
+                sourceSize: 3,
+                sourceMtimeMs: 1700000000000,
+                secret: _secret1,
+                salt: List<int>.filled(16, 7),
+                expiryDays: 1,
+                ctSize: 35,
+                partCount: 1,
+                manifest: const {},
+                fileSummary: '2 files',
+              ),
+            ),
+            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+              inInit.complete();
+              await cancelToken!.whenCancel;
+              // Simulate POST /api/v3/uploads returning 200 right as cancel
+              // fired so jobChanged() skipped onJobUpdate.
+              job
+                ..id = _id1
+                ..ownerSecret = 'owner-1';
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.cancelled),
+              );
+            },
+            onAbortUpload: (job, _) async {
+              aborted.add(job.id);
+              return const core.Success(null);
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        final upload = notifier.upload([picked]);
+        await inInit.future;
+
+        await notifier.cancelUpload();
+        await upload;
+
+        expect(aborted, [_id1]);
+        expect(zip.existsSync(), isFalse);
+        expect(picked.existsSync(), isFalse);
+        expect(notifier.pendingItems, isEmpty);
+      },
+    );
+
+    test(
+      'Cancel forgets locally before server DELETE finishes and stays forgotten offline',
+      () async {
+        final copies = tempDir('odin_copies_');
+        final picked = File('${copies.path}/secret.txt')
+          ..writeAsStringSync('s');
+        final started = Completer<void>();
+        final abortStarted = Completer<void>();
+        final releaseAbort = Completer<void>();
+
+        final notifier = OdinNotifier(
+          cachedCopyRoots: [copies.path],
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async => core.Success(
+              _makeJob(id: null, secret: _secret1, sourcePath: paths.first),
+            ),
+            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+              job
+                ..id = _id1
+                ..ownerSecret = 'owner-1';
+              await onJobUpdate?.call(job);
+              started.complete();
+              await cancelToken!.whenCancel;
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.cancelled),
+              );
+            },
+            onAbortUpload: (job, _) async {
+              abortStarted.complete();
+              await releaseAbort.future;
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.unknown),
+              );
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        final upload = notifier.upload([picked]);
+        await started.future;
+        expect(
+          await locator<core.OdinStorage>().loadPendingUploads(),
+          hasLength(1),
+        );
+
+        final cancel = notifier.cancelUpload();
+        await abortStarted.future;
+
+        // Already removed from storage before server DELETE completes: killing
+        // the app here will never resurrect and auto-resume the upload.
+        expect(notifier.pendingItems, isEmpty);
+        expect(await locator<core.OdinStorage>().loadPendingUploads(), isEmpty);
+
+        releaseAbort.complete();
+        await Future.wait([upload, cancel]);
+
+        expect(notifier.pendingItems, isEmpty);
+        expect(await locator<core.OdinStorage>().loadPendingUploads(), isEmpty);
+        expect(picked.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'success and Cancel keep a cached copy still needed by another paused or resuming upload',
+      () async {
+        final copies = tempDir('odin_copies_');
+        final picked = File('${copies.path}/shared.pdf')
+          ..writeAsStringSync('pdf');
+        final firstStarted = Completer<void>();
+        final resumeStarted = Completer<void>();
+        final releaseResume = Completer<void>();
+        final thirdStarted = Completer<void>();
+        var call = 0;
+
+        final notifier = OdinNotifier(
+          cachedCopyRoots: [copies.path],
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async => core.Success(
+              _makeJob(id: null, secret: _secret1, sourcePath: paths.first),
+            ),
+            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+              final n = ++call;
+              if (n == 1) {
+                job
+                  ..id = _id1
+                  ..ownerSecret = 'owner-1';
+                await onJobUpdate?.call(job);
+                firstStarted.complete();
+                await cancelToken!.whenCancel;
+                return const core.Failure(
+                  core.OdinFailure(core.OdinFailureReason.cancelled),
+                );
+              }
+              if (n == 2) {
+                // Second upload with the same cached file succeeds.
+                job
+                  ..id = _id2
+                  ..ownerSecret = 'owner-2';
+                await onJobUpdate?.call(job);
+                return core.Success(
+                  core.UploadResult(
+                    code: core.ShareCode(_id2, _secret2),
+                    ownerSecret: 'owner-2',
+                    expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                  ),
+                );
+              }
+              if (n == 3) {
+                // Resume of Upload #1 runs in the background.
+                resumeStarted.complete();
+                await releaseResume.future;
+                return core.Success(
+                  core.UploadResult(
+                    code: core.ShareCode(_id1, _secret1),
+                    ownerSecret: 'owner-1',
+                    expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                  ),
+                );
+              }
+              // Upload #3 with the same cached file is cancelled while #1 resumes.
+              job
+                ..id = 'N9SP5ZRC'
+                ..ownerSecret = 'owner-3';
+              await onJobUpdate?.call(job);
+              thirdStarted.complete();
+              await cancelToken!.whenCancel;
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.cancelled),
+              );
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        // Pause Upload #1 (Back arrow) so it stays in pendingItems.
+        final upload1 = notifier.upload([picked]);
+        await firstStarted.future;
+        notifier.cancelCurrentRequest();
+        await upload1;
+        expect(picked.existsSync(), isTrue);
+
+        // Upload #2 succeeds with the same file: must NOT delete Upload #1's copy.
+        await notifier.upload([picked]);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(notifier.apiStatus, ApiStatus.success);
+        expect(picked.existsSync(), isTrue);
+
+        // Resume Upload #1, and cancel Upload #3 with the same file while #1 runs.
+        final paused1 = notifier.pendingItems.firstWhere((u) => u.id == _id1);
+        final resume = notifier.resumeUpload(paused1);
+        await resumeStarted.future;
+
+        final upload3 = notifier.upload([picked]);
+        await thirdStarted.future;
+        await notifier.cancelUpload();
+        await upload3;
+        expect(picked.existsSync(), isTrue);
+
+        // Once Upload #1 finishes resuming, nothing needs the copy anymore.
+        releaseResume.complete();
+        await resume;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(picked.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'sweepCaches protects old files needed by pending uploads and sweeps directRoots non-recursively',
+      () async {
+        final direct = tempDir('odin_ios_tmp_');
+        final saveDir = tempDir('odin_save_');
+        final oldTime = DateTime.now().subtract(const Duration(days: 5));
+
+        final referenced = File('${direct.path}/old_2023.pdf')
+          ..writeAsStringSync('keep')
+          ..setLastModifiedSync(oldTime);
+        final orphan = File('${direct.path}/old_orphan.pdf')
+          ..writeAsStringSync('drop')
+          ..setLastModifiedSync(oldTime);
+        final nested = File('${direct.path}/com.apple.sys/state.db')
+          ..createSync(recursive: true)
+          ..writeAsStringSync('sys')
+          ..setLastModifiedSync(oldTime);
+
+        final storage = locator<core.OdinStorage>();
+        await storage.savePendingUploads([
+          core.PendingUpload(
+            id: _id1,
+            code: core.ShareCode(_id1, _secret1),
+            ownerSecret: 'owner-1',
+            expiresAt: DateTime.now().add(const Duration(hours: 12)),
+            createdAt: DateTime.now(),
+            fileSummary: 'old_2023.pdf',
+            job: _makeJob(sourcePath: referenced.path),
+          ),
+        ]);
+
+        final notifier = OdinNotifier(
+          saveDirProvider: () async => saveDir.path,
+          directCopyRoots: [direct.path],
+          repositoryFactory: (_) => _FakeOdinRepository(),
+        );
+        addTearDown(notifier.dispose);
+
+        await notifier.sweepCaches(systemTemp: direct);
+
+        expect(
+          referenced.existsSync(),
+          isTrue,
+          reason: 'referenced by a pending upload despite old mtime',
+        );
+        expect(orphan.existsSync(), isFalse);
+        expect(
+          nested.existsSync(),
+          isTrue,
+          reason: 'direct roots (iOS tmp/) are never swept recursively',
+        );
+      },
+    );
+
+    test(
+      'defaultCopyRoots never returns temp roots on desktop or web',
+      () async {
+        var tempCalled = false;
+        Future<String?> fakeTemp() async {
+          tempCalled = true;
+          return '/tmp';
+        }
+
+        final desktop = await defaultCopyRoots(
+          isWeb: false,
+          isAndroid: false,
+          isIOS: false,
+          temporaryDir: fakeTemp,
+          systemTempPath: () => '/tmp',
+        );
+        expect(desktop.recursive, isEmpty);
+        expect(desktop.direct, isEmpty);
+        expect(tempCalled, isFalse);
+
+        final web = await defaultCopyRoots(
+          isWeb: true,
+          isAndroid: true,
+          isIOS: true,
+          temporaryDir: fakeTemp,
+          systemTempPath: () => '/tmp',
+        );
+        expect(web.recursive, isEmpty);
+        expect(web.direct, isEmpty);
+
+        final android = await defaultCopyRoots(
+          isWeb: false,
+          isAndroid: true,
+          isIOS: false,
+          temporaryDir: () async => '/data/user/0/com.odin.odin/cache',
+          systemTempPath: () => '/tmp',
+        );
+        expect(android.recursive, [
+          '/data/user/0/com.odin.odin/cache/file_picker',
+          '/data/user/0/com.odin.odin/cache/shared',
+        ]);
+        expect(android.direct, isEmpty);
+
+        final ios = await defaultCopyRoots(
+          isWeb: false,
+          isAndroid: false,
+          isIOS: true,
+          temporaryDir: fakeTemp,
+          systemTempPath: () => '/private/var/mobile/tmp',
+        );
+        expect(ios.recursive, isEmpty);
+        expect(ios.direct, ['/private/var/mobile/tmp']);
+      },
+    );
+
+    test(
+      'a download stays put when publish returns the same path or empty string',
+      () async {
+        final sameDir = tempDir('odin_save_');
+        final same = await downloadWith(sameDir, (path) async => path);
+        expect(same.downloadResult?.path, '${sameDir.path}/photo.jpg');
+        expect(File('${sameDir.path}/photo.jpg').existsSync(), isTrue);
+
+        final emptyDir = tempDir('odin_save_');
+        final empty = await downloadWith(emptyDir, (_) async => '');
+        expect(empty.downloadResult?.path, '${emptyDir.path}/photo.jpg');
+        expect(File('${emptyDir.path}/photo.jpg').existsSync(), isTrue);
+      },
+    );
+
+    testWidgets(
+      'openPublishedDownload and sharePublishedDownload use the Android downloads channel',
+      (tester) async {
+        const channel = MethodChannel('test/odin_downloads');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final calls = <MethodCall>[];
+        Object? response = true;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          if (response case final Exception e) throw e;
+          return response;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        // Non-Android or non-Downloads paths bypass the channel.
+        expect(
+          await OdinNotifier.openPublishedDownload(
+            '/storage/emulated/0/Download/photo.jpg',
+            extracted: false,
+            isAndroid: false,
+            channel: channel,
+          ),
+          isNull,
+        );
+        expect(
+          await OdinNotifier.openPublishedDownload(
+            '/storage/emulated/0/Android/data/com.odin.odin/files/photo.jpg',
+            extracted: false,
+            isAndroid: true,
+            channel: channel,
+          ),
+          isNull,
+        );
+        expect(calls, isEmpty);
+
+        // Published Android file: handled via MediaStore without OpenFilex.
+        expect(
+          await OdinNotifier.openPublishedDownload(
+            '/storage/emulated/0/Download/photo.jpg',
+            extracted: false,
+            isAndroid: true,
+            channel: channel,
+          ),
+          '',
+        );
+        expect(
+          await OdinNotifier.sharePublishedDownload(
+            '/storage/emulated/0/Download/photos',
+            extracted: true,
+            isAndroid: true,
+            channel: channel,
+          ),
+          isTrue,
+        );
+        expect(
+          [
+            for (final c in calls) {'method': c.method, 'args': c.arguments},
+          ],
+          [
+            {
+              'method': 'open',
+              'args': {
+                'path': '/storage/emulated/0/Download/photo.jpg',
+                'extracted': false,
+              },
+            },
+            {
+              'method': 'share',
+              'args': {
+                'path': '/storage/emulated/0/Download/photos',
+                'extracted': true,
+              },
+            },
+          ],
+        );
+
+        // Native error surfaces message; missing plugin falls back.
+        response = PlatformException(code: 'open', message: 'No app found.');
+        expect(
+          await OdinNotifier.openPublishedDownload(
+            '/storage/emulated/0/Download/photo.jpg',
+            extracted: false,
+            isAndroid: true,
+            channel: channel,
+          ),
+          'No app found.',
+        );
+        response = MissingPluginException();
+        expect(
+          await OdinNotifier.openPublishedDownload(
+            '/storage/emulated/0/Download/photo.jpg',
+            extracted: false,
+            isAndroid: true,
+            channel: channel,
+          ),
+          isNull,
+        );
+        expect(
+          await OdinNotifier.sharePublishedDownload(
+            '/storage/emulated/0/Download/photo.jpg',
+            extracted: false,
+            isAndroid: true,
+            channel: channel,
+          ),
+          isFalse,
+        );
+      },
+    );
   });
 }

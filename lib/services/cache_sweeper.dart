@@ -43,7 +43,22 @@ Future<int> sweepOldFiles(
 
 /// True when [path] is a copy the app made of a picked or shared file (so it
 /// may be deleted), never a user's own file.
-bool isCachedCopy(String path, List<String> copyRoots) {
+///
+/// Files anywhere under [copyRoots] match (e.g. Android's `file_picker/` and
+/// `shared/`). Only direct children of [directRoots] match (e.g. iOS `tmp/`,
+/// where `file_picker` writes top-level files alongside OS subdirectories).
+bool isCachedCopy(
+  String path,
+  List<String> copyRoots, {
+  List<String> directRoots = const [],
+}) {
   final normalized = p.normalize(path);
-  return copyRoots.any((root) => p.isWithin(p.normalize(root), normalized));
+  if (copyRoots.any((root) => p.isWithin(p.normalize(root), normalized))) {
+    return true;
+  }
+  final parent = p.dirname(normalized);
+  return directRoots.any((root) {
+    final normRoot = p.normalize(root);
+    return p.isWithin(normRoot, normalized) && p.equals(parent, normRoot);
+  });
 }

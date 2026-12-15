@@ -22,6 +22,66 @@ const _uploadingLifetime = Duration(hours: 24);
 
 enum _ForegroundOp { none, upload, download }
 
+class _ForegroundUpload {
+  _ForegroundUpload({
+    required this.token,
+    required this.files,
+    required this.done,
+  });
+
+  final CancelToken token;
+  final List<File> files;
+  final Future<void> done;
+  String? id;
+  core.UploadJob? job;
+  core.UploadResult? completed;
+}
+
+/// Returns the folders holding app-made copies of picked or shared files.
+///
+/// Only Android (`<cache>/file_picker`, `<cache>/shared`) and iOS
+/// (`Directory.systemTemp`, top-level only) make copies; desktop platforms
+/// return direct user paths and must never treat temp folders as copy roots.
+Future<({List<String> recursive, List<String> direct})> defaultCopyRoots({
+  required bool isWeb,
+  required bool isAndroid,
+  required bool isIOS,
+  required Future<String?> Function() temporaryDir,
+  required String Function() systemTempPath,
+}) async {
+  if (isWeb) return (recursive: const <String>[], direct: const <String>[]);
+  final recursive = <String>[];
+  final direct = <String>[];
+  Future<void> addWithResolved(List<String> target, String path) async {
+    final norm = p.normalize(path);
+    if (!target.contains(norm)) target.add(norm);
+    try {
+      final resolved = p.normalize(
+        await Directory(norm).resolveSymbolicLinks(),
+      );
+      if (!target.contains(resolved)) target.add(resolved);
+    } on FileSystemException {
+      // Directory doesn't exist yet.
+    }
+  }
+
+  if (isAndroid) {
+    try {
+      final cache = await temporaryDir();
+      if (cache != null && cache.isNotEmpty) {
+        await addWithResolved(recursive, p.join(cache, 'file_picker'));
+        await addWithResolved(recursive, p.join(cache, 'shared'));
+      }
+    } on Object {
+      // No path_provider (tests, unsupported platform).
+    }
+  }
+  if (isIOS) {
+    await addWithResolved(direct, systemTempPath());
+  }
+  return (recursive: recursive, direct: direct);
+}
+
 class OdinNotifier with ChangeNotifier {
   OdinNotifier({
     core.OdinRepository Function(core.OdinClientConfig config)?
@@ -30,12 +90,14 @@ class OdinNotifier with ChangeNotifier {
     TransferHost? transferHost,
     Future<String?> Function(String path)? publishDownload,
     List<String>? cachedCopyRoots,
+    List<String>? directCopyRoots,
   }) : _repositoryFactory = repositoryFactory,
        _saveDirProvider = saveDirProvider,
        _publishDownload =
            publishDownload ??
            (!kIsWeb && Platform.isAndroid ? _publishToDownloads : null),
        _cachedCopyRoots = cachedCopyRoots,
+       _directCopyRoots = directCopyRoots,
        transfers = TransferTracker(
          transferHost ?? TransferTracker.platformHost(),
        );
@@ -50,16 +112,61 @@ class OdinNotifier with ChangeNotifier {
 
   /// Folders holding app-made copies of picked or shared files.
   final List<String>? _cachedCopyRoots;
+  final List<String>? _directCopyRoots;
 
   static const _downloadsChannel = MethodChannel('com.odin.odin/downloads');
 
   static Future<String?> _publishToDownloads(String path) =>
       _downloadsChannel.invokeMethod<String>('publish', {'path': path});
 
+  /// Opens a download published to Android's Downloads folder via MediaStore,
+  /// avoiding `open_filex`'s storage-permission checks. Returns null when not
+  /// handled (caller falls back to `OpenFilex`), `''` on success, or an error
+  /// message to show.
+  static Future<String?> openPublishedDownload(
+    String path, {
+    required bool extracted,
+    bool? isAndroid,
+    MethodChannel? channel,
+  }) async {
+    final android = isAndroid ?? (!kIsWeb && Platform.isAndroid);
+    if (!android || !path.contains('/Download/')) return null;
+    try {
+      final handled = await (channel ?? _downloadsChannel).invokeMethod<bool>(
+        'open',
+        {'path': path, 'extracted': extracted},
+      );
+      return handled == true ? '' : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      return e.message ?? 'Could not open file.';
+    }
+  }
+
+  /// Shares a download published to Android's Downloads folder via its
+  /// MediaStore content URIs. Returns false when the caller should fall back.
+  static Future<bool> sharePublishedDownload(
+    String path, {
+    required bool extracted,
+    bool? isAndroid,
+    MethodChannel? channel,
+  }) async {
+    final android = isAndroid ?? (!kIsWeb && Platform.isAndroid);
+    if (!android || !path.contains('/Download/')) return false;
+    try {
+      final handled = await (channel ?? _downloadsChannel).invokeMethod<bool>(
+        'share',
+        {'path': path, 'extracted': extracted},
+      );
+      return handled == true;
+    } on Object {
+      return false;
+    }
+  }
+
   /// The upload started from the upload page, so Cancel can delete it.
-  CancelToken? _foregroundUploadToken;
-  String? _foregroundUploadId;
-  Future<void>? _foregroundUploadDone;
+  _ForegroundUpload? _foregroundUpload;
 
   /// Keeps Android's foreground service up while anything transfers.
   final TransferTracker transfers;
@@ -237,6 +344,7 @@ class OdinNotifier with ChangeNotifier {
   /// Clears stale upload fields before starting a new upload (no notification,
   /// safe to call from `initState`).
   void resetUpload(List<File> files) {
+    _foregroundUpload = null;
     selectedFiles = files;
     selectedFilesSize = 0;
     _progress = 0;
@@ -249,9 +357,12 @@ class OdinNotifier with ChangeNotifier {
     _cancelToken.cancel();
     final cancel = _cancelToken = CancelToken();
     final done = Completer<void>();
-    _foregroundUploadToken = cancel;
-    _foregroundUploadId = null;
-    _foregroundUploadDone = done.future;
+    final fg = _ForegroundUpload(
+      token: cancel,
+      files: List.of(files),
+      done: done.future,
+    );
+    _foregroundUpload = fg;
     _activeOp = _ForegroundOp.upload;
     selectedFiles = files;
     selectedFilesSize = 0;
@@ -283,6 +394,7 @@ class OdinNotifier with ChangeNotifier {
       switch (prepared) {
         case core.Success(:final value):
           preparedJob = value;
+          fg.job = value;
           if (cancel != _cancelToken || cancel.isCancelled) {
             await _withDeleteToken(
               (token) => activeRepo.abortUpload(value, cancelToken: token),
@@ -295,12 +407,16 @@ class OdinNotifier with ChangeNotifier {
             cancel,
             transfer: transfer,
             runFuture: done.future,
+            onUploadId: (id) => fg.id = id,
             onProgress: (sent, total) {
               if (cancel == _cancelToken) {
                 _updateProgressState(sent, total);
               }
             },
           );
+          if (result case core.Success(:final value)) {
+            fg.completed = value;
+          }
         case core.Failure(:final value):
           result = core.Failure(value);
       }
@@ -319,6 +435,9 @@ class OdinNotifier with ChangeNotifier {
       final id = preparedJob?.id;
       if (id != null && _runFutures[id] == done.future) {
         _runFutures.remove(id);
+      }
+      if (identical(_foregroundUpload, fg)) {
+        _foregroundUpload = null;
       }
       if (!done.isCompleted) done.complete();
       if (cancel == _cancelToken && _activeOp == _ForegroundOp.upload) {
@@ -360,6 +479,7 @@ class OdinNotifier with ChangeNotifier {
     required Object transfer,
     DateTime? createdAt,
     Future<void>? runFuture,
+    void Function(String id)? onUploadId,
     void Function(int done, int total)? onProgress,
   }) async {
     final created = createdAt ?? DateTime.now();
@@ -388,12 +508,10 @@ class OdinNotifier with ChangeNotifier {
           notifyListeners();
         },
         onJobUpdate: (j) {
-          if (_deletedIds.contains(j.id)) return null;
           final id = j.id!;
+          onUploadId?.call(id);
+          if (_deletedIds.contains(id)) return null;
           trackedId = id;
-          if (identical(cancel, _foregroundUploadToken)) {
-            _foregroundUploadId = id;
-          }
           _running[id] = cancel;
           _runFutures[id] = trackedFuture;
           final itemCreated = j.createdAt ?? created;
@@ -565,6 +683,9 @@ class OdinNotifier with ChangeNotifier {
         logger.d('[OdinNotifier]: resume ${u.id} stopped: ${value.reason}');
         return value;
       }
+      if (!job.isTempZip) {
+        unawaited(_dropCachedCopies([File(job.sourcePath)]));
+      }
       return null;
     } on Object catch (e) {
       logger.d('[OdinNotifier]: resume ${u.id} failed: $e');
@@ -587,20 +708,91 @@ class OdinNotifier with ChangeNotifier {
   /// The upload page's Cancel button: stops the upload and deletes it on the
   /// server and from "Your uploads", instead of leaving it paused.
   Future<void> cancelUpload() async {
-    final files = selectedFiles;
-    final done = _foregroundUploadDone;
-    cancelCurrentRequest();
-    // Let the run settle, so its last job update has landed.
-    await done?.catchError((_) {});
-    final id = _foregroundUploadId;
-    if (id != null) {
-      final item = _pendingItems
-          .where((item) => item.id == id)
-          .cast<core.PendingUpload?>()
-          .firstWhere((_) => true, orElse: () => null);
-      if (item != null) await deletePendingUpload(item);
+    final fg = _foregroundUpload;
+    if (fg == null) return;
+    _foregroundUpload = null;
+
+    final markedIds = <String>{};
+    core.PendingUpload? capturedItem;
+
+    Future<void> forgetLocally(String id) async {
+      markedIds.add(id);
+      _deletedIds.add(id);
+      for (final item in _pendingItems) {
+        if (item.id == id) {
+          capturedItem = item;
+          break;
+        }
+      }
+      await _removePending(id);
     }
-    await _dropCachedCopies(files);
+
+    // Forget locally before the server DELETE so killing the app (or being
+    // offline) never resurrects and auto-resumes a cancelled upload at boot.
+    final earlyId = fg.id ?? fg.job?.id;
+    final earlyForget = earlyId != null ? forgetLocally(earlyId) : null;
+
+    cancelCurrentRequest();
+    // Let the run settle, so its last job update or late init id has landed.
+    await fg.done.catchError((_) {});
+    await earlyForget?.catchError((_) {});
+
+    final id = fg.id ?? fg.job?.id ?? fg.completed?.code.id;
+    if (id != null && !markedIds.contains(id)) {
+      await forgetLocally(id);
+    }
+
+    try {
+      final job = fg.job ?? capturedItem?.job;
+      final completed = fg.completed;
+      final secret =
+          completed?.ownerSecret ??
+          job?.ownerSecret ??
+          capturedItem?.ownerSecret;
+      final createdAt = job?.createdAt ?? capturedItem?.createdAt;
+      if (id != null && !_deletingIds.contains(id)) {
+        _deletingIds.add(id);
+        core.OdinRepository? repo;
+        try {
+          final activeRepo = repo = await _createRepository();
+          if (completed != null && secret != null) {
+            await _withDeleteToken(
+              (token) => activeRepo.delete(
+                id,
+                secret,
+                createdAt: createdAt,
+                cancelToken: token,
+              ),
+            );
+          } else if (job != null) {
+            await _withDeleteToken(
+              (token) => activeRepo.abortUpload(job, cancelToken: token),
+            );
+          } else if (secret != null) {
+            await _withDeleteToken(
+              (token) => activeRepo.delete(
+                id,
+                secret,
+                createdAt: createdAt,
+                cancelToken: token,
+              ),
+            );
+          }
+        } on Object catch (e) {
+          logger.d('[OdinNotifier]: cancel delete failed: $e');
+        } finally {
+          repo?.close();
+          _deletingIds.remove(id);
+        }
+      }
+      if (job != null && job.isTempZip) {
+        final zip = File(job.sourcePath);
+        await zip.delete().catchError((Object _) => zip);
+      }
+    } finally {
+      _deletedIds.removeAll(markedIds);
+    }
+    await _dropCachedCopies(fg.files);
   }
 
   /// Moves a finished download with [_publishDownload] and removes the
@@ -610,7 +802,11 @@ class OdinNotifier with ChangeNotifier {
     if (publish == null) return result;
     try {
       final published = await publish(result.path);
-      if (published == null) return result;
+      if (published == null ||
+          published.isEmpty ||
+          p.equals(p.normalize(published), p.normalize(result.path))) {
+        return result;
+      }
       await (result.extracted
               ? Directory(result.path).delete(recursive: true)
               : File(result.path).delete())
@@ -626,45 +822,119 @@ class OdinNotifier with ChangeNotifier {
     }
   }
 
-  Future<List<String>> _copyRoots() async {
-    final given = _cachedCopyRoots;
-    if (given != null) return given;
-    final roots = <String>[];
-    try {
-      final cache = (await getTemporaryDirectory()).path;
-      roots
-        ..add(p.join(cache, 'file_picker')) // Android picker copies
-        ..add(p.join(cache, 'shared')); // Android "Share -> Odin" copies
-    } on Object {
-      // No path_provider (tests, unsupported platform).
+  Future<({List<String> recursive, List<String> direct})> _copyRoots() async {
+    if (_cachedCopyRoots != null || _directCopyRoots != null) {
+      return (
+        recursive: _cachedCopyRoots ?? const <String>[],
+        direct: _directCopyRoots ?? const <String>[],
+      );
     }
-    if (!kIsWeb && Platform.isIOS) {
-      roots.add(Directory.systemTemp.path); // iOS picker copies land in tmp/
-    }
-    return roots;
+    return defaultCopyRoots(
+      isWeb: kIsWeb,
+      isAndroid: !kIsWeb && Platform.isAndroid,
+      isIOS: !kIsWeb && Platform.isIOS,
+      temporaryDir: () async => (await getTemporaryDirectory()).path,
+      systemTempPath: () => Directory.systemTemp.path,
+    );
   }
 
-  /// Deletes app-made copies among [files]; the user's own files are kept.
+  Future<Set<String>> _referencedUploadPaths() async {
+    if (locator.isRegistered<core.OdinStorage>()) {
+      await _ensurePendingLoaded();
+    }
+    final raw = <String>[
+      for (final u in _pendingItems) ?u.job?.sourcePath,
+      if (_foregroundUpload case final fg?) ...[
+        for (final f in fg.files) f.path,
+        ?fg.job?.sourcePath,
+      ],
+    ];
+    final paths = <String>{};
+    for (final path in raw) {
+      paths.add(p.normalize(path));
+      try {
+        paths.add(p.normalize(await File(path).resolveSymbolicLinks()));
+      } on FileSystemException {
+        // File may not exist anymore.
+      }
+    }
+    return paths;
+  }
+
+  Future<bool> _isKeptFile(File file, Set<String> keep) async {
+    if (keep.isEmpty) return false;
+    if (keep.contains(p.normalize(file.path))) return true;
+    try {
+      return keep.contains(p.normalize(await file.resolveSymbolicLinks()));
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  /// Deletes app-made copies among [files]; user files and copies still needed
+  /// by another unfinished upload are kept.
   Future<void> _dropCachedCopies(List<File> files) async {
+    if (kIsWeb || files.isEmpty) return;
     final roots = await _copyRoots();
+    if (roots.recursive.isEmpty && roots.direct.isEmpty) return;
+    final Set<String> keep;
+    try {
+      keep = await _referencedUploadPaths();
+    } on Object {
+      return;
+    }
     for (final file in files) {
-      if (!isCachedCopy(file.path, roots)) continue;
+      if (!isCachedCopy(
+        file.path,
+        roots.recursive,
+        directRoots: roots.direct,
+      )) {
+        continue;
+      }
+      if (await _isKeptFile(file, keep)) continue;
       await file.delete().catchError((Object _) => file);
     }
   }
 
   /// Boot-time sweep: picked and shared copies, temp zips and abandoned
   /// partial downloads older than [cacheMaxAge].
-  Future<void> sweepCaches() async {
+  Future<void> sweepCaches({Directory? systemTemp}) async {
+    if (kIsWeb) return;
     try {
-      for (final root in await _copyRoots()) {
-        await sweepOldFiles(Directory(root));
+      final keep = await _referencedUploadPaths();
+      bool canDelete(File f) => !keep.contains(p.normalize(f.path));
+
+      final seenDirs = <String>{};
+      Future<Directory?> resolveOnce(Directory dir) async {
+        String key;
+        try {
+          key = p.normalize(await dir.resolveSymbolicLinks());
+        } on FileSystemException {
+          key = p.normalize(dir.path);
+        }
+        return seenDirs.add(key) ? Directory(key) : null;
       }
-      await sweepOldFiles(
-        Directory.systemTemp,
-        recursive: false,
-        where: (f) => p.basename(f.path).startsWith('odin_upload_'),
-      );
+
+      final roots = await _copyRoots();
+      for (final root in roots.recursive) {
+        final dir = await resolveOnce(Directory(root));
+        if (dir != null) await sweepOldFiles(dir, where: canDelete);
+      }
+      for (final root in roots.direct) {
+        final dir = await resolveOnce(Directory(root));
+        if (dir != null) {
+          await sweepOldFiles(dir, recursive: false, where: canDelete);
+        }
+      }
+      final tmp = await resolveOnce(systemTemp ?? Directory.systemTemp);
+      if (tmp != null) {
+        await sweepOldFiles(
+          tmp,
+          recursive: false,
+          where: (f) =>
+              p.basename(f.path).startsWith('odin_upload_') && canDelete(f),
+        );
+      }
       await sweepOldFiles(
         Directory(await getSaveDirectory()),
         recursive: false,
@@ -679,6 +949,7 @@ class OdinNotifier with ChangeNotifier {
   void cancelCurrentRequest() {
     final op = _activeOp;
     _activeOp = _ForegroundOp.none;
+    _foregroundUpload = null;
     _cancelToken.cancel();
     _cancelToken = CancelToken();
     switch (op) {
@@ -999,6 +1270,9 @@ class OdinNotifier with ChangeNotifier {
       _deletingIds.remove(upload.id);
       _deletedIds.remove(upload.id);
       notifyListeners();
+      if (job != null && !job.isTempZip) {
+        unawaited(_dropCachedCopies([File(job.sourcePath)]));
+      }
       return true;
     } on Object catch (e) {
       _deletingIds.remove(upload.id);

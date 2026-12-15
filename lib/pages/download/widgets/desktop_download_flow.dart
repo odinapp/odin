@@ -563,6 +563,18 @@ class _DesktopDownloadSuccessCardState
   }
 
   Future<void> _openFile(core.DownloadResult success) async {
+    final published = await OdinNotifier.openPublishedDownload(
+      success.path,
+      extracted: success.extracted,
+    );
+    if (published != null) {
+      if (published.isNotEmpty && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not open: $published')));
+      }
+      return;
+    }
     await OpenFilex.open(success.path);
   }
 

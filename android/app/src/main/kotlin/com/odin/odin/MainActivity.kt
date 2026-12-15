@@ -188,20 +188,52 @@ class MainActivity : FlutterActivity() {
         activeShareChannel = shareChannel
 
         downloadsChannel = MethodChannel(messenger, "com.odin.odin/downloads").apply {
+            val channel = this
             setMethodCallHandler { call, result ->
-                if (call.method != "publish") return@setMethodCallHandler result.notImplemented()
-                val src = File(call.argument<String>("path")!!)
-                val resolver = applicationContext.contentResolver
-                // Off the main thread: a download can be gigabytes.
-                publisher.execute {
-                    val outcome = runCatching { PublicDownloads.publish(resolver, src) }
-                    main.post {
-                        outcome.onSuccess { result.success(it) }
-                            .onFailure {
-                                Log.w("OdinDownloads", "publish failed: ${it.javaClass.simpleName}")
-                                result.error("publish", it.javaClass.simpleName, null)
+                when (call.method) {
+                    "publish" -> {
+                        val path = call.argument<String>("path")
+                            ?: return@setMethodCallHandler result.error("publish", "missing path", null)
+                        val src = File(path)
+                        val resolver = applicationContext.contentResolver
+                        // Off the main thread: a download can be gigabytes.
+                        publisher.execute {
+                            val outcome = runCatching { PublicDownloads.publish(resolver, src) }
+                            main.post {
+                                if (downloadsChannel !== channel || isDestroyed) return@post
+                                outcome.onSuccess { result.success(it) }
+                                    .onFailure {
+                                        Log.w("OdinDownloads", "publish failed: ${it.javaClass.simpleName}")
+                                        result.error("publish", it.javaClass.simpleName, null)
+                                    }
                             }
+                        }
                     }
+                    "open" -> {
+                        val path = call.argument<String>("path")
+                            ?: return@setMethodCallHandler result.error("open", "missing path", null)
+                        if (isFinishing || isDestroyed) return@setMethodCallHandler result.success(false)
+                        val extracted = call.argument<Boolean>("extracted") ?: false
+                        try {
+                            result.success(PublicDownloads.open(this@MainActivity, path, extracted))
+                        } catch (e: Exception) {
+                            Log.w("OdinDownloads", "open failed: ${e.javaClass.simpleName}")
+                            result.error("open", e.message ?: "Could not open file.", null)
+                        }
+                    }
+                    "share" -> {
+                        val path = call.argument<String>("path")
+                            ?: return@setMethodCallHandler result.error("share", "missing path", null)
+                        if (isFinishing || isDestroyed) return@setMethodCallHandler result.success(false)
+                        val extracted = call.argument<Boolean>("extracted") ?: false
+                        try {
+                            result.success(PublicDownloads.share(this@MainActivity, path, extracted))
+                        } catch (e: Exception) {
+                            Log.w("OdinDownloads", "share failed: ${e.javaClass.simpleName}")
+                            result.error("share", e.message ?: "Could not share file.", null)
+                        }
+                    }
+                    else -> result.notImplemented()
                 }
             }
         }
