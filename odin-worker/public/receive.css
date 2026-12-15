@@ -112,3 +112,9 @@ progress::-moz-progress-bar { background: var(--primary); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after, progress::-webkit-progress-value { transition: none !important; }
 }
+
+.doc h2 { margin: 32px 0 8px; }
+.doc p, .doc li { color: var(--muted); }
+.doc strong { color: var(--text); }
+.doc a { color: var(--primary-text); }
+.doc ul { padding-left: 20px; }

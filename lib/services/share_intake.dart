@@ -33,6 +33,7 @@ class ShareIntake {
   Future<void> _take() async {
     try {
       final items = await _channel.invokeListMethod<Map>('take') ?? const [];
+      if (items.isNotEmpty) logger.i('[share] took ${items.length} item(s)');
       routeSharedItems(items, openUpload: openUpload, showMessage: showMessage);
     } on Object catch (e) {
       logger.w('[share] take failed: $e');

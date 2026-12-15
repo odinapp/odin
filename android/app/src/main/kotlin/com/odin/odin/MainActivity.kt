@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -78,6 +79,7 @@ class MainActivity : FlutterActivity() {
                 authority.equals(pkg, ignoreCase = true) ||
                 authority.startsWith("$pkg.", ignoreCase = true)
             ) {
+                Log.w("OdinShare", "refused ${uri.scheme}://${uri.authority}")
                 return mapOf("error" to safeName(uri.lastPathSegment))
             }
             var name = safeName(uri.lastPathSegment)
@@ -122,10 +124,18 @@ class MainActivity : FlutterActivity() {
                 dir.deleteRecursively()
                 mapOf("tooLarge" to name)
             } catch (e: Exception) {
+                Log.w("OdinShare", "copy failed: ${e.javaClass.simpleName}")
                 dir.deleteRecursively() // A full disk leaves a partial copy.
                 mapOf("error" to name)
             }
         }
+    }
+
+    /** Back on the last screen: keep a running transfer alive instead of closing. */
+    override fun popSystemNavigator(): Boolean {
+        if (!TransferService.active) return false
+        moveTaskToBack(true)
+        return true
     }
 
     private var shareChannel: MethodChannel? = null
@@ -219,6 +229,7 @@ class MainActivity : FlutterActivity() {
             val results =
                 if (uris.isEmpty()) listOf(mapOf("error" to ""))
                 else uris.map { copyShared(resolver, appCacheDir, pkg, it) }
+            Log.i("OdinShare", "received ${uris.size} uri(s): ${results.map { it.keys.first() }}")
             main.post {
                 pendingShares.addAll(results)
                 activeShareChannel?.invokeMethod("shared", null)

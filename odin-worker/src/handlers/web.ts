@@ -25,11 +25,11 @@ export function parseFingerprints(raw: string | undefined): string[] {
   return out;
 }
 
-/** GET /d/:id. The page reads the secret from the fragment, which never reaches the server. */
-export async function handlePage(req: Request, env: Env): Promise<Response> {
+/** GET /d/:id (the page reads the secret from the fragment, which never reaches the server) and GET /privacy. */
+export async function handlePage(req: Request, env: Env, page = '/receive'): Promise<Response> {
   if (!env.ASSETS) return jsonError(500, 'receive page unavailable');
   // "/receive" because the default html_handling serves receive.html there and redirects "/receive.html".
-  const res = await env.ASSETS.fetch(new Request(new URL('/receive', req.url), { method: 'GET' }));
+  const res = await env.ASSETS.fetch(new Request(new URL(page, req.url), { method: 'GET' }));
   if (res.status !== 200) {
     await res.body?.cancel();
     return jsonError(500, 'receive page unavailable');

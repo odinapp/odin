@@ -29,6 +29,9 @@ class TransferService : Service() {
         private var wanted = false
         private var running: TransferService? = null
 
+        /** True while Dart has a transfer going. */
+        val active get() = wanted
+
         fun start(context: Context, text: String, upload: Boolean) {
             this.text = text
             this.upload = upload

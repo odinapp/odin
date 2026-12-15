@@ -26,6 +26,23 @@ function expectBaselineHeaders(res: Response, csp = DEFAULT_CSP) {
   expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
 }
 
+describe('GET /privacy', () => {
+  it('serves the privacy policy with the page headers', async () => {
+    const res = await SELF.fetch(`${BASE}/privacy`);
+    expect(res.status).toBe(200);
+    expectBaselineHeaders(res, PAGE_CSP);
+    const html = await res.text();
+    expect(html).toContain('<h1>Privacy policy</h1>');
+    expect(html).not.toContain('<script');
+  });
+
+  it('does not serve the raw privacy.html file', async () => {
+    const res = await SELF.fetch(`${BASE}/privacy.html`);
+    expect(res.status).toBe(404);
+    await res.arrayBuffer();
+  });
+});
+
 describe('GET /d/:id', () => {
   it('serves the receive page with strict headers', async () => {
     const res = await SELF.fetch(`${BASE}/d/K7QM3XPA`);
