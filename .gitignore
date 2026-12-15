@@ -73,3 +73,4 @@ macos/GoogleService-Info.plist
 .env*
 !.env.example
 AuthKey.p8
+.impeccable/

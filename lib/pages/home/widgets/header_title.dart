@@ -17,8 +17,7 @@ class HeaderTitle extends StatelessWidget {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: 720.toAutoScaledWidth),
         child: Text(
-          oApp.currentConfig?.home.title ??
-              'Open-source\neasy file sharing\nfor everyone.',
+          'Open-source\neasy file sharing\nfor everyone.',
           textAlign: TextAlign.start,
           softWrap: true,
           style: color.textStyle(

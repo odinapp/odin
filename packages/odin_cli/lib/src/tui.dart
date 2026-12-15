@@ -210,6 +210,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     this.downloadFraction = 0,
     SpinnerModel? spinner,
     this.cancelToken,
+    CancelToken? shutdownToken,
     this.opId = 0,
     this.deletingIds = const <String>{},
     this.outcome,
@@ -219,7 +220,8 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     this.pendingUploads = const <PendingUpload>[],
     this.pendingList,
     this.pendingNotice,
-  }) : spinner = spinner ?? SpinnerModel(suffix: ' Working...');
+  }) : spinner = spinner ?? SpinnerModel(suffix: ' Working...'),
+       shutdownToken = shutdownToken ?? CancelToken();
 
   /// Main menu rows: Upload, Download, optional Pending uploads (N), Quit.
   static SelectListModel mainMenuFor({
@@ -278,6 +280,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   final double downloadFraction;
   final SpinnerModel spinner;
   final CancelToken? cancelToken;
+  final CancelToken shutdownToken;
   final int opId;
   final Set<String> deletingIds;
 
@@ -358,6 +361,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       downloadFraction: downloadFraction ?? this.downloadFraction,
       spinner: spinner ?? this.spinner,
       cancelToken: cancelToken ?? this.cancelToken,
+      shutdownToken: shutdownToken,
       opId: opId ?? this.opId,
       deletingIds: deletingIds ?? this.deletingIds,
       outcome: outcome ?? this.outcome,
@@ -377,13 +381,20 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   @override
   Cmd? init() => null;
 
+  (Model, Cmd?) _quitTui() {
+    cancelToken?.cancel('Cancelled by user');
+    if (!shutdownToken.isCancelled) {
+      shutdownToken.cancel('Quit');
+    }
+    return (copyWith(outcome: 0), () => quit());
+  }
+
   @override
   (Model, Cmd?) update(Msg msg) {
     if (msg is KeyMsg) {
       if (msg.key == 'ctrl+c' ||
           (msg.key == 'q' && screen != TuiScreen.downloadToken)) {
-        cancelToken?.cancel('Cancelled by user');
-        return (copyWith(outcome: 0), () => quit());
+        return _quitTui();
       }
       if (msg.key == '?' && screen != TuiScreen.downloadToken) {
         return (copyWith(showHelp: !showHelp), null);
@@ -493,7 +504,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     if (msg is KeyMsg && msg.key == 'enter') {
       final quitIdx = menu.items.length - 1;
       if (menu.cursor == quitIdx) {
-        return (copyWith(outcome: 0), () => quit());
+        return _quitTui();
       }
       if (menu.cursor == 0) {
         final picker = FilePickerModel(
@@ -539,7 +550,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           null,
         );
       }
-      return (copyWith(outcome: 0), () => quit());
+      return _quitTui();
     }
 
     final (nextMenu, cmd) = menu.update(msg);
@@ -631,7 +642,12 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           );
           return;
         }
-        final result = await repo.delete(upload.id, ownerSecret);
+        final result = await repo.delete(
+          upload.id,
+          ownerSecret,
+          createdAt: upload.createdAt,
+          cancelToken: shutdownToken,
+        );
         if (result case Failure(:final value)) {
           send(
             _PendingDeleteResultMsg(
@@ -1048,7 +1064,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         case Success(:final value):
           if (token.isCancelled) {
             try {
-              await repo.abortUpload(value);
+              await repo.abortUpload(value, cancelToken: shutdownToken);
             } on Object {
               // Best-effort cleanup of temp zip / server record.
             }
@@ -1064,7 +1080,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             );
             if (runResult is Failure) {
               try {
-                await repo.abortUpload(value);
+                await repo.abortUpload(value, cancelToken: shutdownToken);
               } on Object {
                 // Best-effort cleanup of temp zip / server record.
               }
@@ -1406,6 +1422,12 @@ Future<int> runTui({
     pendingUploads: pending,
     plainUi: noColor,
   );
-  final code = await program.runForResult<int>(model);
-  return code ?? 0;
+  try {
+    final code = await program.runForResult<int>(model);
+    return code ?? 0;
+  } finally {
+    if (!model.shutdownToken.isCancelled) {
+      model.shutdownToken.cancel('Quit');
+    }
+  }
 }

@@ -94,6 +94,9 @@ final class _FakeRepo implements OdinRepository {
   final List<UploadJob> abortedJobs = <UploadJob>[];
   int runUploadCalls = 0;
   int deleteCalls = 0;
+  DateTime? lastDeleteCreatedAt;
+  CancelToken? lastAbortCancelToken;
+  CancelToken? lastDeleteCancelToken;
   String? lastDownloadDir;
   bool closed = false;
 
@@ -132,8 +135,12 @@ final class _FakeRepo implements OdinRepository {
   }
 
   @override
-  Future<Result<void, OdinFailure>> abortUpload(UploadJob job) async {
+  Future<Result<void, OdinFailure>> abortUpload(
+    UploadJob job, {
+    CancelToken? cancelToken,
+  }) async {
     abortedJobs.add(job);
+    lastAbortCancelToken = cancelToken;
     return const Success(null);
   }
 
@@ -185,18 +192,15 @@ final class _FakeRepo implements OdinRepository {
   @override
   Future<Result<void, OdinFailure>> delete(
     String id,
-    String ownerSecret,
-  ) async {
-    deleteCalls++;
-    if (onDelete != null) return onDelete!(id, ownerSecret);
-    return const Success(null);
-  }
-
-  @override
-  Future<Result<Map<String, dynamic>, OdinFailure>> fetchConfig({
+    String ownerSecret, {
+    DateTime? createdAt,
     CancelToken? cancelToken,
   }) async {
-    return const Success(<String, dynamic>{});
+    deleteCalls++;
+    lastDeleteCreatedAt = createdAt;
+    lastDeleteCancelToken = cancelToken;
+    if (onDelete != null) return onDelete!(id, ownerSecret);
+    return const Success(null);
   }
 
   @override
@@ -240,6 +244,9 @@ final class _LoopbackWorker {
   final Map<String, _LoopbackRecord> records = <String, _LoopbackRecord>{};
   final Random _random = Random(42);
   static const String _alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  int deleteCalls = 0;
+  void Function(String id)? onUploadInit;
+  void Function(String id)? onComplete;
 
   String get apiUrl => 'http://127.0.0.1:${_server.port}/';
 
@@ -257,12 +264,16 @@ final class _LoopbackWorker {
     return h.startsWith('Bearer ') ? h.substring(7).trim() : '';
   }
 
-  void _json(HttpResponse res, int status, Object body) {
+  Future<void> _json(HttpResponse res, int status, Object body) async {
     res
       ..statusCode = status
       ..headers.contentType = ContentType.json
-      ..write(jsonEncode(body))
-      ..close();
+      ..write(jsonEncode(body));
+    try {
+      await res.close();
+    } on Object {
+      // Ignore closed client sockets.
+    }
   }
 
   Future<void> _handle(HttpRequest req) async {
@@ -281,7 +292,8 @@ final class _LoopbackWorker {
         ownerSecret: _token(32),
         uploadToken: _token(32),
       );
-      _json(res, 200, <String, Object>{
+      onUploadInit?.call(id);
+      await _json(res, 200, <String, Object>{
         'id': id,
         'ownerSecret': rec.ownerSecret,
         'uploadToken': rec.uploadToken,
@@ -300,14 +312,14 @@ final class _LoopbackWorker {
       final rec = records[id];
       if (rec == null || _bearer(req) != rec.uploadToken) {
         await req.drain<void>();
-        _json(res, 401, const <String, String>{'error': 'unauthorized'});
+        await _json(res, 401, const <String, String>{'error': 'unauthorized'});
         return;
       }
       final builder = BytesBuilder(copy: false);
       await req.forEach(builder.add);
       final etag = 'etag-$n';
       rec.parts[n] = (builder.takeBytes(), etag);
-      _json(res, 200, <String, Object>{'n': n, 'etag': etag});
+      await _json(res, 200, <String, Object>{'n': n, 'etag': etag});
       return;
     }
 
@@ -319,7 +331,13 @@ final class _LoopbackWorker {
       final rec = records[id];
       if (rec == null || _bearer(req) != rec.uploadToken) {
         await req.drain<void>();
-        _json(res, 401, const <String, String>{'error': 'unauthorized'});
+        await _json(res, 401, const <String, String>{'error': 'unauthorized'});
+        return;
+      }
+      if (onComplete != null) {
+        await req.drain<void>();
+        await _json(res, 404, const <String, String>{'error': 'not found'});
+        onComplete!(id);
         return;
       }
       final body =
@@ -330,7 +348,7 @@ final class _LoopbackWorker {
       for (final part in parts) {
         final stored = rec.parts[part['n'] as int];
         if (stored == null || stored.$2 != part['etag']) {
-          _json(res, 400, const <String, String>{'error': 'bad parts'});
+          await _json(res, 400, const <String, String>{'error': 'bad parts'});
           return;
         }
         blob.add(stored.$1);
@@ -339,7 +357,7 @@ final class _LoopbackWorker {
         ..blob = blob.takeBytes()
         ..parts.clear()
         ..expiresAt = DateTime.now().toUtc().add(const Duration(days: 1));
-      _json(res, 200, <String, Object>{
+      await _json(res, 200, <String, Object>{
         'id': id,
         'expiresAt': rec.expiresAt!.toIso8601String(),
       });
@@ -350,7 +368,19 @@ final class _LoopbackWorker {
       r'^/api/v3/uploads/([0-9A-Z]{8})$',
     ).firstMatch(path);
     if (deleteMatch != null && req.method == 'DELETE') {
+      deleteCalls++;
       final id = deleteMatch[1]!;
+      final rec = records[id];
+      if (rec == null) {
+        await _json(res, 404, const <String, String>{'error': 'not found'});
+        return;
+      }
+      if (_bearer(req) != rec.ownerSecret) {
+        await _json(res, 403, const <String, String>{
+          'error': 'invalid owner secret',
+        });
+        return;
+      }
       records.remove(id);
       res.statusCode = 204;
       await res.close();
@@ -361,10 +391,10 @@ final class _LoopbackWorker {
     if (infoMatch != null && req.method == 'GET') {
       final rec = records[infoMatch[1]!];
       if (rec == null || rec.expiresAt == null) {
-        _json(res, 404, const <String, String>{'error': 'not found'});
+        await _json(res, 404, const <String, String>{'error': 'not found'});
         return;
       }
-      _json(res, 200, <String, Object>{
+      await _json(res, 200, <String, Object>{
         'v': 3,
         'salt': rec.salt,
         'manifest': rec.manifest,
@@ -380,7 +410,7 @@ final class _LoopbackWorker {
     if (payloadMatch != null && req.method == 'GET') {
       final rec = records[payloadMatch[1]!];
       if (rec == null || rec.blob == null) {
-        _json(res, 404, const <String, String>{'error': 'not found'});
+        await _json(res, 404, const <String, String>{'error': 'not found'});
         return;
       }
       res
@@ -392,7 +422,7 @@ final class _LoopbackWorker {
       return;
     }
 
-    _json(res, 404, const <String, String>{'error': 'not found'});
+    await _json(res, 404, const <String, String>{'error': 'not found'});
   }
 }
 
@@ -809,6 +839,78 @@ void main() {
     );
 
     test(
+      'aborts headless upload cleanly on sourceChanged after init without hanging',
+      () async {
+        final worker = await _LoopbackWorker.start();
+        addTearDown(worker.close);
+
+        final source = File(p.join(workDir.path, 'mutable.txt'))
+          ..writeAsStringSync('initial');
+        worker.onUploadInit = (_) {
+          source.writeAsStringSync('modified-during-upload');
+        };
+
+        final err = StringBuffer();
+        final exit = await runCli(
+          <String>[
+            '--no-tui',
+            '--api-url',
+            worker.apiUrl,
+            'upload',
+            source.path,
+            '--json',
+          ],
+          storage: _MemoryStorage(),
+          out: StringBuffer(),
+          err: err,
+        );
+
+        expect(exit, 1);
+        final parsed = jsonDecode(err.toString()) as Map<String, dynamic>;
+        expect(parsed['error'], 'sourceChanged');
+        expect(worker.records, isEmpty);
+        expect(worker.deleteCalls, 1);
+      },
+    );
+
+    test(
+      'aborts headless upload cleanly on mid-upload cancellation after init',
+      () async {
+        final worker = await _LoopbackWorker.start();
+        addTearDown(worker.close);
+
+        final source = File(p.join(workDir.path, 'mid_cancel.txt'))
+          ..writeAsStringSync('cancel after init');
+        final token = CancelToken();
+        worker.onComplete = (_) {
+          if (!token.isCancelled) token.cancel('Interrupted');
+        };
+
+        final err = StringBuffer();
+        final exit = await runCli(
+          <String>[
+            '--no-tui',
+            '--api-url',
+            worker.apiUrl,
+            'upload',
+            source.path,
+            '--json',
+          ],
+          storage: _MemoryStorage(),
+          out: StringBuffer(),
+          err: err,
+          cancelToken: token,
+        );
+
+        expect(exit, 1);
+        final parsed = jsonDecode(err.toString()) as Map<String, dynamic>;
+        expect(parsed['error'], 'cancelled');
+        expect(worker.records, isEmpty);
+        expect(worker.deleteCalls, 1);
+      },
+    );
+
+    test(
       'CliProgress clamps 0..100, emits single newline, and breaks mid-line',
       () {
         final midBuf = StringBuffer();
@@ -1150,11 +1252,96 @@ void main() {
         model = model.update(_char('d')).$1 as OdinTuiModel;
         await _pumpEvents();
         expect(repo.deleteCalls, 2);
+        expect(repo.lastDeleteCreatedAt, upload.createdAt);
         while (sent.isNotEmpty) {
           model = model.update(sent.removeAt(0)).$1 as OdinTuiModel;
         }
         expect(model.screen, TuiScreen.menu);
         expect(model.deletingIds, isEmpty);
+      },
+    );
+
+    test(
+      'quitting with q cancels the CancelToken passed to an in-flight pending delete',
+      () async {
+        final deleteCompleter = Completer<Result<void, OdinFailure>>();
+        repo.onDelete = (_, _) => deleteCompleter.future;
+
+        final upload = PendingUpload(
+          id: 'K7QM3XPA',
+          code: ShareCode('K7QM3XPA', '7XK2QF9MPR4TW8ZDH3NV'),
+          ownerSecret: 'owner-secret',
+          expiresAt: DateTime.now().add(const Duration(hours: 2)),
+          createdAt: DateTime.now(),
+          fileSummary: 'doc.txt',
+        );
+        var model = createModel(pending: <PendingUpload>[upload]);
+
+        model = model.update(_key(KeyCode.down)).$1 as OdinTuiModel;
+        model = model.update(_key(KeyCode.down)).$1 as OdinTuiModel;
+        model = model.update(_key(KeyCode.enter)).$1 as OdinTuiModel;
+        expect(model.screen, TuiScreen.pendingPick);
+
+        model = model.update(_char('d')).$1 as OdinTuiModel;
+        await _pumpEvents();
+        expect(repo.deleteCalls, 1);
+        final deleteToken = repo.lastDeleteCancelToken;
+        expect(deleteToken, isNotNull);
+        expect(deleteToken!.isCancelled, isFalse);
+
+        final (afterQuit, quitCmd) = model.update(_char('q'));
+        expect(deleteToken.isCancelled, isTrue);
+        expect((afterQuit as OdinTuiModel).outcome, 0);
+        expect(quitCmd!(), isA<QuitMsg>());
+
+        deleteCompleter.complete(
+          const Failure(
+            OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
+          ),
+        );
+        await _pumpEvents();
+      },
+    );
+
+    test(
+      'esc during upload passes uncancelled shutdownToken to abortUpload and menu Quit cancels it',
+      () async {
+        final job = _fakeJob('abort-cancel');
+        repo.onPrepareUpload = (_) async => Success(job);
+        final runCompleter = Completer<Result<UploadResult, OdinFailure>>();
+        repo.onRunUpload = (_, {onProgress, cancelToken}) =>
+            runCompleter.future;
+
+        var model = createModel().copyWith(
+          screen: TuiScreen.uploadConfirm,
+          selectedInputs: const <String>['/tmp/a.txt'],
+        );
+        model = model.update(_key(KeyCode.enter)).$1 as OdinTuiModel;
+        final uploadToken = model.cancelToken!;
+        await _pumpEvents();
+
+        model = model.update(_key(KeyCode.escape)).$1 as OdinTuiModel;
+        expect(model.screen, TuiScreen.menu);
+        expect(uploadToken.isCancelled, isTrue);
+
+        runCompleter.complete(
+          const Failure(
+            OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
+          ),
+        );
+        await _pumpEvents();
+
+        final abortToken = repo.lastAbortCancelToken;
+        expect(abortToken, isNotNull);
+        expect(abortToken, isNot(same(uploadToken)));
+        expect(abortToken!.isCancelled, isFalse);
+
+        model = model.update(_key(KeyCode.down)).$1 as OdinTuiModel;
+        model = model.update(_key(KeyCode.down)).$1 as OdinTuiModel;
+        final (afterQuit, quitCmd) = model.update(_key(KeyCode.enter));
+        expect(abortToken.isCancelled, isTrue);
+        expect((afterQuit as OdinTuiModel).outcome, 0);
+        expect(quitCmd!(), isA<QuitMsg>());
       },
     );
 

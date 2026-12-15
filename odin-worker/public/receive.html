@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark">
+  <title>Receive files · Odin</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/receive.css">
+  <script type="module" src="/receive.js"></script>
+</head>
+<body>
+  <main>
+    <p class="brand">Odin</p>
+    <h1>Receive files</h1>
+    <p class="lede">Your files are decrypted in this browser. The key in your link never reaches our server.</p>
+
+    <form id="code-form" hidden>
+      <label for="code">Link or code</label>
+      <div class="row">
+        <input id="code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
+               placeholder="K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV" aria-describedby="status">
+        <button type="submit" class="primary">Open</button>
+      </div>
+    </form>
+
+    <section id="card" class="card" hidden aria-labelledby="name">
+      <h2 id="name"></h2>
+      <p id="meta" class="muted"></p>
+      <ul id="files"></ul>
+      <p id="expiry" class="muted"></p>
+      <button id="download" type="button" class="primary">Download</button>
+      <div id="progress-row" hidden>
+        <progress id="progress" max="1" value="0" aria-label="Download progress"></progress>
+        <div class="row between">
+          <span id="progress-text" class="muted"></span>
+          <button id="cancel" type="button" class="link">Cancel</button>
+        </div>
+      </div>
+    </section>
+
+    <p id="status" role="status" aria-live="polite"></p>
+    <noscript><p class="error">This page needs JavaScript to decrypt your files. You can also use the Odin app.</p></noscript>
+  </main>
+</body>
+</html>

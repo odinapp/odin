@@ -11,8 +11,10 @@ export const MANIFEST_CT_MAX = 65536;
 const chunkCount = (plainLen) => Math.max(1, Math.ceil(plainLen / CHUNK_PT));
 
 export function ctLen(plainLen) {
-  if (!Number.isInteger(plainLen) || plainLen < 0) throw new RangeError('plainLen');
-  return plainLen + TAG_LEN * chunkCount(plainLen);
+  if (!Number.isSafeInteger(plainLen) || plainLen < 0) throw new RangeError('plainLen');
+  const ct = plainLen + TAG_LEN * chunkCount(plainLen);
+  if (!Number.isSafeInteger(ct)) throw new RangeError('plainLen');
+  return ct;
 }
 
 // ---- Share code ----------------------------------------------------------
@@ -112,11 +114,20 @@ export async function openManifest(keys, sealed) {
  * discard what it already wrote.
  */
 export function decryptStream(keys, { ctSize, plainSize, startChunk = 0 }) {
-  if (!Number.isInteger(plainSize) || plainSize < 0 || ctSize !== ctLen(plainSize)) {
+  if (!Number.isSafeInteger(plainSize) || plainSize < 0 || !Number.isSafeInteger(ctSize)) {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
+  let expectedCt;
+  try {
+    expectedCt = ctLen(plainSize);
+  } catch {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
+  if (ctSize !== expectedCt) {
     throw new Error('Ciphertext size does not match the manifest.');
   }
   const chunks = chunkCount(plainSize);
-  if (!Number.isInteger(startChunk) || startChunk < 0 || startChunk >= chunks) throw new RangeError('startChunk');
+  if (!Number.isSafeInteger(startChunk) || startChunk < 0 || startChunk >= chunks) throw new RangeError('startChunk');
   const lastLen = ctSize - (chunks - 1) * CHUNK_CT;
   const buf = new Uint8Array(CHUNK_CT);
   let fill = 0;

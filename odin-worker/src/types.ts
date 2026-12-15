@@ -6,6 +6,9 @@ export interface Env {
   UPLOAD_TOKEN_KEY: string;
   RL_INIT: RateLimit;
   RL_READ: RateLimit;
+  ASSETS: Fetcher;
+  /** Comma-separated SHA-256 signing-cert fingerprints for Android App Links. */
+  ANDROID_CERT_SHA256?: string;
 }
 
 export interface FileRecord {

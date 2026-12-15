@@ -34,7 +34,9 @@ odin-worker/         Cloudflare Workers backend (TypeScript)
 - Routes are in `src/index.ts`:
   - `POST /api/v3/uploads` (rate limit `RL_INIT`, tier check), `PUT /api/v3/uploads/:id/parts/:n`, `POST /api/v3/uploads/:id/complete` (both `Authorization: Bearer <uploadToken>`), `DELETE /api/v3/uploads/:id` (rate limit `RL_READ`, `Bearer <ownerSecret>`).
   - `GET /api/v3/files/:id` and `GET /api/v3/files/:id/payload` (rate limit `RL_READ`; payload supports one `Range`).
-  - `GET /api/v3/config`. `GET /d/:id` returns 404 until the receive page lands.
+  - `GET /api/v3/config` returns only `{tiers, chunkSize, partSize}`; the app keeps its UI copy locally.
+  - `GET /d/:id` serves the browser receive page (`public/receive.{html,css,js}`, static assets with `run_worker_first`). It decrypts in the browser: it streams to disk through `showSaveFilePicker` where that exists, and otherwise uses an in-memory Blob up to 250 MiB.
+  - `GET /.well-known/assetlinks.json` lists `com.odin.odin` with the fingerprints in the `ANDROID_CERT_SHA256` var (comma-separated). Fingerprints are normalized and validated (invalid entries dropped; 404 when none remain).
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
 - Expiry: KV `expiration` decides access (24h TTL while uploading, `now + expiryDays` once complete). R2 lifecycle rules in `r2-lifecycle.json` delete the bytes; apply them once with `npx wrangler r2 bucket lifecycle set <bucket> --file r2-lifecycle.json`. There is no cron.
 - `UPLOAD_TOKEN_KEY` is the only secret. Set it with `npx wrangler secret put UPLOAD_TOKEN_KEY`. Never commit it or put it in `wrangler.toml` (use gitignored `.dev.vars` for local `wrangler dev`).
@@ -49,16 +51,15 @@ Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source 
 - HKDF-SHA256 turns the secret and a per-upload salt into a manifest key and a payload key. The payload is STREAM AES-256-GCM in 1 MiB chunks, and each 8 MiB upload part holds whole chunks (`packages/odin_core/lib/src/odin_v3.dart`). The browser decrypter is `odin-worker/public/odin-v3.js`.
 - `packages/odin_core/test/vectors/v3.json` pins the format. The Dart tests and `odin-worker/src/__tests__/v3_vectors.test.ts` both check against it. Change the format only by regenerating the vectors (`ODIN_WRITE_VECTORS=1`) and passing both test suites.
 - The worker stores and serves only ciphertext. Never add a server-side key or decrypt path.
-- Migration status: the worker, `odin_core`, CLI, and Flutter app all speak v3 (spec slices 1, 2, 3, 4, and 6 have landed); only slice 5 (web receive page `GET /d/:id` and `/.well-known/assetlinks.json`) remains before public web-link deploys.
+- Migration status: all spec slices (1 to 6) have landed.
 
 ## App architecture
 
 ```
 lib/
   amenities/   Device capabilities: app info, auth, connectivity, device info
-  booters/     Boot sequence (BooterService, AmenitiesBooter, ConfigBooter)
+  booters/     Boot sequence (AmenitiesBooter, ConfigBooter)
   constants/   Colors, theme, sizes, images, sharing policy
-  model/       App DTOs (Config)
   pages/       Home, Upload, Download (each has widgets/)
   painters/    Custom painters
   providers/   BooterNotifier, OdinNotifier
@@ -77,12 +78,12 @@ Use `locator<T>()`.
 
 ### State
 
-- `OdinNotifier` (`ChangeNotifier`) owns upload, download, progress, cancellation, API status streams, config fetch and pending uploads. It builds a `core.OdinRepository` and calls the worker through it.
+- `OdinNotifier` (`ChangeNotifier`) owns upload, download, progress, cancellation, API status streams, and pending uploads. It builds a `core.OdinRepository` and calls the worker through it.
 - `BooterNotifier` owns the boot lifecycle.
 
 ### Boot
 
-`main()` calls `FlutterCryptography.enable()` (platform hardware AES-GCM) and `setupLocator()`, ensures `EnvironmentService.init()` is awaited before network calls, and calls `runApp()` immediately without waiting for `AppBootStatus.booted`. `BooterNotifier` starts `BooterService.bootUp()` asynchronously (`AmenitiesBooter`, then `ConfigBooter`, which also awaits `EnvironmentService.init()`, initializes `OdinStorage`, refreshes pending uploads, resumes unfinished uploads in the background, and fetches remote `Config`).
+`main()` calls `FlutterCryptography.enable()` (platform hardware AES-GCM) and `setupLocator()`, ensures `EnvironmentService.init()` is awaited before network calls, and calls `runApp()` immediately without waiting for `AppBootStatus.booted`. `BooterNotifier` starts `BooterService.bootUp()` asynchronously (`AmenitiesBooter`, then `ConfigBooter`, which also awaits `EnvironmentService.init()`, initializes `OdinStorage`, refreshes pending uploads, and resumes unfinished uploads in the background).
 
 ### Environment
 
@@ -97,7 +98,7 @@ API_VERSION=v3
 
 ### Routes
 
-`/` HomePage, `/upload` UploadPage (takes `List<File>`), `/download` `DownloadPage(initialCode: ...)`. `/d/*` deep links (e.g. Android App Links) are handled via `shareLinkDeepLink` in `lib/router/router.dart`, which opens `DownloadRoute(initialCode: ...)` with the full URI (including `#<SECRET>`) prefilled. Run `make codegen` after changing routes (`lib/model/config.dart` uses hand-written JSON serialization, not codegen).
+`/` HomePage, `/upload` UploadPage (takes `List<File>`), `/download` `DownloadPage(initialCode: ...)`. `/d/*` deep links (e.g. Android App Links) are handled via `shareLinkDeepLink` in `lib/router/router.dart`, which opens `DownloadRoute(initialCode: ...)` with the full URI (including `#<SECRET>`) prefilled. Run `make codegen` after changing routes.
 
 ### Desktop
 

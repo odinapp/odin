@@ -7,6 +7,19 @@ compatibility_flags = ["nodejs_compat"]
 
 routes = [{ pattern = "odin.prismwalls.com", custom_domain = true }]
 
+# The receive page (public/). The worker runs first so it decides which files are public and sets their headers.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[vars]
+# Android App Links: SHA-256 signing-cert fingerprints, comma-separated. List both the upload key and the
+# Play App Signing key (Play Console > Test and release > App integrity). Empty: assetlinks.json returns 404.
+# Example:
+# ANDROID_CERT_SHA256 = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99,11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00:AA:BB:CC:DD:EE:FF"
+ANDROID_CERT_SHA256 = ""
+
 [[r2_buckets]]
 binding = "R2_BUCKET"
 bucket_name = "<your-r2-bucket-name>"

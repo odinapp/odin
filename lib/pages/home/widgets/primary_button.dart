@@ -59,7 +59,7 @@ class PrimaryButton extends StatelessWidget {
             children: [
               Flexible(
                 child: Text(
-                  oApp.currentConfig?.home.primaryButtonText ?? 'Send files',
+                  'Send files',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: color.textStyle(

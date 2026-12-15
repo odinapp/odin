@@ -223,8 +223,7 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
                         }
                         locator<AppRouter>().pop();
                       },
-                      tooltip:
-                          oApp.currentConfig?.token.backButtonText ?? 'Back',
+                      tooltip: 'Back',
                       icon: SvgPicture.asset(
                         oImage.arrowLeft,
                         width: 20,
@@ -237,7 +236,7 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
                     ),
                     const SizedBox(height: 32),
                     Text(
-                      oApp.currentConfig?.token.title ?? 'Receive files',
+                      'Receive files',
                       style: GoogleFonts.inter(
                         color: color.secondary,
                         fontSize: 36,
@@ -320,8 +319,7 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
                                 ),
                               )
                             : Text(
-                                oApp.currentConfig?.token.primaryButtonText ??
-                                    'Download files',
+                                'Download files',
                                 style: GoogleFonts.inter(
                                   color: miniStatus == ApiStatus.success
                                       ? Colors.white
@@ -572,7 +570,7 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
               mobileToolbarIconButton(
                 context: context,
                 onPressed: () => locator<AppRouter>().popUntilRoot(),
-                tooltip: oApp.currentConfig?.token.backButtonText ?? 'Back',
+                tooltip: 'Back',
                 icon: SvgPicture.asset(
                   oImage.arrowLeft,
                   width: 20,

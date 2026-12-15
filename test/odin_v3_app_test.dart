@@ -149,6 +149,7 @@ class _FakeOdinRepository implements core.OdinRepository {
     this.onAbortUpload,
     this.onFetchInfo,
     this.onDownload,
+    this.onDelete,
     this.onClose,
   });
 
@@ -166,6 +167,7 @@ class _FakeOdinRepository implements core.OdinRepository {
   onRunUpload;
   final Future<core.Result<void, core.OdinFailure>> Function(
     core.UploadJob job,
+    CancelToken? cancelToken,
   )?
   onAbortUpload;
   final Future<core.Result<core.FileInfo, core.OdinFailure>> Function(
@@ -181,6 +183,12 @@ class _FakeOdinRepository implements core.OdinRepository {
     bool autoExtract,
   )?
   onDownload;
+  final Future<core.Result<void, core.OdinFailure>> Function(
+    String id,
+    DateTime? createdAt,
+    CancelToken? cancelToken,
+  )?
+  onDelete;
   final VoidCallback? onClose;
 
   @override
@@ -220,9 +228,10 @@ class _FakeOdinRepository implements core.OdinRepository {
 
   @override
   Future<core.Result<void, core.OdinFailure>> abortUpload(
-    core.UploadJob job,
-  ) async {
-    if (onAbortUpload != null) return onAbortUpload!(job);
+    core.UploadJob job, {
+    CancelToken? cancelToken,
+  }) async {
+    if (onAbortUpload != null) return onAbortUpload!(job, cancelToken);
     return const core.Success(null);
   }
 
@@ -258,18 +267,12 @@ class _FakeOdinRepository implements core.OdinRepository {
   @override
   Future<core.Result<void, core.OdinFailure>> delete(
     String id,
-    String ownerSecret,
-  ) async {
-    return const core.Success(null);
-  }
-
-  @override
-  Future<core.Result<Map<String, dynamic>, core.OdinFailure>> fetchConfig({
+    String ownerSecret, {
+    DateTime? createdAt,
     CancelToken? cancelToken,
   }) async {
-    return const core.Failure(
-      core.OdinFailure(core.OdinFailureReason.notFound, statusCode: 404),
-    );
+    if (onDelete != null) return onDelete!(id, createdAt, cancelToken);
+    return const core.Success(null);
   }
 
   @override
@@ -291,13 +294,12 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   tearDown(() async {
-    oApp.currentConfig = null;
     oApp.currentContext = null;
     await locator.reset();
   });
 
   group('boot-order safety', () {
-    test('ConfigBooter and OdinNotifier wait for EnvironmentService.init and '
+    test('ConfigBooter waits for EnvironmentService.init and '
         'AppInfoAmenity has a safe pre-boot default', () async {
       SharedPreferences.setMockInitialValues({});
       final envCompleter = Completer<core.OdinEnvironment>();
@@ -308,13 +310,8 @@ void main() {
       expect(envService.environment.apiUrl, core.OdinEnvironment.defaultApiUrl);
       expect(AppInfoAmenity.instance.info.version, isNotEmpty);
 
-      core.OdinClientConfig? seenConfig;
-      var closeCount = 0;
       final notifier = OdinNotifier(
-        repositoryFactory: (config) {
-          seenConfig = config;
-          return _FakeOdinRepository(onClose: () => closeCount++);
-        },
+        repositoryFactory: (_) => _FakeOdinRepository(),
       );
       addTearDown(notifier.dispose);
 
@@ -322,11 +319,14 @@ void main() {
       locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
       locator.registerSingleton<OdinNotifier>(notifier);
 
-      final bootFuture = ConfigBooter.instance.bootUp();
+      var booted = false;
+      final bootFuture = ConfigBooter.instance.bootUp().then(
+        (_) => booted = true,
+      );
       await Future<void>.delayed(Duration.zero);
 
-      // ConfigBooter must not create repositories before envService.init().
-      expect(seenConfig, isNull);
+      // ConfigBooter must wait for envService.init().
+      expect(booted, isFalse);
 
       envCompleter.complete(
         core.OdinEnvironment(
@@ -338,45 +338,7 @@ void main() {
       await bootFuture;
 
       expect(envService.isInitialized, isTrue);
-      expect(seenConfig?.environment.apiUrl, 'http://127.0.0.1:8787/');
-      expect(closeCount, greaterThanOrEqualTo(1));
     });
-
-    test(
-      'direct OdinNotifier.fetchConfig waits for EnvironmentService.init',
-      () async {
-        SharedPreferences.setMockInitialValues({});
-        final envCompleter = Completer<core.OdinEnvironment>();
-        final envService = _DelayedEnvironmentService(envCompleter);
-
-        core.OdinClientConfig? seenConfig;
-        final notifier = OdinNotifier(
-          repositoryFactory: (config) {
-            seenConfig = config;
-            return _FakeOdinRepository();
-          },
-        );
-        addTearDown(notifier.dispose);
-
-        locator.registerSingleton<EnvironmentService>(envService);
-        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
-
-        final fetchFuture = notifier.fetchConfig();
-        await Future<void>.delayed(Duration.zero);
-        expect(seenConfig, isNull);
-
-        envCompleter.complete(
-          core.OdinEnvironment(
-            apiUrl: 'http://127.0.0.1:9999/',
-            apiVersion: 'v3',
-            successfulStatusCode: 200,
-          ),
-        );
-        await fetchFuture;
-
-        expect(seenConfig?.environment.apiUrl, 'http://127.0.0.1:9999/');
-      },
-    );
   });
 
   group('App Links deep linking', () {
@@ -732,7 +694,7 @@ void main() {
                 await onJobUpdate?.call(job);
                 return core.Failure(core.OdinFailure(reason));
               },
-              onAbortUpload: (job) async {
+              onAbortUpload: (job, _) async {
                 abortedId = job.id ?? '';
                 return const core.Success(null);
               },
@@ -790,7 +752,7 @@ void main() {
                 core.OdinFailure(core.OdinFailureReason.cancelled),
               );
             },
-            onAbortUpload: (job) async {
+            onAbortUpload: (job, _) async {
               events.add('abortUpload_called');
               if (abortShouldFail) {
                 return const core.Failure(
@@ -831,6 +793,118 @@ void main() {
         expect(notifier.pendingItems, isEmpty);
       },
     );
+
+    test(
+      'deletePendingUpload passes createdAt for a finished upload',
+      () async {
+        final pending = _makePending(
+          id: _id1,
+          secret: _secret1,
+          finished: true,
+        );
+        await locator<core.OdinStorage>().savePendingUploads([pending]);
+        final seen = <DateTime?>[];
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onDelete: (_, createdAt, _) async {
+              seen.add(createdAt);
+              return const core.Success(null);
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+        await notifier.refreshPendingUploads();
+
+        expect(
+          await notifier.deletePendingUpload(notifier.pendingItems.single),
+          isTrue,
+        );
+        expect(seen.map((d) => d?.millisecondsSinceEpoch), [
+          pending.createdAt.millisecondsSinceEpoch,
+        ]);
+      },
+    );
+
+    test('dispose cancels in-flight deletePendingUpload tokens for finished '
+        'and unfinished uploads', () async {
+      final finished = _makePending(id: _id1, secret: _secret1, finished: true);
+      await locator<core.OdinStorage>().savePendingUploads([finished]);
+
+      final deleteStarted = Completer<void>();
+      CancelToken? deleteToken;
+      var finishedDisposed = false;
+      final finishedNotifier = OdinNotifier(
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onDelete: (_, _, cancelToken) async {
+            deleteToken = cancelToken;
+            deleteStarted.complete();
+            await cancelToken!.whenCancel;
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.cancelled),
+            );
+          },
+        ),
+      );
+      addTearDown(() {
+        if (!finishedDisposed) finishedNotifier.dispose();
+      });
+
+      await finishedNotifier.refreshPendingUploads();
+      final deleteFuture = finishedNotifier.deletePendingUpload(
+        finishedNotifier.pendingItems.single,
+      );
+      await deleteStarted.future;
+
+      expect(deleteToken, isNotNull);
+      expect(deleteToken!.isCancelled, isFalse);
+
+      finishedDisposed = true;
+      finishedNotifier.dispose();
+
+      expect(deleteToken!.isCancelled, isTrue);
+      expect(await deleteFuture, isFalse);
+
+      final unfinished = _makePending(
+        id: _id2,
+        secret: _secret2,
+        finished: false,
+      );
+      await locator<core.OdinStorage>().savePendingUploads([unfinished]);
+
+      final abortStarted = Completer<void>();
+      CancelToken? abortToken;
+      var unfinishedDisposed = false;
+      final unfinishedNotifier = OdinNotifier(
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onAbortUpload: (_, cancelToken) async {
+            abortToken = cancelToken;
+            abortStarted.complete();
+            await cancelToken!.whenCancel;
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.cancelled),
+            );
+          },
+        ),
+      );
+      addTearDown(() {
+        if (!unfinishedDisposed) unfinishedNotifier.dispose();
+      });
+
+      await unfinishedNotifier.refreshPendingUploads();
+      final abortFuture = unfinishedNotifier.deletePendingUpload(
+        unfinishedNotifier.pendingItems.single,
+      );
+      await abortStarted.future;
+
+      expect(abortToken, isNotNull);
+      expect(abortToken!.isCancelled, isFalse);
+
+      unfinishedDisposed = true;
+      unfinishedNotifier.dispose();
+
+      expect(abortToken!.isCancelled, isTrue);
+      expect(await abortFuture, isFalse);
+    });
 
     test(
       'resumePendingUploads skips an upload deleted while an earlier one ran',
@@ -985,6 +1059,168 @@ void main() {
       );
       expect(downloadedFiles(missingExtracted), isEmpty);
     });
+
+    testWidgets('the upload failure button says Back to home', (tester) async {
+      tester.view.physicalSize = const Size(1200, 2400);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+
+      SharedPreferences.setMockInitialValues({});
+      final envService = EnvironmentService()
+        ..setEnvironmentForTesting(
+          core.OdinEnvironment(
+            apiUrl: 'https://odin.prismwalls.com/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        );
+      final notifier = OdinNotifier(
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onPrepareUpload: (paths, _) async => core.Success(
+            _makeJob(id: null, sourcePath: paths.first, sourceSize: 0),
+          ),
+          onRunUpload: (job, _, _, _) async => const core.Failure(
+            core.OdinFailure(core.OdinFailureReason.unknown, message: 'boom'),
+          ),
+        ),
+      );
+      final router = AppRouter();
+      addTearDown(() {
+        router.dispose();
+        notifier.dispose();
+      });
+      locator.registerSingleton<EnvironmentService>(envService);
+      locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+      locator.registerSingleton<OdinNotifier>(notifier);
+      locator.registerSingleton<AppRouter>(router);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<OdinNotifier>.value(
+          value: notifier,
+          child: MaterialApp(
+            theme: ThemeData.dark(),
+            home: UploadPage(uploadFiles: [_FakeFile('/virtual/x.txt', 3)]),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Upload failed'), findsOneWidget);
+      expect(find.text('Back to home'), findsOneWidget);
+      expect(find.text('Try again'), findsNothing);
+    });
+
+    testWidgets(
+      'desktop UploadPage failure screen renders Back to home without '
+      'overflow at 720x512',
+      (tester) async {
+        tester.view.physicalSize = const Size(720, 512);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async => core.Success(
+              _makeJob(id: null, sourcePath: paths.first, sourceSize: 0),
+            ),
+            onRunUpload: (job, _, _, _) async => const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.unknown, message: 'boom'),
+            ),
+          ),
+        );
+        final router = AppRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(
+              theme: ThemeData.dark(),
+              home: UploadPage(uploadFiles: [_FakeFile('/virtual/x.txt', 3)]),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byType(FailedBody), findsOneWidget);
+        expect(find.text('Back to home'), findsOneWidget);
+
+        final cardRect = tester.getRect(find.byType(FailedBody));
+        final labelRect = tester.getRect(find.text('Back to home'));
+        expect(labelRect.left, greaterThanOrEqualTo(cardRect.left));
+        expect(labelRect.right, lessThanOrEqualTo(cardRect.right));
+      },
+    );
+
+    testWidgets(
+      'FailedBody renders Back to home without overflow at 600x512 and '
+      'scaled text',
+      (tester) async {
+        tester.view.physicalSize = const Size(600, 512);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final notifier = OdinNotifier()
+          ..uploadFailure = const core.OdinFailure(
+            core.OdinFailureReason.unknown,
+            message: 'boom',
+          );
+        addTearDown(notifier.dispose);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(
+              theme: ThemeData.dark(),
+              home: Scaffold(
+                body: Builder(
+                  builder: (context) => MediaQuery(
+                    data: MediaQuery.of(
+                      context,
+                    ).copyWith(textScaler: const TextScaler.linear(1.3)),
+                    child: Builder(
+                      builder: (context) {
+                        oApp.currentContext = context;
+                        return Center(
+                          child: FailedBody(color: OColor.withContext(context)),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byType(FailedBody), findsOneWidget);
+        expect(find.text('Back to home'), findsOneWidget);
+
+        final cardRect = tester.getRect(find.byType(FailedBody));
+        final labelRect = tester.getRect(find.text('Back to home'));
+        expect(labelRect.left, greaterThanOrEqualTo(cardRect.left));
+        expect(labelRect.right, lessThanOrEqualTo(cardRect.right));
+      },
+    );
 
     testWidgets(
       'UploadPage does not flash prior ApiStatus.success on frame 1',

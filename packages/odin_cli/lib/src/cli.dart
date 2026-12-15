@@ -275,9 +275,12 @@ CliProgress? _progress(
   return CliProgress(label, err);
 }
 
-StreamSubscription<ProcessSignal>? _watchSigint(CancelToken token) {
+StreamSubscription<ProcessSignal>? _watchSigint(
+  CancelToken Function() currentToken,
+) {
   try {
     return ProcessSignal.sigint.watch().listen((_) {
+      final token = currentToken();
       if (!token.isCancelled) {
         token.cancel('Interrupted');
       }
@@ -317,7 +320,8 @@ Future<int> _runUpload(
   }
 
   final token = cancelToken ?? CancelToken();
-  final sigintSub = _watchSigint(token);
+  var activeToken = token;
+  final sigintSub = _watchSigint(() => activeToken);
   final progress = _progress(
     'Uploading',
     isJson,
@@ -336,7 +340,9 @@ Future<int> _runUpload(
     }
 
     if (token.isCancelled) {
-      await repo.abortUpload(job);
+      final abortToken = CancelToken();
+      activeToken = abortToken;
+      await repo.abortUpload(job, cancelToken: abortToken);
       return _fail(
         'Upload',
         const OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
@@ -354,7 +360,9 @@ Future<int> _runUpload(
     switch (result) {
       case Failure(:final value):
         // A headless run cannot resume, so do not leave the upload behind.
-        await repo.abortUpload(job);
+        final abortToken = CancelToken();
+        activeToken = abortToken;
+        await repo.abortUpload(job, cancelToken: abortToken);
         return _fail('Upload', value, isJson, err: err, progress: progress);
       case Success(:final value):
         try {
@@ -413,7 +421,7 @@ Future<int> _runDownload(
   }
 
   final token = cancelToken ?? CancelToken();
-  final sigintSub = _watchSigint(token);
+  final sigintSub = _watchSigint(() => token);
   final progress = _progress(
     'Downloading',
     isJson,

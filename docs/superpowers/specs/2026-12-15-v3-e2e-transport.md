@@ -63,8 +63,8 @@ Every byte goes through the Worker's R2 binding. There are no R2 S3 keys, no COR
 | `DELETE /api/v3/uploads/:id` | `RL_READ` + `ownerSecret` | Aborts an upload or deletes a file. A 404 counts as done |
 | `GET /api/v3/files/:id` | `RL_READ` | `{v:3, salt, manifest, ctSize, expiresAt}`. 404 while uploading or after expiry |
 | `GET /api/v3/files/:id/payload` | `RL_READ` | Streams ciphertext. Supports a single `Range`. `no-store` |
-| `GET /d/:id` + `/.well-known/assetlinks.json` | `RL_READ` | Static receive page and Android App Links |
-| `GET /api/v3/config` | none | UI copy, tiers, chunk and part size |
+| `GET /d/:id` + `/.well-known/assetlinks.json` | none | Static receive page and Android App Links |
+| `GET /api/v3/config` | none | Tiers, chunk and part size |
 
 - **`uploadToken`** (from the peer design) is a stateless HMAC token: `b64url(json{id,r2Key,uploadId,ctSize,partCount,exp}) "." HMAC-SHA256(UPLOAD_TOKEN_KEY)`. Parts then need **no KV reads**, which removes the read-after-write gap right after init. `UPLOAD_TOKEN_KEY` is the Worker's only secret.
 - **`ownerSecret`** is 32 random bytes. KV stores only its SHA-256. It lives as long as the file, so it is used for deletes.

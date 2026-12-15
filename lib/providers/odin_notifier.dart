@@ -5,7 +5,6 @@ import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:odin/amenities/app_info/amenity.dart';
-import 'package:odin/model/config.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
@@ -56,10 +55,6 @@ class OdinNotifier with ChangeNotifier {
   core.FileInfo? fileInfo;
   core.OdinFailure? fileInfoFailure;
 
-  // Config
-  Config? fetchedConfig;
-  core.OdinFailure? fetchConfigFailure;
-
   // Download
   core.DownloadResult? downloadResult;
   core.OdinFailure? downloadFailure;
@@ -77,6 +72,7 @@ class OdinNotifier with ChangeNotifier {
   final _running = <String, CancelToken>{};
   final _runningProgress = <String, double>{};
   final _runFutures = <String, Future<void>>{};
+  final _deleteTokens = <CancelToken>{};
 
   bool isUploading(core.PendingUpload u) => _running.containsKey(u.id);
 
@@ -122,9 +118,26 @@ class OdinNotifier with ChangeNotifier {
     for (final token in List.of(_running.values)) {
       token.cancel();
     }
+    for (final token in List.of(_deleteTokens)) {
+      token.cancel();
+    }
+    _deleteTokens.clear();
     _apiStatusSubject.close();
     _miniApiStatusSubject.close();
     super.dispose();
+  }
+
+  Future<T> _withDeleteToken<T>(
+    Future<T> Function(CancelToken token) fn,
+  ) async {
+    final token = CancelToken();
+    if (_disposed) token.cancel();
+    _deleteTokens.add(token);
+    try {
+      return await fn(token);
+    } finally {
+      _deleteTokens.remove(token);
+    }
   }
 
   /// The site that serves `/d/<id>` links: the worker itself.
@@ -221,21 +234,23 @@ class OdinNotifier with ChangeNotifier {
       selectedFilesSize = totalSize;
       notifyListeners();
 
-      repo = await _createRepository();
+      final activeRepo = repo = await _createRepository();
       if (cancel != _cancelToken || cancel.isCancelled) return;
 
-      final prepared = await repo.prepareUpload([
+      final prepared = await activeRepo.prepareUpload([
         for (final f in files) f.path,
       ]);
       switch (prepared) {
         case core.Success(:final value):
           preparedJob = value;
           if (cancel != _cancelToken || cancel.isCancelled) {
-            await repo.abortUpload(value); // Removes a temp zip.
+            await _withDeleteToken(
+              (token) => activeRepo.abortUpload(value, cancelToken: token),
+            ); // Removes a temp zip.
             return;
           }
           result = await _run(
-            repo,
+            activeRepo,
             value,
             cancel,
             runFuture: done.future,
@@ -333,13 +348,14 @@ class OdinNotifier with ChangeNotifier {
           trackedId = id;
           _running[id] = cancel;
           _runFutures[id] = trackedFuture;
+          final itemCreated = j.createdAt ?? created;
           return _upsertPending(
             core.PendingUpload(
               id: id,
               code: core.ShareCode(id, j.secret),
               ownerSecret: j.ownerSecret,
-              expiresAt: created.add(_uploadingLifetime),
-              createdAt: created,
+              expiresAt: itemCreated.add(_uploadingLifetime),
+              createdAt: itemCreated,
               fileSummary: j.fileSummary,
               job: j,
             ),
@@ -358,16 +374,20 @@ class OdinNotifier with ChangeNotifier {
               code: value.code,
               ownerSecret: value.ownerSecret,
               expiresAt: value.expiresAt,
-              createdAt: created,
+              createdAt: job.createdAt ?? created,
               fileSummary: job.fileSummary,
             ),
           );
         case core.Failure(:final value):
           if (job.id == null) {
             // It never reached the server, so there is nothing to resume.
-            await repo.abortUpload(job);
+            await _withDeleteToken(
+              (token) => repo.abortUpload(job, cancelToken: token),
+            );
           } else if (_isPermanentUploadFailure(value.reason)) {
-            await repo.abortUpload(job);
+            await _withDeleteToken(
+              (token) => repo.abortUpload(job, cancelToken: token),
+            );
             await _removePending(job.id!);
           }
         // Retryable failures (cancelled, unknown, rateLimited) stay saved.
@@ -642,7 +662,7 @@ class OdinNotifier with ChangeNotifier {
           downloadFailure = value;
           logger.d('[OdinNotifier]: download failed: ${value.reason} $value');
       }
-      // Never success here: that would swap desktop into another layout.
+      // Download UI checks downloadResult/downloadFailure rather than apiStatus.
       apiStatus = ApiStatus.init;
     } on Object catch (e) {
       logger.d('[OdinNotifier]: download setup failed: $e');
@@ -677,43 +697,6 @@ class OdinNotifier with ChangeNotifier {
     fileInfoFailure = null;
     downloadResult = null;
     downloadFailure = null;
-  }
-
-  // --- Config ---
-
-  Future<void> fetchConfig() async {
-    core.OdinRepository? repo;
-    final core.Result<Map<String, dynamic>, core.OdinFailure> result;
-    try {
-      repo = await _createRepository();
-      result = await repo.fetchConfig();
-    } on Object catch (e) {
-      fetchedConfig = null;
-      fetchConfigFailure = core.OdinFailure(
-        core.OdinFailureReason.unknown,
-        message: '$e',
-      );
-      logger.d('[OdinNotifier]: FetchConfigFailure $e');
-      notifyListeners();
-      return;
-    } finally {
-      repo?.close();
-    }
-    switch (result) {
-      case core.Success(:final value):
-        try {
-          fetchedConfig = Config.fromJson(value);
-          fetchConfigFailure = null;
-        } on Object catch (e) {
-          fetchedConfig = null;
-          logger.d('[OdinNotifier]: config has an unexpected shape: $e');
-        }
-      case core.Failure(:final value):
-        fetchedConfig = null;
-        fetchConfigFailure = value;
-        logger.d('[OdinNotifier]: FetchConfigFailure $value');
-    }
-    notifyListeners();
   }
 
   // --- Pending uploads ---
@@ -754,10 +737,13 @@ class OdinNotifier with ChangeNotifier {
   Future<void> _abortStaleUploads(List<core.UploadJob> stale) async {
     core.OdinRepository? repo;
     try {
-      repo = await _createRepository();
-      for (final job in stale) {
-        await repo.abortUpload(job);
-      }
+      final activeRepo = repo = await _createRepository();
+      await _withDeleteToken((token) async {
+        for (final job in stale) {
+          if (token.isCancelled) break;
+          await activeRepo.abortUpload(job, cancelToken: token);
+        }
+      });
     } on Object catch (e) {
       logger.d('[OdinNotifier]: stale upload cleanup failed: $e');
     } finally {
@@ -831,13 +817,22 @@ class OdinNotifier with ChangeNotifier {
 
     core.OdinRepository? repo;
     try {
-      repo = await _createRepository();
+      final activeRepo = repo = await _createRepository();
       final job = latest.job;
       final secret = latest.ownerSecret;
       final result = job != null
-          ? await repo.abortUpload(job)
+          ? await _withDeleteToken(
+              (token) => activeRepo.abortUpload(job, cancelToken: token),
+            )
           : secret != null
-          ? await repo.delete(latest.id, secret)
+          ? await _withDeleteToken(
+              (token) => activeRepo.delete(
+                latest.id,
+                secret,
+                createdAt: latest.createdAt,
+                cancelToken: token,
+              ),
+            )
           : const core.Success<void, core.OdinFailure>(null);
       if (result case core.Failure(:final value)) {
         _deletingIds.remove(upload.id);

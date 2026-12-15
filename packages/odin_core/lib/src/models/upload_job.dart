@@ -17,6 +17,7 @@ final class UploadJob {
     required this.partCount,
     required this.manifest,
     this.fileSummary,
+    this.createdAt,
     this.id,
     this.ownerSecret,
     this.uploadToken,
@@ -40,10 +41,17 @@ final class UploadJob {
   final Map<String, Object?> manifest;
   final String? fileSummary;
 
+  /// When the job was prepared or initialized on the server. Null on jobs
+  /// saved before this field existed.
+  DateTime? createdAt;
+
   // Set after init.
   String? id;
   String? ownerSecret;
   String? uploadToken;
+
+  bool abortedOnServer = false;
+  bool skipNotFoundRetry = false;
 
   /// Part number (1-based) to the etag the worker returned for it.
   final Map<int, String> etags;
@@ -60,6 +68,7 @@ final class UploadJob {
     'partCount': partCount,
     'manifest': manifest,
     'fileSummary': ?fileSummary,
+    'createdAt': ?createdAt?.millisecondsSinceEpoch,
     'id': ?id,
     'ownerSecret': ?ownerSecret,
     'uploadToken': ?uploadToken,
@@ -78,6 +87,10 @@ final class UploadJob {
     partCount: j['partCount'] as int,
     manifest: (j['manifest'] as Map).cast<String, Object?>(),
     fileSummary: j['fileSummary'] as String?,
+    createdAt: switch (j['createdAt']) {
+      final int ms => DateTime.fromMillisecondsSinceEpoch(ms),
+      _ => null,
+    },
     id: j['id'] as String?,
     ownerSecret: j['ownerSecret'] as String?,
     uploadToken: j['uploadToken'] as String?,

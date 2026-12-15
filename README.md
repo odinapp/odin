@@ -92,6 +92,7 @@ Short screen captures of the same flows live in [`docs/videos/`](docs/videos/) (
 - Cross-platform Flutter app for send/receive flows
 - Cloudflare Workers backend that only ever stores ciphertext
 - `odin_cli` terminal client with TUI and headless modes
+- Browser receive page (`GET /d/:id`) that decrypts in the browser, streaming to disk via `showSaveFilePicker` where supported or using an in-memory Blob up to 250 MiB
 - Upload from files and directories (several files or a folder are zipped first)
 - End-to-end encryption (AES-256-GCM, done on the device, using the platform's hardware AES in the app):
   - Each share is a link (`https://odin.prismwalls.com/d/<ID>#<SECRET>`), a QR code of it, or a typed code (`ID-SSSS-SSSS-SSSS-SSSS-SSSS`)
@@ -187,12 +188,12 @@ For Android: `fvm flutter build apk` (debug or release). For Linux desktop, inst
 - [x] `odin_cli` package with TUI + headless/script-friendly mode
 - [x] Directory upload support (zip-then-upload)
 - [x] End-to-end encryption with share links, QR codes and typed codes
-- [x] Streaming uploads and downloads (upload resume in `odin_core` and the Flutter app; headless CLI aborts on failure; downloads resume everywhere)
+- [x] Streaming uploads and downloads (upload resume in `odin_core` and the Flutter app; CLI aborts failed uploads; downloads resume in the app and CLI)
 
 ### Next
 
 - [ ] Paid tiers (5 GB, 7 and 30 day expiry)
-- [ ] Optional web upload/download client that uses the same `odin_core` protocol
+- [ ] Optional web upload client (receive page already ships at `/d/:id`)
 - [ ] Better key rotation/revocation UX for shared links
 - [ ] Multi-recipient sharing with per-recipient key wrapping
 - [ ] LAN/direct local transfer mode (same network)

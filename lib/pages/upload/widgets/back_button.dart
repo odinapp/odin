@@ -30,7 +30,7 @@ class _BackButton extends StatelessWidget {
             ),
             16.toAutoScaledWidth.toHorizontalSizedBox,
             Text(
-              oApp.currentConfig?.upload.backButtonText ?? 'Back',
+              'Back',
               style: color.textStyle(
                 color: color.secondaryOnBackground,
                 fontSize: 24.toAutoScaledFont,
