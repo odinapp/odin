@@ -15,7 +15,7 @@ The server never sees a key, a filename, or plaintext. Files up to 5 GB upload a
 - **Link:** `https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV`
 - **Parsing:**
   - If the input contains `/d/`, take the id from the path and the secret from the fragment.
-  - Otherwise uppercase it, keep only `[0-9A-Z]`, map `O→0` and `I/L→1`, and reject `U`. It must then be exactly 28 symbols.
+  - Otherwise keep only `[0-9A-Za-z]`, uppercase it, map `O→0` and `I/L→1`, and reject `U`. It must then be exactly 28 symbols.
 - There is no checksum. A wrong id gives a 404. A wrong secret fails the manifest tag check, and the app shows "code doesn't match".
 - **Why 100 bits:**
   - A leaked ciphertext can be attacked offline forever, so the expiry doesn't bound the attack.
@@ -60,7 +60,7 @@ Every byte goes through the Worker's R2 binding. There are no R2 S3 keys, no COR
 | `POST /api/v3/uploads` | `RL_INIT` + tier | Request `{ctSize, expiryDays, salt, manifest}`. Response `{id, ownerSecret, uploadToken, partSize, partCount}` |
 | `PUT /api/v3/uploads/:id/parts/:n` | `uploadToken` | Raw part bytes with an exact `Content-Length`. Response `{n, etag}` |
 | `POST /api/v3/uploads/:id/complete` | `uploadToken` | `{parts:[{n,etag}]}`. Checks the real size and flips the record to `complete` |
-| `DELETE /api/v3/uploads/:id` | `ownerSecret` | Aborts an upload or deletes a file. A 404 counts as done |
+| `DELETE /api/v3/uploads/:id` | `RL_READ` + `ownerSecret` | Aborts an upload or deletes a file. A 404 counts as done |
 | `GET /api/v3/files/:id` | `RL_READ` | `{v:3, salt, manifest, ctSize, expiresAt}`. 404 while uploading or after expiry |
 | `GET /api/v3/files/:id/payload` | `RL_READ` | Streams ciphertext. Supports a single `Range`. `no-store` |
 | `GET /d/:id` + `/.well-known/assetlinks.json` | `RL_READ` | Static receive page and Android App Links |
@@ -91,13 +91,15 @@ Every byte goes through the Worker's R2 binding. There are no R2 S3 keys, no COR
   3. At complete, against the real `R2Object.size`. A mismatch deletes the upload and returns 422.
 - **Expiry.**
   - KV `expiration` decides access exactly. An uploading record has a 24h TTL, and a complete one has `now + expiryDays`.
-  - R2 lifecycle rules delete the bytes: keys go under `d1/`, `d7/` or `d30/` and expire after 2, 8 or 31 days, and incomplete multipart uploads are aborted after 1 day.
+  - R2 lifecycle rules delete the bytes: keys go under `d1/`, `d7/` or `d30/` and expire after 2, 8 or 31 days, and incomplete multipart uploads are aborted after 1 day. A catch-all rule deletes any other key after 31 days.
   - **There is no cron.**
   - `odin-worker/r2-lifecycle.json` is applied once with `wrangler r2 bucket lifecycle set`. The README and the slice 3 check include that step.
 - **Idempotency.**
   - A repeated PUT of a part overwrites it with the same bytes.
   - A repeated complete returns 200.
   - If R2 completed but the KV write failed, complete checks `head()` and finishes the job.
+  - A complete that loses a race to another complete also finds the object with `head()` and returns 200.
+  - Init and complete require `Content-Length` and take at most 128 KiB of JSON.
   - A lost init response leaves an orphan, which the 1-day abort rule cleans up.
 - **Abuse floor:**
   - Workers rate-limit bindings keyed by IP (/64 for IPv6): `RL_INIT` 5/min, `RL_READ` 60/min, returning 429 with `Retry-After`.
@@ -106,7 +108,7 @@ Every byte goes through the Worker's R2 binding. There are no R2 S3 keys, no COR
 
 ## 5. Clients
 
-- **`odin_core`:** `share_code.dart` replaces `share_token.dart`, and `odin_v3.dart` replaces `crypto_container.dart`. API: `encryptPart`, `decryptPayload`, `seal/openManifest`, `ctLen`, and `V3Keys.derive`. It stays pure Dart, using `AesGcm` through `Cryptography.instance`.
+- **`odin_core`:** `share_code.dart` replaces `share_token.dart`, and `odin_v3.dart` replaces `crypto_container.dart`. API: `encryptPart` (takes a `File` and opens its own handle, so parts can run in parallel), `decryptPayload`, `seal/openManifest`, `ctLen`, and `V3Keys.derive`. It stays pure Dart, using `AesGcm` through `Cryptography.instance`.
 - **Speed (measured):** pure-Dart AES-GCM ran at about 18.6 MiB/s on Apple Silicon. The estimate for mid-range Android is 4 to 6 MiB/s, which is too slow. The app adds `cryptography_flutter`, which uses the platform's hardware AES.
   - **Gate:** at least 40 MiB/s on a real mid-range device.
   - **Fallback 1:** `package:webcrypto` (BoringSSL through FFI) in an isolate.
@@ -149,6 +151,6 @@ Every byte goes through the Worker's R2 binding. There are no R2 S3 keys, no COR
 1. Android crypto throughput hasn't been measured on a device. The slice 6 gate decides, and the fallbacks are listed above.
 2. A 5 GB source on Android: `file_picker` may copy it into the cache, and multi-file zips double the disk use. There's also no foreground service yet (Phase 4).
 3. Nonce reuse if the source changes under the same key. The size and mtime check guards against it, but an edit that keeps the same mtime remains a small residual risk.
-4. KV eventual consistency after complete. Info can 404 for about 60s at another location, so clients retry 404s for 90s after complete.
+4. KV eventual consistency after complete. Info can 404 for about 60s at another location, so clients retry 404s for 90s after complete. The same gap can make complete or delete return 404 right after init at another location, so clients retry those too.
 5. The lifecycle rules live outside the code. If they're never applied, bytes are never deleted.
 6. The browser fallback ceiling is an estimate until it's measured.

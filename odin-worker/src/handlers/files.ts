@@ -4,7 +4,7 @@ import { jsonError } from '../lib/response';
 
 async function completeRecord(env: Env, id: string): Promise<FileRecord | null> {
   const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
-  if (!rec || rec.status !== 'complete' || Date.parse(rec.expiresAt!) <= Date.now()) return null;
+  if (!rec || rec.status !== 'complete' || !(Date.parse(rec.expiresAt ?? '') > Date.now())) return null;
   return rec;
 }
 
@@ -47,6 +47,8 @@ export async function handlePayload(req: Request, env: Env, id: string): Promise
     'Content-Type': 'application/octet-stream',
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store',
+    // The uploader picks these bytes. Without nosniff a classic <script src> would run them on this origin.
+    'X-Content-Type-Options': 'nosniff',
   });
   const range = parseRange(req.headers.get('Range'), rec.ctSize);
   if (range === 'unsatisfiable') {

@@ -5,6 +5,9 @@ import { signUploadToken, verifyUploadToken } from '../lib/upload_token';
 import { fromB64url, b64url } from '../lib/code';
 import { clientKey } from '../lib/ratelimit';
 import { parseRange } from '../handlers/files';
+import { handleComplete } from '../handlers/uploads';
+import { TIERS } from '../lib/tier';
+import lifecycle from '../../r2-lifecycle.json';
 import type { FileRecord } from '../types';
 
 const BASE = 'https://odin.test';
@@ -62,7 +65,7 @@ function get(path: string, headers: Record<string, string> = {}) {
 function del(id: string, secret: string) {
   return SELF.fetch(`${BASE}/api/v3/uploads/${id}`, {
     method: 'DELETE',
-    headers: { Authorization: `Bearer ${secret}` },
+    headers: { Authorization: `Bearer ${secret}`, 'CF-Connecting-IP': freshIp() },
   });
 }
 
@@ -135,6 +138,23 @@ describe('POST /api/v3/uploads', () => {
     expect((await init({ ctSize: 1.5 })).status).toBe(400);
     expect((await init({ ctSize: 100, salt: 'short' })).status).toBe(400);
     expect((await init({ ctSize: 100, manifest: 'not b64url!' })).status).toBe(400);
+  });
+
+  it('413 on an oversized body and 411 without Content-Length, before parsing', async () => {
+    expect((await init({ ctSize: 100, manifest: 'A'.repeat(200_000) })).status).toBe(413);
+    const json = JSON.stringify({ ctSize: 100, expiryDays: 1, salt: SALT, manifest: MANIFEST });
+    const stream = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(json));
+        c.close();
+      },
+    });
+    const res = await SELF.fetch(`${BASE}/api/v3/uploads`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp() },
+      body: stream,
+    });
+    expect(res.status).toBe(411);
   });
 
   it('429 with Retry-After past 5 per minute per IP', async () => {
@@ -210,6 +230,7 @@ describe('round trip', () => {
     expect(payload.headers.get('Accept-Ranges')).toBe('bytes');
     expect(payload.headers.get('Cache-Control')).toBe('no-store');
     expect(payload.headers.get('Content-Length')).toBe(String(ct.length));
+    expect(payload.headers.get('X-Content-Type-Options')).toBe('nosniff');
     const got = await payload.arrayBuffer();
     expect(got.byteLength).toBe(ct.length);
     expect(await sha(got)).toBe(await sha(ct));
@@ -220,6 +241,7 @@ describe('round trip', () => {
     expect(ranged.headers.get('Content-Length')).toBe('20');
     expect(ranged.headers.get('Accept-Ranges')).toBe('bytes');
     expect(ranged.headers.get('Cache-Control')).toBe('no-store');
+    expect(ranged.headers.get('X-Content-Type-Options')).toBe('nosniff');
     expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(ct.slice(PART_SIZE - 10, PART_SIZE + 10));
 
     const open = await get(`/api/v3/files/${u.id}/payload`, { Range: `bytes=${PART_SIZE}-` });
@@ -231,10 +253,43 @@ describe('round trip', () => {
     expect(bad.headers.get('Content-Range')).toBe(`bytes */${ct.length}`);
   });
 
+  it('413 on an oversized complete body', async () => {
+    const u = await start(1000);
+    const parts = Array.from({ length: 5000 }, (_, i) => ({ n: i + 1, etag: 'e'.repeat(32) }));
+    expect((await complete(u, parts)).status).toBe(413);
+  });
+
   it('a repeated complete returns 200', async () => {
     const { u, parts } = await uploadAll(bytes(500));
     expect((await complete(u, parts)).status).toBe(200);
     expect((await complete(u, parts)).status).toBe(200);
+  });
+
+  it('a complete that loses the race to another complete still returns 200', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    const claims = (await verifyUploadToken(u.uploadToken, env.UPLOAD_TOKEN_KEY))!;
+    const bucket = env.R2_BUCKET;
+    let heads = 0;
+    // The first head() misses, then the other request's R2 complete lands before ours.
+    const racing = {
+      head: async (key: string) => {
+        if (heads++ > 0) return bucket.head(key);
+        await bucket
+          .resumeMultipartUpload(claims.r2Key, claims.uploadId)
+          .complete(parts.map(p => ({ partNumber: p.n, etag: p.etag })));
+        return null;
+      },
+      resumeMultipartUpload: (key: string, id: string) => bucket.resumeMultipartUpload(key, id),
+    } as unknown as R2Bucket;
+    const json = JSON.stringify({ parts });
+    const req = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+      body: json,
+    });
+    const res = await handleComplete(req, { ...env, R2_BUCKET: racing }, u.id);
+    expect(res.status).toBe(200);
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(200);
   });
 
   it('finishes the job when R2 completed but the KV write did not', async () => {
@@ -258,6 +313,28 @@ describe('round trip', () => {
   });
 });
 
+describe('fail closed', () => {
+  it('an empty UPLOAD_TOKEN_KEY signs and verifies nothing', async () => {
+    const claims = { id: 'ZZZZZZZZ', r2Key: 'd1/x', uploadId: 'u', ctSize: 16, partCount: 1, exp: 4102444800 };
+    const body = b64url(new TextEncoder().encode(JSON.stringify(claims)));
+    const mac = async (key: Uint8Array) => {
+      const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      return b64url(new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(body))));
+    };
+    // HMAC zero-pads its key, so one zero byte forges what an empty key would sign.
+    expect(await verifyUploadToken(`${body}.${await mac(new Uint8Array(1))}`, '')).toBeNull();
+    await expect(signUploadToken(claims, '')).rejects.toThrow();
+    await expect(signUploadToken(claims, undefined as unknown as string)).rejects.toThrow();
+  });
+
+  it('a complete record without expiresAt serves nothing', async () => {
+    const rec = { status: 'complete', r2Key: 'd1/NOEXP000/x', ctSize: 16, salt: SALT, manifest: MANIFEST };
+    await env.KV_METADATA.put('N0EXP000', JSON.stringify(rec));
+    expect((await get('/api/v3/files/N0EXP000')).status).toBe(404);
+    expect((await get('/api/v3/files/N0EXP000/payload')).status).toBe(404);
+  });
+});
+
 describe('DELETE /api/v3/uploads/:id', () => {
   it('rejects a wrong owner secret, then delete, then delete is 404', async () => {
     const u = await uploadSmall();
@@ -276,6 +353,19 @@ describe('DELETE /api/v3/uploads/:id', () => {
 });
 
 describe('RL_READ', () => {
+  it('429 past 60 deletes per minute per IP', async () => {
+    const statuses = [];
+    for (let i = 0; i < 61; i++) {
+      const res = await SELF.fetch(`${BASE}/api/v3/uploads/ZZZZZZZZ`, {
+        method: 'DELETE',
+        headers: { 'CF-Connecting-IP': '203.0.113.77', Authorization: 'Bearer x' },
+      });
+      statuses.push(res.status);
+    }
+    expect(statuses.slice(0, 60).every(s => s === 404)).toBe(true);
+    expect(statuses[60]).toBe(429);
+  });
+
   it('429 past 60 reads per minute per /64', async () => {
     const statuses = [];
     for (let i = 0; i < 61; i++) {
@@ -296,6 +386,17 @@ describe('helpers', () => {
     expect(k('2001:db8::1')).toBe('2001:db8:0:0::/64');
     expect(k('2001:0db8:0001:0002:aaaa:bbbb:cccc:dddd')).toBe('2001:db8:1:2::/64');
     expect(k('2001:db8:1:2::')).toBe('2001:db8:1:2::/64');
+    expect(k('::ffff:1.2.3.4')).toBe('1.2.3.4');
+    expect(k('::ffff:5.6.7.8')).toBe('5.6.7.8');
+  });
+
+  it('r2-lifecycle.json outlives every tier expiry and leaves no key without a rule', () => {
+    const age = (prefix: string | undefined) =>
+      lifecycle.rules.find(r => r.deleteObjectsTransition && (r.conditions as { prefix?: string }).prefix === prefix)
+        ?.deleteObjectsTransition?.condition.maxAge;
+    const days = [...new Set(Object.values(TIERS).flatMap(t => [...t.expiryDays]))];
+    for (const d of days) expect(age(`d${d}/`), `d${d}/`).toBe((d + 1) * 86400);
+    expect(age(undefined)).toBeGreaterThanOrEqual((Math.max(...days) + 1) * 86400);
   });
 
   it('parseRange', () => {
@@ -307,5 +408,8 @@ describe('helpers', () => {
     expect(parseRange('bytes=100-', 100)).toBe('unsatisfiable');
     expect(parseRange('bytes=0-1,5-6', 100)).toBeNull();
     expect(parseRange('bytes=9-1', 100)).toBeNull();
+    expect(parseRange('bytes=-0', 100)).toBe('unsatisfiable');
+    expect(parseRange(`bytes=${'9'.repeat(400)}-`, 100)).toBe('unsatisfiable');
+    expect(parseRange(`bytes=5-${'9'.repeat(400)}`, 100)).toEqual({ offset: 5, length: 95 });
   });
 });

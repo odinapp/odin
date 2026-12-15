@@ -2,6 +2,7 @@ import { jsonError } from './response';
 
 export function clientKey(req: Request): string {
   const ip = req.headers.get('CF-Connecting-IP') ?? '';
+  if (ip.includes('.')) return ip.slice(ip.lastIndexOf(':') + 1);
   if (!ip.includes(':')) return ip;
   const [head, tail] = ip.split('::');
   const h = head ? head.split(':') : [];

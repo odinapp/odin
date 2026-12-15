@@ -19,6 +19,12 @@
       "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": 2678400 } }
     },
     {
+      "id": "expire-any",
+      "enabled": true,
+      "conditions": {},
+      "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": 2678400 } }
+    },
+    {
       "id": "abort-incomplete-multipart",
       "enabled": true,
       "conditions": {},

@@ -10,7 +10,7 @@ Odin is an open-source file sharing app. It has three parts:
 - A Dart CLI (`packages/odin_cli`).
 - A Cloudflare Workers backend (`odin-worker/`).
 
-A user uploads files and gets an 8-character token. Anyone with the token can download the files. No account is needed. Multiple files or folders are zipped first. Files expire after 24 hours. Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 100 MiB, 1 day; weekly pass: 5 GiB, up to 7 days; monthly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
+A user uploads files and gets a share code. No account is needed. Multiple files or folders are zipped first. The app and CLI still speak v1 (an 8-character token, 24-hour expiry) until they move to v3; the worker speaks only v3, where the code is an 8-symbol id plus a 20-symbol secret that never reaches the server. Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 100 MiB, 1 day; weekly pass: 5 GiB, up to 7 days; monthly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
 
 ## Flutter / Dart rule
 
@@ -32,7 +32,7 @@ odin-worker/         Cloudflare Workers backend (TypeScript)
 
 - Cloudflare Workers, v3 API. R2 stores ciphertext only; KV stores the file record. The worker never sees a key, filename or plaintext.
 - Routes are in `src/index.ts`:
-  - `POST /api/v3/uploads` (rate limit `RL_INIT`, tier check), `PUT /api/v3/uploads/:id/parts/:n`, `POST /api/v3/uploads/:id/complete` (both `Authorization: Bearer <uploadToken>`), `DELETE /api/v3/uploads/:id` (`Bearer <ownerSecret>`).
+  - `POST /api/v3/uploads` (rate limit `RL_INIT`, tier check), `PUT /api/v3/uploads/:id/parts/:n`, `POST /api/v3/uploads/:id/complete` (both `Authorization: Bearer <uploadToken>`), `DELETE /api/v3/uploads/:id` (rate limit `RL_READ`, `Bearer <ownerSecret>`).
   - `GET /api/v3/files/:id` and `GET /api/v3/files/:id/payload` (rate limit `RL_READ`; payload supports one `Range`).
   - `GET /api/v3/config`. `GET /d/:id` returns 404 until the receive page lands.
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.

@@ -8,6 +8,15 @@ import { jsonError } from '../lib/response';
 
 const B64URL = /^[A-Za-z0-9_-]+$/;
 const MAX_MANIFEST_B64 = Math.ceil((64 * 1024 * 4) / 3);
+const MAX_JSON_BODY = 128 * 1024;
+
+// Checked before req.json(), which would otherwise buffer up to the platform's 100 MB limit.
+function bodyTooLarge(req: Request): Response | null {
+  const cl = req.headers.get('Content-Length');
+  if (cl === null) return jsonError(411, 'Content-Length required');
+  if (!/^\d+$/.test(cl) || Number(cl) > MAX_JSON_BODY) return jsonError(413, 'request body too large');
+  return null;
+}
 
 function bearer(req: Request): string {
   const h = req.headers.get('Authorization') ?? '';
@@ -22,6 +31,9 @@ async function claimsFor(req: Request, env: Env, id: string): Promise<UploadClai
 export async function handleInit(req: Request, env: Env): Promise<Response> {
   const limited = await rateLimited(env.RL_INIT, req);
   if (limited) return limited;
+
+  const tooLarge = bodyTooLarge(req);
+  if (tooLarge) return tooLarge;
 
   let body: { ctSize?: unknown; expiryDays?: unknown; salt?: unknown; manifest?: unknown };
   try {
@@ -98,6 +110,8 @@ export async function handlePart(req: Request, env: Env, id: string, nStr: strin
 export async function handleComplete(req: Request, env: Env, id: string): Promise<Response> {
   const claims = await claimsFor(req, env, id);
   if (!claims) return jsonError(401, 'invalid upload token');
+  const tooLarge = bodyTooLarge(req);
+  if (tooLarge) return tooLarge;
 
   let parts: R2UploadedPart[];
   try {
@@ -120,7 +134,8 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
     try {
       obj = await env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).complete(parts);
     } catch {
-      return jsonError(400, 'could not complete upload');
+      obj = await env.R2_BUCKET.head(rec.r2Key);
+      if (!obj) return jsonError(400, 'could not complete upload');
     }
   }
   if (obj.size !== rec.ctSize) {
@@ -136,6 +151,8 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
 }
 
 export async function handleDelete(req: Request, env: Env, id: string): Promise<Response> {
+  const limited = await rateLimited(env.RL_READ, req);
+  if (limited) return limited;
   const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
   if (!rec) return jsonError(404, 'not found');
   if (!(await secretMatches(bearer(req), rec.ownerHash))) return jsonError(403, 'invalid owner secret');
