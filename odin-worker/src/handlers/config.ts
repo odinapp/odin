@@ -1,4 +1,5 @@
-import type { Env } from '../types';
+import { CHUNK_PT, PART_SIZE } from '../lib/v3';
+import { TIERS } from '../lib/tier';
 
 const CONFIG = {
   home: {
@@ -22,8 +23,11 @@ const CONFIG = {
     backButtonText: 'Back',
     primaryButtonText: 'Download',
   },
+  tiers: TIERS,
+  chunkSize: CHUNK_PT,
+  partSize: PART_SIZE,
 };
 
-export function handleConfig(_req: Request, _env: Env): Response {
+export function handleConfig(): Response {
   return Response.json(CONFIG);
 }

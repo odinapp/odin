@@ -11,10 +11,12 @@ export default defineWorkersConfig({
           compatibilityFlags: ['nodejs_compat'],
           kvNamespaces: ['KV_METADATA'],
           r2Buckets: ['R2_BUCKET'],
+          ratelimits: {
+            RL_INIT: { simple: { limit: 5, period: 60 } },
+            RL_READ: { simple: { limit: 60, period: 60 } },
+          },
           bindings: {
-            PUBLIC_URL: 'https://odin-worker.workers.dev',
-            ENCRYPTION_METADATA_KEY:
-              'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY',
+            UPLOAD_TOKEN_KEY: 'test-upload-token-key-not-for-production',
           },
         },
       },

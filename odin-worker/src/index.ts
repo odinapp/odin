@@ -1,42 +1,32 @@
 import type { Env } from './types';
-import { handleUpload } from './handlers/upload';
-import { handleInfo } from './handlers/info';
-import { handleDownload } from './handlers/download';
 import { handleConfig } from './handlers/config';
-import { handleRedirect } from './handlers/redirect';
-import { handleDelete } from './handlers/delete';
-import { runCleanup } from './cron';
+import { handleComplete, handleDelete, handleInit, handlePart } from './handlers/uploads';
+import { handleInfo, handlePayload } from './handlers/files';
 import { jsonError } from './lib/response';
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
-    const url = new URL(req.url);
-    const { pathname } = url;
+    const path = new URL(req.url).pathname;
     const method = req.method;
+    let m: RegExpExecArray | null;
 
-    if (method === 'POST' && pathname === '/api/v1/file/upload/') {
-      return handleUpload(req, env);
+    if (path === '/api/v3/config' && method === 'GET') return handleConfig();
+    if (path === '/api/v3/uploads' && method === 'POST') return handleInit(req, env);
+    if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8})\/parts\/(\d+)$/.exec(path)) && method === 'PUT') {
+      return handlePart(req, env, m[1], m[2]);
     }
-    if (method === 'GET' && pathname === '/api/v1/file/info/') {
-      return handleInfo(req, env);
+    if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8})\/complete$/.exec(path)) && method === 'POST') {
+      return handleComplete(req, env, m[1]);
     }
-    if (method === 'GET' && pathname === '/api/v1/file/download/') {
-      return handleDownload(req, env);
+    if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8})$/.exec(path)) && method === 'DELETE') {
+      return handleDelete(req, env, m[1]);
     }
-    if (method === 'GET' && pathname === '/api/v1/config/') {
-      return handleConfig(req, env);
+    if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8})$/.exec(path)) && method === 'GET') {
+      return handleInfo(req, env, m[1]);
     }
-    if (method === 'GET' && pathname.startsWith('/d/')) {
-      return handleRedirect(req, env);
+    if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8})\/payload$/.exec(path)) && method === 'GET') {
+      return handlePayload(req, env, m[1]);
     }
-    if ((method === 'GET' || method === 'DELETE') && pathname.startsWith('/delete/')) {
-      return handleDelete(req, env);
-    }
-
     return jsonError(404, 'not found');
-  },
-
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runCleanup(env));
   },
 };

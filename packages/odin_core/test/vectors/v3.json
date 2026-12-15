@@ -1,0 +1,106 @@
+{
+  "plaintext": "byte j is j % 251",
+  "constants": {
+    "chunkPt": 1048576,
+    "chunkCt": 1048592,
+    "partChunks": 8,
+    "partSize": 8388736,
+    "manifestCtMax": 65536
+  },
+  "secret": "7XK2QF9MPR4TW8ZDH3NV",
+  "salt": "000102030405060708090a0b0c0d0e0f",
+  "manifestKey": "91a34ef133fa63ca4128859c5b54b9ce94070c117be712f1301400956ef2d7d3",
+  "payloadKey": "8319f149531d172980f88115da00f842a0657681ad7820b4ea598cb52a019641",
+  "manifest": {
+    "json": "{\"name\":\"hello.txt\",\"size\":5,\"zipped\":false,\"fileCount\":1,\"files\":[{\"path\":\"hello.txt\",\"size\":5}]}",
+    "sealed": "1d711f6797b4599124f9f5c82d903b8c8ad7284e2386cb612046863cd9f96b6f5d9580e89207dd1499868a06540ce39116fa1ee9688a9e13fa4d21a8acfa05f266d49adec89e175e5ca32346c716a092a502e53a2a95e3609e5d0a7547045aef3d932101e295de28844455cf1762ddd7080f"
+  },
+  "payloads": [
+    {
+      "size": 0,
+      "ctLen": 16,
+      "partCount": 1,
+      "sha256": "c6b73192e3ec3c44ce09f19dce6b95e9f1804ade355b455a4aacb6d33420208f",
+      "firstTag": "d5e6d68f208cc573980baf3f344dfaf7",
+      "lastTag": "d5e6d68f208cc573980baf3f344dfaf7",
+      "ctHex": "d5e6d68f208cc573980baf3f344dfaf7"
+    },
+    {
+      "size": 1,
+      "ctLen": 17,
+      "partCount": 1,
+      "sha256": "a263fd2df4b90e3e400727238c84355f496eb301ce93f78620e53024781e8af9",
+      "firstTag": "06e9ff93dd124ec6f568ef77fead3edd",
+      "lastTag": "06e9ff93dd124ec6f568ef77fead3edd",
+      "ctHex": "b006e9ff93dd124ec6f568ef77fead3edd"
+    },
+    {
+      "size": 1048576,
+      "ctLen": 1048592,
+      "partCount": 1,
+      "sha256": "5bda0c9fe230a32f31389fbfee9c9485d9a351af311b80bcf2301f2788aa5996",
+      "firstTag": "06f5c4b201ce359dcac17262000718b2",
+      "lastTag": "06f5c4b201ce359dcac17262000718b2"
+    },
+    {
+      "size": 1048577,
+      "ctLen": 1048609,
+      "partCount": 1,
+      "sha256": "36e276fb001bb5bcaf6467b42ffa5702fec586c664185829dfe9b4ec1d55d8ca",
+      "firstTag": "ad48fe97cfe5ffe9ff0dc1023ad4e3be",
+      "lastTag": "dcd72be018f173232fa2dc8f6df8beae"
+    },
+    {
+      "size": 8388613,
+      "ctLen": 8388757,
+      "partCount": 2,
+      "sha256": "eb9e700c8fced8f9d35d6341bf0a65b52cf130a1110d79ca9bf1c978113cf133",
+      "firstTag": "ad48fe97cfe5ffe9ff0dc1023ad4e3be",
+      "lastTag": "85c4be334e59cf2633e64e96db12346f"
+    }
+  ],
+  "parse": [
+    {
+      "input": "K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV",
+      "id": "K7QM3XPA",
+      "secret": "7XK2QF9MPR4TW8ZDH3NV"
+    },
+    {
+      "input": "k7qm3xpa-7xk2-qf9m-pr4t-w8zd-h3nv",
+      "id": "K7QM3XPA",
+      "secret": "7XK2QF9MPR4TW8ZDH3NV"
+    },
+    {
+      "input": "K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NO",
+      "id": "K7QM3XPA",
+      "secret": "7XK2QF9MPR4TW8ZDH3N0"
+    },
+    {
+      "input": "K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NI",
+      "id": "K7QM3XPA",
+      "secret": "7XK2QF9MPR4TW8ZDH3N1"
+    },
+    {
+      "input": "K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NL",
+      "id": "K7QM3XPA",
+      "secret": "7XK2QF9MPR4TW8ZDH3N1"
+    },
+    {
+      "input": "https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV",
+      "id": "K7QM3XPA",
+      "secret": "7XK2QF9MPR4TW8ZDH3NV"
+    },
+    {
+      "input": "K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3N",
+      "error": true
+    },
+    {
+      "input": "K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV0",
+      "error": true
+    },
+    {
+      "input": "K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NU",
+      "error": true
+    }
+  ]
+}

@@ -10,7 +10,7 @@ Odin is an open-source file sharing app. It has three parts:
 - A Dart CLI (`packages/odin_cli`).
 - A Cloudflare Workers backend (`odin-worker/`).
 
-A user uploads files and gets an 8-character token. Anyone with the token can download the files. No account is needed. Multiple files or folders are zipped first. Files expire after 24 hours. Max upload is 100 MB (`lib/constants/sharing_policy.dart`, and `MAX_BYTES` in `odin-worker/src/handlers/upload.ts`; keep them in sync).
+A user uploads files and gets a share code. No account is needed. Multiple files or folders are zipped first. The app and CLI still speak v1 (an 8-character token, 24-hour expiry) until they move to v3; the worker speaks only v3, where the code is an 8-symbol id plus a 20-symbol secret that never reaches the server. Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 100 MiB, 1 day; weekly pass: 5 GiB, up to 7 days; monthly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
 
 ## Flutter / Dart rule
 
@@ -30,31 +30,26 @@ odin-worker/         Cloudflare Workers backend (TypeScript)
 
 ## Backend (`odin-worker/`)
 
-- Cloudflare Workers. R2 stores file blobs. KV stores metadata.
+- Cloudflare Workers, v3 API. R2 stores ciphertext only; KV stores the file record. The worker never sees a key, filename or plaintext.
 - Routes are in `src/index.ts`:
-  - `POST /api/v1/file/upload/`
-  - `GET /api/v1/file/info/`
-  - `GET /api/v1/file/download/`
-  - `GET /api/v1/config/`
-  - `GET|DELETE /delete/:token?secret=...`
-  - `GET /d/:token` returns 404. Dynamic Links (`getodin.page.link`) are gone and share links are not implemented.
-- Expiry: KV TTL of 24h, plus an hourly cron that deletes expired R2 objects.
-- `ENCRYPTION_METADATA_KEY` is a secret. Set it with `npx wrangler secret put ENCRYPTION_METADATA_KEY`. Never commit it or put it in `wrangler.toml` (use gitignored `.dev.vars` for local `wrangler dev`).
+  - `POST /api/v3/uploads` (rate limit `RL_INIT`, tier check), `PUT /api/v3/uploads/:id/parts/:n`, `POST /api/v3/uploads/:id/complete` (both `Authorization: Bearer <uploadToken>`), `DELETE /api/v3/uploads/:id` (rate limit `RL_READ`, `Bearer <ownerSecret>`).
+  - `GET /api/v3/files/:id` and `GET /api/v3/files/:id/payload` (rate limit `RL_READ`; payload supports one `Range`).
+  - `GET /api/v3/config`. `GET /d/:id` returns 404 until the receive page lands.
+- Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
+- Expiry: KV `expiration` decides access (24h TTL while uploading, `now + expiryDays` once complete). R2 lifecycle rules in `r2-lifecycle.json` delete the bytes; apply them once with `npx wrangler r2 bucket lifecycle set <bucket> --file r2-lifecycle.json`. There is no cron.
+- `UPLOAD_TOKEN_KEY` is the only secret. Set it with `npx wrangler secret put UPLOAD_TOKEN_KEY`. Never commit it or put it in `wrangler.toml` (use gitignored `.dev.vars` for local `wrangler dev`).
 - `odin-worker/wrangler.toml` is gitignored and not tracked. Copy `wrangler.toml.example` to create it.
 - Tests: `cd odin-worker && npm test` (configured directly in `vitest.config.ts`; does not require `wrangler.toml`).
 
-## Encryption
+## Encryption (v3, end-to-end)
 
-Code: `packages/odin_core/lib/src/crypto_container.dart`.
+Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source of truth.
 
-- The client encrypts with AES-256-GCM (`cryptography` package). The key is 32 random bytes. The file is stored as an `ODINENC2` container with a JSON manifest.
-- The client sends the key to the server in the upload request. The server wraps it with `ENCRYPTION_METADATA_KEY` and stores it in KV.
-- On download, the server unwraps the key and decrypts (`odin-worker/src/handlers/download.ts`). The client receives plaintext.
-- The client has no decryption path; changing the worker to return ciphertext would break clients, and the CLI's `--require-encrypted` flag fails against this worker.
-
-This is encryption at rest. It is not end-to-end. The server can read every file. Do not describe it as end-to-end in code, docs or UI copy.
-
-The token is only the 8-character file code. It does not carry a key.
+- The sender's device makes a 100-bit secret. The server never sees it. A share is `https://odin.prismwalls.com/d/<ID>#<SECRET>` or the typed code `<ID>-SSSS-SSSS-SSSS-SSSS-SSSS` (`ShareCode` in `packages/odin_core/lib/src/share_code.dart`).
+- HKDF-SHA256 turns the secret and a per-upload salt into a manifest key and a payload key. The payload is STREAM AES-256-GCM in 1 MiB chunks, and each 8 MiB upload part holds whole chunks (`packages/odin_core/lib/src/odin_v3.dart`). The browser decrypter is `odin-worker/public/odin-v3.js`.
+- `packages/odin_core/test/vectors/v3.json` pins the format. The Dart tests and `odin-worker/src/__tests__/v3_vectors.test.ts` both check against it. Change the format only by regenerating the vectors (`ODIN_WRITE_VECTORS=1`) and passing both test suites.
+- The worker stores and serves only ciphertext. Never add a server-side key or decrypt path.
+- Migration status: the worker speaks only v3. The app and CLI still use the old `crypto_container.dart` and `odin_repository.dart` v1 client until they move to v3 (spec slices 4 and 6), so don't deploy this worker before then.
 
 ## App architecture
 

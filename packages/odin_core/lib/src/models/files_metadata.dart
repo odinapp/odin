@@ -56,9 +56,8 @@ class FilesMetadata {
     // since the server may use camelCase, snake_case, or just "manifest".
     List<FileMetadata>? originalFiles;
     String? downloadName;
-    final rawManifest = json['manifestPreview'] ??
-        json['manifest_preview'] ??
-        json['manifest'];
+    final rawManifest =
+        json['manifestPreview'] ?? json['manifest_preview'] ?? json['manifest'];
     if (rawManifest != null) {
       Map<String, dynamic>? manifest;
       if (rawManifest is String) {
@@ -75,8 +74,7 @@ class FilesMetadata {
           originalFiles = rawOrigFiles
               .whereType<Map>()
               .map(
-                (item) =>
-                    FileMetadata.fromJson(item.cast<String, dynamic>()),
+                (item) => FileMetadata.fromJson(item.cast<String, dynamic>()),
               )
               .toList();
         }
@@ -98,9 +96,7 @@ class FilesMetadata {
           (json['manifestPreview'] is Map
               ? (json['manifestPreview'] as Map)['size']
               : null) ??
-          (json['manifest'] is Map
-              ? (json['manifest'] as Map)['size']
-              : null);
+          (json['manifest'] is Map ? (json['manifest'] as Map)['size'] : null);
       if (manifestSize != null) {
         originalTotalFileSize = manifestSize.toString();
       }

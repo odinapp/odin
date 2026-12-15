@@ -1,0 +1,34 @@
+{
+  "rules": [
+    {
+      "id": "expire-d1",
+      "enabled": true,
+      "conditions": { "prefix": "d1/" },
+      "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": 172800 } }
+    },
+    {
+      "id": "expire-d7",
+      "enabled": true,
+      "conditions": { "prefix": "d7/" },
+      "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": 691200 } }
+    },
+    {
+      "id": "expire-d30",
+      "enabled": true,
+      "conditions": { "prefix": "d30/" },
+      "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": 2678400 } }
+    },
+    {
+      "id": "expire-any",
+      "enabled": true,
+      "conditions": {},
+      "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": 2678400 } }
+    },
+    {
+      "id": "abort-incomplete-multipart",
+      "enabled": true,
+      "conditions": {},
+      "abortMultipartUploadsTransition": { "condition": { "type": "Age", "maxAge": 86400 } }
+    }
+  ]
+}
