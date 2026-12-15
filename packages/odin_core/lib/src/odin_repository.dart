@@ -53,7 +53,10 @@ abstract class OdinRepository {
   });
 
   /// Gives up on [job]: deletes it on the server and removes its temp zip.
-  Future<Result<void, OdinFailure>> abortUpload(UploadJob job);
+  Future<Result<void, OdinFailure>> abortUpload(
+    UploadJob job, {
+    CancelToken? cancelToken,
+  });
 
   Future<Result<FileInfo, OdinFailure>> fetchInfo(
     ShareCode code, {
@@ -183,7 +186,9 @@ class OdinRepositoryImpl implements OdinRepository {
       if (needsParts) {
         // Never re-encrypt changed bytes under the old secret: the nonces would
         // repeat with different plaintext.
-        if (await _sourceChanged(job)) return await _abortChanged(job);
+        if (await _sourceChanged(job)) {
+          return await _abortChanged(job, cancelToken);
+        }
 
         final keys = await V3Keys.derive(job.secret, job.salt);
 
@@ -206,7 +211,12 @@ class OdinRepositoryImpl implements OdinRepository {
             final serverId = body['id'];
             final serverOwner = body['ownerSecret'];
             if (serverId is String && serverOwner is String) {
-              await delete(serverId, serverOwner, createdAt: DateTime.now());
+              await delete(
+                serverId,
+                serverOwner,
+                createdAt: DateTime.now(),
+                cancelToken: cancelToken,
+              );
             }
             return const Failure(
               OdinFailure(
@@ -218,7 +228,10 @@ class OdinRepositoryImpl implements OdinRepository {
           job
             ..id = body['id'] as String
             ..ownerSecret = body['ownerSecret'] as String
-            ..uploadToken = body['uploadToken'] as String;
+            ..uploadToken = body['uploadToken'] as String
+            ..createdAt = DateTime.now()
+            ..abortedOnServer = false
+            ..skipNotFoundRetry = false;
           await jobChanged();
         }
 
@@ -233,12 +246,14 @@ class OdinRepositoryImpl implements OdinRepository {
           if (failure.reason == OdinFailureReason.sourceChanged ||
               (failure.reason != OdinFailureReason.cancelled &&
                   await _sourceChanged(job))) {
-            return await _abortChanged(job);
+            return await _abortChanged(job, cancelToken);
           }
           return Failure(failure);
         }
 
-        if (await _sourceChanged(job)) return await _abortChanged(job);
+        if (await _sourceChanged(job)) {
+          return await _abortChanged(job, cancelToken);
+        }
       } else {
         onProgress?.call(job.ctSize, job.ctSize);
       }
@@ -333,6 +348,7 @@ class OdinRepositoryImpl implements OdinRepository {
             break;
           }
           if (r.statusCode != 200) {
+            if (r.statusCode == 401) job.skipNotFoundRetry = true;
             failure ??= _httpFailure(r);
           } else if (await _sourceChanged(job)) {
             failure ??= const OdinFailure(
@@ -406,6 +422,9 @@ class OdinRepositoryImpl implements OdinRepository {
       // KV is eventually consistent: right after init, another location may
       // not see the record yet.
       if (r.statusCode != 404 || !DateTime.now().isBefore(deadline)) {
+        if (r.statusCode == 422 || r.statusCode == 401 || r.statusCode == 404) {
+          job.skipNotFoundRetry = true;
+        }
         return Failure(_httpFailure(r));
       }
       final remaining = deadline.difference(DateTime.now());
@@ -425,14 +444,21 @@ class OdinRepositoryImpl implements OdinRepository {
   }
 
   @override
-  Future<Result<void, OdinFailure>> abortUpload(UploadJob job) async {
+  Future<Result<void, OdinFailure>> abortUpload(
+    UploadJob job, {
+    CancelToken? cancelToken,
+  }) async {
     Result<void, OdinFailure> result = const Success(null);
-    if (job.id != null && job.ownerSecret != null) {
+    if (!job.abortedOnServer && job.id != null && job.ownerSecret != null) {
       result = await delete(
         job.id!,
         job.ownerSecret!,
-        createdAt: job.createdAt,
+        createdAt: job.skipNotFoundRetry ? null : job.createdAt,
+        cancelToken: cancelToken,
       );
+      if (result is Success) {
+        job.abortedOnServer = true;
+      }
     }
     if (result is Success && job.isTempZip) {
       await _deleteQuietly(job.sourcePath);
@@ -440,8 +466,11 @@ class OdinRepositoryImpl implements OdinRepository {
     return result;
   }
 
-  Future<Result<UploadResult, OdinFailure>> _abortChanged(UploadJob job) async {
-    await abortUpload(job);
+  Future<Result<UploadResult, OdinFailure>> _abortChanged(
+    UploadJob job,
+    CancelToken? cancelToken,
+  ) async {
+    await abortUpload(job, cancelToken: cancelToken);
     return const Failure(
       OdinFailure(
         OdinFailureReason.sourceChanged,
@@ -785,7 +814,6 @@ class OdinRepositoryImpl implements OdinRepository {
       try {
         await extractZip(partFile.path, outDir);
       } on Object catch (e) {
-        await _deleteQuietly(outDir);
         await _deleteQuietly(partFile.path);
         return Failure(
           OdinFailure(
@@ -811,13 +839,21 @@ class OdinRepositoryImpl implements OdinRepository {
     DateTime? createdAt,
     CancelToken? cancelToken,
   }) async {
+    final age = createdAt == null ? null : DateTime.now().difference(createdAt);
     final fresh =
-        createdAt != null &&
-        DateTime.now().difference(createdAt) < _freshUploadAge;
-    final deadline = DateTime.now().add(_completeRetryWindow);
-    var wait = _completeRetryInitialWait;
+        age != null && age > -_freshUploadAge && age < _freshUploadAge;
+    final elapsed = Stopwatch()..start();
+    const maxWait = Duration(seconds: 10);
+    var wait = _completeRetryInitialWait <= Duration.zero
+        ? const Duration(milliseconds: 50)
+        : _completeRetryInitialWait;
     try {
       while (true) {
+        if (cancelToken?.isCancelled ?? false) {
+          return const Failure(
+            OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
+          );
+        }
         final r = await _dio.delete<Object?>(
           OdinEndPoint.upload(id),
           options: Options(headers: {'Authorization': 'Bearer $ownerSecret'}),
@@ -826,10 +862,10 @@ class OdinRepositoryImpl implements OdinRepository {
         if (r.statusCode == 204) return const Success(null);
         if (r.statusCode != 404) return Failure(_httpFailure(r));
         // A 404 on a fresh upload may be KV lag, not "already gone".
-        if (!fresh || !DateTime.now().isBefore(deadline)) {
+        final remaining = _completeRetryWindow - elapsed.elapsed;
+        if (!fresh || remaining <= Duration.zero) {
           return const Success(null);
         }
-        final remaining = deadline.difference(DateTime.now());
         final sleep = wait < remaining ? wait : remaining;
         if (sleep > Duration.zero &&
             !await _delayOrCancel(sleep, cancelToken)) {
@@ -839,8 +875,10 @@ class OdinRepositoryImpl implements OdinRepository {
         }
         wait = Duration(
           microseconds: min(
-            wait.inMicroseconds * 2,
-            const Duration(seconds: 10).inMicroseconds,
+            wait.inMicroseconds <= maxWait.inMicroseconds
+                ? wait.inMicroseconds * 2
+                : maxWait.inMicroseconds,
+            maxWait.inMicroseconds,
           ),
         );
       }
@@ -939,32 +977,62 @@ Future<void> extractZip(
   String outDir, {
   int maxBytes = maxExtractedBytes,
 }) async {
+  if (maxBytes < 0) {
+    throw ArchiveException('The archive expands to more than $maxBytes bytes');
+  }
   var written = 0;
   final zipSize = await File(zipPath).length();
   final input = InputFileStream(zipPath);
   try {
-    final decoder = ZipDecoder();
-    final archive = decoder.decodeStream(input);
-    final dir = decoder.directory;
-    final eocdMinEnd = dir.filePosition + 22;
-    final cdEnd = dir.centralDirectoryOffset + dir.centralDirectorySize;
+    final dir = ZipDirectory()..read(input);
     if (dir.filePosition < 0 ||
-        eocdMinEnd > zipSize ||
+        dir.filePosition > zipSize - 22 ||
         dir.centralDirectoryOffset < 0 ||
         dir.centralDirectorySize < 0 ||
-        cdEnd > dir.filePosition ||
+        dir.centralDirectoryOffset > dir.filePosition ||
+        dir.centralDirectorySize >
+            dir.filePosition - dir.centralDirectoryOffset ||
         dir.fileHeaders.length != dir.totalCentralDirectoryEntries) {
       throw ArchiveException('Invalid or truncated zip archive');
     }
     final root = p.normalize(p.absolute(outDir));
     final dirs = <String>[];
-    final targets = <(ArchiveFile, String)>[];
-    for (final entry in archive) {
-      if (entry.isSymbolicLink || (entry.mode & 0xf000) == 0xa000) {
-        throw ArchiveException('Unsafe path in archive: ${entry.name}');
+    final targets = <(ZipFile, String)>[];
+    for (final zfh in dir.fileHeaders) {
+      final zf = zfh.file;
+      if (zf == null) {
+        throw ArchiveException('Invalid zip entry');
       }
-      final name = entry.name.replaceAll('\\', '/');
-      if (entry.isDirectory && (name.isEmpty || name == '.' || name == './')) {
+      if ((zfh.generalPurposeBitFlag & 0x1) != 0 || (zf.flags & 0x1) != 0) {
+        throw ArchiveException('Encrypted zip entries are not supported');
+      }
+      if (zfh.compressedSize < 0 ||
+          zfh.uncompressedSize < 0 ||
+          zfh.localHeaderOffset < 0) {
+        throw ArchiveException('Invalid size in zip entry: ${zfh.filename}');
+      }
+      if (zf.filename != zfh.filename) {
+        throw ArchiveException('Invalid zip entry header: ${zfh.filename}');
+      }
+      final entryMode = zfh.externalFileAttributes >> 16;
+      if ((entryMode & 0xf000) == 0xa000) {
+        throw ArchiveException('Unsafe path in archive: ${zf.filename}');
+      }
+      final expectedCompression = switch (zfh.compressionMethod) {
+        ZipFile.zipCompressionStore => CompressionType.none,
+        ZipFile.zipCompressionDeflate => CompressionType.deflate,
+        ZipFile.zipCompressionBZip2 => CompressionType.bzip2,
+        _ => null,
+      };
+      if (expectedCompression == null ||
+          zf.compressionMethod != expectedCompression) {
+        throw ArchiveException(
+          'Unsupported compression method: ${zfh.compressionMethod}',
+        );
+      }
+      final isDir = zf.filename.endsWith('/') || zf.filename.endsWith('\\');
+      final name = zf.filename.replaceAll('\\', '/');
+      if (isDir && (name.isEmpty || name == '.' || name == './')) {
         continue;
       }
       if (name.isEmpty ||
@@ -973,40 +1041,165 @@ Future<void> extractZip(
           name.contains(':') ||
           p.isAbsolute(name) ||
           p.posix.isAbsolute(name)) {
-        throw ArchiveException('Unsafe path in archive: ${entry.name}');
+        throw ArchiveException('Unsafe path in archive: ${zf.filename}');
+      }
+      for (final segment in name.split('/')) {
+        if (segment.isNotEmpty &&
+            _windowsReserved.hasMatch(
+              segment.replaceAll(RegExp(r'[. ]+$'), ''),
+            )) {
+          throw ArchiveException('Unsafe path in archive: ${zf.filename}');
+        }
       }
       final target = p.normalize(p.join(root, name));
       if (!p.isWithin(root, target)) {
-        throw ArchiveException('Unsafe path in archive: ${entry.name}');
+        throw ArchiveException('Unsafe path in archive: ${zf.filename}');
       }
-      if (entry.isDirectory) {
-        dirs.add(target);
-      } else if (entry.isFile) {
-        targets.add((entry, target));
+      final rel = p.relative(target, from: root);
+      if (isDir) {
+        dirs.add(rel);
+      } else {
+        targets.add((zf, rel));
       }
     }
-    await Directory(root).create(recursive: true);
-    for (final dir in dirs) {
-      await Directory(dir).create(recursive: true);
+
+    Future<void> writeEntry(ZipFile zf, String dest) async {
+      final raf = await File(dest).open(mode: FileMode.write);
+      try {
+        void writeChunk(List<int> bytes, [int start = 0, int? end]) {
+          final stop = end ?? bytes.length;
+          final len = stop - start;
+          if (start < 0 || stop > bytes.length || len < 0) {
+            throw ArchiveException('Invalid write length');
+          }
+          if (len == 0) return;
+          if (len > maxBytes - written) {
+            throw ArchiveException(
+              'The archive expands to more than $maxBytes bytes',
+            );
+          }
+          written += len;
+          raf.writeFromSync(bytes, start, stop);
+        }
+
+        final raw = zf.getStream(decompress: false);
+        switch (zf.compressionMethod) {
+          case CompressionType.none:
+            while (!raw.isEOS) {
+              final take = min(65536, raw.length);
+              if (take <= 0) break;
+              writeChunk(raw.readBytes(take).toUint8List());
+            }
+          case CompressionType.deflate:
+            final inSink = ZLibCodec(
+              raw: true,
+            ).decoder.startChunkedConversion(_CappedByteSink(writeChunk));
+            while (!raw.isEOS) {
+              final take = min(16384, raw.length);
+              if (take <= 0) break;
+              inSink.add(raw.readBytes(take).toUint8List());
+            }
+            inSink.close();
+          case CompressionType.bzip2:
+            final outStream = _CappedOutputStream(
+              writeChunk,
+              () => written,
+              maxBytes,
+            );
+            final ok = BZip2Decoder().decodeStream(raw, outStream);
+            outStream.flush();
+            if (!ok) {
+              throw ArchiveException('Invalid bzip2 data in archive');
+            }
+        }
+      } finally {
+        await raf.close();
+      }
     }
-    try {
-      for (final (entry, target) in targets) {
-        await Directory(p.dirname(target)).create(recursive: true);
-        final output = _CappedOutput(
-          OutputFileStream(target),
-          () => written,
-          (n) => written = n,
-          maxBytes,
-        );
-        try {
-          entry.writeContent(output);
-        } finally {
-          await output.close();
+
+    final rootType = await FileSystemEntity.type(root, followLinks: false);
+    if (rootType != FileSystemEntityType.notFound &&
+        rootType != FileSystemEntityType.directory) {
+      throw ArchiveException('Output path is not a directory: $outDir');
+    }
+
+    if (rootType == FileSystemEntityType.notFound) {
+      final parent = Directory(p.dirname(root));
+      await parent.create(recursive: true);
+      final staging = await parent.createTemp('.odin-extract-');
+      try {
+        for (final rel in dirs) {
+          await Directory(p.join(staging.path, rel)).create(recursive: true);
+        }
+        for (final (zf, rel) in targets) {
+          final dest = p.join(staging.path, rel);
+          await Directory(p.dirname(dest)).create(recursive: true);
+          await writeEntry(zf, dest);
+        }
+        await staging.rename(root);
+      } on Object {
+        await _deleteQuietly(staging.path);
+        rethrow;
+      }
+    } else {
+      final createdFiles = <String>[];
+      final createdDirs = <String>[];
+
+      Future<void> ensureDir(String dirPath) async {
+        final normDir = p.normalize(dirPath);
+        if (normDir == root || !p.isWithin(root, normDir)) return;
+        var cur = root;
+        for (final part in p.split(p.relative(normDir, from: root))) {
+          cur = p.join(cur, part);
+          final type = await FileSystemEntity.type(cur, followLinks: false);
+          if (type == FileSystemEntityType.notFound) {
+            await Directory(cur).create();
+            createdDirs.add(cur);
+          } else if (type != FileSystemEntityType.directory) {
+            throw ArchiveException(
+              'Cannot overwrite non-directory with directory: $cur',
+            );
+          }
         }
       }
-    } on ArchiveException {
-      await _deleteQuietly(root); // No half-extracted folder.
-      rethrow;
+
+      try {
+        for (final rel in dirs) {
+          await ensureDir(p.join(root, rel));
+        }
+        for (final (zf, rel) in targets) {
+          final dest = p.join(root, rel);
+          await ensureDir(p.dirname(dest));
+          final existingType = await FileSystemEntity.type(
+            dest,
+            followLinks: false,
+          );
+          if (existingType != FileSystemEntityType.notFound &&
+              existingType != FileSystemEntityType.file) {
+            throw ArchiveException('Unsafe path in archive: $rel');
+          }
+          if (existingType == FileSystemEntityType.notFound) {
+            createdFiles.add(dest);
+          }
+          await writeEntry(zf, dest);
+        }
+      } on Object {
+        for (final path in createdFiles) {
+          try {
+            await File(path).delete();
+          } on FileSystemException {
+            // Already gone.
+          }
+        }
+        for (final path in createdDirs.reversed) {
+          try {
+            await Directory(path).delete();
+          } on FileSystemException {
+            // Non-empty or already gone.
+          }
+        }
+        rethrow;
+      }
     }
   } finally {
     await input.close();
@@ -1016,59 +1209,107 @@ Future<void> extractZip(
 /// The most an archive may write when extracted: the largest tier.
 const maxExtractedBytes = 5 * 1024 * 1024 * 1024;
 
-/// An [OutputStream] that throws once the running total of bytes written
-/// (shared between files through [_get] and [_set]) passes [_max].
-class _CappedOutput extends OutputStream {
-  _CappedOutput(this._out, this._get, this._set, this._max)
-    : super(byteOrder: _out.byteOrder);
+final class _CappedByteSink extends ByteConversionSinkBase {
+  _CappedByteSink(this._write);
 
-  final OutputStream _out;
-  final int Function() _get;
-  final void Function(int) _set;
-  final int _max;
+  final void Function(List<int> bytes, [int start, int? end]) _write;
 
-  void _add(int n) {
-    final total = _get() + n;
-    if (total > _max) {
-      throw ArchiveException('The archive expands to more than $_max bytes');
-    }
-    _set(total);
+  @override
+  void add(List<int> chunk) => _write(chunk);
+
+  @override
+  void addSlice(List<int> chunk, int start, int end, bool isLast) {
+    _write(chunk, start, end);
+    if (isLast) close();
   }
 
   @override
-  int get length => _out.length;
+  void close() {}
+}
+
+final class _CappedOutputStream extends OutputStream {
+  _CappedOutputStream(this._writeChunk, this._getWritten, this._maxBytes)
+    : super(byteOrder: ByteOrder.littleEndian);
+
+  final void Function(List<int> bytes, [int start, int? end]) _writeChunk;
+  final int Function() _getWritten;
+  final int _maxBytes;
+  final _buf = Uint8List(16384);
+  var _buffered = 0;
+  var _length = 0;
+
+  void _checkCap(int n) {
+    if (n < 0) {
+      throw ArchiveException('Invalid write length');
+    }
+    if (n > (_maxBytes - _getWritten()) - _buffered) {
+      throw ArchiveException(
+        'The archive expands to more than $_maxBytes bytes',
+      );
+    }
+  }
+
   @override
-  bool get isOpen => _out.isOpen;
+  int get length => _length;
+
   @override
-  void flush() => _out.flush();
+  void clear() {
+    _buffered = 0;
+  }
+
   @override
-  Future<void> close() => _out.close();
-  @override
-  void closeSync() => _out.closeSync();
-  @override
-  void clear() => _out.clear();
-  @override
-  void open() => _out.open();
+  void flush() {
+    if (_buffered == 0) return;
+    final n = _buffered;
+    _buffered = 0;
+    _writeChunk(_buf, 0, n);
+  }
+
   @override
   void writeByte(int value) {
-    _add(1);
-    _out.writeByte(value);
+    _checkCap(1);
+    _buf[_buffered++] = value;
+    _length++;
+    if (_buffered == _buf.length) flush();
   }
 
   @override
   void writeBytes(List<int> bytes, {int? length}) {
-    _add(length ?? bytes.length);
-    _out.writeBytes(bytes, length: length);
+    final n = length ?? bytes.length;
+    if (n < 0 || n > bytes.length) {
+      throw ArchiveException('Invalid write length');
+    }
+    if (n == 0) return;
+    _checkCap(n);
+    if (n <= _buf.length - _buffered) {
+      _buf.setRange(_buffered, _buffered + n, bytes);
+      _buffered += n;
+      _length += n;
+      if (_buffered == _buf.length) flush();
+    } else {
+      flush();
+      _writeChunk(bytes, 0, n);
+      _length += n;
+    }
   }
 
   @override
   void writeStream(InputStream stream) {
-    _add(stream.length);
-    _out.writeStream(stream);
+    while (!stream.isEOS) {
+      final available = stream.length;
+      if (available < 0) {
+        throw ArchiveException('Invalid stream length');
+      }
+      if (available == 0) break;
+      final take = min(_buf.length, available);
+      _checkCap(take);
+      writeBytes(stream.readBytes(take).toUint8List());
+    }
   }
 
   @override
-  Uint8List subset(int start, [int? end]) => _out.subset(start, end);
+  Uint8List subset(int start, [int? end]) =>
+      throw UnsupportedError('subset is not supported');
 }
 
 final _unsafeNameChars = RegExp(

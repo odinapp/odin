@@ -36,7 +36,7 @@ odin-worker/         Cloudflare Workers backend (TypeScript)
   - `GET /api/v3/files/:id` and `GET /api/v3/files/:id/payload` (rate limit `RL_READ`; payload supports one `Range`).
   - `GET /api/v3/config` returns only `{tiers, chunkSize, partSize}`; the app keeps its UI copy locally.
   - `GET /d/:id` serves the browser receive page (`public/receive.{html,css,js}`, static assets with `run_worker_first`). It decrypts in the browser: it streams to disk through `showSaveFilePicker` where that exists, and otherwise uses an in-memory Blob up to 250 MiB.
-  - `GET /.well-known/assetlinks.json` lists `com.odin.odin` with the fingerprints in the `ANDROID_CERT_SHA256` var (comma-separated). It returns 404 when the var is empty.
+  - `GET /.well-known/assetlinks.json` lists `com.odin.odin` with the fingerprints in the `ANDROID_CERT_SHA256` var (comma-separated). Fingerprints are normalized and validated (invalid entries dropped; 404 when none remain).
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
 - Expiry: KV `expiration` decides access (24h TTL while uploading, `now + expiryDays` once complete). R2 lifecycle rules in `r2-lifecycle.json` delete the bytes; apply them once with `npx wrangler r2 bucket lifecycle set <bucket> --file r2-lifecycle.json`. There is no cron.
 - `UPLOAD_TOKEN_KEY` is the only secret. Set it with `npx wrangler secret put UPLOAD_TOKEN_KEY`. Never commit it or put it in `wrangler.toml` (use gitignored `.dev.vars` for local `wrangler dev`).
@@ -58,7 +58,7 @@ Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source 
 ```
 lib/
   amenities/   Device capabilities: app info, auth, connectivity, device info
-  booters/     Boot sequence (BooterService, AmenitiesBooter, ConfigBooter)
+  booters/     Boot sequence (AmenitiesBooter, ConfigBooter)
   constants/   Colors, theme, sizes, images, sharing policy
   pages/       Home, Upload, Download (each has widgets/)
   painters/    Custom painters

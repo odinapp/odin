@@ -181,7 +181,6 @@ class _MobileBody extends StatelessWidget {
         fit: StackFit.expand,
         clipBehavior: Clip.none,
         children: [
-          // Brand texture behind copy — subdued, upper-right (.impeccable: not hero).
           Positioned(
             bottom: 40,
             right: 0,

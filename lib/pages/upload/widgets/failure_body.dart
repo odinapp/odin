@@ -57,43 +57,50 @@ class _FailureContent extends StatelessWidget {
         ),
         const Spacer(),
         Center(
-          child: Container(
-            width: 354.toAutoScaledWidth,
-            height: 96.toAutoScaledHeight,
-            decoration: BoxDecoration(
-              // Todo:// Add color
-              color: const Color(0xFF242424),
-              borderRadius: BorderRadius.circular(20.toAutoScaledWidth),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minWidth: 354.toAutoScaledWidth,
+              minHeight: 96.toAutoScaledHeight,
+              maxWidth: 960.toAutoScaledWidth,
             ),
-            child: TextButton(
-              onPressed: () => locator<AppRouter>().pop(),
-              style: ButtonStyle(
-                overlayColor: WidgetStateProperty.all(Colors.transparent),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: const Color(0xFF242424),
+                borderRadius: BorderRadius.circular(20.toAutoScaledWidth),
               ),
-              child: Row(
-                children: [
-                  Padding(
-                    padding: EdgeInsets.only(left: 40.0.toAutoScaledWidth),
-                    child: SvgPicture.asset(
+              child: TextButton(
+                onPressed: () => locator<AppRouter>().pop(),
+                style: ButtonStyle(
+                  overlayColor: WidgetStateProperty.all(Colors.transparent),
+                  padding: WidgetStateProperty.all(
+                    EdgeInsets.symmetric(horizontal: 32.toAutoScaledWidth),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    SvgPicture.asset(
                       oImage.arrowLeft,
                       width: 16.toAutoScaledWidth,
                       height: 16.toAutoScaledHeight,
                     ),
-                  ),
-                  16.toAutoScaledWidth.toHorizontalSizedBox,
-                  Padding(
-                    padding: EdgeInsets.only(right: 40.0.toAutoScaledWidth),
-                    child: Text(
-                      'Back to home',
-                      style: color.textStyle(
-                        color: color.secondaryOnBackground,
-                        fontSize: 28.toAutoScaledFont,
-                        fontWeight: FontWeight.w800,
-                        height: 34.toAutoScaledFont / 28.toAutoScaledFont,
+                    16.toAutoScaledWidth.toHorizontalSizedBox,
+                    Flexible(
+                      child: Text(
+                        'Back to home',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: color.textStyle(
+                          color: color.secondaryOnBackground,
+                          fontSize: 28.toAutoScaledFont,
+                          fontWeight: FontWeight.w800,
+                          height: 34.toAutoScaledFont / 28.toAutoScaledFont,
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),

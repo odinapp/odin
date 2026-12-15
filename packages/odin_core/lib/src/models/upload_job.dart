@@ -41,13 +41,17 @@ final class UploadJob {
   final Map<String, Object?> manifest;
   final String? fileSummary;
 
-  /// When the job was prepared. Null on jobs saved before this field existed.
-  final DateTime? createdAt;
+  /// When the job was prepared or initialized on the server. Null on jobs
+  /// saved before this field existed.
+  DateTime? createdAt;
 
   // Set after init.
   String? id;
   String? ownerSecret;
   String? uploadToken;
+
+  bool abortedOnServer = false;
+  bool skipNotFoundRetry = false;
 
   /// Part number (1-based) to the etag the worker returned for it.
   final Map<int, String> etags;

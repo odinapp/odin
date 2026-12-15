@@ -583,6 +583,232 @@ void main() {
         ok(await fast.abortUpload(job));
         expect(deletes(job.id!), 3);
       });
+
+      test(
+        'double abortUpload does not send a second DELETE or retry 404',
+        () async {
+          final slow = OdinRepositoryImpl(
+            config: testConfig(),
+            completeRetryWindow: const Duration(seconds: 30),
+            completeRetryInitialWait: const Duration(seconds: 10),
+          );
+          addTearDown(slow.close);
+
+          final job = ok(
+            await slow.prepareUpload([
+              (await writeFile('dup_abort.txt', [1])).path,
+            ]),
+          );
+          ok(await slow.runUpload(job));
+          ok(await slow.abortUpload(job));
+          expect(deletes(job.id!), 1);
+
+          worker.failDeleteNotFoundCount = 100;
+          final sw = Stopwatch()..start();
+          ok(await slow.abortUpload(job));
+          sw.stop();
+          expect(deletes(job.id!), 1);
+          expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        },
+      );
+
+      test(
+        'abortUpload after sourceChanged does not send a second DELETE',
+        () async {
+          final slow = OdinRepositoryImpl(
+            config: testConfig(),
+            completeRetryWindow: const Duration(seconds: 30),
+            completeRetryInitialWait: const Duration(seconds: 10),
+          );
+          addTearDown(slow.close);
+
+          final src = await writeFile('sc_abort.bin', bytes(16 * mib + 1, 8));
+          final job = ok(await slow.prepareUpload([src.path]));
+          var mutated = false;
+          worker.onPartComplete = (id, n) async {
+            if (mutated) return;
+            mutated = true;
+            src.writeAsBytesSync([9], mode: FileMode.append);
+          };
+
+          expect(
+            err(await slow.runUpload(job)).reason,
+            OdinFailureReason.sourceChanged,
+          );
+          expect(deletes(job.id!), 1);
+
+          worker.failDeleteNotFoundCount = 100;
+          final sw = Stopwatch()..start();
+          ok(await slow.abortUpload(job));
+          sw.stop();
+          expect(deletes(job.id!), 1);
+          expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        },
+      );
+
+      test(
+        '422 on complete skips 404 retry on subsequent abortUpload',
+        () async {
+          final slow = OdinRepositoryImpl(
+            config: testConfig(),
+            completeRetryWindow: const Duration(seconds: 30),
+            completeRetryInitialWait: const Duration(seconds: 10),
+          );
+          addTearDown(slow.close);
+
+          final job = ok(
+            await slow.prepareUpload([
+              (await writeFile('c422.txt', utf8.encode('abc'))).path,
+            ]),
+          );
+          worker.onPartComplete = (id, n) async {
+            worker.records.remove(id);
+            worker.forceNextStatus = 422;
+            worker.forceNextError = 'stored wrong size';
+          };
+
+          final r = await slow.runUpload(job);
+          expect(err(r).statusCode, 422);
+          expect(job.skipNotFoundRetry, isTrue);
+
+          final sw = Stopwatch()..start();
+          ok(await slow.abortUpload(job));
+          sw.stop();
+          expect(deletes(job.id!), 1);
+          expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        },
+      );
+
+      test(
+        'abortUpload respects cancelToken during 404 backoff',
+        () async {
+          final slow = OdinRepositoryImpl(
+            config: testConfig(),
+            completeRetryWindow: const Duration(seconds: 30),
+            completeRetryInitialWait: const Duration(seconds: 10),
+          );
+          addTearDown(slow.close);
+
+          final job = ok(
+            await slow.prepareUpload([
+              (await writeFile('abort_cancel.txt', [1])).path,
+            ]),
+          );
+          ok(await slow.runUpload(job));
+          worker.failDeleteNotFoundCount = 1000;
+
+          final cancel = CancelToken();
+          Timer(const Duration(milliseconds: 100), cancel.cancel);
+          final sw = Stopwatch()..start();
+          final r = await slow.abortUpload(job, cancelToken: cancel);
+          sw.stop();
+
+          expect(err(r).reason, OdinFailureReason.cancelled);
+          expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+          expect(job.abortedOnServer, isFalse);
+        },
+      );
+
+      test(
+        'delayed runUpload refreshes createdAt so immediate abortUpload retries 404',
+        () async {
+          final job = ok(
+            await fast.prepareUpload([
+              (await writeFile('delayed.txt', [1])).path,
+            ]),
+          );
+          final stale = DateTime.now().subtract(const Duration(minutes: 5));
+          job.createdAt = stale;
+
+          ok(await fast.runUpload(job));
+          expect(job.createdAt, isNotNull);
+          expect(job.createdAt!.isAfter(stale), isTrue);
+
+          worker.failDeleteNotFoundCount = 2;
+          ok(await fast.abortUpload(job));
+          expect(deletes(job.id!), 3);
+          expect(worker.records.containsKey(job.id!), isFalse);
+        },
+      );
+
+      test(
+        'delete on fresh upload fails immediately on 403 and 500 in 1 request',
+        () async {
+          final up = await upload([
+            (await writeFile('non404.txt', [1])).path,
+          ]);
+          final r403 = await fast.delete(
+            up.code.id,
+            'wrong-secret',
+            createdAt: DateTime.now(),
+          );
+          expect(err(r403).statusCode, 403);
+          expect(deletes(up.code.id), 1);
+
+          worker.forceNextStatus = 500;
+          final r500 = await fast.delete(
+            up.code.id,
+            up.ownerSecret,
+            createdAt: DateTime.now(),
+          );
+          expect(err(r500).statusCode, 500);
+          expect(deletes(up.code.id), 2);
+        },
+      );
+
+      test('delete with pre-cancelled CancelToken sends 0 requests', () async {
+        final cancel = CancelToken()..cancel();
+        final r = await fast.delete(
+          'PRECAN01',
+          'secret',
+          createdAt: DateTime.now(),
+          cancelToken: cancel,
+        );
+        expect(err(r).reason, OdinFailureReason.cancelled);
+        expect(deletes('PRECAN01'), 0);
+      });
+
+      test(
+        'future-skewed createdAt treats 404 as gone without retrying',
+        () async {
+          final up = await upload([
+            (await writeFile('skew.txt', [1])).path,
+          ]);
+          worker.failDeleteNotFoundCount = 2;
+          ok(
+            await fast.delete(
+              up.code.id,
+              up.ownerSecret,
+              createdAt: DateTime.now().add(const Duration(minutes: 3)),
+            ),
+          );
+          expect(deletes(up.code.id), 1);
+        },
+      );
+
+      test(
+        'UploadJob.createdAt JSON round-trip and absent-field compatibility',
+        () async {
+          final job = ok(
+            await repo.prepareUpload([
+              (await writeFile('created_at.txt', [1])).path,
+            ]),
+          );
+          final ts = DateTime.fromMillisecondsSinceEpoch(1700000000000);
+          job.createdAt = ts;
+          final roundTripped = UploadJob.fromJson(
+            jsonDecode(jsonEncode(job.toJson())) as Map<String, dynamic>,
+          );
+          expect(roundTripped.createdAt, ts);
+
+          final withoutField =
+              jsonDecode(jsonEncode(job.toJson())) as Map<String, dynamic>;
+          withoutField.remove('createdAt');
+          final legacy = UploadJob.fromJson(withoutField);
+          expect(legacy.createdAt, isNull);
+          expect(legacy.toJson().containsKey('createdAt'), isFalse);
+        },
+      );
     });
 
     test(
@@ -864,6 +1090,285 @@ void main() {
         );
       },
     );
+
+    test(
+      'extractZip rejects deflated zip bomb and cleans up output dir',
+      () async {
+        final compressed = ZLibCodec(
+          raw: true,
+        ).encoder.convert(Uint8List(16 * mib));
+        expect(compressed.length, lessThan(32 * 1024));
+        final zip = await writeFile(
+          'bomb.zip',
+          _buildRawZip([
+            _RawZipEntry(
+              'bomb.bin',
+              compressed,
+              compression: ZipFile.zipCompressionDeflate,
+              uncompressedSizeOverride: 16 * mib,
+            ),
+          ]),
+        );
+        final dest = outDir('bomb_out');
+        await expectLater(
+          () => extractZip(zip.path, dest, maxBytes: 1024),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('expands to more than 1024 bytes'),
+            ),
+          ),
+        );
+        expect(Directory(dest).existsSync(), isFalse);
+        expect(
+          Directory(p.dirname(dest))
+              .listSync()
+              .where((e) => p.basename(e.path).startsWith('.odin-extract-')),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'extractZip rejects stored entry exceeding maxBytes and cleans up',
+      () async {
+        final zip = await writeFile(
+          'stored_cap.zip',
+          _buildRawZip([
+            _RawZipEntry(
+              'stored.bin',
+              Uint8List(2048),
+              compression: ZipFile.zipCompressionStore,
+            ),
+          ]),
+        );
+        final dest = outDir('stored_cap_out');
+        await expectLater(
+          () => extractZip(zip.path, dest, maxBytes: 1024),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('expands to more than 1024 bytes'),
+            ),
+          ),
+        );
+        expect(Directory(dest).existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'extractZip counts duplicate entries toward maxBytes and cleans up',
+      () async {
+        final zip = await writeFile(
+          'dup_cap.zip',
+          _buildRawZip([
+            _RawZipEntry('dup.bin', Uint8List(600)),
+            _RawZipEntry('dup.bin', Uint8List(600)),
+          ]),
+        );
+        final dest = outDir('dup_cap_out');
+        await expectLater(
+          () => extractZip(zip.path, dest, maxBytes: 1000),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('expands to more than 1000 bytes'),
+            ),
+          ),
+        );
+        expect(Directory(dest).existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'extractZip rejects Unix symlink before decompressing payload',
+      () async {
+        final bomb = ZLibCodec(raw: true).encoder.convert(Uint8List(16 * mib));
+        for (final (label, payload, uncompSize) in [
+          ('corrupt', const [0xff, 0xff, 0xff, 0xff], 4),
+          ('bomb', bomb, 16 * mib),
+        ]) {
+          final zip = await writeFile(
+            'unix_symlink_$label.zip',
+            _buildRawZip([
+              _RawZipEntry(
+                'link',
+                payload,
+                compression: ZipFile.zipCompressionDeflate,
+                versionMadeBy: 0x031e,
+                externalFileAttributes: 0xa1ff << 16,
+                uncompressedSizeOverride: uncompSize,
+              ),
+            ]),
+          );
+          final dest = outDir('unix_symlink_$label');
+          await expectLater(
+            () => extractZip(zip.path, dest, maxBytes: 1024),
+            throwsA(
+              isA<ArchiveException>().having(
+                (e) => e.message,
+                'message',
+                contains('Unsafe path'),
+              ),
+            ),
+            reason: label,
+          );
+          expect(Directory(dest).existsSync(), isFalse, reason: label);
+        }
+      },
+    );
+
+    test(
+      'extractZip rejects Zip64 entry with negative compressedSize',
+      () async {
+        final zip64Extra = (OutputMemoryStream()
+              ..writeUint16(0x0001)
+              ..writeUint16(16)
+              ..writeUint64(10)
+              ..writeBytes(const [
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0xff,
+                0xff,
+                0xff,
+                0xff,
+              ]))
+            .getBytes();
+        final zip = await writeFile(
+          'zip64_neg.zip',
+          _buildRawZip([
+            _RawZipEntry(
+              'neg.bin',
+              Uint8List(10),
+              compressedSizeOverride: 0xffffffff,
+              uncompressedSizeOverride: 0xffffffff,
+              cdExtra: zip64Extra,
+              localExtra: zip64Extra,
+            ),
+            _RawZipEntry('big.bin', Uint8List(2048)),
+          ]),
+        );
+        final dest = outDir('zip64_neg_out');
+        await expectLater(
+          () => extractZip(zip.path, dest, maxBytes: 100),
+          throwsA(isA<ArchiveException>()),
+        );
+        expect(Directory(dest).existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'extractZip preserves pre-existing files on cap overflow while cleaning partial output',
+      () async {
+        final archive = Archive()
+          ..add(ArchiveFile.directory('emptydir/'))
+          ..add(ArchiveFile.bytes('a.bin', Uint8List(10)))
+          ..add(ArchiveFile.bytes('sub/b.bin', Uint8List(10)));
+        final zip = await writeFile(
+          'preexisting_cap.zip',
+          ZipEncoder().encode(archive),
+        );
+        final dest = outDir('preexisting_out');
+        await Directory(dest).create(recursive: true);
+        final keep = File(p.join(dest, 'keep.txt'))
+          ..writeAsStringSync('keep me');
+
+        await expectLater(
+          () => extractZip(zip.path, dest, maxBytes: 15),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('expands to more than 15 bytes'),
+            ),
+          ),
+        );
+        expect(keep.existsSync(), isTrue);
+        expect(keep.readAsStringSync(), 'keep me');
+        expect(File(p.join(dest, 'a.bin')).existsSync(), isFalse);
+        expect(File(p.join(dest, 'sub', 'b.bin')).existsSync(), isFalse);
+        expect(Directory(p.join(dest, 'sub')).existsSync(), isFalse);
+        expect(Directory(p.join(dest, 'emptydir')).existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'extractZip cleans up earlier files when a later entry has corrupt deflate data',
+      () async {
+        final zip = await writeFile(
+          'corrupt_deflate.zip',
+          _buildRawZip([
+            _RawZipEntry('ok.txt', utf8.encode('fine')),
+            _RawZipEntry(
+              'corrupt.bin',
+              const [0xff, 0xff, 0xff, 0xff],
+              compression: ZipFile.zipCompressionDeflate,
+            ),
+          ]),
+        );
+        final dest = outDir('corrupt_deflate_out');
+        await expectLater(() => extractZip(zip.path, dest), throwsException);
+        expect(Directory(dest).existsSync(), isFalse);
+        expect(File(p.join(dest, 'ok.txt')).existsSync(), isFalse);
+        expect(
+          Directory(p.dirname(dest))
+              .listSync()
+              .where((e) => p.basename(e.path).startsWith('.odin-extract-')),
+          isEmpty,
+        );
+      },
+    );
+
+    test('extractZip rejects encrypted zip entries', () async {
+      final zip = await writeFile(
+        'encrypted.zip',
+        _buildRawZip([
+          _RawZipEntry('secret.txt', utf8.encode('cipher'), flags: 0x1),
+        ]),
+      );
+      final dest = outDir('encrypted_out');
+      await expectLater(
+        () => extractZip(zip.path, dest),
+        throwsA(
+          isA<ArchiveException>().having(
+            (e) => e.message,
+            'message',
+            contains('Encrypted'),
+          ),
+        ),
+      );
+      expect(Directory(dest).existsSync(), isFalse);
+    });
+
+    test('extractZip rejects Windows reserved path segments', () async {
+      for (final badName in ['sub/CON.txt', 'NUL']) {
+        final archive = Archive()
+          ..add(ArchiveFile.bytes(badName, utf8.encode('nope')));
+        final tag = badName.replaceAll('/', '_');
+        final zip = await writeFile(
+          'reserved_$tag.zip',
+          ZipEncoder().encode(archive),
+        );
+        final dest = outDir('reserved_$tag');
+        await expectLater(
+          () => extractZip(zip.path, dest),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('Unsafe path'),
+            ),
+          ),
+          reason: badName,
+        );
+        expect(Directory(dest).existsSync(), isFalse, reason: badName);
+      }
+    });
   });
 
   group('download streaming, Range recovery, and _freePath', () {
@@ -1170,4 +1675,105 @@ void main() {
       },
     );
   });
+}
+
+final class _RawZipEntry {
+  const _RawZipEntry(
+    this.name,
+    this.payload, {
+    this.compression = 0,
+    this.flags = 0,
+    this.versionMadeBy = 20,
+    this.externalFileAttributes = 0,
+    this.compressedSizeOverride,
+    this.uncompressedSizeOverride,
+    this.cdExtra = const [],
+    this.localExtra = const [],
+  });
+
+  final String name;
+  final List<int> payload;
+  final int compression;
+  final int flags;
+  final int versionMadeBy;
+  final int externalFileAttributes;
+  final int? compressedSizeOverride;
+  final int? uncompressedSizeOverride;
+  final List<int> cdExtra;
+  final List<int> localExtra;
+}
+
+Uint8List _buildRawZip(List<_RawZipEntry> entries) {
+  final out = OutputMemoryStream();
+  final offsets = <int>[];
+  final names = <Uint8List>[];
+  final crcs = <int>[];
+
+  for (final e in entries) {
+    offsets.add(out.length);
+    final nameBytes = Uint8List.fromList(utf8.encode(e.name));
+    names.add(nameBytes);
+    final crc = getCrc32(e.payload);
+    crcs.add(crc);
+    final compSize = e.compressedSizeOverride ?? e.payload.length;
+    final uncompSize = e.uncompressedSizeOverride ?? e.payload.length;
+
+    out
+      ..writeUint32(ZipFile.zipSignature)
+      ..writeUint16(20)
+      ..writeUint16(e.flags)
+      ..writeUint16(e.compression)
+      ..writeUint16(0)
+      ..writeUint16(0)
+      ..writeUint32(crc)
+      ..writeUint32(compSize)
+      ..writeUint32(uncompSize)
+      ..writeUint16(nameBytes.length)
+      ..writeUint16(e.localExtra.length)
+      ..writeBytes(nameBytes)
+      ..writeBytes(e.localExtra)
+      ..writeBytes(e.payload);
+  }
+
+  final cdStart = out.length;
+  for (var i = 0; i < entries.length; i++) {
+    final e = entries[i];
+    final nameBytes = names[i];
+    final compSize = e.compressedSizeOverride ?? e.payload.length;
+    final uncompSize = e.uncompressedSizeOverride ?? e.payload.length;
+
+    out
+      ..writeUint32(ZipFileHeader.signature)
+      ..writeUint16(e.versionMadeBy)
+      ..writeUint16(20)
+      ..writeUint16(e.flags)
+      ..writeUint16(e.compression)
+      ..writeUint16(0)
+      ..writeUint16(0)
+      ..writeUint32(crcs[i])
+      ..writeUint32(compSize)
+      ..writeUint32(uncompSize)
+      ..writeUint16(nameBytes.length)
+      ..writeUint16(e.cdExtra.length)
+      ..writeUint16(0)
+      ..writeUint16(0)
+      ..writeUint16(0)
+      ..writeUint32(e.externalFileAttributes)
+      ..writeUint32(offsets[i])
+      ..writeBytes(nameBytes)
+      ..writeBytes(e.cdExtra);
+  }
+  final cdSize = out.length - cdStart;
+
+  out
+    ..writeUint32(ZipDirectory.eocdSignature)
+    ..writeUint16(0)
+    ..writeUint16(0)
+    ..writeUint16(entries.length)
+    ..writeUint16(entries.length)
+    ..writeUint32(cdSize)
+    ..writeUint32(cdStart)
+    ..writeUint16(0);
+
+  return out.getBytes();
 }
