@@ -299,15 +299,21 @@ Odin release v$VERSION+$BUILD
 
 These need the owner in a browser. The skill reports them and moves on.
 
-- **Play access.** Grant `gplay-cli@prism-wallpapers.iam.gserviceaccount.com` the Release manager role on
-  Odin in Play Console > Users and permissions. Until then `gplay` returns 403 and preflight fails.
-- **Play first launch.** Store listing, Data safety form, content rating, target audience, app access and
-  ads declarations. Until they are done, production releases are refused; use `--beta`.
-- **App Store first launch.** Version 1.0 had 37 blocking validation errors on 2026-12-15: age rating,
-  screenshots, description, keywords, support URL, copyright, content rights, category, price,
-  availability, review details. Fill them in App Store Connect once.
-- **Export compliance.** `ios/Runner/Info.plist` sets `ITSAppUsesNonExemptEncryption` to false. Odin
-  encrypts user files, so the owner should confirm that answer once.
+- **Store listings** live in `metadata/`: `metadata/play/en-GB/` (push with
+  `gplay --profile splitfast metadata push --package com.odin.odin --dir metadata/play --confirm`) and
+  `metadata/app-store/` (`asc --profile prism metadata push --app 6761715226 --version <ver> --platform IOS
+  --dir metadata/app-store`; screenshots with `asc screenshots upload --device-type IPHONE_69` and
+  `IPAD_PRO_3GEN_129` from `metadata/app-store/screenshots/en-GB/`). Push them only when the copy changed.
+  Both stores' first-launch forms were completed on 2026-12-15 (Play: data safety "no data collected",
+  privacy policy https://odin.prismwalls.com/privacy; App Store: version 2.0.0, all metadata, App Privacy
+  "Data Not Collected"). On Play the listing changes go through Google's review.
+- **Export compliance.** Odin uses standard AES-256-GCM and HKDF-SHA256, partly through CryptoKit and partly
+  in Dart (small chunks under 2 KB). Without France, Apple requires no documents, so
+  `ITSAppUsesNonExemptEncryption` stays false and France is excluded from App Store availability. To add
+  France: file the French (ANSSI) encryption declaration, upload it in App Store Connect > App
+  Information > App Encryption Documentation, then set the key to true with the
+  `ITSEncryptionExportComplianceCode` Apple returns, and make France available. Never flip the plist key
+  or add France on its own.
 - **App Review rejections.** Read the reason in App Store Connect, fix it, and rerun with `--ios-only`
   (add `--skip-bump` if the build itself was fine).
 

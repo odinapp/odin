@@ -35,15 +35,12 @@ Common variations:
 
 ## Do these once, by hand
 
-- **Play access:** in Play Console > Users and permissions, give
-  `gplay-cli@prism-wallpapers.iam.gserviceaccount.com` the Release manager role on Odin. Until then
-  Android uploads fail with 403.
-- **Play first launch:** store listing, Data safety form, content rating, target audience, app access and
-  ads declarations.
-- **App Store first launch:** age rating, screenshots, description, keywords, support URL, copyright,
-  content rights, category, price, availability and App Review details in App Store Connect.
-- **Export compliance:** `ios/Runner/Info.plist` says the app uses no non-exempt encryption. Odin
-  encrypts files, so confirm that answer.
+- **Store listings** are in `metadata/` (Play text in `metadata/play/`, App Store text and screenshots in
+  `metadata/app-store/`). Both stores' first-launch forms were filled in on 2026-12-15.
+- **France on the App Store:** left out on purpose. Odin implements standard encryption itself, and
+  Apple asks for a French encryption declaration only for France. See the skill's "Export compliance".
+- **Play "trader status"** (EU) is an account-level form in Play Console; only the account owner can
+  fill it.
 - **The private files** live only in the main checkout
   (`~/Development/codenameakshay/odin`): `android/odin-release.keystore`, `android/key.properties` and
   `odin-worker/wrangler.toml`. They are gitignored. Never create a new keystore: Play rejects updates

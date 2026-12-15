@@ -26,6 +26,7 @@ packages/odin_cli/   CLI (bin/odin.dart)
 odin-worker/         Cloudflare Workers backend (TypeScript)
 tool/release/        Release scripts (preflight, version, worktree, ipa build, smoke); see docs/release.md
 docs/release.md      How to release (the /odin-release skill runs it)
+metadata/            Store listing copy and screenshots (play/, app-store/)
 ```
 
 `odin_core` is a path dependency.

@@ -1,0 +1,7 @@
+{
+  "description": "Odin sends files with one link. Pick a file or a whole folder, and Odin encrypts it on your phone before it leaves. You get a link and a short code to share any way you like. Whoever has it can download the files in the Odin app or in any web browser. Nobody else can open them, not even us.\n\nWHY ODIN\n• End-to-end encrypted. Files are locked with AES-256 on your device. The key is part of your link and never reaches our server.\n• No account. No sign-up, no email, no ads, no tracking.\n• Link, QR or code. Send a link, show a QR code, or read out a short code.\n• Opens anywhere. The person you send to does not need the app: the link opens in a web browser and decrypts there.\n• Folders and many files. Odin zips them into one share.\n• 100 MB free. Shares expire after 24 hours, or delete them sooner yourself.\n• Open source. Every line is on GitHub: github.com/odinapp/odin\n\nHOW IT WORKS\n1. Tap Send and pick your files.\n2. Share the link or code.\n3. The other person opens the link, or taps Receive in Odin and enters the code.",
+  "keywords": "fast,transfer,secure,private,zip,folder,link,qr code,upload,e2ee,large,video,photos,documents,cloud",
+  "promotionalText": "Send files and folders with one link. Encrypted on your phone, opens in any browser, no account needed.",
+  "supportUrl": "https://github.com/odinapp/odin/issues",
+  "marketingUrl": "https://github.com/odinapp/odin"
+}
