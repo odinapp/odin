@@ -25,6 +25,7 @@ help: ## Show this help
 # --- Dependencies ---
 
 get: ## Resolve packages (`fvm flutter pub get`)
+	@test -f .env || touch .env
 	$(FLUTTER) pub get
 
 deps: get ## Alias for `get`
