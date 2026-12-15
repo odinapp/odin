@@ -70,6 +70,12 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Odin reads only the photos and videos you pick, to encrypt and send them.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Odin doesn't use the camera. The file picker it uses includes camera support, so iOS needs this note.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Odin doesn't use your location. The file picker it uses includes camera geotagging support, so iOS needs this note.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 </dict>

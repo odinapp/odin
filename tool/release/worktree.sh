@@ -31,6 +31,15 @@ if [ -f "$MAIN/odin-worker/wrangler.toml" ]; then cp -p "$MAIN/odin-worker/wrang
 if [ -f "$WT/odin-worker/package.json" ]; then
   (cd "$WT/odin-worker" && npm ci --no-audit --no-fund >/dev/null)   # stdout stays clean: only $WT is printed
 fi
+# pub get: without it the format gate can't read analysis_options.yaml and reports false changes.
+if [ -f "$WT/pubspec.lock" ]; then
+  (cd "$WT" && fvm flutter pub get >/dev/null)
+  for f in analysis_options.yaml android/gradle.properties; do
+    if git -C "$WT" ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+      git -C "$WT" checkout -q -- "$f"
+    fi
+  done
+fi
 [ "$(git -C "$WT" status --short --ignored android/key.properties android/odin-release.keystore | grep -c '^!!')" = 2 ] \
   || die "key files are not gitignored in $WT"
 echo "$WT"
