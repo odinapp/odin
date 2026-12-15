@@ -18,7 +18,8 @@ class _CrossButton extends StatelessWidget {
             fixedSize: Size(96.toAutoScaledWidth, 96.toAutoScaledHeight),
           ),
         ),
-        onPressed: () => locator<OdinNotifier>().cancelCurrentRequest(),
+        // Cancel deletes the upload, like the mobile Cancel button.
+        onPressed: () => unawaited(locator<OdinNotifier>().cancelUpload()),
         child: SvgPicture.asset(oImage.cross),
       ),
     );
