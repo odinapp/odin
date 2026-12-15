@@ -14,7 +14,7 @@ ifneq (,$(filter cli-run,$(MAKECMDGOALS)))
   endif
 endif
 
-.PHONY: help
+.PHONY: help get analyze analyze-strict test check
 .DEFAULT_GOAL := help
 
 help: ## Show this help
@@ -54,10 +54,10 @@ fmt: format ## Alias for `format`
 format-check: ## Fail if Dart code is not formatted
 	$(DART) format --output=none --set-exit-if-changed lib test
 
-analyze: ## Analyze (infos non-fatal; matches README verify)
+analyze: get ## Analyze (infos non-fatal; matches README verify)
 	$(FLUTTER) analyze --no-fatal-infos
 
-analyze-strict: ## Analyze with default analyzer severity (infos fatal)
+analyze-strict: get ## Analyze with default analyzer severity (infos fatal)
 	$(FLUTTER) analyze
 
 fix: ## Apply automated fixes (`dart fix --apply`)

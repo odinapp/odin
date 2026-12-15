@@ -30,7 +30,7 @@ All routes are relative to the worker URL (set `PUBLIC_URL` in `wrangler.toml` a
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `file` / `media` | File | One or more file parts (multiple `file` entries are zipped) |
+| `file` / `media` | File | One or more file parts (2+ `file`/`media` entries are zipped into `files.zip`) |
 | `totalFileSize` | string | Declared total size in bytes (used for early rejection) |
 | `encryptionKey` | string | Optional. Base64url container key; the worker wraps it and stores it in KV |
 | `manifestPreview` | string | Optional. JSON object stored with the metadata |
@@ -56,7 +56,7 @@ This is encryption at rest. It is not end-to-end. The server can read every file
 - The client encrypts the file into an `ODINENC2` container (AES-256-GCM, random 32-byte key). See `packages/odin_core/lib/src/crypto_container.dart`.
 - The client sends the key in the `encryptionKey` field. The worker wraps it with `ENCRYPTION_METADATA_KEY` (AES-GCM, `ODK1.` prefix) and stores the wrapped key in KV.
 - On download, the worker unwraps the key, decrypts the container and returns plaintext with `X-Odin-Encrypted: true`.
-- If a file is uploaded without `encryptionKey`, it is stored and served as is.
+- If a file is uploaded without `encryptionKey`, it is stored and served as is with `X-Odin-Encrypted: false`.
 - Share links with a `#k=<key>` fragment are not implemented. The token carries no key.
 - If `ENCRYPTION_METADATA_KEY` is lost or changed, files already stored cannot be decrypted. They expire after 24 hours anyway.
 
@@ -69,23 +69,31 @@ cd odin-worker
 cp wrangler.toml.example wrangler.toml
 # (wrangler.toml is gitignored — never commit it)
 
-# Set the key-wrapping secret: 32 random bytes, base64url, no padding
+# Deployed worker: set the key-wrapping secret (32 random bytes, base64url, no padding)
 openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n' | npx wrangler secret put ENCRYPTION_METADATA_KEY
+
+# Local `wrangler dev`: put the same kind of key in a gitignored .dev.vars file
+echo "ENCRYPTION_METADATA_KEY=<32-byte-base64url>" > .dev.vars
 
 npm install
 
 # Run tests (uses Miniflare via @cloudflare/vitest-pool-workers)
 npm test
 
+# Run locally
+npx wrangler dev
+
 # Deploy
 npx wrangler deploy
 ```
+
+`wrangler secret put` sets the secret for the deployed worker only. Local `npx wrangler dev` reads `ENCRYPTION_METADATA_KEY` from `.dev.vars`. Without it, local encrypted uploads fail with `400 invalid encryptionKey`.
 
 ## Wrangler bindings (`wrangler.toml.example`)
 
 | Binding | Type | Name |
 |---------|------|------|
-| `R2_BUCKET` | R2 | `odin-files` |
+| `R2_BUCKET` | R2 | your R2 bucket name |
 | `KV_METADATA` | KV | your KV namespace id |
 | `PUBLIC_URL` | var | your deployed worker URL |
 | `ENCRYPTION_METADATA_KEY` | secret | Not in `wrangler.toml`. Set with `npx wrangler secret put ENCRYPTION_METADATA_KEY`. Never commit it |
@@ -118,7 +126,7 @@ src/
     ├── keywrap.ts    # Wrap/unwrap container keys with ENCRYPTION_METADATA_KEY
     ├── encrypted_container.ts  # ODINENC2 decrypt
     ├── kv.ts         # KV helpers (metadata + cleanup entries)
-    ├── token.ts      # Token generation + URL extraction
+    ├── token.ts      # Token generation + 8-char code validation
     ├── zip.ts        # fflate-based zip for multi-file uploads
     └── response.ts   # jsonError helper
 src/__tests__/
