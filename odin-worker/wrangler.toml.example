@@ -3,9 +3,9 @@ main = "src/index.ts"
 compatibility_date = "2025-03-24"
 compatibility_flags = ["nodejs_compat"]
 
-[vars]
-PUBLIC_URL = "https://<your-worker>.workers.dev"
-# ENCRYPTION_METADATA_KEY is a secret: set it with "npx wrangler secret put ENCRYPTION_METADATA_KEY", never here.
+# UPLOAD_TOKEN_KEY is a secret: set it with "npx wrangler secret put UPLOAD_TOKEN_KEY", never here.
+
+routes = [{ pattern = "odin.prismwalls.com", custom_domain = true }]
 
 [[r2_buckets]]
 binding = "R2_BUCKET"
@@ -17,5 +17,13 @@ binding = "KV_METADATA"
 id = "<your-kv-namespace-id>"
 preview_id = "<your-kv-preview-namespace-id>"
 
-[triggers]
-crons = ["0 * * * *"]
+# namespace_id is any integer you pick, unique per rate limiter in your account.
+[[ratelimits]]
+name = "RL_INIT"
+namespace_id = "1001"
+simple = { limit = 5, period = 60 }
+
+[[ratelimits]]
+name = "RL_READ"
+namespace_id = "1002"
+simple = { limit = 60, period = 60 }

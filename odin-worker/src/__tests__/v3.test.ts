@@ -1,0 +1,311 @@
+import { describe, it, expect } from 'vitest';
+import { env, SELF } from 'cloudflare:test';
+import { PART_SIZE, ctLen, partCountFor } from '../lib/v3';
+import { signUploadToken, verifyUploadToken } from '../lib/upload_token';
+import { fromB64url, b64url } from '../lib/code';
+import { clientKey } from '../lib/ratelimit';
+import { parseRange } from '../handlers/files';
+import type { FileRecord } from '../types';
+
+const BASE = 'https://odin.test';
+const SALT = b64url(new Uint8Array(16).fill(7));
+const MANIFEST = b64url(new Uint8Array(64).fill(9));
+let ipSeq = 0;
+const freshIp = () => `10.0.${Math.floor(++ipSeq / 250)}.${ipSeq % 250}`;
+
+async function sha(b: ArrayBuffer | Uint8Array): Promise<string> {
+  return b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', b)));
+}
+
+function bytes(len: number, seed = 1): Uint8Array {
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) out[i] = (i * 31 + seed) & 0xff;
+  return out;
+}
+
+async function init(body: Record<string, unknown>, ip = freshIp()) {
+  return SELF.fetch(`${BASE}/api/v3/uploads`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': ip },
+    body: JSON.stringify({ salt: SALT, manifest: MANIFEST, expiryDays: 1, ...body }),
+  });
+}
+
+type InitRes = { id: string; ownerSecret: string; uploadToken: string; partSize: number; partCount: number };
+
+async function start(ctSize: number): Promise<InitRes> {
+  const res = await init({ ctSize });
+  expect(res.status).toBe(200);
+  return res.json();
+}
+
+function putPart(u: InitRes, n: number, body: BodyInit, token = u.uploadToken) {
+  return SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/parts/${n}`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${token}` },
+    body,
+  });
+}
+
+function complete(u: InitRes, parts: { n: number; etag: string }[]) {
+  return SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parts }),
+  });
+}
+
+function get(path: string, headers: Record<string, string> = {}) {
+  return SELF.fetch(`${BASE}${path}`, { headers: { 'CF-Connecting-IP': freshIp(), ...headers } });
+}
+
+function del(id: string, secret: string) {
+  return SELF.fetch(`${BASE}/api/v3/uploads/${id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${secret}` },
+  });
+}
+
+async function uploadAll(ct: Uint8Array): Promise<{ u: InitRes; parts: { n: number; etag: string }[] }> {
+  const u = await start(ct.length);
+  const parts = [];
+  for (let n = 1; n <= u.partCount; n++) {
+    const res = await putPart(u, n, ct.slice((n - 1) * PART_SIZE, n * PART_SIZE));
+    expect(res.status).toBe(200);
+    parts.push((await res.json()) as { n: number; etag: string });
+  }
+  return { u, parts };
+}
+
+async function uploadSmall(ct = bytes(1000)) {
+  const { u, parts } = await uploadAll(ct);
+  expect((await complete(u, parts)).status).toBe(200);
+  return u;
+}
+
+describe('constants', () => {
+  it('match the spec table', () => {
+    expect(PART_SIZE).toBe(8_388_736);
+    expect(ctLen(0)).toBe(16);
+    expect(ctLen(1048577)).toBe(1048577 + 32);
+    expect(partCountFor(ctLen(5 * 1024 ** 3))).toBe(640);
+    expect(partCountFor(ctLen(100 * 1024 ** 2))).toBe(13);
+  });
+});
+
+describe('GET /api/v3/config', () => {
+  it('returns copy, tiers, chunk and part size', async () => {
+    const body = (await (await SELF.fetch(`${BASE}/api/v3/config`)).json()) as Record<string, any>;
+    expect(body.home.title).toBe('Odin');
+    expect(body.tiers.free).toEqual({ maxBytes: 100 * 1024 * 1024, expiryDays: [1] });
+    expect(body.chunkSize).toBe(1048576);
+    expect(body.partSize).toBe(PART_SIZE);
+  });
+
+  it('unknown routes and /d/ return 404', async () => {
+    expect((await SELF.fetch(`${BASE}/api/v3/nope`)).status).toBe(404);
+    expect((await SELF.fetch(`${BASE}/d/ABCDEFGH`)).status).toBe(404);
+  });
+});
+
+describe('POST /api/v3/uploads', () => {
+  it('returns an 8-symbol Crockford id and stores only the owner secret hash', async () => {
+    const u = await start(100);
+    expect(u.id).toMatch(/^[0-9A-HJKMNP-TV-Z]{8}$/);
+    expect(u.partCount).toBe(1);
+    expect(u.partSize).toBe(PART_SIZE);
+    expect(fromB64url(u.ownerSecret)).toHaveLength(32);
+    const rec = (await env.KV_METADATA.get<FileRecord>(u.id, 'json'))!;
+    expect(rec.status).toBe('uploading');
+    expect(rec.r2Key).toMatch(new RegExp(`^d1/${u.id}/[0-9a-f]{16}$`));
+    expect(JSON.stringify(rec)).not.toContain(u.ownerSecret);
+  });
+
+  it('413 when ctSize exceeds the tier', async () => {
+    expect((await init({ ctSize: ctLen(100 * 1024 * 1024) })).status).toBe(200);
+    expect((await init({ ctSize: ctLen(100 * 1024 * 1024) + 1 })).status).toBe(413);
+  });
+
+  it('400 when expiryDays is not allowed for the tier', async () => {
+    expect((await init({ ctSize: 100, expiryDays: 7 })).status).toBe(400);
+  });
+
+  it('400 on bad ctSize, salt or manifest', async () => {
+    expect((await init({ ctSize: 15 })).status).toBe(400);
+    expect((await init({ ctSize: 1.5 })).status).toBe(400);
+    expect((await init({ ctSize: 100, salt: 'short' })).status).toBe(400);
+    expect((await init({ ctSize: 100, manifest: 'not b64url!' })).status).toBe(400);
+  });
+
+  it('429 with Retry-After past 5 per minute per IP', async () => {
+    const ip = '203.0.113.9';
+    for (let i = 0; i < 5; i++) expect((await init({ ctSize: 100 }, ip)).status).toBe(200);
+    const res = await init({ ctSize: 100 }, ip);
+    expect(res.status).toBe(429);
+    expect(res.headers.get('Retry-After')).toBe('60');
+  });
+});
+
+describe('PUT /api/v3/uploads/:id/parts/:n', () => {
+  it('400 on a wrong part length', async () => {
+    const u = await start(1000);
+    expect((await putPart(u, 1, bytes(999))).status).toBe(400);
+  });
+
+  it('411 when Content-Length is missing', async () => {
+    const u = await start(1000);
+    const stream = new ReadableStream({
+      start(c) {
+        c.enqueue(bytes(1000));
+        c.close();
+      },
+    });
+    expect((await putPart(u, 1, stream)).status).toBe(411);
+  });
+
+  it('400 on a part number out of range', async () => {
+    const u = await start(1000);
+    expect((await putPart(u, 2, bytes(1000))).status).toBe(400);
+  });
+
+  it('401 on a tampered, expired or other-id token', async () => {
+    const u = await start(1000);
+    const [body, sig] = u.uploadToken.split('.');
+    const flipped = `${body}.${sig[0] === 'A' ? 'B' : 'A'}${sig.slice(1)}`;
+    expect((await putPart(u, 1, bytes(1000), flipped)).status).toBe(401);
+
+    const claims = (await verifyUploadToken(u.uploadToken, env.UPLOAD_TOKEN_KEY))!;
+    const expired = await signUploadToken({ ...claims, exp: Math.floor(Date.now() / 1000) - 1 }, env.UPLOAD_TOKEN_KEY);
+    expect((await putPart(u, 1, bytes(1000), expired)).status).toBe(401);
+
+    const forged = await signUploadToken(claims, 'some-other-key');
+    expect((await putPart(u, 1, bytes(1000), forged)).status).toBe(401);
+
+    const other = await start(1000);
+    expect((await putPart(other, 1, bytes(1000), u.uploadToken)).status).toBe(401);
+  });
+});
+
+describe('round trip', () => {
+  it('2 real 8 MiB parts, complete, info, payload byte-identical', async () => {
+    const ct = bytes(PART_SIZE + 4321, 5);
+    const { u, parts } = await uploadAll(ct);
+    expect(u.partCount).toBe(2);
+
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(404);
+
+    const done = await complete(u, parts);
+    expect(done.status).toBe(200);
+    const rec = (await env.KV_METADATA.get<FileRecord>(u.id, 'json'))!;
+    expect(rec.status).toBe('complete');
+    const expiresMs = Date.parse(rec.expiresAt!);
+    expect(Math.abs(expiresMs - Date.now() - 86400_000)).toBeLessThan(10_000);
+
+    const info = await get(`/api/v3/files/${u.id}`);
+    expect(info.status).toBe(200);
+    expect(await info.json()).toEqual({ v: 3, salt: SALT, manifest: MANIFEST, ctSize: ct.length, expiresAt: rec.expiresAt });
+
+    const payload = await get(`/api/v3/files/${u.id}/payload`);
+    expect(payload.status).toBe(200);
+    expect(payload.headers.get('Accept-Ranges')).toBe('bytes');
+    expect(payload.headers.get('Cache-Control')).toBe('no-store');
+    expect(payload.headers.get('Content-Length')).toBe(String(ct.length));
+    const got = await payload.arrayBuffer();
+    expect(got.byteLength).toBe(ct.length);
+    expect(await sha(got)).toBe(await sha(ct));
+
+    const ranged = await get(`/api/v3/files/${u.id}/payload`, { Range: `bytes=${PART_SIZE - 10}-${PART_SIZE + 9}` });
+    expect(ranged.status).toBe(206);
+    expect(ranged.headers.get('Content-Range')).toBe(`bytes ${PART_SIZE - 10}-${PART_SIZE + 9}/${ct.length}`);
+    expect(ranged.headers.get('Content-Length')).toBe('20');
+    expect(ranged.headers.get('Accept-Ranges')).toBe('bytes');
+    expect(ranged.headers.get('Cache-Control')).toBe('no-store');
+    expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(ct.slice(PART_SIZE - 10, PART_SIZE + 10));
+
+    const open = await get(`/api/v3/files/${u.id}/payload`, { Range: `bytes=${PART_SIZE}-` });
+    expect(open.status).toBe(206);
+    expect(await sha(await open.arrayBuffer())).toBe(await sha(ct.slice(PART_SIZE)));
+
+    const bad = await get(`/api/v3/files/${u.id}/payload`, { Range: `bytes=${ct.length}-` });
+    expect(bad.status).toBe(416);
+    expect(bad.headers.get('Content-Range')).toBe(`bytes */${ct.length}`);
+  });
+
+  it('a repeated complete returns 200', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    expect((await complete(u, parts)).status).toBe(200);
+    expect((await complete(u, parts)).status).toBe(200);
+  });
+
+  it('finishes the job when R2 completed but the KV write did not', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    const claims = (await verifyUploadToken(u.uploadToken, env.UPLOAD_TOKEN_KEY))!;
+    await env.R2_BUCKET.resumeMultipartUpload(claims.r2Key, claims.uploadId).complete(
+      parts.map(p => ({ partNumber: p.n, etag: p.etag })),
+    );
+    expect((await complete(u, parts)).status).toBe(200);
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(200);
+  });
+
+  it('422 and deletes the upload when the stored size does not match ctSize', async () => {
+    const ct = bytes(PART_SIZE + 100);
+    const { u, parts } = await uploadAll(ct);
+    const res = await complete(u, parts.slice(0, 1));
+    expect(res.status).toBe(422);
+    const claims = (await verifyUploadToken(u.uploadToken, env.UPLOAD_TOKEN_KEY))!;
+    expect(await env.R2_BUCKET.head(claims.r2Key)).toBeNull();
+    expect(await env.KV_METADATA.get(u.id)).toBeNull();
+  });
+});
+
+describe('DELETE /api/v3/uploads/:id', () => {
+  it('rejects a wrong owner secret, then delete, then delete is 404', async () => {
+    const u = await uploadSmall();
+    expect((await del(u.id, 'wrong')).status).toBe(403);
+    expect((await del(u.id, u.ownerSecret)).status).toBe(204);
+    expect((await del(u.id, u.ownerSecret)).status).toBe(404);
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(404);
+    expect((await get(`/api/v3/files/${u.id}/payload`)).status).toBe(404);
+  });
+
+  it('aborts an upload in progress', async () => {
+    const u = await start(1000);
+    expect((await del(u.id, u.ownerSecret)).status).toBe(204);
+    expect((await putPart(u, 1, bytes(1000))).status).toBe(400);
+  });
+});
+
+describe('RL_READ', () => {
+  it('429 past 60 reads per minute per /64', async () => {
+    const statuses = [];
+    for (let i = 0; i < 61; i++) {
+      const res = await SELF.fetch(`${BASE}/api/v3/files/ZZZZZZZZ`, {
+        headers: { 'CF-Connecting-IP': `2001:db8:1:2::${i.toString(16)}` },
+      });
+      statuses.push(res.status);
+    }
+    expect(statuses.slice(0, 60).every(s => s === 404)).toBe(true);
+    expect(statuses[60]).toBe(429);
+  });
+});
+
+describe('helpers', () => {
+  it('clientKey truncates IPv6 to /64', () => {
+    const k = (ip: string) => clientKey(new Request(BASE, { headers: { 'CF-Connecting-IP': ip } }));
+    expect(k('1.2.3.4')).toBe('1.2.3.4');
+    expect(k('2001:db8::1')).toBe('2001:db8:0:0::/64');
+    expect(k('2001:0db8:0001:0002:aaaa:bbbb:cccc:dddd')).toBe('2001:db8:1:2::/64');
+    expect(k('2001:db8:1:2::')).toBe('2001:db8:1:2::/64');
+  });
+
+  it('parseRange', () => {
+    expect(parseRange(null, 100)).toBeNull();
+    expect(parseRange('bytes=0-9', 100)).toEqual({ offset: 0, length: 10 });
+    expect(parseRange('bytes=90-200', 100)).toEqual({ offset: 90, length: 10 });
+    expect(parseRange('bytes=-10', 100)).toEqual({ offset: 90, length: 10 });
+    expect(parseRange('bytes=-500', 100)).toEqual({ offset: 0, length: 100 });
+    expect(parseRange('bytes=100-', 100)).toBe('unsatisfiable');
+    expect(parseRange('bytes=0-1,5-6', 100)).toBeNull();
+    expect(parseRange('bytes=9-1', 100)).toBeNull();
+  });
+});
