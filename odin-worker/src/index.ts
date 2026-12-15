@@ -2,6 +2,7 @@ import type { Env } from './types';
 import { handleConfig } from './handlers/config';
 import { handleComplete, handleDelete, handleInit, handlePart } from './handlers/uploads';
 import { handleInfo, handlePayload } from './handlers/files';
+import { handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
 import { jsonError } from './lib/response';
 
 export default {
@@ -27,6 +28,9 @@ export default {
     if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8})\/payload$/.exec(path)) && method === 'GET') {
       return handlePayload(req, env, m[1]);
     }
+    if (/^\/d\/[0-9A-Za-z]{8}$/.test(path) && method === 'GET') return handlePage(req, env);
+    if (STATIC_FILES.has(path) && method === 'GET') return handleStatic(req, env, path);
+    if (path === '/.well-known/assetlinks.json' && method === 'GET') return handleAssetLinks(env);
     return jsonError(404, 'not found');
   },
 };

@@ -97,17 +97,16 @@ describe('constants', () => {
 });
 
 describe('GET /api/v3/config', () => {
-  it('returns copy, tiers, chunk and part size', async () => {
+  it('returns only tiers, chunk and part size', async () => {
     const body = (await (await SELF.fetch(`${BASE}/api/v3/config`)).json()) as Record<string, any>;
-    expect(body.home.title).toBe('Odin');
+    expect(Object.keys(body).sort()).toEqual(['chunkSize', 'partSize', 'tiers']);
     expect(body.tiers.free).toEqual({ maxBytes: 100 * 1024 * 1024, expiryDays: [1] });
     expect(body.chunkSize).toBe(1048576);
     expect(body.partSize).toBe(PART_SIZE);
   });
 
-  it('unknown routes and /d/ return 404', async () => {
+  it('unknown routes return 404', async () => {
     expect((await SELF.fetch(`${BASE}/api/v3/nope`)).status).toBe(404);
-    expect((await SELF.fetch(`${BASE}/d/ABCDEFGH`)).status).toBe(404);
   });
 });
 
