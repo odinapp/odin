@@ -50,7 +50,13 @@ void main() {
     addTearDown(
       () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
     );
-    // No native 'background' handler: MissingPluginException.
+    // An older native side without 'background'.
+    const transfers = MethodChannel('com.odin.odin/transfers');
+    messenger.setMockMethodCallHandler(
+      transfers,
+      (call) async => throw MissingPluginException(),
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(transfers, null));
     await AndroidTransferHost.sendToBackground();
     expect(calls, contains('SystemNavigator.pop'));
   });
