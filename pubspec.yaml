@@ -48,7 +48,6 @@ dependencies:
   get_it: ^9.2.1
   google_fonts: ^6.3.3
   intl: ^0.20.2
-  json_annotation: ^4.6.0
   logger: ^2.7.0
   odin_core:
     path: packages/odin_core
@@ -71,7 +70,6 @@ dev_dependencies:
   flutter_native_splash: ^2.2.8
   flutter_test:
     sdk: flutter
-  json_serializable: ^6.3.1
 
 flutter_icons:
   android: true
