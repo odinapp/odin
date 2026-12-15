@@ -21,7 +21,7 @@ Pure Dart client for the Odin v3 API, shared by the Flutter app and the CLI.
   - `fetchInfo` decrypts the manifest.
   - `download` streams and decrypts to `<name>.<ID>.odin-part`, resumes with
     `Range`, and extracts archives safely.
-  - `delete`, `fetchConfig`, and `close` (releases the underlying HTTP client).
+  - `delete` and `close` (releases the underlying HTTP client).
 - `Result<S, F>` with `OdinFailure` (an `OdinFailureReason` plus a message).
   Repository methods never throw.
 

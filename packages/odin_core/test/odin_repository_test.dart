@@ -299,12 +299,6 @@ void main() {
     ok(await repo.fetchInfo(up.code));
   });
 
-  test('fetchConfig reads the v3 config', () async {
-    final config = ok(await repo.fetchConfig());
-    expect(config['partSize'], partSize);
-    expect(worker.log, ['GET /api/v3/config']);
-  });
-
   test('pending upload survives a JSON round trip', () async {
     final job = ok(
       await repo.prepareUpload([
@@ -498,6 +492,98 @@ void main() {
         expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
       },
     );
+
+    group('delete 404 retry', () {
+      late OdinRepository fast;
+      setUp(() {
+        fast = OdinRepositoryImpl(
+          config: testConfig(),
+          completeRetryWindow: const Duration(seconds: 5),
+          completeRetryInitialWait: const Duration(milliseconds: 20),
+        );
+      });
+      tearDown(() => fast.close());
+
+      int deletes(String id) =>
+          worker.log.where((l) => l == 'DELETE /api/v3/uploads/$id').length;
+
+      test('a fresh upload retries 404 until KV shows it', () async {
+        final up = await upload([
+          (await writeFile('f.txt', [1])).path,
+        ]);
+        worker.failDeleteNotFoundCount = 2;
+        ok(
+          await fast.delete(
+            up.code.id,
+            up.ownerSecret,
+            createdAt: DateTime.now(),
+          ),
+        );
+        expect(deletes(up.code.id), 3);
+        expect(worker.records.containsKey(up.code.id), isFalse);
+      });
+
+      test('an old upload treats 404 as gone without retrying', () async {
+        final up = await upload([
+          (await writeFile('g.txt', [1])).path,
+        ]);
+        worker.failDeleteNotFoundCount = 2;
+        ok(
+          await fast.delete(
+            up.code.id,
+            up.ownerSecret,
+            createdAt: DateTime.now().subtract(const Duration(minutes: 3)),
+          ),
+        );
+        ok(await fast.delete(up.code.id, up.ownerSecret));
+        expect(deletes(up.code.id), 2);
+      });
+
+      test('a fresh 404 that never clears ends as success', () async {
+        final short = OdinRepositoryImpl(
+          config: testConfig(),
+          completeRetryWindow: const Duration(milliseconds: 200),
+          completeRetryInitialWait: const Duration(milliseconds: 20),
+        );
+        addTearDown(short.close);
+        worker.failDeleteNotFoundCount = 1000;
+        ok(await short.delete('ABCDEFGH', 'x', createdAt: DateTime.now()));
+        expect(deletes('ABCDEFGH'), greaterThan(1));
+      });
+
+      test('cancelling stops the wait', () async {
+        final slow = OdinRepositoryImpl(
+          config: testConfig(),
+          completeRetryWindow: const Duration(seconds: 30),
+          completeRetryInitialWait: const Duration(seconds: 10),
+        );
+        addTearDown(slow.close);
+        worker.failDeleteNotFoundCount = 1000;
+        final cancel = CancelToken();
+        Timer(const Duration(milliseconds: 100), cancel.cancel);
+        final sw = Stopwatch()..start();
+        final r = await slow.delete(
+          'ABCDEFGH',
+          'x',
+          createdAt: DateTime.now(),
+          cancelToken: cancel,
+        );
+        expect(err(r).reason, OdinFailureReason.cancelled);
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+      });
+
+      test('abortUpload retries for a job created just now', () async {
+        final job = ok(
+          await fast.prepareUpload([
+            (await writeFile('h.txt', [1])).path,
+          ]),
+        );
+        ok(await fast.runUpload(job));
+        worker.failDeleteNotFoundCount = 2;
+        ok(await fast.abortUpload(job));
+        expect(deletes(job.id!), 3);
+      });
+    });
 
     test(
       'abortUpload preserves temp zip on server failure and deletes on success',
@@ -735,6 +821,30 @@ void main() {
         }
       },
     );
+
+    test('extractZip stops at the byte cap and removes the output', () async {
+      final archive = Archive()
+        ..add(ArchiveFile.bytes('a.bin', Uint8List(10)))
+        ..add(ArchiveFile.bytes('b.bin', Uint8List(10)));
+      final zip = await writeFile('cap.zip', ZipEncoder().encode(archive));
+
+      final ok20 = outDir('cap_ok');
+      await extractZip(zip.path, ok20, maxBytes: 20);
+      expect(File(p.join(ok20, 'b.bin')).lengthSync(), 10);
+
+      final dest = outDir('cap_out');
+      await expectLater(
+        () => extractZip(zip.path, dest, maxBytes: 15),
+        throwsA(
+          isA<ArchiveException>().having(
+            (e) => e.message,
+            'message',
+            contains('expands to more than 15 bytes'),
+          ),
+        ),
+      );
+      expect(Directory(dest).existsSync(), isFalse);
+    });
 
     test(
       'extractZip allows benign ./ root and creates empty directories',

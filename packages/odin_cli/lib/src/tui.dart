@@ -631,7 +631,11 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           );
           return;
         }
-        final result = await repo.delete(upload.id, ownerSecret);
+        final result = await repo.delete(
+          upload.id,
+          ownerSecret,
+          createdAt: upload.createdAt,
+        );
         if (result case Failure(:final value)) {
           send(
             _PendingDeleteResultMsg(

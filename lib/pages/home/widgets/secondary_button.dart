@@ -46,8 +46,7 @@ class SecondaryButton extends StatelessWidget {
             children: [
               Flexible(
                 child: Text(
-                  oApp.currentConfig?.home.secondaryButtonText ??
-                      'Receive files',
+                  'Receive files',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: color.textStyle(

@@ -209,7 +209,7 @@ class _MobileBody extends StatelessWidget {
                     children: [
                       Expanded(
                         child: Text(
-                          oApp.currentConfig?.home.title ?? 'odin',
+                          'odin',
                           style: GoogleFonts.inter(
                             color: color.primary,
                             fontSize: 18,
@@ -432,7 +432,7 @@ class _MobilePrimaryButton extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(
-              oApp.currentConfig?.home.primaryButtonText ?? 'Send files',
+              'Send files',
               style: GoogleFonts.inter(
                 color: Colors.white,
                 fontSize: 17,
@@ -483,7 +483,7 @@ class _MobileSecondaryButton extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(
-              oApp.currentConfig?.home.secondaryButtonText ?? 'Receive files',
+              'Receive files',
               style: GoogleFonts.inter(
                 color: color.secondary,
                 fontSize: 17,

@@ -46,9 +46,8 @@ class MainContent extends StatelessWidget {
             _InfoText(
               color: color,
               text:
-                  oApp.currentConfig?.upload.description ??
                   'Your files are encrypted on this device before they leave. '
-                      'Only people with the link or code can open them.',
+                  'Only people with the link or code can open them.',
             ),
           ],
         ),

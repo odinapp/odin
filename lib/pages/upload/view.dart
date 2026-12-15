@@ -192,7 +192,7 @@ class _MobileLoadingBody extends StatelessWidget {
                   locator<OdinNotifier>().cancelCurrentRequest();
                   locator<AppRouter>().pop();
                 },
-                tooltip: oApp.currentConfig?.upload.backButtonText ?? 'Back',
+                tooltip: 'Back',
                 icon: SvgPicture.asset(
                   oImage.arrowLeft,
                   width: 20,
@@ -206,7 +206,7 @@ class _MobileLoadingBody extends StatelessWidget {
               const Spacer(),
               // Heading
               Text(
-                oApp.currentConfig?.upload.title ?? 'Uploading...',
+                'Uploading...',
                 style: GoogleFonts.inter(
                   color: color.secondary,
                   fontSize: 36,
@@ -241,9 +241,8 @@ class _MobileLoadingBody extends StatelessWidget {
               const Spacer(),
               // Description
               Text(
-                oApp.currentConfig?.upload.description ??
-                    'Encrypted on this device before it leaves. Only people '
-                        'with the link or code can open it.',
+                'Encrypted on this device before it leaves. Only people '
+                'with the link or code can open it.',
                 style: GoogleFonts.inter(
                   color: color.secondaryOnBackground,
                   fontSize: 14,
@@ -303,7 +302,7 @@ class _MobileLoadingBody extends StatelessWidget {
                     ),
                   ),
                   child: Text(
-                    oApp.currentConfig?.upload.cancelDefaultText ?? 'Cancel',
+                    'Cancel',
                     style: GoogleFonts.inter(
                       color: color.secondaryOnBackground,
                       fontSize: 15,
@@ -345,7 +344,7 @@ class _MobileSuccessBody extends StatelessWidget {
               mobileToolbarIconButton(
                 context: context,
                 onPressed: () => locator<AppRouter>().pop(),
-                tooltip: oApp.currentConfig?.upload.backButtonText ?? 'Back',
+                tooltip: 'Back',
                 icon: SvgPicture.asset(
                   oImage.arrowLeft,
                   width: 20,
@@ -415,7 +414,7 @@ class _MobileFailedBody extends StatelessWidget {
               mobileToolbarIconButton(
                 context: context,
                 onPressed: () => locator<AppRouter>().pop(),
-                tooltip: oApp.currentConfig?.upload.backButtonText ?? 'Back',
+                tooltip: 'Back',
                 icon: SvgPicture.asset(
                   oImage.arrowLeft,
                   width: 20,
@@ -473,7 +472,7 @@ class _MobileFailedBody extends StatelessWidget {
                     elevation: 0,
                   ),
                   child: Text(
-                    oApp.currentConfig?.upload.errorButtonText ?? 'Try again',
+                    'Back to home',
                     style: GoogleFonts.inter(
                       color: Colors.white,
                       fontSize: 15,

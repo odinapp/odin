@@ -113,8 +113,7 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
                                 children: [
                                   SizedBox(height: 28.toAutoScaledHeight),
                                   Text(
-                                    oApp.currentConfig?.token.title ??
-                                        'Receive files',
+                                    'Receive files',
                                     style: color.textStyle(
                                       color: color.secondary,
                                       fontSize: 48.toAutoScaledFont,
@@ -273,7 +272,7 @@ class _DesktopCardBackLink extends StatelessWidget {
           ),
           SizedBox(width: 16.toAutoScaledWidth),
           Text(
-            oApp.currentConfig?.token.backButtonText ?? 'Back',
+            'Back',
             style: color.textStyle(
               color: color.secondaryOnBackground,
               fontSize: 24.toAutoScaledFont,
@@ -346,8 +345,7 @@ class _DesktopDownloadCta extends StatelessWidget {
                 children: [
                   Flexible(
                     child: Text(
-                      oApp.currentConfig?.token.primaryButtonText ??
-                          'Download files',
+                      'Download files',
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: color.textStyle(
@@ -622,7 +620,7 @@ class _DesktopDownloadSuccessCardState
                           ),
                           SizedBox(width: 16.toAutoScaledWidth),
                           Text(
-                            oApp.currentConfig?.token.backButtonText ?? 'Back',
+                            'Back',
                             style: color.textStyle(
                               color: color.secondaryOnBackground,
                               fontSize: 24.toAutoScaledFont,

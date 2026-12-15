@@ -25,6 +25,7 @@ final class FakeWorker {
   final ranges = <String?>[];
 
   int failCompleteNotFoundCount = 0;
+  int failDeleteNotFoundCount = 0;
   int failPayloadNotFoundCount = 0;
   bool ignoreRange = false;
   bool force416 = false;
@@ -89,9 +90,6 @@ final class FakeWorker {
         return _error(res, status, err);
       }
       RegExpMatch? m;
-      if (path == '/api/v3/config' && req.method == 'GET') {
-        return _json(res, 200, {'partSize': partSize, 'chunkSize': chunkPt});
-      }
       if (path == '/api/v3/uploads' && req.method == 'POST') {
         return await _init(req);
       }
@@ -306,6 +304,10 @@ final class FakeWorker {
   }
 
   void _delete(HttpRequest req, String id) {
+    if (failDeleteNotFoundCount > 0) {
+      failDeleteNotFoundCount--;
+      return _error(req.response, 404, 'not found');
+    }
     final rec = records[id];
     if (rec == null) return _error(req.response, 404, 'not found');
     if (_bearer(req) != rec.ownerSecret) {

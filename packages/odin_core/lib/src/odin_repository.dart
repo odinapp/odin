@@ -71,9 +71,14 @@ abstract class OdinRepository {
   });
 
   /// Deletes an upload or a finished file. Already gone counts as success.
-  Future<Result<void, OdinFailure>> delete(String id, String ownerSecret);
-
-  Future<Result<Map<String, dynamic>, OdinFailure>> fetchConfig({
+  ///
+  /// KV can take about a minute to show a new upload at another location. If
+  /// [createdAt] is less than 2 minutes ago, a 404 is retried for up to 90 s
+  /// (stop early with [cancelToken]) before it counts as gone.
+  Future<Result<void, OdinFailure>> delete(
+    String id,
+    String ownerSecret, {
+    DateTime? createdAt,
     CancelToken? cancelToken,
   });
 
@@ -111,6 +116,7 @@ class OdinRepositoryImpl implements OdinRepository {
 
   static const _parallelParts = 3;
   static const _defaultCompleteRetryWindow = Duration(seconds: 90);
+  static const _freshUploadAge = Duration(minutes: 2);
 
   HttpClient _client() => _httpClient ??= HttpClient()
     ..connectionTimeout = _config.connectTimeout
@@ -146,6 +152,7 @@ class OdinRepositoryImpl implements OdinRepository {
           partCount: partCountFor(ctSize),
           manifest: src.manifest,
           fileSummary: src.summary,
+          createdAt: DateTime.now(),
         ),
       );
     } on Object catch (e) {
@@ -199,7 +206,7 @@ class OdinRepositoryImpl implements OdinRepository {
             final serverId = body['id'];
             final serverOwner = body['ownerSecret'];
             if (serverId is String && serverOwner is String) {
-              await delete(serverId, serverOwner);
+              await delete(serverId, serverOwner, createdAt: DateTime.now());
             }
             return const Failure(
               OdinFailure(
@@ -421,7 +428,11 @@ class OdinRepositoryImpl implements OdinRepository {
   Future<Result<void, OdinFailure>> abortUpload(UploadJob job) async {
     Result<void, OdinFailure> result = const Success(null);
     if (job.id != null && job.ownerSecret != null) {
-      result = await delete(job.id!, job.ownerSecret!);
+      result = await delete(
+        job.id!,
+        job.ownerSecret!,
+        createdAt: job.createdAt,
+      );
     }
     if (result is Success && job.isTempZip) {
       await _deleteQuietly(job.sourcePath);
@@ -796,33 +807,43 @@ class OdinRepositoryImpl implements OdinRepository {
   @override
   Future<Result<void, OdinFailure>> delete(
     String id,
-    String ownerSecret,
-  ) async {
-    try {
-      final r = await _dio.delete<Object?>(
-        OdinEndPoint.upload(id),
-        options: Options(headers: {'Authorization': 'Bearer $ownerSecret'}),
-      );
-      if (r.statusCode == 204 || r.statusCode == 404) {
-        return const Success(null);
-      }
-      return Failure(_httpFailure(r));
-    } on Object catch (e) {
-      return Failure(_failureFrom(e, null));
-    }
-  }
-
-  @override
-  Future<Result<Map<String, dynamic>, OdinFailure>> fetchConfig({
+    String ownerSecret, {
+    DateTime? createdAt,
     CancelToken? cancelToken,
   }) async {
+    final fresh =
+        createdAt != null &&
+        DateTime.now().difference(createdAt) < _freshUploadAge;
+    final deadline = DateTime.now().add(_completeRetryWindow);
+    var wait = _completeRetryInitialWait;
     try {
-      final r = await _dio.get<Object?>(
-        OdinEndPoint.config,
-        cancelToken: cancelToken,
-      );
-      if (r.statusCode != 200) return Failure(_httpFailure(r));
-      return Success(_map(r));
+      while (true) {
+        final r = await _dio.delete<Object?>(
+          OdinEndPoint.upload(id),
+          options: Options(headers: {'Authorization': 'Bearer $ownerSecret'}),
+          cancelToken: cancelToken,
+        );
+        if (r.statusCode == 204) return const Success(null);
+        if (r.statusCode != 404) return Failure(_httpFailure(r));
+        // A 404 on a fresh upload may be KV lag, not "already gone".
+        if (!fresh || !DateTime.now().isBefore(deadline)) {
+          return const Success(null);
+        }
+        final remaining = deadline.difference(DateTime.now());
+        final sleep = wait < remaining ? wait : remaining;
+        if (sleep > Duration.zero &&
+            !await _delayOrCancel(sleep, cancelToken)) {
+          return const Failure(
+            OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
+          );
+        }
+        wait = Duration(
+          microseconds: min(
+            wait.inMicroseconds * 2,
+            const Duration(seconds: 10).inMicroseconds,
+          ),
+        );
+      }
     } on Object catch (e) {
       return Failure(_failureFrom(e, cancelToken));
     }
@@ -910,7 +931,15 @@ Future<String?> _readErrorBody(_PayloadStream payload) async {
 /// Every entry is checked before anything is written: one that would land
 /// outside [outDir] (`..`, an absolute path) or is a symlink fails the whole
 /// archive.
-Future<void> extractZip(String zipPath, String outDir) async {
+///
+/// The bytes actually written (not the sizes the headers claim) are capped at
+/// [maxBytes], 5 GiB by default; past it, the extraction stops and throws.
+Future<void> extractZip(
+  String zipPath,
+  String outDir, {
+  int maxBytes = maxExtractedBytes,
+}) async {
+  var written = 0;
   final zipSize = await File(zipPath).length();
   final input = InputFileStream(zipPath);
   try {
@@ -960,18 +989,86 @@ Future<void> extractZip(String zipPath, String outDir) async {
     for (final dir in dirs) {
       await Directory(dir).create(recursive: true);
     }
-    for (final (entry, target) in targets) {
-      await Directory(p.dirname(target)).create(recursive: true);
-      final output = OutputFileStream(target);
-      try {
-        entry.writeContent(output);
-      } finally {
-        await output.close();
+    try {
+      for (final (entry, target) in targets) {
+        await Directory(p.dirname(target)).create(recursive: true);
+        final output = _CappedOutput(
+          OutputFileStream(target),
+          () => written,
+          (n) => written = n,
+          maxBytes,
+        );
+        try {
+          entry.writeContent(output);
+        } finally {
+          await output.close();
+        }
       }
+    } on ArchiveException {
+      await _deleteQuietly(root); // No half-extracted folder.
+      rethrow;
     }
   } finally {
     await input.close();
   }
+}
+
+/// The most an archive may write when extracted: the largest tier.
+const maxExtractedBytes = 5 * 1024 * 1024 * 1024;
+
+/// An [OutputStream] that throws once the running total of bytes written
+/// (shared between files through [_get] and [_set]) passes [_max].
+class _CappedOutput extends OutputStream {
+  _CappedOutput(this._out, this._get, this._set, this._max)
+    : super(byteOrder: _out.byteOrder);
+
+  final OutputStream _out;
+  final int Function() _get;
+  final void Function(int) _set;
+  final int _max;
+
+  void _add(int n) {
+    final total = _get() + n;
+    if (total > _max) {
+      throw ArchiveException('The archive expands to more than $_max bytes');
+    }
+    _set(total);
+  }
+
+  @override
+  int get length => _out.length;
+  @override
+  bool get isOpen => _out.isOpen;
+  @override
+  void flush() => _out.flush();
+  @override
+  Future<void> close() => _out.close();
+  @override
+  void closeSync() => _out.closeSync();
+  @override
+  void clear() => _out.clear();
+  @override
+  void open() => _out.open();
+  @override
+  void writeByte(int value) {
+    _add(1);
+    _out.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    _add(length ?? bytes.length);
+    _out.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    _add(stream.length);
+    _out.writeStream(stream);
+  }
+
+  @override
+  Uint8List subset(int start, [int? end]) => _out.subset(start, end);
 }
 
 final _unsafeNameChars = RegExp(

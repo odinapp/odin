@@ -5,7 +5,6 @@ import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:odin/amenities/app_info/amenity.dart';
-import 'package:odin/model/config.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
@@ -55,10 +54,6 @@ class OdinNotifier with ChangeNotifier {
   core.ShareCode? _code;
   core.FileInfo? fileInfo;
   core.OdinFailure? fileInfoFailure;
-
-  // Config
-  Config? fetchedConfig;
-  core.OdinFailure? fetchConfigFailure;
 
   // Download
   core.DownloadResult? downloadResult;
@@ -679,43 +674,6 @@ class OdinNotifier with ChangeNotifier {
     downloadFailure = null;
   }
 
-  // --- Config ---
-
-  Future<void> fetchConfig() async {
-    core.OdinRepository? repo;
-    final core.Result<Map<String, dynamic>, core.OdinFailure> result;
-    try {
-      repo = await _createRepository();
-      result = await repo.fetchConfig();
-    } on Object catch (e) {
-      fetchedConfig = null;
-      fetchConfigFailure = core.OdinFailure(
-        core.OdinFailureReason.unknown,
-        message: '$e',
-      );
-      logger.d('[OdinNotifier]: FetchConfigFailure $e');
-      notifyListeners();
-      return;
-    } finally {
-      repo?.close();
-    }
-    switch (result) {
-      case core.Success(:final value):
-        try {
-          fetchedConfig = Config.fromJson(value);
-          fetchConfigFailure = null;
-        } on Object catch (e) {
-          fetchedConfig = null;
-          logger.d('[OdinNotifier]: config has an unexpected shape: $e');
-        }
-      case core.Failure(:final value):
-        fetchedConfig = null;
-        fetchConfigFailure = value;
-        logger.d('[OdinNotifier]: FetchConfigFailure $value');
-    }
-    notifyListeners();
-  }
-
   // --- Pending uploads ---
 
   Future<void> _ensurePendingLoaded() {
@@ -837,7 +795,7 @@ class OdinNotifier with ChangeNotifier {
       final result = job != null
           ? await repo.abortUpload(job)
           : secret != null
-          ? await repo.delete(latest.id, secret)
+          ? await repo.delete(latest.id, secret, createdAt: latest.createdAt)
           : const core.Success<void, core.OdinFailure>(null);
       if (result case core.Failure(:final value)) {
         _deletingIds.remove(upload.id);

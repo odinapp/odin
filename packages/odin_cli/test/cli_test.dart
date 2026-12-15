@@ -94,6 +94,7 @@ final class _FakeRepo implements OdinRepository {
   final List<UploadJob> abortedJobs = <UploadJob>[];
   int runUploadCalls = 0;
   int deleteCalls = 0;
+  DateTime? lastDeleteCreatedAt;
   String? lastDownloadDir;
   bool closed = false;
 
@@ -185,18 +186,14 @@ final class _FakeRepo implements OdinRepository {
   @override
   Future<Result<void, OdinFailure>> delete(
     String id,
-    String ownerSecret,
-  ) async {
-    deleteCalls++;
-    if (onDelete != null) return onDelete!(id, ownerSecret);
-    return const Success(null);
-  }
-
-  @override
-  Future<Result<Map<String, dynamic>, OdinFailure>> fetchConfig({
+    String ownerSecret, {
+    DateTime? createdAt,
     CancelToken? cancelToken,
   }) async {
-    return const Success(<String, dynamic>{});
+    deleteCalls++;
+    lastDeleteCreatedAt = createdAt;
+    if (onDelete != null) return onDelete!(id, ownerSecret);
+    return const Success(null);
   }
 
   @override
@@ -1150,6 +1147,7 @@ void main() {
         model = model.update(_char('d')).$1 as OdinTuiModel;
         await _pumpEvents();
         expect(repo.deleteCalls, 2);
+        expect(repo.lastDeleteCreatedAt, upload.createdAt);
         while (sent.isNotEmpty) {
           model = model.update(sent.removeAt(0)).$1 as OdinTuiModel;
         }
