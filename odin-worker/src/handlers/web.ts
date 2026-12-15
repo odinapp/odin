@@ -25,16 +25,18 @@ export function parseFingerprints(raw: string | undefined): string[] {
   return out;
 }
 
-/** GET /d/:id. The page reads the secret from the fragment, which never reaches the server. */
-export async function handlePage(req: Request, env: Env): Promise<Response> {
-  if (!env.ASSETS) return jsonError(500, 'receive page unavailable');
+/** GET /d/:id (the page reads the secret from the fragment, which never reaches the server) and GET/HEAD /privacy. */
+export async function handlePage(req: Request, env: Env, page = '/receive'): Promise<Response> {
+  const unavailable = page === '/receive' ? 'receive page unavailable' : 'page unavailable';
+  if (!env.ASSETS) return jsonError(500, unavailable);
   // "/receive" because the default html_handling serves receive.html there and redirects "/receive.html".
-  const res = await env.ASSETS.fetch(new Request(new URL('/receive', req.url), { method: 'GET' }));
+  const res = await env.ASSETS.fetch(new Request(new URL(page, req.url), { method: 'GET' }));
   if (res.status !== 200) {
     await res.body?.cancel();
-    return jsonError(500, 'receive page unavailable');
+    return jsonError(500, unavailable);
   }
-  const out = new Response(res.body, res);
+  if (req.method === 'HEAD') await res.body?.cancel();
+  const out = new Response(req.method === 'HEAD' ? null : res.body, res);
   out.headers.delete('ETag');
   out.headers.set('Content-Security-Policy', PAGE_CSP);
   out.headers.set('Referrer-Policy', 'no-referrer');

@@ -22,6 +22,9 @@ class ConfigBooter implements Booter<void> {
     await notifier.refreshPendingUploads();
     // Uploads the app was killed in the middle of carry on in the background.
     unawaited(notifier.resumePendingUploads());
+    // Copies of picked and shared files, temp zips and abandoned partial
+    // downloads expire after two days.
+    unawaited(notifier.sweepCaches());
   }
 
   @override

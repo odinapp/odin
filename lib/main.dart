@@ -14,6 +14,7 @@ import 'package:odin/router/router.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
+import 'package:odin/services/share_intake.dart';
 // import 'package:odin/services/toast_service.dart';
 import 'package:provider/provider.dart';
 
@@ -71,6 +72,58 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> {
+  final _messenger = GlobalKey<ScaffoldMessengerState>();
+  ShareIntake? _shareIntake;
+  bool _waitingForRoute = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!kIsWeb && Platform.isAndroid) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _startShareIntake());
+    }
+  }
+
+  // Wait for the first route so HomeRoute sits under a shared UploadRoute.
+  void _startShareIntake() {
+    if (!mounted || _shareIntake != null) return;
+    final router = locator<AppRouter>();
+    if (router.stack.isEmpty) {
+      if (!_waitingForRoute) {
+        _waitingForRoute = true;
+        router.addListener(_startShareIntake);
+      }
+      return;
+    }
+    if (_waitingForRoute) {
+      _waitingForRoute = false;
+      router.removeListener(_startShareIntake);
+    }
+    void showMessage(String message) =>
+        _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
+    _shareIntake = ShareIntake(
+      openUpload: (files) => openSharedUpload(
+        files: files,
+        hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
+        isOnUploadRoute: router.current.name == UploadRoute.name,
+        pushUpload: (f) => router.push(UploadRoute(uploadFiles: f)),
+        replaceUpload: (f) => router.replace(UploadRoute(uploadFiles: f)),
+        showMessage: showMessage,
+      ),
+      showMessage: showMessage,
+    )..start();
+  }
+
+  @override
+  void dispose() {
+    if (_waitingForRoute) {
+      _waitingForRoute = false;
+      locator<AppRouter>().removeListener(_startShareIntake);
+    }
+    _shareIntake?.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final OTheme theme = locator<OTheme>();
@@ -78,6 +131,7 @@ class _MyAppState extends State<MyApp> {
 
     return MaterialApp.router(
       debugShowCheckedModeBanner: false,
+      scaffoldMessengerKey: _messenger,
       title: 'Odin - Open-source easy file sharing for everyone.',
       theme: theme.lightTheme,
       darkTheme: theme.darkTheme,

@@ -14,7 +14,7 @@ ifneq (,$(filter cli-run,$(MAKECMDGOALS)))
   endif
 endif
 
-.PHONY: help get analyze analyze-strict test check
+.PHONY: help get analyze analyze-strict test check build-ipa-release release-preflight release-notes-commits release-worktree release-smoke release-selftest
 .DEFAULT_GOAL := help
 
 help: ## Show this help
@@ -139,6 +139,26 @@ build-ios-ipa-unsigned: get ## Build unsigned iOS archive+IPA from pubspec versi
 	cp -R build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app build/ios/unsigned-ipa/Payload/Runner.app; \
 	(cd build/ios/unsigned-ipa && zip -qry ../ipa/Odin-$$build_name+$$build_number-unsigned.ipa Payload); \
 	echo "Built build/ios/ipa/Odin-$$build_name+$$build_number-unsigned.ipa"
+
+build-ipa-release: get ## Signed App Store ipa from pubspec version (prism API key, team X2955Z4CKQ)
+	tool/release/build_ipa.sh
+
+# --- Release (see docs/release.md and .claude/skills/odin-release) ---
+
+release-preflight: ## Read-only release preflight; ARGS='--ios-only --no-gates' etc.
+	@tool/release/preflight.sh $(ARGS)
+
+release-notes-commits: ## Commits since the last v* tag (input for release notes)
+	@tool/release/notes_commits.sh
+
+release-worktree: ## Create or reset the release worktree at origin/main with the key files
+	@tool/release/worktree.sh
+
+release-smoke: ## Smoke-test the production worker (BASE=http://127.0.0.1:8787 to override)
+	@tool/release/smoke.sh $(BASE)
+
+release-selftest: ## Offline self-check of tool/release
+	@tool/release/selftest.sh
 
 # --- CI-style pipeline ---
 

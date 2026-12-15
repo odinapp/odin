@@ -12,6 +12,7 @@ import 'package:odin/constants/images.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
 import 'package:odin/utilities/byte_formatter.dart';
 import 'package:odin/utilities/debounce.dart';
@@ -101,35 +102,37 @@ class _DownloadPageState extends State<DownloadPage> {
     oApp.currentContext = context;
     final OColor color = OColor.withContext(context);
 
-    return PopScope(
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) return;
-        final notifier = locator<OdinNotifier>();
-        if (notifier.apiStatus == ApiStatus.loading) {
-          notifier.cancelCurrentRequest();
-        }
-      },
-      child: Scaffold(
-        backgroundColor: color.background,
-        body: Container(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [color.background, color.backgroundContainer],
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
+    return KeepTransferOnBack(
+      child: PopScope(
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) return;
+          final notifier = locator<OdinNotifier>();
+          if (notifier.apiStatus == ApiStatus.loading) {
+            notifier.cancelCurrentRequest();
+          }
+        },
+        child: Scaffold(
+          backgroundColor: color.background,
+          body: Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [color.background, color.backgroundContainer],
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+              ),
             ),
+            child: isMobileLayout(context)
+                ? _MobileDownloadBody(
+                    key: ValueKey(widget.initialCode),
+                    color: color,
+                    initialCode: widget.initialCode,
+                  )
+                : _DesktopDownloadBody(
+                    key: ValueKey(widget.initialCode),
+                    color: color,
+                    initialCode: widget.initialCode,
+                  ),
           ),
-          child: isMobileLayout(context)
-              ? _MobileDownloadBody(
-                  key: ValueKey(widget.initialCode),
-                  color: color,
-                  initialCode: widget.initialCode,
-                )
-              : _DesktopDownloadBody(
-                  key: ValueKey(widget.initialCode),
-                  color: color,
-                  initialCode: widget.initialCode,
-                ),
         ),
       ),
     );
@@ -505,14 +508,28 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
   OColor get color => widget.color;
 
   String _subtitle(core.DownloadResult r) {
-    if (!r.extracted) return 'Saved as ${_basename(r.path)}';
+    // Android moves finished downloads into the public Downloads folder.
+    final where = r.path.contains('/Download/') ? ' in Downloads' : '';
+    if (!r.extracted) return 'Saved as ${_basename(r.path)}$where';
     final count = r.info.fileCount;
     return count == 1
-        ? 'Extracted 1 file to ${_basename(r.path)}'
-        : 'Extracted $count files to ${_basename(r.path)}';
+        ? 'Extracted 1 file to ${_basename(r.path)}$where'
+        : 'Extracted $count files to ${_basename(r.path)}$where';
   }
 
   Future<void> _openFile(core.DownloadResult success) async {
+    final published = await OdinNotifier.openPublishedDownload(
+      success.path,
+      extracted: success.extracted,
+    );
+    if (published != null) {
+      if (published.isNotEmpty && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Could not open: $published')));
+      }
+      return;
+    }
     final result = await OpenFilex.open(success.path);
     if (result.type != ResultType.done && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -525,6 +542,12 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
     core.DownloadResult success,
     BuildContext btnContext,
   ) async {
+    if (await OdinNotifier.sharePublishedDownload(
+      success.path,
+      extracted: success.extracted,
+    )) {
+      return;
+    }
     final box = btnContext.findRenderObject() as RenderBox?;
     final sharePositionOrigin = box == null
         ? null

@@ -39,6 +39,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     return handlePayload(req, env, m[1]);
   }
   if (/^\/d\/[0-9A-Za-z]{8}$/.test(path) && method === 'GET') return handlePage(req, env);
+  if (path === '/privacy' && (method === 'GET' || method === 'HEAD')) return handlePage(req, env, '/privacy');
   if (STATIC_FILES.has(path) && method === 'GET') return handleStatic(req, env, path);
   if (path === '/.well-known/assetlinks.json' && method === 'GET') return handleAssetLinks(env);
   return jsonError(404, 'not found');
