@@ -39,6 +39,7 @@ metadata/            Store listing copy and screenshots (play/, app-store/)
   - `GET /api/v3/files/:id` and `GET /api/v3/files/:id/payload` (rate limit `RL_READ`; payload supports one `Range`).
   - `GET /api/v3/config` returns only `{tiers, chunkSize, partSize}`; the app keeps its UI copy locally.
   - `GET /d/:id` serves the browser receive page (`public/receive.{html,css,js}`, static assets with `run_worker_first`). It decrypts in the browser: it streams to disk through `showSaveFilePicker` where that exists, and otherwise uses an in-memory Blob up to 250 MiB.
+  - `GET /privacy` serves the privacy policy (`public/privacy.html`) with the receive page's headers; store listings link to it.
   - `GET /.well-known/assetlinks.json` lists `com.odin.odin` with the fingerprints in the `ANDROID_CERT_SHA256` var (comma-separated). Fingerprints are normalized and validated (invalid entries dropped; 404 when none remain).
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
 - Expiry: KV `expiration` decides access (24h TTL while uploading, `now + expiryDays` once complete). R2 lifecycle rules in `r2-lifecycle.json` delete the bytes; apply them once with `npx wrangler r2 bucket lifecycle set <bucket> --file r2-lifecycle.json`. There is no cron.

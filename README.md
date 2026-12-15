@@ -1,229 +1,122 @@
-<h1 align="center" style="border-bottom: none">
-    <b>
-        <p><img src="assets/icon.png" alt="icon" width=20> Odin</p><br>
-    </b>
-    ⚡ Open source easy file sharing for everyone. ⚡ <br>
-</h1>
+<h1 align="center"><img src="assets/icon.png" alt="" width="28"> Odin</h1>
 
+<p align="center">Open-source, end-to-end encrypted file sharing. One link, no account.</p>
 
 <p align="center">
-<a href="https://flutter.dev/"><img src="https://img.shields.io/badge/Flutter-stable-blue?logo=flutter"></a>
-<a href="https://github.com/odinapp/odin"><img src="https://img.shields.io/github/stars/odinapp/odin.svg?style=flat&logo=github&colorB=deeppink&label=stars"></a>
-<a href="https://github.com/odinapp/odin"><img src="https://img.shields.io/github/v/release/odinapp/odin.svg"></a>
-<a href="https://github.com/odinapp/odin"><img src="https://img.shields.io/github/license/odinapp/odin.svg" alt="License: GPL-3.0"></a>
-<a href='https://t.me/odin_app'><img alt='Join us on Telegram' src='https://img.shields.io/badge/Telegram-Odin-blue?logo=telegram'/></a>
-
+<a href="https://play.google.com/store/apps/details?id=com.odin.odin"><img src="https://img.shields.io/badge/Google_Play-Odin-3DDC84?logo=googleplay&logoColor=white" alt="Get it on Google Play"></a>
+<a href="https://github.com/odinapp/odin/releases"><img src="https://img.shields.io/github/v/release/odinapp/odin.svg" alt="Latest release"></a>
+<a href="https://flutter.dev/"><img src="https://img.shields.io/badge/Flutter-stable-blue?logo=flutter" alt="Flutter"></a>
+<a href="LICENSE"><img src="https://img.shields.io/github/license/odinapp/odin.svg" alt="License: GPL-3.0"></a>
 </p>
 
+Pick a file or a folder. Odin encrypts it on your device and gives you a link, a QR code and a short code.
+Whoever has it can download the files in the Odin app or in any web browser. Nobody else can open them,
+not even the server.
 
+## Get Odin
 
-<p align="center">
-Cross-platform, open-source file sharing with end-to-end encrypted share links built with Flutter & Dart.
-</p>
+- **Android:** [Google Play](https://play.google.com/store/apps/details?id=com.odin.odin), or the APK on
+  [GitHub Releases](https://github.com/odinapp/odin/releases).
+- **iOS:** coming to the App Store.
+- **Any browser:** a link like `https://odin.prismwalls.com/d/<ID>#<SECRET>` opens a page that downloads
+  and decrypts the files. The receiver needs nothing installed.
+- **Terminal:** the [`odin` CLI](packages/odin_cli).
+- **Desktop (macOS, Windows, Linux):** build from source (see below).
 
+## Screenshots
 
-<p align="center">
-    <a href="#getting-started"><b>Getting Started</b></a> •
-    <a href="#roadmap"><b>Roadmap</b></a> •
-    <a href="#releases"><b>Releases</b></a>
-    
-    
-
-    
-</p>  
-
-<p align="center"><img src="assets/header.png" alt="Open source easy file sharing for everyone." width="1000px" /></p>
-
-<details><summary><strong>Demo</strong></summary>
-    
-https://user-images.githubusercontent.com/42910433/143038817-cb935815-aea7-41c1-8b56-131cb99b0a20.mp4
-
-</details>
-
-### Screenshots (mobile)
-
-Captured from a connected Android device via ADB (debug build). Paths are from the repo root. After large UI changes, recapture with the same flow and replace the files in [`docs/screenshots/`](docs/screenshots/).
-
-**Home**
-
-| Step | Preview |
-| --- | --- |
-| Home | ![Odin home](docs/screenshots/01_home_mobile.png) |
-
-**Send files**
-
-| Pick file | Uploading | Uploaded |
-| --- | --- | --- |
-| ![Pick file](docs/screenshots/02_send_pick_file.png) | ![Uploading](docs/screenshots/03_send_uploading.png) | ![Upload success](docs/screenshots/04_send_upload_success.png) |
-
-**Your uploads**
-
-| Bottom sheet |
-| --- |
-| ![Your uploads sheet](docs/screenshots/05_your_uploads_sheet.png) |
-
-**Receive files**
-
-| Valid token | Wrong token | Downloading | Downloaded |
+| Home | Share | Receive | Done |
 | --- | --- | --- | --- |
-| ![Valid token](docs/screenshots/06_download_right_token.png) | ![Wrong token](docs/screenshots/07_download_wrong_token.png) | ![Downloading](docs/screenshots/08_downloading.png) | ![Download complete](docs/screenshots/09_download_success.png) |
+| <img src="docs/screenshots/app_1_home.png" width="200" alt="Home screen"> | <img src="docs/screenshots/app_2_share.png" width="200" alt="Link, QR code and typed code after an upload"> | <img src="docs/screenshots/app_3_receive.png" width="200" alt="Receive screen with a code entered"> | <img src="docs/screenshots/app_5_done.png" width="200" alt="Download complete"> |
 
-### Screen recordings
-
-Short screen captures of the same flows live in [`docs/videos/`](docs/videos/) (recorded with `adb shell screenrecord` on device, then pulled to the repo).
-
-| Recording | File |
+| Tablet | Browser receive page |
 | --- | --- |
-| Send flow (pick file → success) and **Your uploads** sheet | [01_flow_send_and_uploads.mp4](docs/videos/01_flow_send_and_uploads.mp4) |
-| Receive flow (wrong token → valid token → download complete) | [02_flow_download_receive.mp4](docs/videos/02_flow_download_receive.mp4) |
+| <img src="docs/screenshots/tablet_home.png" width="300" alt="Tablet home with Your uploads"> <img src="docs/screenshots/tablet_share.png" width="300" alt="Tablet share screen"> | <img src="docs/screenshots/web-preview.png" width="180" alt="Receive page in a browser"> <img src="docs/screenshots/web-folder.png" width="180" alt="Receive page showing a folder"> <img src="docs/screenshots/web-wrong.png" width="180" alt="Receive page with a wrong code"> |
 
-## Built With
+## Features
 
-* [Flutter](https://flutter.dev/)
+- **End-to-end encrypted.** Files are encrypted on the device with AES-256-GCM before upload. The key comes
+  from a 100-bit secret that is part of the link (after the `#`, so browsers never send it) or the typed
+  code. The server stores only ciphertext and never sees a key, a file name or file contents.
+- **Link, QR code or typed code.** `https://odin.prismwalls.com/d/<ID>#<SECRET>`, a QR code of that link,
+  or `ID-SSSS-SSSS-SSSS-SSSS-SSSS` to read out.
+- **No account.** No sign-up, no ads, no analytics.
+- **Files and folders.** Several files or a folder are zipped into one share. The receiver sees the name,
+  size and file list before downloading.
+- **Resumable.** Interrupted uploads and downloads continue where they stopped.
+- **Expiry and delete.** Free shares hold up to 100 MB and expire after 24 hours. Delete them sooner from
+  "Your uploads".
+- **Android extras.** Share files into Odin from any app, transfers keep going in the background with a
+  progress notification, and Odin links open in the app.
+- **Open source.** The app, the CLI and the backend are all in this repo.
 
-* [Dart](https://dart.dev/)
+Paid tiers (5 GB, up to 7 or 30 days) are planned; every upload is on the free tier for now.
 
-* [Cloudflare Workers + R2 + KV](https://developers.cloudflare.com/workers/)
+## How it works
 
-* [`odin_core`](packages/odin_core) and [`odin_cli`](packages/odin_cli)
+The sender's device makes a random secret and a salt, derives the keys with HKDF-SHA256, and encrypts the
+payload in 1 MiB AES-256-GCM chunks. The upload goes to a Cloudflare Worker in 8 MiB parts and is stored in
+R2. The worker keeps a small record (size, expiry, the salt, the encrypted file list and a hash of the
+delete token) and serves the ciphertext back to anyone with the ID. Only someone with the secret can
+decrypt it. The format is specified in
+[`docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`](docs/superpowers/specs/2026-12-15-v3-e2e-transport.md)
+and pinned by test vectors. Privacy policy: <https://odin.prismwalls.com/privacy>.
 
-## Current Features
+## Repository
 
-- Cross-platform Flutter app for send/receive flows
-- Cloudflare Workers backend that only ever stores ciphertext
-- `odin_cli` terminal client with TUI and headless modes
-- Browser receive page (`GET /d/:id`) that decrypts in the browser, streaming to disk via `showSaveFilePicker` where supported or using an in-memory Blob up to 250 MiB
-- Upload from files and directories (several files or a folder are zipped first)
-- End-to-end encryption (AES-256-GCM, done on the device, using the platform's hardware AES in the app):
-  - Each share is a link (`https://odin.prismwalls.com/d/<ID>#<SECRET>`), a QR code of it, or a typed code (`ID-SSSS-SSSS-SSSS-SSSS-SSSS`)
-  - The secret is in the link's `#` fragment, so the server never sees it, nor any file name or content
-- Android App Links support in the app: `https://odin.prismwalls.com/d/<ID>#<SECRET>` opens the download page with the link prefilled (once the worker serves `/.well-known/assetlinks.json`)
-- Preview of the decrypted file name, size and file list before downloading
-- Upload/download progress; an upload interrupted or killed resumes where it stopped
-- Android: transfers keep running in the background (foreground service with a progress notification), and Odin shows up in the share sheet for any files
-- Uploads expire (24 hours on the free tier, max 100 MiB) and can be deleted early from "Your uploads"
+| Path | What |
+| --- | --- |
+| [`lib/`](lib) | Flutter app (Android, iOS, macOS, Windows, Linux) |
+| [`packages/odin_core/`](packages/odin_core) | Shared Dart client: encryption, share codes, upload and download |
+| [`packages/odin_cli/`](packages/odin_cli) | Terminal client with a TUI and a headless mode |
+| [`odin-worker/`](odin-worker) | Cloudflare Workers backend and the browser receive page |
+| [`metadata/`](metadata) | Store listing text and screenshots |
+| [`docs/release.md`](docs/release.md) | How releases are made |
 
-## Getting Started
+## Build from source
 
-To build on MacOS, Windows, Linux, Android, or iOS follow these steps.
-
-**Step 1:**
+Install [FVM](https://fvm.app/). The Flutter version is pinned in `.fvmrc`; always use `fvm flutter` and
+`fvm dart`.
 
 ```shell
 git clone https://github.com/odinapp/odin.git
-```
-
-**Step 2:**
-
-```shell
 cd odin
-```
-
-Create the `.env` file (leave it empty to use the default `https://odin.prismwalls.com/`, or point `API_URL` at your own worker):
-
-```shell
-cat > .env <<'EOF'
-API_URL=https://<your-worker>.workers.dev/
-EOF
-```
-
-> **Backend:** Odin uses a Cloudflare Workers backend. Deploy your own using the code in `odin-worker/`,
-> then set `API_URL` to your deployment URL. The `.env` file is gitignored — never commit it.
-> No GitHub credentials are required.
-
-**Step 3:**
-
-Install [FVM](https://fvm.app/) (Flutter Version Management), then from the repository root install the SDK pinned for this project:
-
-```shell
 fvm install
+make get        # creates an empty .env and runs pub get
+make run        # or: make run DEVICE=macos / ARGS='-d chrome'
+make check      # format check, analyze, tests
 ```
 
-Odin pins the **stable** Flutter channel via `.fvmrc`. Use `fvm flutter` / `fvm dart` for all Flutter and Dart commands so you use that SDK (not a mismatched global install).
+An empty `.env` uses the public backend at `https://odin.prismwalls.com/`. To use your own, deploy
+[`odin-worker/`](odin-worker) and set `API_URL=https://<your-worker>/` in `.env` (it is gitignored).
 
-**Step 4:**
-
-Enable the desktop embedder for your OS if you have not already, then pick the desktop device when running.
-
-```shell
-# for windows
-fvm flutter config --enable-windows-desktop
-
-# for macos
-fvm flutter config --enable-macos-desktop
-
-# for linux
-fvm flutter config --enable-linux-desktop
-```
-
-**Step 5:**
-
-To fetch packages and run the app (from the repo root):
-
-```shell
-fvm flutter pub get
-fvm flutter run
-```
-
-**Editor tip:** Point your IDE’s Flutter SDK path to `.fvm/flutter_sdk` inside this repo so analysis and device selection match FVM.
-
-### Verify your setup
-
-From the repo root:
-
-```shell
-fvm flutter analyze --no-fatal-infos
-fvm flutter test
-```
-
-For Android: `fvm flutter build apk` (debug or release). For Linux desktop, install the [Flutter Linux prerequisites](https://docs.flutter.dev/platform-integration/linux/setup) (for example `cmake`, `ninja-build`, and GTK development packages), then run `fvm flutter build linux` or `fvm flutter run -d linux`.
+Android release builds need your own signing key (`make android-keystore`, then
+`android/key.properties`). The [Makefile](Makefile) has the build targets, for example
+`make build-apk-release`, `make build-linux-release` or `make build-macos`. Linux builds need the
+[Flutter Linux prerequisites](https://docs.flutter.dev/platform-integration/linux/setup).
 
 ## Roadmap
 
-### Done
+- [x] End-to-end encryption with links, QR codes and typed codes
+- [x] Browser receive page that decrypts locally
+- [x] Resumable multipart uploads and downloads in the app and CLI
+- [x] Android share target and background transfers
+- [ ] Paid tiers: 5 GB uploads, 7 and 30 day expiry
+- [ ] iOS App Store release
+- [ ] Upload from the browser
 
-- [x] Flutter send/receive experience for mobile + desktop
-- [x] Cloudflare Worker v3 backend (multipart uploads, files, config)
-- [x] Upload/download progress in app and CLI
-- [x] `odin_core` package as shared upload/download logic
-- [x] `odin_cli` package with TUI + headless/script-friendly mode
-- [x] Directory upload support (zip-then-upload)
-- [x] End-to-end encryption with share links, QR codes and typed codes
-- [x] Streaming uploads and downloads (upload resume in `odin_core` and the Flutter app; CLI aborts failed uploads; downloads resume in the app and CLI)
-
-### Next
-
-- [ ] Paid tiers (5 GB, 7 and 30 day expiry)
-- [ ] Optional web upload client (receive page already ships at `/d/:id`)
-- [ ] Better key rotation/revocation UX for shared links
-- [ ] Multi-recipient sharing with per-recipient key wrapping
-- [ ] LAN/direct local transfer mode (same network)
-- [ ] Signed releases for CLI binaries
-
-If you'd like to propose a feature, submit an issue [here](https://github.com/odinapp/odin/issues).
-
-## Releases
-
-Please see the [releases tab](https://github.com/odinapp/odin/releases) for more details about the latest release.
+Ideas and bugs: [open an issue](https://github.com/odinapp/odin/issues).
 
 ## Contributing
-First off, thanks for visiting Odin's repo and taking your time to read this doc.
-Any contributions you make are **greatly appreciated**. Please look at [CONTRIBUTING.md](https://github.com/odinapp/odin/blob/main/doc/CONTRIBUTING.md) for details.
 
-## What is Odin?
-Odin began as what most projects start as "A weekend project". Originally, we wanted to develop a cross-platform, open-source file-sharing platform that was faster and easier than sharing files over chat services or data cables.
-We wanted to develop and prototype the project as quickly as possible. The result was an MVP that was ready in just a few hours because we used Flutter.
-
-> Fun Fact: The app icon resembles the helmet of the god Odin from Norse mythology. It also resembles a free-flying bird, which indicates our feelings while developing this with Flutter😊.
+Pull requests are welcome. Read [`CLAUDE.md`](CLAUDE.md) for the layout, commands and rules (the same
+guide the coding agents use), run `make check` and `make cli-test`, and keep the worker tests passing
+(`cd odin-worker && npm test`).
 
 ## License
 
-Distributed under the GPL-3.0 License. See `LICENSE` for more information.
-
-## Contributers
+GPL-3.0. See [`LICENSE`](LICENSE).
 
 <a href="https://github.com/odinapp/odin/graphs/contributors">
-  <img src="https://contributors-img.web.app/image?repo=odinapp/odin" />
+  <img src="https://contributors-img.web.app/image?repo=odinapp/odin" alt="Contributors">
 </a>
-
-### If you made it here, thanks for your support. You can show more support by starring this repo. See ya! 👋

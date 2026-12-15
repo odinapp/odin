@@ -20,6 +20,7 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 | `GET` | `/api/v3/files/:id/payload` | `RL_READ` | Ciphertext. One `Range` → 206 with `Content-Range`. `Cache-Control: no-store` |
 | `GET` | `/api/v3/config` | none | `{tiers, chunkSize, partSize}` |
 | `GET` | `/d/:id` | none | The receive page (`public/receive.html`). 404 unless `:id` is 8 letters or digits |
+| `GET`, `HEAD` | `/privacy` | none | The privacy policy (`public/privacy.html`), with the same headers as the receive page |
 | `GET` | `/receive.js`, `/receive.css`, `/odin-v3.js` | none | The page's script, style and decrypter. Nothing else in `public/` is served |
 | `GET` | `/.well-known/assetlinks.json` | none | Android App Links for `com.odin.odin`, from `ANDROID_CERT_SHA256`. 404 when no valid fingerprints are configured |
 
@@ -71,7 +72,6 @@ npx wrangler deploy
 ```
 
 - `lifecycle set` replaces every rule on the bucket, including R2's default multipart abort rule, and deletes anything older than 31 days. Use a bucket that holds only Odin files.
-- Coming from the v1 worker: remove `[triggers]` from your `wrangler.toml` (there is no scheduled handler now) and run `npx wrangler secret delete ENCRYPTION_METADATA_KEY`.
 - `wrangler.toml.example` serves the worker on the custom domain `odin.prismwalls.com`. The zone must be on the same Cloudflare account.
 - Rate-limit bindings need Workers Paid.
 - Tests use a fixed `UPLOAD_TOKEN_KEY` from `vitest.config.ts`. Never reuse it in production.
