@@ -38,41 +38,251 @@ class ScriptedTransferHost extends FakeTransferHost {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   group('KeepTransferOnBack', () {
     testWidgets('Android Back during a transfer backgrounds the app', (
       tester,
     ) async {
-      final (delegate, backgrounded) = await _pumpBack(
+      final (backgrounded, popped) = await _pumpTransferRoute(
         tester,
         android: true,
         transferring: true,
       );
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+
       expect(backgrounded, [1]);
-      expect(delegate.pops, 0);
+      expect(popped, isEmpty);
+      expect(find.text('transfer'), findsOneWidget);
     });
 
-    testWidgets('Back with no transfer pops as usual', (tester) async {
-      final (delegate, backgrounded) = await _pumpBack(
-        tester,
-        android: true,
-        transferring: false,
-      );
-      expect(backgrounded, isEmpty);
-      expect(delegate.pops, 1);
-    });
+    testWidgets(
+      'Android predictive back swipe during a transfer backgrounds instead of popping',
+      (tester) async {
+        final (backgrounded, popped) = await _pumpTransferRoute(
+          tester,
+          android: true,
+          transferring: true,
+        );
+        final claimed = await _predictiveBackSwipe(tester, commit: true);
+        await tester.pumpAndSettle();
 
-    testWidgets('iOS Back is unaffected during a transfer', (tester) async {
-      final (delegate, backgrounded) = await _pumpBack(
-        tester,
-        android: false,
-        transferring: true,
-      );
-      expect(backgrounded, isEmpty);
-      expect(delegate.pops, 1);
-    });
+        expect(claimed, isFalse);
+        expect(backgrounded, [1]);
+        expect(popped, isEmpty);
+        expect(find.text('transfer'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'cancelled Android predictive back swipe during a transfer does nothing',
+      (tester) async {
+        final (backgrounded, popped) = await _pumpTransferRoute(
+          tester,
+          android: true,
+          transferring: true,
+        );
+        final claimed = await _predictiveBackSwipe(tester, commit: false);
+        await tester.pumpAndSettle();
+
+        expect(claimed, isFalse);
+        expect(backgrounded, isEmpty);
+        expect(popped, isEmpty);
+        expect(find.text('transfer'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'Back and predictive back with no transfer pop as usual',
+      (tester) async {
+        final (backgrounded1, popped1) = await _pumpTransferRoute(
+          tester,
+          android: true,
+          transferring: false,
+        );
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+
+        expect(backgrounded1, isEmpty);
+        expect(popped1, [true]);
+        expect(find.text('home'), findsOneWidget);
+
+        final (backgrounded2, popped2) = await _pumpTransferRoute(
+          tester,
+          android: true,
+          transferring: false,
+        );
+        final claimed = await _predictiveBackSwipe(tester, commit: true);
+        await tester.pumpAndSettle();
+
+        expect(claimed, isTrue);
+        expect(backgrounded2, isEmpty);
+        expect(popped2, [true]);
+        expect(find.text('home'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'updates pop blocking dynamically when transfer state changes',
+      (tester) async {
+        final active = ValueNotifier<bool>(false);
+        addTearDown(active.dispose);
+        final backgrounded = <int>[];
+        final navKey = GlobalKey<NavigatorState>();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorKey: navKey,
+            home: const Scaffold(body: Text('home')),
+          ),
+        );
+        navKey.currentState!.push<void>(
+          MaterialPageRoute(
+            builder: (_) => KeepTransferOnBack(
+              isAndroid: true,
+              listenable: active,
+              isTransferring: () => active.value,
+              sendToBackground: () async => backgrounded.add(1),
+              child: const Scaffold(body: Text('transfer')),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        active.value = true;
+        await tester.pump();
+        final claimedWhileActive = await _predictiveBackSwipe(
+          tester,
+          commit: true,
+        );
+        await tester.pumpAndSettle();
+
+        expect(claimedWhileActive, isFalse);
+        expect(backgrounded, [1]);
+        expect(find.text('transfer'), findsOneWidget);
+
+        active.value = false;
+        await tester.pump();
+        final claimedWhenDone = await _predictiveBackSwipe(
+          tester,
+          commit: true,
+        );
+        await tester.pumpAndSettle();
+
+        expect(claimedWhenDone, isTrue);
+        expect(backgrounded, [1]);
+        expect(find.text('home'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'programmatic Navigator.pop still pops while transferring on Android',
+      (tester) async {
+        final backgrounded = <int>[];
+        final popped = <bool>[];
+        final navKey = GlobalKey<NavigatorState>();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorKey: navKey,
+            home: const Scaffold(body: Text('home')),
+          ),
+        );
+        navKey.currentState!.push<void>(
+          MaterialPageRoute(
+            builder: (_) => KeepTransferOnBack(
+              isAndroid: true,
+              isTransferring: () => true,
+              sendToBackground: () async => backgrounded.add(1),
+              child: PopScope(
+                onPopInvokedWithResult: (didPop, _) {
+                  if (didPop) popped.add(true);
+                },
+                child: const Scaffold(body: Text('transfer')),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        navKey.currentState!.pop();
+        await tester.pumpAndSettle();
+
+        expect(backgrounded, isEmpty);
+        expect(popped, [true]);
+        expect(find.text('home'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Back dismisses a dialog above a transfer page instead of backgrounding',
+      (tester) async {
+        final backgrounded = <int>[];
+        final navKey = GlobalKey<NavigatorState>();
+        final delegate = _NavRouterDelegate(navKey);
+
+        await tester.pumpWidget(
+          MaterialApp.router(
+            routerDelegate: delegate,
+            backButtonDispatcher: RootBackButtonDispatcher(),
+          ),
+        );
+        navKey.currentState!.push<void>(
+          MaterialPageRoute(
+            builder: (_) => KeepTransferOnBack(
+              isAndroid: true,
+              isTransferring: () => true,
+              sendToBackground: () async => backgrounded.add(1),
+              child: const Scaffold(body: Text('transfer')),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        showDialog<void>(
+          context: navKey.currentContext!,
+          builder: (_) => const AlertDialog(content: Text('dialog')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('dialog'), findsOneWidget);
+
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+
+        expect(backgrounded, isEmpty);
+        expect(find.text('dialog'), findsNothing);
+        expect(find.text('transfer'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'iOS and desktop Back and pop gestures are unaffected during a transfer',
+      (tester) async {
+        final (backgrounded, popped) = await _pumpTransferRoute(
+          tester,
+          android: false,
+          transferring: true,
+        );
+        final route = ModalRoute.of(tester.element(find.text('transfer')))!;
+        expect(route.popGestureEnabled, isTrue);
+
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+
+        expect(backgrounded, isEmpty);
+        expect(popped, [true]);
+        expect(find.text('home'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant(
+        const {TargetPlatform.iOS, TargetPlatform.macOS},
+      ),
+    );
   });
-
-  TestWidgetsFlutterBinding.ensureInitialized();
 
   group('TransferTracker', () {
     test('platformHost is Android only and never on the web', () {
@@ -460,42 +670,91 @@ void main() {
   });
 }
 
-class _RootDelegate extends RouterDelegate<Object> with ChangeNotifier {
-  _RootDelegate(this.child);
-  final Widget child;
-  int pops = 0;
+class _NavRouterDelegate extends RouterDelegate<Object>
+    with ChangeNotifier, PopNavigatorRouterDelegateMixin<Object> {
+  _NavRouterDelegate(this.navigatorKey);
+
   @override
-  Widget build(BuildContext context) => child;
+  final GlobalKey<NavigatorState> navigatorKey;
+
   @override
-  Future<bool> popRoute() async {
-    pops++;
-    return true;
-  }
+  Widget build(BuildContext context) => Navigator(
+    key: navigatorKey,
+    onGenerateRoute: (_) => MaterialPageRoute<void>(
+      builder: (_) => const Scaffold(body: Text('home')),
+    ),
+  );
 
   @override
   Future<void> setNewRoutePath(Object configuration) async {}
 }
 
-Future<(_RootDelegate, List<int>)> _pumpBack(
+Future<(List<int>, List<bool>)> _pumpTransferRoute(
   WidgetTester tester, {
   required bool android,
   required bool transferring,
 }) async {
   final backgrounded = <int>[];
-  final delegate = _RootDelegate(
-    KeepTransferOnBack(
-      isAndroid: android,
-      isTransferring: () => transferring,
-      sendToBackground: () async => backgrounded.add(1),
-      child: const SizedBox(),
-    ),
-  );
+  final popped = <bool>[];
+  final navKey = GlobalKey<NavigatorState>();
+  final delegate = _NavRouterDelegate(navKey);
+
   await tester.pumpWidget(
     MaterialApp.router(
       routerDelegate: delegate,
       backButtonDispatcher: RootBackButtonDispatcher(),
     ),
   );
-  await tester.binding.handlePopRoute();
-  return (delegate, backgrounded);
+  navKey.currentState!.push<void>(
+    MaterialPageRoute(
+      builder: (_) => KeepTransferOnBack(
+        isAndroid: android,
+        isTransferring: () => transferring,
+        sendToBackground: () async => backgrounded.add(1),
+        child: PopScope(
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop) popped.add(true);
+          },
+          child: const Scaffold(body: Text('transfer')),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return (backgrounded, popped);
+}
+
+Future<bool> _predictiveBackSwipe(
+  WidgetTester tester, {
+  required bool commit,
+}) async {
+  bool? claimed;
+  Future<void> send(String method, [Map<String, Object?>? args]) async {
+    final data = const StandardMethodCodec().encodeMethodCall(
+      MethodCall(method, args),
+    );
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      'flutter/backgesture',
+      data,
+      (reply) {
+        if (method == 'startBackGesture' && reply != null) {
+          claimed = const StandardMethodCodec().decodeEnvelope(reply) as bool?;
+        }
+      },
+    );
+    await tester.pump();
+  }
+
+  await send('startBackGesture', <String, Object?>{
+    'touchOffset': <double>[5.0, 300.0],
+    'progress': 0.0,
+    'swipeEdge': 0,
+  });
+  await send('updateBackGestureProgress', <String, Object?>{
+    'touchOffset': <double>[120.0, 300.0],
+    'progress': 0.5,
+    'swipeEdge': 0,
+  });
+  await send(commit ? 'commitBackGesture' : 'cancelBackGesture');
+  return claimed ?? false;
 }

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/amenities/app_info/amenity.dart';
 import 'package:odin/booters/config/config_booter.dart';
@@ -1028,6 +1029,63 @@ void main() {
       expect(host.calls.join(), isNot(contains('photo.jpg')));
       expectNoSecrets();
     });
+
+    test(
+      'download clears hasForegroundTransfer and transfers before notifying listeners',
+      () async {
+        final tmpDir = Directory.systemTemp.createTempSync('odin_dl_notify_');
+        addTearDown(() => tmpDir.deleteSync(recursive: true));
+        var fail = false;
+        final notifier = OdinNotifier(
+          transferHost: host,
+          saveDirProvider: () async => tmpDir.path,
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onDownload: (code, saveDir, _, _, _) async {
+              if (fail) {
+                return const core.Failure(
+                  core.OdinFailure(core.OdinFailureReason.unknown),
+                );
+              }
+              return core.Success(
+                core.DownloadResult(
+                  path: '$saveDir/photo.jpg',
+                  extracted: false,
+                  info: _sampleFileInfo(),
+                ),
+              );
+            },
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        await notifier.lookUp(_sampleLink);
+
+        final snapshots = <(ApiStatus?, bool, int)>[];
+        notifier.addListener(() {
+          snapshots.add((
+            notifier.apiStatus,
+            notifier.hasForegroundTransfer,
+            notifier.transfers.activeCount,
+          ));
+        });
+
+        await notifier.download();
+        expect(
+          snapshots.map((s) => (s.$1, s.$2)),
+          [(ApiStatus.loading, true), (ApiStatus.init, false)],
+        );
+        expect(snapshots.last.$3, 0);
+
+        snapshots.clear();
+        fail = true;
+        await notifier.download();
+        expect(
+          snapshots.map((s) => (s.$1, s.$2)),
+          [(ApiStatus.loading, true), (ApiStatus.init, false)],
+        );
+        expect(snapshots.last.$3, 0);
+      },
+    );
   });
 
   group('pending uploads deletion and persistence safety', () {
@@ -1763,6 +1821,476 @@ void main() {
           findsNothing,
         );
       },
+    );
+  });
+
+  group('Android transfer Back with AppRouter', () {
+    Future<bool> sendPredictiveBack(
+      WidgetTester tester, {
+      bool commit = true,
+    }) async {
+      bool? claimed;
+      Future<void> send(String method, [Map<String, Object?>? args]) async {
+        final data = const StandardMethodCodec().encodeMethodCall(
+          MethodCall(method, args),
+        );
+        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          'flutter/backgesture',
+          data,
+          (reply) {
+            if (method == 'startBackGesture' && reply != null) {
+              claimed =
+                  const StandardMethodCodec().decodeEnvelope(reply) as bool?;
+            }
+          },
+        );
+        await tester.pump();
+      }
+
+      await send('startBackGesture', <String, Object?>{
+        'touchOffset': <double>[5.0, 300.0],
+        'progress': 0.0,
+        'swipeEdge': 0,
+      });
+      await send('updateBackGestureProgress', <String, Object?>{
+        'touchOffset': <double>[120.0, 300.0],
+        'progress': 0.5,
+        'swipeEdge': 0,
+      });
+      await send(commit ? 'commitBackGesture' : 'cancelBackGesture');
+      return claimed ?? false;
+    }
+
+    List<String> captureSystemNavigatorPops(WidgetTester tester) {
+      final pops = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'SystemNavigator.pop') {
+          pops.add(call.method);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      return pops;
+    }
+
+    testWidgets(
+      'UploadPage: predictive back backgrounds while uploading and pops after finish',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        final started = Completer<void>();
+        final finishUpload = Completer<void>();
+        var cancelled = false;
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async => core.Success(
+              _makeJob(id: null, sourcePath: paths.first, sourceSize: 5),
+            ),
+            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+              job
+                ..id = _id1
+                ..ownerSecret = 'owner-1';
+              await onJobUpdate?.call(job);
+              if (!started.isCompleted) started.complete();
+              cancelToken!.whenCancel.then((_) {
+                cancelled = true;
+                if (!finishUpload.isCompleted) finishUpload.complete();
+              });
+              await finishUpload.future;
+              if (cancelToken.isCancelled) {
+                return const core.Failure(
+                  core.OdinFailure(core.OdinFailureReason.cancelled),
+                );
+              }
+              return core.Success(
+                core.UploadResult(
+                  code: core.ShareCode(job.id!, job.secret),
+                  ownerSecret: job.ownerSecret!,
+                  expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                ),
+              );
+            },
+          ),
+        );
+        final router = AppRouter();
+        addTearDown(() {
+          if (!finishUpload.isCompleted) finishUpload.complete();
+          router.dispose();
+          notifier.dispose();
+        });
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        final systemPops = captureSystemNavigatorPops(tester);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerConfig: router.config(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/a.txt', 5)]));
+        await tester.pumpAndSettle();
+        await started.future;
+        await tester.pump();
+
+        expect(find.byType(UploadPage), findsOneWidget);
+        expect(notifier.hasForegroundTransfer, isTrue);
+
+        // Predictive back swipe during upload backgrounds instead of popping/cancelling.
+        final claimedDuring = await sendPredictiveBack(tester, commit: true);
+        await tester.pumpAndSettle();
+        expect(claimedDuring, isFalse);
+        expect(systemPops, ['SystemNavigator.pop']);
+        expect(cancelled, isFalse);
+        expect(find.byType(UploadPage), findsOneWidget);
+
+        // Once the upload finishes, predictive back pops back to HomePage.
+        finishUpload.complete();
+        await tester.pumpAndSettle();
+        expect(notifier.hasForegroundTransfer, isFalse);
+        expect(find.text('Files uploaded!'), findsOneWidget);
+
+        final claimedAfter = await sendPredictiveBack(tester, commit: true);
+        await tester.pumpAndSettle();
+        expect(claimedAfter, isTrue);
+        expect(systemPops, ['SystemNavigator.pop']);
+        expect(find.byType(UploadPage), findsNothing);
+        expect(find.byType(HomePage), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'UploadPage: in-app Back arrow and Cancel cancel the upload and pop on Android',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        late Completer<void> started;
+        var cancelCount = 0;
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async => core.Success(
+              _makeJob(id: null, sourcePath: paths.first, sourceSize: 5),
+            ),
+            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+              job
+                ..id = _id1
+                ..ownerSecret = 'owner-1';
+              await onJobUpdate?.call(job);
+              if (!started.isCompleted) started.complete();
+              await cancelToken!.whenCancel;
+              cancelCount++;
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.cancelled),
+              );
+            },
+          ),
+        );
+        final router = AppRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        final systemPops = captureSystemNavigatorPops(tester);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerConfig: router.config(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // In-app Back arrow cancels and pops.
+        started = Completer<void>();
+        router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/a.txt', 5)]));
+        await tester.pumpAndSettle();
+        await started.future;
+        await tester.pump();
+
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+        expect(find.byType(UploadPage), findsNothing);
+        expect(find.byType(HomePage), findsOneWidget);
+        expect(cancelCount, 1);
+        expect(systemPops, isEmpty);
+
+        // Cancel button cancels and pops.
+        started = Completer<void>();
+        router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/b.txt', 5)]));
+        await tester.pumpAndSettle();
+        await started.future;
+        await tester.pump();
+
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(find.byType(UploadPage), findsNothing);
+        expect(find.byType(HomePage), findsOneWidget);
+        expect(cancelCount, 2);
+        expect(systemPops, isEmpty);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'DownloadPage: predictive back backgrounds while downloading, pops when idle/done, and in-app Back cancels',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        var dlStarted = Completer<void>();
+        var dlFinish = Completer<void>();
+        var cancelled = false;
+        final notifier = OdinNotifier(
+          saveDirProvider: () async => Directory.systemTemp.path,
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onDownload: (code, saveDir, _, cancelToken, _) async {
+              if (!dlStarted.isCompleted) dlStarted.complete();
+              cancelToken!.whenCancel.then((_) {
+                cancelled = true;
+                if (!dlFinish.isCompleted) dlFinish.complete();
+              });
+              await dlFinish.future;
+              if (cancelToken.isCancelled) {
+                return const core.Failure(
+                  core.OdinFailure(core.OdinFailureReason.cancelled),
+                );
+              }
+              return core.Success(
+                core.DownloadResult(
+                  path: '$saveDir/photo.jpg',
+                  extracted: false,
+                  info: _sampleFileInfo(),
+                ),
+              );
+            },
+          ),
+        );
+        final router = AppRouter();
+        addTearDown(() {
+          if (!dlFinish.isCompleted) dlFinish.complete();
+          router.dispose();
+          notifier.dispose();
+        });
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        final systemPops = captureSystemNavigatorPops(tester);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerConfig: router.config(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Idle DownloadPage: predictive back pops back to HomePage.
+        router.push(DownloadRoute(initialCode: _sampleLink));
+        await tester.pumpAndSettle();
+        expect(find.byType(DownloadPage), findsOneWidget);
+
+        final claimedIdle = await sendPredictiveBack(tester, commit: true);
+        await tester.pumpAndSettle();
+        expect(claimedIdle, isTrue);
+        expect(systemPops, isEmpty);
+        expect(find.byType(DownloadPage), findsNothing);
+
+        // Active download on DownloadPage: predictive back backgrounds instead of popping.
+        router.push(DownloadRoute(initialCode: _sampleLink));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Download files'));
+        await tester.pump();
+        await dlStarted.future;
+        await tester.pump();
+
+        expect(notifier.hasForegroundTransfer, isTrue);
+        final claimedActive = await sendPredictiveBack(tester, commit: true);
+        await tester.pump();
+        expect(claimedActive, isFalse);
+        expect(systemPops, ['SystemNavigator.pop']);
+        expect(cancelled, isFalse);
+        expect(find.byType(DownloadPage), findsOneWidget);
+
+        // In-app Back arrow while downloading cancels and pops.
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+        expect(cancelled, isTrue);
+        expect(systemPops, ['SystemNavigator.pop']);
+        expect(find.byType(DownloadPage), findsNothing);
+        expect(find.byType(HomePage), findsOneWidget);
+
+        // After a download completes, predictive back pops cleanly.
+        dlStarted = Completer<void>();
+        dlFinish = Completer<void>();
+        cancelled = false;
+        router.push(DownloadRoute(initialCode: _sampleLink));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Download files'));
+        await tester.pump();
+        await dlStarted.future;
+        dlFinish.complete();
+        await tester.pumpAndSettle();
+
+        expect(find.text('Download complete'), findsOneWidget);
+        expect(notifier.hasForegroundTransfer, isFalse);
+
+        final claimedDone = await sendPredictiveBack(tester, commit: true);
+        await tester.pumpAndSettle();
+        expect(claimedDone, isTrue);
+        expect(systemPops, ['SystemNavigator.pop']);
+        expect(find.byType(DownloadPage), findsNothing);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'idle DownloadPage Back pops without cancelling a resumed pending upload',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        final storage = OdinStorageImpl();
+        await storage.savePendingUploads([
+          _makePending(id: _id2, secret: _secret2),
+        ]);
+
+        final resumeStarted = Completer<void>();
+        final resumeGate = Completer<void>();
+        var resumeCancelled = false;
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onRunUpload: (job, _, cancelToken, _) async {
+              if (!resumeStarted.isCompleted) resumeStarted.complete();
+              cancelToken!.whenCancel.then((_) {
+                resumeCancelled = true;
+                if (!resumeGate.isCompleted) resumeGate.complete();
+              });
+              await resumeGate.future;
+              return core.Success(
+                core.UploadResult(
+                  code: core.ShareCode(job.id!, job.secret),
+                  ownerSecret: job.ownerSecret!,
+                  expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                ),
+              );
+            },
+          ),
+        );
+        final router = AppRouter();
+        addTearDown(() async {
+          if (!resumeGate.isCompleted) resumeGate.complete();
+          router.dispose();
+          notifier.dispose();
+        });
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(storage);
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        final systemPops = captureSystemNavigatorPops(tester);
+
+        await notifier.refreshPendingUploads();
+        final resumeFuture = notifier.resumeUpload(notifier.pendingItems.single);
+        await resumeStarted.future;
+        expect(notifier.transfers.activeCount, 1);
+        expect(notifier.hasForegroundTransfer, isFalse);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerConfig: router.config(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        router.push(DownloadRoute());
+        await tester.pumpAndSettle();
+        expect(find.byType(DownloadPage), findsOneWidget);
+
+        // Predictive back on idle DownloadPage returns to Home without cancelling the resumed upload.
+        final claimed = await sendPredictiveBack(tester, commit: true);
+        await tester.pumpAndSettle();
+        expect(claimed, isTrue);
+        expect(systemPops, isEmpty);
+        expect(find.byType(DownloadPage), findsNothing);
+        expect(find.byType(HomePage), findsOneWidget);
+        expect(resumeCancelled, isFalse);
+        expect(notifier.transfers.activeCount, 1);
+
+        resumeGate.complete();
+        await resumeFuture;
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
   });
 }

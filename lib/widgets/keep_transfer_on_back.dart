@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -6,37 +6,57 @@ import 'package:flutter/widgets.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/locator.dart';
 
-/// Android system Back on a transfer page: while a transfer runs, send the
-/// app to the background (MainActivity.popSystemNavigator) instead of leaving
-/// the page, which would cancel the transfer. In-app back buttons and Cancel
-/// are not system Back and keep their behaviour; iOS is unaffected.
+/// Android system Back on a transfer page: while a transfer runs, block the
+/// route pop (including predictive back gestures) and send Odin to the
+/// background instead of cancelling the transfer. In-app back buttons and
+/// Cancel call `AppRouter.pop()` directly; iOS and desktop are unaffected.
 class KeepTransferOnBack extends StatelessWidget {
   const KeepTransferOnBack({
     super.key,
     required this.child,
     this.isAndroid,
     this.isTransferring,
+    this.listenable,
     this.sendToBackground,
   });
 
   final Widget child;
   final bool? isAndroid;
   final bool Function()? isTransferring;
+  final Listenable? listenable;
   final Future<void> Function()? sendToBackground;
 
   @override
   Widget build(BuildContext context) {
-    // Pages pumped without a router (widget tests) have no system Back to hook.
-    if (Router.maybeOf(context)?.backButtonDispatcher == null) return child;
-    return BackButtonListener(
-      onBackButtonPressed: () async {
-        final android = isAndroid ?? (!kIsWeb && Platform.isAndroid);
-        final transferring =
+    final android =
+        isAndroid ??
+        (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
+    if (!android) return child;
+
+    final source =
+        listenable ??
+        (isTransferring == null ? locator<OdinNotifier>() : null);
+    if (source == null) return _buildScope(child);
+    return ListenableBuilder(
+      listenable: source,
+      builder: (_, child) => _buildScope(child!),
+      child: child,
+    );
+  }
+
+  Widget _buildScope(Widget child) {
+    final transferring =
+        isTransferring?.call() ??
+        locator<OdinNotifier>().hasForegroundTransfer;
+    return PopScope(
+      canPop: !transferring,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        final active =
             isTransferring?.call() ??
             locator<OdinNotifier>().hasForegroundTransfer;
-        if (!android || !transferring) return false;
-        await (sendToBackground ?? SystemNavigator.pop)();
-        return true;
+        if (!active) return;
+        unawaited((sendToBackground ?? SystemNavigator.pop)());
       },
       child: child,
     );

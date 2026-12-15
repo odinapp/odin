@@ -661,6 +661,7 @@ class OdinNotifier with ChangeNotifier {
     final transfer = transfers.begin(upload: false);
 
     core.OdinRepository? repo;
+    core.Result<core.DownloadResult, core.OdinFailure> result;
     try {
       if (priorDownload != null) {
         await priorDownload.catchError((_) {});
@@ -671,7 +672,7 @@ class OdinNotifier with ChangeNotifier {
       final saveDir = await getSaveDirectory();
       if (cancel != _cancelToken || cancel.isCancelled) return;
 
-      final result = await repo.download(
+      result = await repo.download(
         code,
         saveDir,
         onProgress: (done, total) {
@@ -680,24 +681,12 @@ class OdinNotifier with ChangeNotifier {
         },
         cancelToken: cancel,
       );
-      if (cancel != _cancelToken) return;
-      switch (result) {
-        case core.Success(:final value):
-          downloadResult = value;
-        case core.Failure(:final value):
-          downloadFailure = value;
-          logger.d('[OdinNotifier]: download failed: ${value.reason} $value');
-      }
-      // Download UI checks downloadResult/downloadFailure rather than apiStatus.
-      apiStatus = ApiStatus.init;
     } on Object catch (e) {
       logger.d('[OdinNotifier]: download setup failed: $e');
       if (cancel != _cancelToken) return;
-      downloadFailure = core.OdinFailure(
-        core.OdinFailureReason.unknown,
-        message: '$e',
+      result = core.Failure(
+        core.OdinFailure(core.OdinFailureReason.unknown, message: '$e'),
       );
-      apiStatus = ApiStatus.init;
     } finally {
       transfers.end(transfer);
       repo?.close();
@@ -709,6 +698,17 @@ class OdinNotifier with ChangeNotifier {
       }
       if (!currentDone.isCompleted) currentDone.complete();
     }
+
+    if (cancel != _cancelToken) return;
+    switch (result) {
+      case core.Success(:final value):
+        downloadResult = value;
+      case core.Failure(:final value):
+        downloadFailure = value;
+        logger.d('[OdinNotifier]: download failed: ${value.reason} $value');
+    }
+    // Download UI checks downloadResult/downloadFailure rather than apiStatus.
+    apiStatus = ApiStatus.init;
   }
 
   void resetDownload() {
