@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { beforeAll, describe, it, expect } from 'vitest';
 import vectors from '../../../packages/odin_core/test/vectors/v3.json';
 import {
   CHUNK_PT,
@@ -99,6 +99,20 @@ describe('parseShareCode', () => {
   }
 });
 
+describe('parseShareCode drops non-ASCII letters instead of uppercasing them', () => {
+  it('matches Dart on ß, ı and ſ', () => {
+    const typed = 'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV';
+    expect(parseShareCode(`ß${typed}ıſ`)).toEqual({ id: 'K7QM3XPA', secret: '7XK2QF9MPR4TW8ZDH3NV' });
+    for (const bad of [
+      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3Nı',
+      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3Nſ',
+      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3ß',
+    ]) {
+      expect(() => parseShareCode(bad), bad).toThrow(Error);
+    }
+  });
+});
+
 describe('keys and manifest', () => {
   it('derives the recorded keys', async () => {
     const ikm = await crypto.subtle.importKey('raw', new TextEncoder().encode(vectors.secret), 'HKDF', false, ['deriveBits']);
@@ -125,6 +139,15 @@ describe('keys and manifest', () => {
   it('rejects a wrong secret', async () => {
     const bad = await deriveKeys('0'.repeat(20), salt);
     await expect(openManifest(bad, unhex(vectors.manifest.sealed))).rejects.toThrow();
+  });
+
+  it('rejects JSON that is not an object, as Dart does', async () => {
+    for (const json of ['5', 'null', '[]', '"x"']) {
+      const sealed = new Uint8Array(
+        await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce(0, true) }, keys.manifest, new TextEncoder().encode(json)),
+      );
+      await expect(openManifest(keys, sealed), json).rejects.toThrow(/not valid JSON/);
+    }
   });
 
   it('rejects a bad size', async () => {
@@ -159,7 +182,7 @@ describe('negative cases', { timeout: 30000 }, () => {
     f(c);
     return c;
   };
-  it('setup', async () => {
+  beforeAll(async () => {
     ct = await encrypt(keys.payload, plaintext(size));
   });
 

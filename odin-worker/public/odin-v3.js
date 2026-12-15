@@ -18,9 +18,11 @@ export function ctLen(plainLen) {
 // ---- Share code ----------------------------------------------------------
 
 function normalize(s) {
+  // Strip before uppercasing: 'ß' and 'ı' uppercase into ASCII letters, and
+  // Dart and JavaScript disagree on which ones do.
   const out = s
+    .replace(/[^0-9A-Za-z]/g, '')
     .toUpperCase()
-    .replace(/[^0-9A-Z]/g, '')
     .replace(/O/g, '0')
     .replace(/[IL]/g, '1');
   if (out.includes('U')) throw new Error('Codes never contain the letter U.');
@@ -91,11 +93,16 @@ export async function openManifest(keys, sealed) {
   } catch {
     throw new Error("That code doesn't match this file.");
   }
+  let manifest;
   try {
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain));
+    manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain));
   } catch {
     throw new Error('The manifest is not valid JSON.');
   }
+  if (typeof manifest !== 'object' || manifest === null || Array.isArray(manifest)) {
+    throw new Error('The manifest is not valid JSON.');
+  }
+  return manifest;
 }
 
 /**

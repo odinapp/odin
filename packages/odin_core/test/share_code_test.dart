@@ -37,6 +37,17 @@ void main() {
     );
   });
 
+  test('non-ASCII letters are dropped, never uppercased into symbols', () {
+    expect(ShareCode.parse('ß${code.typed}ıſ'), code);
+    for (final bad in [
+      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3Nı',
+      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3Nſ',
+      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3ß',
+    ]) {
+      expect(() => ShareCode.parse(bad), throwsFormatException, reason: bad);
+    }
+  });
+
   test('invalid input is rejected', () {
     for (final bad in [
       '',

@@ -50,9 +50,11 @@ final class ShareCode {
   }
 
   static String _normalize(String s) {
+    // Strip before uppercasing: 'ß' and 'ı' uppercase into ASCII letters, and
+    // Dart and JavaScript disagree on which ones do.
     final out = s
+        .replaceAll(RegExp('[^0-9A-Za-z]'), '')
         .toUpperCase()
-        .replaceAll(RegExp('[^0-9A-Z]'), '')
         .replaceAll('O', '0')
         .replaceAll(RegExp('[IL]'), '1');
     if (out.contains('U')) {

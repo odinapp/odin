@@ -39,17 +39,10 @@ Future<File> source(int n) async {
   return f;
 }
 
-Future<List<Uint8List>> encryptParts(V3Keys k, File f, int n) async {
-  final raf = await f.open();
-  try {
-    return [
-      for (var p = 1; p <= partCountFor(ctLen(n)); p++)
-        await _collect(encryptPart(k, raf, n, p)),
-    ];
-  } finally {
-    await raf.close();
-  }
-}
+Future<List<Uint8List>> encryptParts(V3Keys k, File f, int n) async => [
+  for (var p = 1; p <= partCountFor(ctLen(n)); p++)
+    await _collect(encryptPart(k, f, n, p)),
+];
 
 Future<Uint8List> encryptAll(V3Keys k, int n) async {
   final b = BytesBuilder();
@@ -188,9 +181,16 @@ void main() {
 
   test('encryptPart rejects a source whose length changed', () async {
     final f = await source(10);
-    final raf = await f.open();
-    addTearDown(raf.close);
-    expect(_collect(encryptPart(keys, raf, 11, 1)), throwsA(isA<StateError>()));
+    expect(_collect(encryptPart(keys, f, 11, 1)), throwsA(isA<StateError>()));
+  });
+
+  test('parts encrypted in parallel match parts encrypted in turn', () async {
+    const n = 16 * chunkPt + 9;
+    final f = await source(n);
+    final parallel = await Future.wait([
+      for (var p = 1; p <= 3; p++) _collect(encryptPart(keys, f, n, p)),
+    ]);
+    expect(parallel, await encryptParts(keys, f, n));
   });
 
   test('decryptPayload resumes from startChunk', () async {

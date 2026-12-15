@@ -94,10 +94,12 @@ Future<List<int>> _open(SecretKey key, List<int> ct, int i, bool last) async {
 }
 
 /// Encrypts the 1-based [part] of a [plainLen]-byte source. Every call yields
-/// the same bytes, so a failed part upload can be retried safely.
+/// the same bytes, so a failed part upload can be retried safely. Each call
+/// opens its own handle: a shared file position would let parallel parts read
+/// each other's offsets and seal the wrong bytes under a valid tag.
 Stream<List<int>> encryptPart(
   V3Keys k,
-  RandomAccessFile src,
+  File source,
   int plainLen,
   int part,
 ) async* {
@@ -108,19 +110,24 @@ Stream<List<int>> encryptPart(
     partCountFor(ctLen(plainLen)),
     'part',
   );
-  if (await src.length() != plainLen) {
-    throw StateError('Source file is no longer $plainLen bytes.');
-  }
-  final end = min(part * partChunks, chunks);
-  for (var i = (part - 1) * partChunks; i < end; i++) {
-    final offset = i * chunkPt;
-    final len = min(chunkPt, plainLen - offset);
-    await src.setPosition(offset);
-    final plain = await src.read(len);
-    if (plain.length != len) {
+  final src = await source.open();
+  try {
+    if (await src.length() != plainLen) {
       throw StateError('Source file is no longer $plainLen bytes.');
     }
-    yield await _seal(k.payload, plain, i, i == chunks - 1);
+    final end = min(part * partChunks, chunks);
+    for (var i = (part - 1) * partChunks; i < end; i++) {
+      final offset = i * chunkPt;
+      final len = min(chunkPt, plainLen - offset);
+      await src.setPosition(offset);
+      final plain = await src.read(len);
+      if (plain.length != len) {
+        throw StateError('Source file is no longer $plainLen bytes.');
+      }
+      yield await _seal(k.payload, plain, i, i == chunks - 1);
+    }
+  } finally {
+    await src.close();
   }
 }
 
