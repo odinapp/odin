@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Odin release preflight. Read-only: prints one line per check, then a one-line verdict.
-#   tool/release/preflight.sh [--android-only|--ios-only|--worker-only] [--no-gates|--force-gates]
+#   tool/release/preflight.sh [--android-only|--ios-only|--worker-only] [--worker] [--skip-bump] [--no-gates|--force-gates]
+# --worker adds the worker checks to --android-only/--ios-only. --skip-bump allows an uncommitted pubspec.yaml
+# (a partial-release retry).
 # Gates (slow) run only when every other check passed, unless --force-gates.
 # Exit 0 only when every check that ran passed.
 set -uo pipefail
@@ -10,41 +12,60 @@ MAIN="${ODIN_MAIN:-$HOME/Development/codenameakshay/odin}"
 CF_ACCOUNT=bc455bbb5c1264123e8565e360dd6da9
 TEAM=X2955Z4CKQ
 ASC_KEY="${ASC_KEY_PATH:-$HOME/.asc/keys/AuthKey_B3QRNA5QHB.p8}"
-android=1 ios=1 worker=1 gates=auto
+android=1 ios=1 worker=1 gates=auto skip_bump=0 want_worker=0
 for a in "$@"; do
   case "$a" in
     --android-only) ios=0 worker=0 ;;
     --ios-only) android=0 worker=0 ;;
     --worker-only) android=0 ios=0 ;;
+    --worker) want_worker=1 ;;
+    --skip-bump) skip_bump=1 ;;
     --no-gates) gates=no ;;
     --force-gates) gates=yes ;;
     *) echo "preflight: unknown flag $a" >&2; exit 2 ;;
   esac
 done
+[ $want_worker = 1 ] && worker=1
 
 passed=() failed=()
 ok() { echo "PASS  $1"; passed+=("$1"); }
 bad() { echo "FAIL  $1: $2"; failed+=("$1"); }
 
 # 1. git: clean and exactly origin/main (a release worktree is detached at origin/main).
-git fetch -q origin main 2>/dev/null
+fetch_ok=1
+git fetch -q origin main 2>/dev/null || fetch_ok=0
 branch=$(git branch --show-current)
-dirty=$(git status --porcelain | head -3 | tr '\n' ' ')
-if [ -n "$branch" ] && [ "$branch" != main ]; then bad git "on branch $branch, not main (use tool/release/worktree.sh)"
+if [ $skip_bump = 1 ]; then
+  dirty=$(git status --porcelain -- ':!pubspec.yaml' | head -3 | tr '\n' ' ')
+else
+  dirty=$(git status --porcelain | head -3 | tr '\n' ' ')
+fi
+if [ $fetch_ok = 0 ]; then bad git "git fetch origin main failed (offline or auth?)"
+elif [ -n "$branch" ] && [ "$branch" != main ]; then bad git "on branch $branch, not main (use tool/release/worktree.sh)"
 elif [ -n "$dirty" ]; then bad git "uncommitted changes: $dirty"
 elif [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then bad git "HEAD $(git rev-parse --short HEAD) != origin/main $(git rev-parse --short origin/main)"
 else ok "git (clean, HEAD = origin/main $(git rev-parse --short HEAD))"; fi
 
 # 2. .env must not point a store build at a dev server.
 api=$(sed -n 's/^API_URL=//p' .env 2>/dev/null | tr -d '"'"'"' ')
-if [ -z "$api" ] || [ "$api" = "https://odin.prismwalls.com/" ]; then ok ".env (production API)"
+api="${api%/}"
+if [ -z "$api" ] || [ "$api" = "https://odin.prismwalls.com" ]; then ok ".env (production API)"
 else bad .env "API_URL=$api would ship in the app; empty .env first"; fi
 
 # 3. Tools.
 missing=()
 for t in fvm git gh python3 npx curl; do command -v "$t" >/dev/null || missing+=("$t"); done
-[ $android = 1 ] && { command -v gplay >/dev/null || missing+=(gplay); }
-[ $ios = 1 ] && { command -v asc >/dev/null || missing+=(asc); command -v xcodebuild >/dev/null || missing+=(xcodebuild); }
+if [ $android = 1 ]; then
+  command -v gplay >/dev/null || missing+=(gplay)
+  command -v bundletool >/dev/null || missing+=(bundletool)
+  if ! command -v apksigner >/dev/null; then
+    apksigner_sdk=$(find "$HOME/Library/Android/sdk/build-tools" -name apksigner -type f -perm -u+x 2>/dev/null | sort -V | tail -1)
+    [ -n "$apksigner_sdk" ] || missing+=(apksigner)
+  fi
+fi
+if [ $ios = 1 ]; then
+  for t in asc xcodebuild plutil unzip; do command -v "$t" >/dev/null || missing+=("$t"); done
+fi
 [ ${#missing[@]} = 0 ] && ok tools || bad tools "not on PATH: ${missing[*]}"
 
 # 4. GitHub push access (bump commit, tag, release).
@@ -66,14 +87,34 @@ fi
 
 # 6. Play: gplay can open an edit on com.odin.odin (gplay status opens one to read the tracks).
 if [ $android = 1 ]; then
-  st=$(gplay status --package com.odin.odin 2>&1)
-  if grep -q '"name":"tracks","ok":true' <<<"$st"; then ok "gplay (edit opens on com.odin.odin)"
-  else bad gplay "$(grep -o '"name":"tracks","ok":false,"error":"[^"]*"' <<<"$st" | sed 's/.*"error":"//;s/"$//' || echo "$st" | head -c 200)"; fi
+  st=$(gplay --profile "${GPLAY_PROFILE:-splitfast}" status --package com.odin.odin 2>&1 || true)
+  if msg=$(python3 -c '
+import json, sys
+raw = sys.stdin.read()
+try:
+    d = json.loads(raw)
+except ValueError:
+    print(raw.strip()[:200] or "no output"); sys.exit(1)
+t = {s.get("name"): s for s in d.get("sources", [])}.get("tracks", {})
+if not t.get("ok"):
+    print(t.get("error", "tracks source missing")); sys.exit(1)
+' <<<"$st"); then ok "gplay (edit opens on com.odin.odin)"
+  else bad gplay "$msg"; fi
 fi
 
 # 7. App Store Connect: the prism profile sees app 6761715226 (com.hash.odin).
 if [ $ios = 1 ]; then
-  if asc --profile prism apps view --id 6761715226 --output json 2>/dev/null | grep -q '"bundleId":"com.hash.odin"'; then ok "asc (prism profile sees 6761715226 com.hash.odin)"
+  asc_out=$(asc --profile prism apps view --id 6761715226 --output json 2>/dev/null || true)
+  if python3 -c '
+import json, sys
+def has(o):
+    if isinstance(o, dict):
+        return o.get("bundleId") == "com.hash.odin" or any(has(v) for v in o.values())
+    if isinstance(o, list):
+        return any(has(v) for v in o)
+    return False
+sys.exit(0 if has(json.loads(sys.stdin.read())) else 1)
+' <<<"$asc_out" 2>/dev/null; then ok "asc (prism profile sees 6761715226 com.hash.odin)"
   else bad asc "asc --profile prism cannot see app 6761715226"; fi
 fi
 
@@ -114,7 +155,9 @@ else
     run_gate cli-test make cli-test
     run_gate cli bash -c 'cd packages/odin_cli && fvm dart test'
   fi
-  run_gate worker bash -c 'cd odin-worker && npx tsc --noEmit && npx vitest run'
+  if [ $worker = 1 ]; then
+    run_gate worker bash -c 'cd odin-worker && npx tsc --noEmit && npx vitest run'
+  fi
 fi
 
 if [ ${#failed[@]} = 0 ]; then

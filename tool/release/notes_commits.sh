@@ -45,6 +45,13 @@ self_test() {
   out=$(gather "$t")
   grep -qx 'last_tag: v1.0.1+7' <<<"$out"
   grep -qx 'worker_changed: no' <<<"$out"
+  # Only filtered commits since the tag: grep -v matches nothing, and that must not abort under pipefail.
+  git -C "$t" tag 'v1.0.2+8'
+  git -C "$t" -c user.name=t -c user.email=t@t commit -q --allow-empty -m 'chore: tidy'
+  git -C "$t" -c user.name=t -c user.email=t@t commit -q --allow-empty -m 'test: more cases'
+  out=$(gather "$t")
+  grep -qx 'last_tag: v1.0.2+8' <<<"$out"
+  if grep -q '^- ' <<<"$out"; then echo "only-filtered case printed commits" >&2; return 1; fi
   echo "notes_commits.sh self-test: ok"
 }
 

@@ -10,6 +10,7 @@ KEY_PATH="${ASC_KEY_PATH:-$HOME/.asc/keys/AuthKey_$KEY_ID.p8}"
 ISSUER=$(asc --profile prism auth issuer-id)
 
 version=$(sed -n 's/^version: //p' pubspec.yaml | head -1)
+[ -n "$version" ] && [[ "$version" == *+* ]] || { echo "build_ipa: bad version in pubspec.yaml" >&2; exit 1; }
 name=${version%%+*}
 number=${version##*+}
 ARCHIVE=build/ios/archive/Runner.xcarchive
@@ -24,7 +25,9 @@ xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Relea
 xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath build/ios/ipa \
   -exportOptionsPlist tool/release/ExportOptions.plist "${AUTH[@]}" -quiet
 
-ipa=$(ls build/ios/ipa/*.ipa 2>/dev/null | head -1)
+shopt -s nullglob
+ipas=(build/ios/ipa/*.ipa)
+ipa="${ipas[0]:-}"
 [ -n "$ipa" ] || { echo "build_ipa: export produced no ipa" >&2; exit 1; }
 built=$(unzip -p "$ipa" 'Payload/*.app/Info.plist' | plutil -extract CFBundleVersion raw -)
 [ "$built" = "$number" ] || { echo "build_ipa: ipa CFBundleVersion $built != pubspec $number" >&2; exit 1; }

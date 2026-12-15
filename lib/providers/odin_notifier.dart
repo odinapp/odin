@@ -28,7 +28,7 @@ class OdinNotifier with ChangeNotifier {
   }) : _repositoryFactory = repositoryFactory,
        _saveDirProvider = saveDirProvider,
        transfers = TransferTracker(
-         transferHost ?? (Platform.isAndroid ? AndroidTransferHost() : null),
+         transferHost ?? TransferTracker.platformHost(),
        );
 
   final core.OdinRepository Function(core.OdinClientConfig config)?
@@ -50,6 +50,8 @@ class OdinNotifier with ChangeNotifier {
   _ForegroundOp _activeOp = _ForegroundOp.none;
   Future<void>? _activeDownload;
   bool _disposed = false;
+
+  bool get hasForegroundTransfer => _activeOp != _ForegroundOp.none;
 
   double get progress => _progress;
   int get progressPercentage => _progressPercentage;
@@ -474,20 +476,26 @@ class OdinNotifier with ChangeNotifier {
   /// Resumes every unfinished upload, one at a time.
   Future<void> resumePendingUploads() async {
     await _ensurePendingLoaded();
-    for (final u in List.of(_pendingItems)) {
-      if (_disposed) return;
-      final current = _pendingItems.cast<core.PendingUpload?>().firstWhere(
-        (item) => item?.id == u.id,
-        orElse: () => null,
-      );
-      if (current == null ||
-          current.job == null ||
-          _deletedIds.contains(current.id) ||
-          isDeleting(current) ||
-          isUploading(current)) {
-        continue;
+    Object? batch;
+    try {
+      for (final u in List.of(_pendingItems)) {
+        if (_disposed) return;
+        final current = _pendingItems.cast<core.PendingUpload?>().firstWhere(
+          (item) => item?.id == u.id,
+          orElse: () => null,
+        );
+        if (current == null ||
+            current.job == null ||
+            _deletedIds.contains(current.id) ||
+            isDeleting(current) ||
+            isUploading(current)) {
+          continue;
+        }
+        batch ??= transfers.begin(upload: true);
+        await resumeUpload(current);
       }
-      await resumeUpload(current);
+    } finally {
+      if (batch != null) transfers.end(batch);
     }
   }
 

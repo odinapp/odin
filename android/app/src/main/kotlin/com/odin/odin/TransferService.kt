@@ -35,8 +35,13 @@ class TransferService : Service() {
             wanted = true
             if (running == null) {
                 val intent = Intent(context, TransferService::class.java)
-                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
-                else context.startService(intent)
+                try {
+                    if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+                    else context.startService(intent)
+                } catch (e: Exception) {
+                    if (running == null) wanted = false
+                    throw e
+                }
             } else {
                 running?.show()
             }
@@ -63,10 +68,16 @@ class TransferService : Service() {
         // startForeground must follow startForegroundService, even if Dart
         // already asked to stop.
         val notification = build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            wanted = false
+            finish()
+            return START_NOT_STICKY
         }
         if (running == null) {
             running = this
@@ -79,17 +90,27 @@ class TransferService : Service() {
     }
 
     /** Android 15+: dataSync gets about 6 hours a day. Stop; uploads resume later. */
-    override fun onTimeout(startId: Int, fgsType: Int) = finish()
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        wanted = false
+        finish()
+    }
 
     override fun onDestroy() {
         if (running === this) running = null
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    private fun releaseLocks() {
         wakeLock?.takeIf { it.isHeld }?.release()
         wifiLock?.takeIf { it.isHeld }?.release()
-        super.onDestroy()
+        wakeLock = null
+        wifiLock = null
     }
 
     private fun finish() {
         if (running === this) running = null
+        releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -130,13 +151,14 @@ class TransferService : Service() {
     }
 
     private fun acquireLocks() {
+        releaseLocks()
         // Without these the CPU and Wi-Fi sleep with the screen off.
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "odin:transfer")
             .apply { acquire(6 * 60 * 60 * 1000L) }
         @Suppress("DEPRECATION")
-        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "odin:transfer")
-            .apply { acquire() }
+        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+            ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "odin:transfer")
+            ?.apply { acquire() }
     }
 }

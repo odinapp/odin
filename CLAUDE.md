@@ -24,6 +24,8 @@ packages/odin_core/  Shared Dart library (app + CLI): odin_v3.dart codec, share_
                      (ShareCode), upload_preparation.dart, OdinRepository, Result<S,F>, models
 packages/odin_cli/   CLI (bin/odin.dart)
 odin-worker/         Cloudflare Workers backend (TypeScript)
+tool/release/        Release scripts (preflight, version, worktree, ipa build, smoke); see docs/release.md
+docs/release.md      How to release (the /odin-release skill runs it)
 ```
 
 `odin_core` is a path dependency.
@@ -64,7 +66,7 @@ lib/
   painters/    Custom painters
   providers/   BooterNotifier, OdinNotifier
   router/      auto_route (router.gr.dart is generated)
-  services/    Locator, environment, file picker, toast, storage, booter, logger
+  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker
   utilities/   byte_formatter, debounce, mobile_a11y, networking, responsive, persistent_storage
   widgets/     Shared UI
 ```
@@ -121,12 +123,15 @@ make codegen         # build_runner (auto_route)
 make clean
 
 make build-apk-debug | build-apk-release | build-apk-split-release | build-aab-release
+make build-ipa-release   # signed App Store ipa (macOS only)
 make build-linux-debug | build-linux-release | build-macos | build-windows
 make icons | splash
 
 make cli-get | cli-analyze | cli-test
 make cli-run ARGS='upload ./file.txt'
 make cli-compile
+
+make release-preflight | release-notes-commits | release-worktree | release-smoke | release-selftest
 ```
 
 Worker:
@@ -143,9 +148,11 @@ npx wrangler deploy
 
 Release builds fail without `android/key.properties`. There is no debug-key fallback. `make android-keystore` creates a keystore (gitignored). Then copy `android/key.properties.example` to `android/key.properties` and fill in your passwords.
 
+Only run `make android-keystore` before the first Play upload. Once an upload key is published on Google Play, never generate a new keystore: restore the existing upload keystore, because Play rejects updates signed with a different key. See `docs/release.md`.
+
 ## Tests
 
-- `test/`: Flutter app tests (`test/widget_test.dart`, `test/share_flow_test.dart`, `test/odin_v3_app_test.dart`; `make test`).
+- `test/`: Flutter app tests (`test/widget_test.dart`, `test/share_flow_test.dart`, `test/odin_v3_app_test.dart`, `test/background_and_share_test.dart`; `make test`).
 - `packages/odin_core/test/`: core tests (`make cli-test`).
 - `packages/odin_cli/test/`: CLI tests (`cd packages/odin_cli && fvm dart test`).
 - `odin-worker/src/__tests__/`: worker tests (`npm test`).

@@ -50,8 +50,11 @@ it. Do not offload them to Boat. Run `(cd android && ./gradlew --stop)` after ev
 ## 0. Release worktree
 
 ```sh
-WT=$(tool/release/worktree.sh | tail -1) && cd "$WT"
+WT=$(tool/release/worktree.sh) && [ -d "$WT" ] && cd "$WT"
 ```
+
+Under `--skip-bump`, skip `worktree.sh`: it protects the uncommitted bump and would refuse. Go straight to
+the existing worktree: `WT="${ODIN_MAIN:-$HOME/Development/codenameakshay/odin}-release"; cd "$WT"`.
 
 It fetches, creates or resets `$MAIN-release` detached at `origin/main`, copies the keystore,
 `key.properties` and `odin-worker/wrangler.toml` from `$MAIN`, writes an empty `.env` (production API) and
@@ -64,8 +67,11 @@ Every later step runs in `$WT`.
 ## 1. Preflight
 
 ```sh
-make release-preflight ARGS="<--android-only|--ios-only|--worker-only, if given>"
+make release-preflight ARGS="<--android-only|--ios-only|--worker-only, if given> [--worker] [--skip-bump]"
 ```
+
+Pass `--worker` when `--worker` was given with `--android-only` or `--ios-only`. Pass `--skip-bump` when
+retrying a partial release (it allows the uncommitted `pubspec.yaml` and nothing else).
 
 Checks, each printed as PASS/FAIL, then one verdict line:
 git clean and `HEAD = origin/main`; `.env` has no non-production `API_URL`; tools on PATH; `gh` push
@@ -114,7 +120,7 @@ Plain text, no markdown. Never mention the worker, the API version, CI or refact
 Write the text to `build/release/notes.txt`, then:
 
 ```sh
-[ "$(wc -m < build/release/notes.txt)" -le 500 ] || echo "too long: rewrite it, never truncate"
+python3 -c 'import sys; n=len(open(sys.argv[1]).read().strip()); assert n<=500, f"{n} chars (>500)"' build/release/notes.txt
 python3 -c 'import json,sys; t=open(sys.argv[1]).read().strip(); json.dump([{"language":l,"text":t} for l in ("en-GB","en-US")], open(sys.argv[2],"w"))' \
   build/release/notes.txt build/release/notes-play.json
 ```
@@ -123,7 +129,7 @@ Both Play locales carry the same text, so it shows whichever language the listin
 
 ## 4. Worker
 
-Run when `worker_changed: yes`, `--worker` or `--worker-only`. Otherwise report "worker: unchanged".
+Run when `--worker`, `--worker-only`, or (`worker_changed: yes` and neither `--android-only` nor `--ios-only` was given). Otherwise report `worker: unchanged` (or `skipped`).
 
 ```sh
 (cd odin-worker && npx wrangler deploy)
@@ -141,7 +147,7 @@ Skip under `--ios-only` and `--worker-only`.
 make build-aab-release
 (cd android && ./gradlew --stop)
 AAB=build/app/outputs/bundle/release/app-release.aab
-bundletool dump manifest --bundle="$AAB" --xpath=/manifest/@android:versionCode   # must print $BUILD
+GOT=$(bundletool dump manifest --bundle="$AAB" --xpath=/manifest/@android:versionCode); [ "$GOT" = "$BUILD" ]
 gplay preflight --file "$AAB" --fail-on error
 ```
 
@@ -152,7 +158,7 @@ server token. Anything else (a public client id) is advisory: note it and contin
 TRACK=production; ROLL=()
 # --beta:         TRACK=internal
 # --rollout 0.2:  ROLL=(--rollout 0.2 --status inProgress)
-gplay release --package com.odin.odin --track "$TRACK" --bundle "$AAB" \
+gplay --profile splitfast release --package com.odin.odin --track "$TRACK" --bundle "$AAB" \
   --release-notes @build/release/notes-play.json "${ROLL[@]}" --wait --output json
 ```
 
@@ -166,8 +172,8 @@ finish the first release in Play Console.
 Skip under `--android-only` and `--worker-only`.
 
 ```sh
-make build-ipa-release 2>&1 | tee build/release/ipa.log   # tool/release/build_ipa.sh; checks CFBundleVersion == $BUILD
-IPA=$(tail -1 build/release/ipa.log); [ -f "$IPA" ] || echo "iOS build failed: read build/release/ipa.log"
+set -o pipefail; make build-ipa-release 2>&1 | tee build/release/ipa.log   # tool/release/build_ipa.sh; checks CFBundleVersion == $BUILD
+IPA=$(tail -1 build/release/ipa.log); [ -f "$IPA" ] || { echo "iOS build failed: read build/release/ipa.log"; false; }
 ```
 
 `build_ipa.sh` runs `flutter build ios --config-only`, archives and exports with
@@ -189,7 +195,7 @@ asc "${A[@]}" builds upload --app 6761715226 --ipa "$IPA" --wait
 asc "${A[@]}" versions list --app 6761715226 --platform IOS --output json > build/release/versions.json
 ```
 
-From `versions.json`, pick the version whose `appVersionState` (or `appStoreState`) is editable:
+`VID` is `data.id` (or `id`) in the `versions list` and `versions create` JSON. From `versions.json`, pick the version whose `appVersionState` (or `appStoreState`) is editable:
 `PREPARE_FOR_SUBMISSION`, `DEVELOPER_REJECTED`, `REJECTED`, `METADATA_REJECTED` or `INVALID_BINARY`.
 - One exists: `VID=<its id>`. If its `versionString` is not `$VERSION`, rename it:
   `asc "${A[@]}" versions update --version-id "$VID" --version "$VERSION"`.
@@ -207,6 +213,7 @@ asc "${A[@]}" apps info edit --app 6761715226 --version-id "$VID" --locale en-GB
 asc "${A[@]}" validate --app 6761715226 --version "$VERSION" --platform IOS --output json > build/release/validate.json
 ```
 
+Blocking errors are entries with error severity in `validate.json` (or a non-zero exit from `asc validate`).
 If `validate` reports blocking errors, do not submit. The build stays attached and on TestFlight; list
 the blockers in the summary (on the first launch the listing is a human item). Otherwise:
 
@@ -215,40 +222,62 @@ asc "${A[@]}" review submit --app 6761715226 --version-id "$VID" --build-number 
 asc "${A[@]}" review submit --app 6761715226 --version-id "$VID" --build-number "$BUILD" --confirm
 ```
 
-If the iOS build or upload fails after Android landed, build `$BUILD` is already used on Play: carry on to
-step 7 and report iOS as failed. Retry later with `/odin-release --ios-only --skip-bump`.
+If both stores are enabled and iOS fails after Play accepted `$BUILD`, **stop before step 7**. Do not
+commit, push, tag or create a GitHub release. Leave `pubspec.yaml` uncommitted in `$WT` (`worktree.sh`
+protects it), report Play as accepted and iOS as failed, and tell the owner to retry with
+`/odin-release --ios-only --skip-bump`, which runs step 7 once iOS succeeds.
 
 ## 7. Publish
 
-Run when at least one store accepted `$BUILD` in this run. Skip under `--worker-only`.
+Run only after **every enabled store accepted `$BUILD`**: Play and the App Store on a full run, the single
+enabled store on `--android-only` or `--ios-only`. Skip under `--worker-only`.
+
+If Android shipped (in this run, or earlier for this `$BUILD` when finishing a partial run with
+`--ios-only --skip-bump`) and not `--beta`, build the public APK and check its signing key **before**
+committing, pushing or tagging:
+
+```sh
+make build-apk-release && (cd android && ./gradlew --stop)
+APK="build/release/odin-$VERSION+$BUILD.apk"
+cp build/app/outputs/flutter-apk/app-release.apk "$APK" \
+  && "$(ls -d ~/Library/Android/sdk/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs "$APK" \
+    | grep -qi 'SHA-256 digest: a67b9e700ef1a5f5883fae5ffa6cc0f6f2c75d5808a789e0a3d8084a8bba93c4' \
+  && (cd build/release && shasum -a 256 "$(basename "$APK")" > "$(basename "$APK").sha256")
+```
+
+If that fails, stop: nothing is committed. Then commit only `pubspec.yaml`, discard the Flutter-rewritten
+files so a rebase is clean, push `main` first, and tag the commit that was pushed:
 
 ```sh
 git add pubspec.yaml
 git diff --cached --quiet || git commit -m "chore(release): $TAG"
-git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || git tag -a "$TAG" -m "Odin $VERSION ($BUILD)"
+git checkout -- .
+git push origin HEAD:main   # if rejected because main moved: git fetch origin && git rebase origin/main && git push origin HEAD:main
+# the tag must not already point at another commit
+if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+  [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)" ] || { echo "tag $TAG points elsewhere"; false; }
+else
+  git tag -a "$TAG" -m "Odin $VERSION ($BUILD)"
+fi
 git push origin "refs/tags/$TAG"
-git push origin HEAD:main
 ```
 
-The tag marks the exact source that shipped, so push it first. If `git push origin HEAD:main` is
-rejected because `main` moved, run `git fetch origin && git rebase origin/main && git push origin HEAD:main`.
 Never force.
 
-GitHub release with a public APK, only when Android shipped in this run. The APK is signed with the upload
-key and the Play install with the Play key; both are in `assetlinks.json`, so links open either one, but
-a user cannot update one from the other.
+GitHub release with the public APK:
+
+- Skip it entirely on `--beta`: internal and TestFlight builds never get a public release.
+- Skip it when Android did not ship (no APK).
+- Production at 100%: pass `--latest`. With `--rollout <fraction>`: pass `--prerelease --latest=false`.
+
+The APK is signed with the upload key and the Play install with the Play key; both are in
+`assetlinks.json`, so links open either one, but a user cannot update one from the other.
 
 ```sh
-make build-apk-release
-(cd android && ./gradlew --stop)
-APK="build/release/odin-$VERSION+$BUILD.apk"
-cp build/app/outputs/flutter-apk/app-release.apk "$APK"
-"$(ls -d ~/Library/Android/sdk/build-tools/* | tail -1)/apksigner" verify --print-certs "$APK" \
-  | grep -i 'SHA-256 digest: a67b9e700ef1a5f5883fae5ffa6cc0f6f2c75d5808a789e0a3d8084a8bba93c4'
-(cd build/release && shasum -a 256 "$(basename "$APK")" > "$(basename "$APK").sha256")
+LATEST=(--latest)                                   # --rollout: LATEST=(--prerelease --latest=false)
 gh release view "$TAG" --repo odinapp/odin >/dev/null 2>&1 || \
-  gh release create "$TAG" --repo odinapp/odin --title "Odin $VERSION ($BUILD)" \
-    --notes-file build/release/notes.txt --latest "$APK" "$APK.sha256"
+  gh release create "$TAG" --repo odinapp/odin --verify-tag --title "Odin $VERSION ($BUILD)" \
+    --notes-file build/release/notes.txt "${LATEST[@]}" "$APK" "$APK.sha256"
 ```
 
 ## 8. Summary

@@ -73,22 +73,55 @@ class MyApp extends StatefulWidget {
 
 class _MyAppState extends State<MyApp> {
   final _messenger = GlobalKey<ScaffoldMessengerState>();
+  ShareIntake? _shareIntake;
+  bool _waitingForRoute = false;
 
   @override
   void initState() {
     super.initState();
     if (!kIsWeb && Platform.isAndroid) {
-      // After the first frame the router is up and can take the upload page.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        ShareIntake(
-          openUpload: (files) =>
-              locator<AppRouter>().push(UploadRoute(uploadFiles: files)),
-          showMessage: (message) => _messenger.currentState?.showSnackBar(
-            SnackBar(content: Text(message)),
-          ),
-        ).start();
-      });
+      WidgetsBinding.instance.addPostFrameCallback((_) => _startShareIntake());
     }
+  }
+
+  // Wait for the first route so HomeRoute sits under a shared UploadRoute.
+  void _startShareIntake() {
+    if (!mounted || _shareIntake != null) return;
+    final router = locator<AppRouter>();
+    if (router.stack.isEmpty) {
+      if (!_waitingForRoute) {
+        _waitingForRoute = true;
+        router.addListener(_startShareIntake);
+      }
+      return;
+    }
+    if (_waitingForRoute) {
+      _waitingForRoute = false;
+      router.removeListener(_startShareIntake);
+    }
+    void showMessage(String message) =>
+        _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
+    _shareIntake = ShareIntake(
+      openUpload: (files) => openSharedUpload(
+        files: files,
+        hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
+        isOnUploadRoute: router.current.name == UploadRoute.name,
+        pushUpload: (f) => router.push(UploadRoute(uploadFiles: f)),
+        replaceUpload: (f) => router.replace(UploadRoute(uploadFiles: f)),
+        showMessage: showMessage,
+      ),
+      showMessage: showMessage,
+    )..start();
+  }
+
+  @override
+  void dispose() {
+    if (_waitingForRoute) {
+      _waitingForRoute = false;
+      locator<AppRouter>().removeListener(_startShareIntake);
+    }
+    _shareIntake?.dispose();
+    super.dispose();
   }
 
   @override

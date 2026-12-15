@@ -1,6 +1,7 @@
 package com.odin.odin
 
 import android.Manifest
+import android.content.ContentResolver
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -17,12 +18,117 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
-    private var shareChannel: MethodChannel? = null
-    private val copier = Executors.newSingleThreadExecutor()
-    private val main = Handler(Looper.getMainLooper())
+    companion object {
+        private const val MAX_SHARE_BYTES = 5L shl 30
+        private const val MAX_NAME_BYTES = 200
+        private const val MAX_EXT_BYTES = 20
 
-    /** Copied shares that Dart has not taken yet. Main thread only. */
-    private val pendingShares = mutableListOf<Map<String, String>>()
+        private val copier = Executors.newSingleThreadExecutor()
+        private val main = Handler(Looper.getMainLooper())
+
+        /** Copied shares that Dart has not taken yet. Main thread only. */
+        private val pendingShares = mutableListOf<Map<String, String>>()
+
+        /** The live share channel. Main thread only. */
+        private var activeShareChannel: MethodChannel? = null
+
+        private class ShareTooLargeException : Exception()
+
+        private fun sharesDir(cacheDir: File) = File(cacheDir, "shared")
+
+        /** Drops copies older than two days; an unfinished upload lives 24 hours. */
+        private fun cleanOldShares(cacheDir: File) {
+            val cutoff = System.currentTimeMillis() - 2 * 24 * 60 * 60 * 1000L
+            sharesDir(cacheDir).listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
+        }
+
+        private fun safeName(raw: String?): String {
+            val name = raw.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+                .map { if (it < ' ' || it == '\u007F') '_' else it }
+                .joinToString("")
+                .trim()
+            if (name.isEmpty() || name == "." || name == "..") return "shared-file"
+            if (name.toByteArray().size <= MAX_NAME_BYTES) return name
+            val dot = name.lastIndexOf('.')
+            val ext = if (dot > 0 && name.substring(dot).toByteArray().size <= MAX_EXT_BYTES) name.substring(dot) else ""
+            val budget = MAX_NAME_BYTES - ext.toByteArray().size
+            val stem = StringBuilder()
+            var used = 0
+            var i = 0
+            val full = name.removeSuffix(ext)
+            while (i < full.length) {
+                val part = String(Character.toChars(full.codePointAt(i)))
+                val bytes = part.toByteArray().size
+                if (used + bytes > budget) break
+                stem.append(part)
+                used += bytes
+                i += part.length
+            }
+            return stem.toString() + ext
+        }
+
+        /** Streams [uri] into its own folder under the cache, keeping its name. */
+        private fun copyShared(resolver: ContentResolver, cacheDir: File, pkg: String, uri: Uri): Map<String, String> {
+            // Never copy our own private files on another app's say-so:
+            // file:// paths and our own FileProvider are refused. A user id
+            // prefix (work profile shares) is not part of the authority.
+            val authority = uri.authority.orEmpty().substringAfterLast('@')
+            if (uri.scheme?.equals("content", ignoreCase = true) != true ||
+                authority.isEmpty() ||
+                authority.equals(pkg, ignoreCase = true) ||
+                authority.startsWith("$pkg.", ignoreCase = true)
+            ) {
+                return mapOf("error" to safeName(uri.lastPathSegment))
+            }
+            var name = safeName(uri.lastPathSegment)
+            var size: Long? = null
+            try {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
+                    if (it.moveToFirst()) {
+                        val nameIdx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = it.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0 && !it.isNull(nameIdx)) {
+                            name = safeName(it.getString(nameIdx))
+                        }
+                        if (sizeIdx >= 0 && !it.isNull(sizeIdx)) {
+                            size = it.getLong(sizeIdx)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            val known = size
+            if (known != null && known > MAX_SHARE_BYTES) return mapOf("tooLarge" to name)
+
+            val dir = File(sharesDir(cacheDir), UUID.randomUUID().toString())
+            return try {
+                dir.mkdirs()
+                val target = File(dir, name)
+                val buffer = ByteArray(1 shl 16)
+                var total = 0L
+                resolver.openInputStream(uri)!!.use { input ->
+                    target.outputStream().use { out ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > MAX_SHARE_BYTES) throw ShareTooLargeException()
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                }
+                mapOf("path" to target.path)
+            } catch (e: ShareTooLargeException) {
+                dir.deleteRecursively()
+                mapOf("tooLarge" to name)
+            } catch (e: Exception) {
+                dir.deleteRecursively() // A full disk leaves a partial copy.
+                mapOf("error" to name)
+            }
+        }
+    }
+
+    private var shareChannel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -38,6 +144,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+        activeShareChannel = shareChannel
 
         MethodChannel(messenger, "com.odin.odin/transfers").setMethodCallHandler { call, result ->
             try {
@@ -59,12 +166,26 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        super.cleanUpFlutterEngine(flutterEngine)
+        if (activeShareChannel === shareChannel) {
+            activeShareChannel = null
+            // The transfer runs in the Dart engine; the service must not outlive it.
+            TransferService.stop()
+        }
+        shareChannel = null
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // A recreated activity, or one reopened from Recents, gets its old
         // share intent again; only a fresh launch carries a new share.
         val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
-        if (savedInstanceState == null && !fromHistory) receiveShare(intent)
+        if (savedInstanceState == null) {
+            val appCacheDir = applicationContext.cacheDir
+            copier.execute { cleanOldShares(appCacheDir) }
+            if (!fromHistory) receiveShare(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -72,13 +193,8 @@ class MainActivity : FlutterActivity() {
         receiveShare(intent)
     }
 
-    override fun onDestroy() {
-        copier.shutdown()
-        super.onDestroy()
-    }
-
     private fun askForNotificationsOnce() {
-        if (Build.VERSION.SDK_INT < 33) return
+        if (Build.VERSION.SDK_INT < 33 || isFinishing || isDestroyed) return
         val prefs = getSharedPreferences("odin_transfers", MODE_PRIVATE)
         if (prefs.getBoolean("asked_notifications", false)) return
         prefs.edit().putBoolean("asked_notifications", true).apply()
@@ -93,70 +209,37 @@ class MainActivity : FlutterActivity() {
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
         val uris = sharedUris(intent)
+        val resolver = applicationContext.contentResolver
+        val appCacheDir = applicationContext.cacheDir
+        val pkg = packageName
         // Copy off the main thread: a shared video can be gigabytes.
         copier.execute {
-            cleanOldShares()
+            cleanOldShares(appCacheDir)
             // Shared text has no file; an empty name tells Dart so.
-            val results = if (uris.isEmpty()) listOf(mapOf("error" to "")) else uris.map { copyShared(it) }
+            val results =
+                if (uris.isEmpty()) listOf(mapOf("error" to ""))
+                else uris.map { copyShared(resolver, appCacheDir, pkg, it) }
             main.post {
                 pendingShares.addAll(results)
-                shareChannel?.invokeMethod("shared", null)
+                activeShareChannel?.invokeMethod("shared", null)
             }
         }
     }
 
     @Suppress("DEPRECATION")
-    private fun sharedUris(intent: Intent): List<Uri> = when (intent.action) {
-        Intent.ACTION_SEND -> listOfNotNull(
-            if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            else intent.getParcelableExtra(Intent.EXTRA_STREAM)
-        )
-        Intent.ACTION_SEND_MULTIPLE ->
-            (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            else intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM))?.filterNotNull().orEmpty()
-        else -> emptyList()
-    }
-
-    /** Streams [uri] into its own folder under the cache, keeping its name. */
-    private fun copyShared(uri: Uri): Map<String, String> {
-        val name = displayName(uri)
-        val dir = File(sharesDir(), UUID.randomUUID().toString())
-        return try {
-            // Never copy our own private files on another app's say-so:
-            // file:// paths and our own FileProvider are refused.
-            if (uri.scheme != "content" || uri.authority.orEmpty().startsWith(packageName)) {
-                throw SecurityException("refused $uri")
-            }
-            dir.mkdirs()
-            val target = File(dir, name)
-            contentResolver.openInputStream(uri)!!.use { input ->
-                target.outputStream().use { input.copyTo(it, 1 shl 16) }
-            }
-            mapOf("path" to target.path)
-        } catch (e: Exception) {
-            dir.deleteRecursively() // A full disk leaves a partial copy.
-            mapOf("error" to name)
+    private fun sharedUris(intent: Intent): List<Uri> {
+        val streams = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(
+                if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            )
+            Intent.ACTION_SEND_MULTIPLE ->
+                (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                else intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM))?.filterNotNull().orEmpty()
+            else -> emptyList()
         }
-    }
-
-    private fun displayName(uri: Uri): String {
-        val raw = try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                if (it.moveToFirst()) it.getString(0) else null
-            }
-        } catch (e: Exception) {
-            null
-        } ?: uri.lastPathSegment
-        // The name comes from another app: keep only a plain file name.
-        val name = raw?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
-        return if (name.isEmpty() || name == "." || name == "..") "shared-file" else name
-    }
-
-    private fun sharesDir() = File(cacheDir, "shared")
-
-    /** Drops copies older than two days; an unfinished upload lives 24 hours. */
-    private fun cleanOldShares() {
-        val cutoff = System.currentTimeMillis() - 2 * 24 * 60 * 60 * 1000L
-        sharesDir().listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
+        if (streams.isNotEmpty()) return streams
+        val clip = intent.clipData ?: return emptyList()
+        return (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
     }
 }

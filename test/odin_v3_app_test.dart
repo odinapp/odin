@@ -873,6 +873,118 @@ void main() {
       expect(host.calls, ['start:Uploading 0%:up', 'stop']);
     });
 
+    test('resumePendingUploads keeps the service up across uploads', () async {
+      await locator<core.OdinStorage>().savePendingUploads([
+        _makePending(id: _id1, secret: _secret1),
+        _makePending(id: _id2, secret: _secret2),
+      ]);
+      final ran = <String?>[];
+      final notifier = OdinNotifier(
+        transferHost: host,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onRunUpload: (job, _, _, _) async {
+            ran.add(job.id);
+            await pumpEventQueue();
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.unknown),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+
+      await notifier.resumePendingUploads();
+      expect(ran, [_id1, _id2]);
+      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(notifier.transfers.activeCount, 0);
+    });
+
+    test('resumePendingUploads without work never touches the host', () async {
+      await locator<core.OdinStorage>().savePendingUploads([
+        _makePending(id: _id1, secret: _secret1, finished: true),
+      ]);
+      final notifier = OdinNotifier(
+        transferHost: host,
+        repositoryFactory: (_) => _FakeOdinRepository(),
+      );
+      addTearDown(notifier.dispose);
+
+      await notifier.resumePendingUploads();
+      expect(host.calls, isEmpty);
+      expect(notifier.transfers.activeCount, 0);
+    });
+
+    test('hasForegroundTransfer tracks uploads and downloads only', () async {
+      final tmpDir = Directory.systemTemp.createTempSync('odin_fgs_flag_');
+      addTearDown(() => tmpDir.deleteSync(recursive: true));
+      await locator<core.OdinStorage>().savePendingUploads([
+        _makePending(id: _id2, secret: _secret2),
+      ]);
+      final uploadStarted = Completer<void>();
+      final downloadStarted = Completer<void>();
+      final downloadGate = Completer<void>();
+      final resumeStarted = Completer<void>();
+      final resumeGate = Completer<void>();
+      final notifier = OdinNotifier(
+        transferHost: host,
+        saveDirProvider: () async => tmpDir.path,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+            if (job.id == _id2) {
+              resumeStarted.complete();
+              await resumeGate.future;
+            } else {
+              job.id = _id1;
+              await onJobUpdate?.call(job);
+              uploadStarted.complete();
+              await cancelToken!.whenCancel;
+            }
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.cancelled),
+            );
+          },
+          onDownload: (code, saveDir, _, _, _) async {
+            downloadStarted.complete();
+            await downloadGate.future;
+            return core.Success(
+              core.DownloadResult(
+                path: '$saveDir/photo.jpg',
+                extracted: false,
+                info: _sampleFileInfo(),
+              ),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+      expect(notifier.hasForegroundTransfer, isFalse);
+
+      final upload = notifier.upload([tempFile()]);
+      await uploadStarted.future;
+      expect(notifier.hasForegroundTransfer, isTrue);
+      notifier.cancelCurrentRequest();
+      await upload;
+      expect(notifier.hasForegroundTransfer, isFalse);
+
+      await notifier.refreshPendingUploads();
+      final resume = notifier.resumeUpload(
+        notifier.pendingItems.firstWhere((u) => u.id == _id2),
+      );
+      await resumeStarted.future;
+      expect(notifier.transfers.activeCount, 1);
+      expect(notifier.hasForegroundTransfer, isFalse);
+      resumeGate.complete();
+      await resume;
+
+      await notifier.lookUp(_sampleLink);
+      final download = notifier.download();
+      await downloadStarted.future;
+      expect(notifier.hasForegroundTransfer, isTrue);
+      downloadGate.complete();
+      await download;
+      expect(notifier.hasForegroundTransfer, isFalse);
+    });
+
     test('a download starts and stops the service, success or not', () async {
       final tmpDir = Directory.systemTemp.createTempSync('odin_fgs_dl_');
       addTearDown(() => tmpDir.deleteSync(recursive: true));

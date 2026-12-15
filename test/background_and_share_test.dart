@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/services/share_intake.dart';
 import 'package:odin/services/transfer_tracker.dart';
@@ -18,8 +22,86 @@ class FakeTransferHost implements TransferHost {
   Future<void> stop() async => calls.add('stop');
 }
 
+/// Each `start` stays pending until its completer in [starts] is finished.
+class ScriptedTransferHost extends FakeTransferHost {
+  final starts = <Completer<void>>[];
+
+  @override
+  Future<void> start(String text, {required bool upload}) {
+    calls.add('start:$text:${upload ? 'up' : 'down'}');
+    final completer = Completer<void>();
+    starts.add(completer);
+    return completer.future;
+  }
+}
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   group('TransferTracker', () {
+    test('platformHost is Android only and never on the web', () {
+      expect(TransferTracker.platformHost(isWeb: true), isNull);
+      expect(
+        TransferTracker.platformHost(isWeb: true, isAndroid: true),
+        isNull,
+      );
+      expect(
+        TransferTracker.platformHost(isWeb: false, isAndroid: true),
+        isA<AndroidTransferHost>(),
+      );
+      expect(
+        TransferTracker.platformHost(isWeb: false, isAndroid: false),
+        isNull,
+      );
+    });
+
+    test('a failed start retries start, not update', () async {
+      final host = ScriptedTransferHost();
+      final tracker = TransferTracker(host);
+      final t = tracker.begin(upload: true);
+      host.starts.single.completeError(StateError('background'));
+      await pumpEventQueue();
+
+      tracker.progress(t, 50, 100);
+      expect(host.calls, ['start:Uploading 0%:up', 'start:Uploading 50%:up']);
+
+      host.starts.last.complete();
+      await pumpEventQueue();
+      tracker.progress(t, 60, 100);
+      expect(host.calls.last, 'update:Uploading 60%:up');
+    });
+
+    test('a stale failed start does not clear a newer transfer', () async {
+      final host = ScriptedTransferHost();
+      final tracker = TransferTracker(host);
+      final a = tracker.begin(upload: true);
+      tracker.end(a);
+      final b = tracker.begin(upload: true);
+      expect(host.calls, [
+        'start:Uploading 0%:up',
+        'stop',
+        'start:Uploading 0%:up',
+      ]);
+
+      host.starts.first.completeError(StateError('late'));
+      await pumpEventQueue();
+      tracker.progress(b, 50, 100);
+      expect(host.calls.last, 'update:Uploading 50%:up');
+    });
+
+    test('bad progress cannot corrupt the combined total', () {
+      final host = FakeTransferHost();
+      final tracker = TransferTracker(host);
+      final a = tracker.begin(upload: true);
+      final b = tracker.begin(upload: true);
+      tracker.progress(a, 50, 100);
+      expect(host.calls.last, 'update:Uploading 50%:up');
+
+      tracker.progress(b, 0, 0);
+      tracker.progress(b, -20, -5);
+      expect(host.calls, ['start:Uploading 0%:up', 'update:Uploading 50%:up']);
+    });
+
     test('starts with the first transfer and stops after the last', () {
       final host = FakeTransferHost();
       final tracker = TransferTracker(host);
@@ -151,6 +233,193 @@ void main() {
       route(const []);
       expect(opened, isEmpty);
       expect(messages, isEmpty);
+    });
+
+    test('names one file that is too large', () {
+      route([
+        {'tooLarge': 'big.mov'},
+      ]);
+      expect(opened, isEmpty);
+      expect(messages, ['big.mov is too large to send.']);
+    });
+
+    test('counts several files that are too large', () {
+      route([
+        {'tooLarge': 'a.mov'},
+        {'tooLarge': 'b.mov'},
+      ]);
+      expect(opened, isEmpty);
+      expect(messages, ['2 files are too large to send.']);
+    });
+
+    test('sends the rest when one file is too large', () {
+      route([
+        {'path': '/cache/shared/a/photo.jpg'},
+        {'tooLarge': 'big.mov'},
+      ]);
+      expect(opened, [
+        ['/cache/shared/a/photo.jpg'],
+      ]);
+      expect(messages, ['big.mov is too large to send. Sending the rest.']);
+    });
+
+    test('combines unreadable and too large files', () {
+      route([
+        {'error': 'a.mov'},
+        {'tooLarge': 'big.mov'},
+      ]);
+      expect(messages, [
+        "Couldn't read a.mov. Try picking it in Odin instead. "
+            'big.mov is too large to send.',
+      ]);
+
+      messages.clear();
+      route([
+        {'path': '/cache/shared/a/photo.jpg'},
+        {'error': 'a.mov'},
+        {'error': 'b.mov'},
+        {'tooLarge': 'c.mov'},
+        {'tooLarge': 'd.mov'},
+      ]);
+      expect(messages, [
+        "Couldn't read 2 files. 2 files are too large to send. "
+            'Sending the rest.',
+      ]);
+    });
+  });
+
+  group('openSharedUpload', () {
+    final files = [File('/cache/shared/a/photo.jpg')];
+    late List<String> events;
+
+    void open({required bool busy, required bool onUpload}) => openSharedUpload(
+      files: files,
+      hasForegroundTransfer: busy,
+      isOnUploadRoute: onUpload,
+      pushUpload: (_) => events.add('push'),
+      replaceUpload: (_) => events.add('replace'),
+      showMessage: events.add,
+    );
+
+    setUp(() => events = []);
+
+    test('blocks while a transfer runs', () {
+      open(busy: true, onUpload: true);
+      open(busy: true, onUpload: false);
+      expect(events, [
+        'Finish the current transfer before sharing more files.',
+        'Finish the current transfer before sharing more files.',
+      ]);
+    });
+
+    test('replaces an idle upload page', () {
+      open(busy: false, onUpload: true);
+      expect(events, ['replace']);
+    });
+
+    test('pushes the upload page otherwise', () {
+      open(busy: false, onUpload: false);
+      expect(events, ['push']);
+    });
+  });
+
+  group('ShareIntake', () {
+    const channel = MethodChannel('test/odin_share');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late List<List<String>> opened;
+    late List<String> messages;
+    late int takes;
+
+    ShareIntake intake() => ShareIntake(
+      channel: channel,
+      openUpload: (files) => opened.add([for (final f in files) f.path]),
+      showMessage: messages.add,
+    );
+
+    Future<void> platformShared() => messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(const MethodCall('shared')),
+      (_) {},
+    );
+
+    setUp(() {
+      opened = [];
+      messages = [];
+      takes = 0;
+    });
+    tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    test('cold start delivers files to openUpload', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        takes++;
+        return [
+          {'path': '/cache/shared/a/photo.jpg'},
+        ];
+      });
+      final shareIntake = intake()..start();
+      addTearDown(shareIntake.dispose);
+      await pumpEventQueue();
+
+      expect(takes, 1);
+      expect(opened, [
+        ['/cache/shared/a/photo.jpg'],
+      ]);
+    });
+
+    test('a warm start share triggers another take', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        takes++;
+        return takes == 1
+            ? <Map>[]
+            : [
+                {'path': '/cache/shared/b/notes.pdf'},
+              ];
+      });
+      final shareIntake = intake()..start();
+      addTearDown(shareIntake.dispose);
+      await pumpEventQueue();
+      expect(opened, isEmpty);
+
+      await platformShared();
+      await pumpEventQueue();
+      expect(takes, 2);
+      expect(opened, [
+        ['/cache/shared/b/notes.pdf'],
+      ]);
+    });
+
+    test('a missing plugin or platform error is caught', () async {
+      final shareIntake = intake()..start();
+      addTearDown(shareIntake.dispose);
+      await pumpEventQueue();
+
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        takes++;
+        throw PlatformException(code: 'broken');
+      });
+      await platformShared();
+      await pumpEventQueue();
+
+      expect(takes, 1);
+      expect(opened, isEmpty);
+      expect(messages, isEmpty);
+    });
+
+    test('dispose clears the handler', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        takes++;
+        return <Map>[];
+      });
+      intake()
+        ..start()
+        ..dispose();
+      await pumpEventQueue();
+      expect(takes, 1);
+
+      await platformShared();
+      await pumpEventQueue();
+      expect(takes, 1);
     });
   });
 }

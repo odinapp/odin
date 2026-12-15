@@ -7,12 +7,17 @@ import 'package:odin/services/logger.dart';
 /// cache and holds the results until Dart takes them, so a share that lands
 /// before Flutter is ready (cold start) waits instead of getting lost.
 class ShareIntake {
-  ShareIntake({required this.openUpload, required this.showMessage});
+  ShareIntake({
+    required this.openUpload,
+    required this.showMessage,
+    MethodChannel? channel,
+  }) : _channel = channel ?? _defaultChannel;
 
   final void Function(List<File> files) openUpload;
   final void Function(String message) showMessage;
+  final MethodChannel _channel;
 
-  static const _channel = MethodChannel('com.odin.odin/share');
+  static const _defaultChannel = MethodChannel('com.odin.odin/share');
 
   /// Call once the router is up. Takes anything shared so far, then every
   /// share that arrives later (warm start).
@@ -22,6 +27,8 @@ class ShareIntake {
     });
     _take();
   }
+
+  void dispose() => _channel.setMethodCallHandler(null);
 
   Future<void> _take() async {
     try {
@@ -33,8 +40,9 @@ class ShareIntake {
   }
 }
 
-/// Each item is `{path}` for a copied file or `{error: name}` for one that
-/// couldn't be read (an empty name: shared text, not a file).
+/// Each item is `{path}` for a copied file, `{error: name}` for one that
+/// couldn't be read (an empty name: shared text, not a file), or
+/// `{tooLarge: name}` for one over the size limit.
 void routeSharedItems(
   List<Map> items, {
   required void Function(List<File> files) openUpload,
@@ -49,18 +57,52 @@ void routeSharedItems(
     for (final item in items)
       if (item['error'] case final String name) name,
   ];
-  if (failed.isNotEmpty) {
-    showMessage(_failureMessage(failed, sentRest: files.isNotEmpty));
+  final tooLarge = [
+    for (final item in items)
+      if (item['tooLarge'] case final String name) name,
+  ];
+  if (failed.isNotEmpty || tooLarge.isNotEmpty) {
+    showMessage(_failureMessage(failed, tooLarge, sentRest: files.isNotEmpty));
   }
   if (files.isNotEmpty) openUpload(files);
 }
 
-String _failureMessage(List<String> failed, {required bool sentRest}) {
+String _failureMessage(
+  List<String> failed,
+  List<String> tooLarge, {
+  required bool sentRest,
+}) {
   final rest = sentRest ? ' Sending the rest.' : '';
-  if (failed.length == 1) {
-    final name = failed.single;
-    if (name.isEmpty) return 'Odin can only send files.$rest';
-    return "Couldn't read $name. Try picking it in Odin instead.$rest";
+  final parts = [
+    if (failed.length == 1)
+      failed.single.isEmpty
+          ? 'Odin can only send files.'
+          : "Couldn't read ${failed.single}. Try picking it in Odin instead."
+    else if (failed.length > 1)
+      "Couldn't read ${failed.length} files.",
+    if (tooLarge.length == 1)
+      '${tooLarge.single} is too large to send.'
+    else if (tooLarge.length > 1)
+      '${tooLarge.length} files are too large to send.',
+  ];
+  return '${parts.join(' ')}$rest';
+}
+
+/// Routes shared files to the upload page: never over a running transfer,
+/// and an open upload page is replaced instead of stacked.
+void openSharedUpload({
+  required List<File> files,
+  required bool hasForegroundTransfer,
+  required bool isOnUploadRoute,
+  required void Function(List<File> files) pushUpload,
+  required void Function(List<File> files) replaceUpload,
+  required void Function(String message) showMessage,
+}) {
+  if (hasForegroundTransfer) {
+    showMessage('Finish the current transfer before sharing more files.');
+  } else if (isOnUploadRoute) {
+    replaceUpload(files);
+  } else {
+    pushUpload(files);
   }
-  return "Couldn't read ${failed.length} files.$rest";
 }

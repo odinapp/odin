@@ -19,6 +19,12 @@ echo "smoke ok: /d/AAAAAAAA is 200 with the page CSP"
 
 if [ "${SMOKE_SKIP_ASSETLINKS:-0}" != 1 ]; then
   al=$(curl -sS -m 20 "$BASE/.well-known/assetlinks.json") || fail "assetlinks: request failed"
-  grep -q '"package_name":"com.odin.odin"' <<<"$al" || fail "assetlinks: com.odin.odin missing: ${al:0:200}"
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+ok = any(e.get("target", {}).get("package_name") == "com.odin.odin"
+         and e.get("target", {}).get("sha256_cert_fingerprints")
+         for e in d)
+sys.exit(0 if ok else 1)' "$al" 2>/dev/null || fail "assetlinks: com.odin.odin with fingerprints missing: ${al:0:200}"
   echo "smoke ok: assetlinks.json lists com.odin.odin"
 fi

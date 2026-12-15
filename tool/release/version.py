@@ -25,7 +25,9 @@ PLAY_PACKAGE = "com.odin.odin"
 ASC_APP_ID = "6761715226"
 ASC_PROFILE = "prism"
 
-VERSION_LINE = re.compile(r"^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)\s*$", re.M)
+PLAY_PROFILE = os.environ.get("GPLAY_PROFILE", "splitfast")
+
+VERSION_LINE = re.compile(r"^version:[ \t]*(\d+)\.(\d+)\.(\d+)\+(\d+)[ \t]*$", re.M)
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 
@@ -42,7 +44,11 @@ def bump(marketing, kind, explicit=None):
         m = SEMVER.match(explicit)
         if not m:
             raise ValueError(f"--version must be X.Y.Z, got {explicit!r}")
-        return tuple(map(int, m.groups()))
+        target = tuple(map(int, m.groups()))
+        if target < marketing:
+            raise ValueError(
+                f"--version {explicit} is lower than current {marketing[0]}.{marketing[1]}.{marketing[2]}")
+        return target
     major, minor, patch = marketing
     if kind == "major":
         return (major + 1, 0, 0)
@@ -95,7 +101,8 @@ def _run_json(cmd):
 
 
 def query_play():
-    return max_play_version_code(_run_json(["gplay", "status", "--package", PLAY_PACKAGE]))
+    return max_play_version_code(_run_json(
+        ["gplay", "--profile", PLAY_PROFILE, "status", "--package", PLAY_PACKAGE]))
 
 
 def query_asc():
@@ -113,8 +120,14 @@ def store_arg(value, query):
     return query()
 
 
-def cmd_plan(args):
-    with open(PUBSPEC) as f:
+def tag_exists(tag, repo_dir=ROOT):
+    return subprocess.run(
+        ["git", "-C", repo_dir, "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+        capture_output=True).returncode == 0
+
+
+def cmd_plan(args, pubspec_path=PUBSPEC, repo_dir=ROOT):
+    with open(pubspec_path) as f:
         text = f.read()
     marketing, build = parse_pubspec(text)
     current = "%d.%d.%d+%d" % (*marketing, build)
@@ -128,6 +141,9 @@ def cmd_plan(args):
     else:
         kind = "major" if args.major else "minor" if args.minor else "patch"
         version, nb = bump(marketing, kind, args.version), next_build(build, [play, asc])
+    full = "%d.%d.%d+%d" % (*version, nb)
+    if not args.skip_bump and tag_exists(f"v{full}", repo_dir):
+        raise RuntimeError(f"tag v{full} already exists")
     plan = {
         "current": current,
         "version": "%d.%d.%d" % version,
@@ -138,7 +154,7 @@ def cmd_plan(args):
         "written": False,
     }
     if args.write and plan["full"] != current:
-        with open(PUBSPEC, "w") as f:
+        with open(pubspec_path, "w") as f:
             f.write(write_pubspec(text, version, nb))
         plan["written"] = True
     print(json.dumps(plan))
@@ -181,7 +197,71 @@ def self_test():
         raise AssertionError("missing version must raise")
     except ValueError:
         pass
+    # A blank line after `version:` must survive (\s* used to swallow it).
+    blank = "name: odin\n# version: 9.9.9+9\nversion: 1.0.0+6\n\nenvironment:\n"
+    assert parse_pubspec(blank) == ((1, 0, 0), 6)
+    out = write_pubspec(blank, (1, 0, 1), 10)
+    assert "\nversion: 1.0.1+10\n\nenvironment:\n" in out
+    assert out.count("\n") == blank.count("\n")
+    # --version: no downgrade, same marketing version is fine.
+    try:
+        bump((1, 2, 0), "patch", "1.1.9")
+        raise AssertionError("downgrade must raise")
+    except ValueError:
+        pass
+    assert bump((1, 2, 0), "patch", "1.2.0") == (1, 2, 0)
+    assert store_arg("none", lambda: 4) is None
+    assert store_arg("7", lambda: 4) == 7
+    assert store_arg(None, lambda: 4) == 4
+    _self_test_plan(blank)
     print("version.py self-test: ok")
+
+
+def _self_test_plan(blank):
+    """End-to-end cmd_plan in a throwaway git repo."""
+    import contextlib
+    import io
+    import tempfile
+
+    def args(**kw):
+        d = dict(patch=False, minor=False, major=False, version=None,
+                 skip_bump=False, play=None, asc="none", write=False)
+        d.update(kw)
+        return argparse.Namespace(**d)
+
+    def plan(a, path, repo):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_plan(a, pubspec_path=path, repo_dir=repo)
+
+    def git(repo, *a):
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                       check=True, capture_output=True)
+
+    def raises(exc, fn):
+        try:
+            fn()
+        except exc:
+            return
+        raise AssertionError(f"{exc.__name__} expected")
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "pubspec.yaml")
+        with open(path, "w") as f:
+            f.write(blank)
+        git(d, "init", "-q")
+        git(d, "add", "pubspec.yaml")
+        git(d, "commit", "-q", "-m", "init")
+        plan(args(play="9", write=True), path, d)
+        with open(path) as f:
+            got = f.read()
+        assert "\nversion: 1.0.1+10\n\nenvironment:\n" in got, got
+        assert got.count("\n") == blank.count("\n")
+        plan(args(skip_bump=True, play="10"), path, d)
+        raises(RuntimeError, lambda: plan(args(skip_bump=True, play="11"), path, d))
+        git(d, "tag", "v1.0.1+10")
+        with open(path, "w") as f:
+            f.write(blank)
+        raises(RuntimeError, lambda: plan(args(play="9"), path, d))
 
 
 def main():

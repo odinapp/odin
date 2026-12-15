@@ -14,7 +14,7 @@ ifneq (,$(filter cli-run,$(MAKECMDGOALS)))
   endif
 endif
 
-.PHONY: help get analyze analyze-strict test check
+.PHONY: help get analyze analyze-strict test check build-ipa-release release-preflight release-notes-commits release-worktree release-smoke release-selftest
 .DEFAULT_GOAL := help
 
 help: ## Show this help

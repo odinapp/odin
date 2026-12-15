@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Create (or reset) the release worktree at origin/main and copy the gitignored release files into it.
-#   tool/release/worktree.sh            prints the worktree path on the last line
+#   tool/release/worktree.sh            prints only the worktree path on stdout
 # Env: ODIN_MAIN (main checkout), ODIN_RELEASE_WT (worktree path, default "$ODIN_MAIN-release").
 # Never prints key.properties. Refuses to reset a worktree with uncommitted or unpushed work.
 set -euo pipefail
@@ -24,11 +24,13 @@ for f in android/odin-release.keystore android/key.properties; do
   cp -p "$MAIN/$f" "$WT/$f"
   chmod 600 "$WT/$f"
 done
-[ "$(sed -n 's/^storeFile=//p' "$WT/android/key.properties")" = "odin-release.keystore" ] \
+[ "$(sed -n 's/^storeFile=//p' "$WT/android/key.properties" | tr -d '\r ')" = "odin-release.keystore" ] \
   || die "android/key.properties storeFile must be odin-release.keystore (Gradle resolves it from android/)"
-[ -f "$MAIN/odin-worker/wrangler.toml" ] && cp -p "$MAIN/odin-worker/wrangler.toml" "$WT/odin-worker/wrangler.toml"
+if [ -f "$MAIN/odin-worker/wrangler.toml" ]; then cp -p "$MAIN/odin-worker/wrangler.toml" "$WT/odin-worker/wrangler.toml"; fi
 : > "$WT/.env"   # empty .env: the app falls back to the production API_URL
-(cd "$WT/odin-worker" && npm ci --silent >/dev/null)
+if [ -f "$WT/odin-worker/package.json" ]; then
+  (cd "$WT/odin-worker" && npm ci --no-audit --no-fund >/dev/null)   # stdout stays clean: only $WT is printed
+fi
 [ "$(git -C "$WT" status --short --ignored android/key.properties android/odin-release.keystore | grep -c '^!!')" = 2 ] \
   || die "key files are not gitignored in $WT"
 echo "$WT"

@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:odin/services/logger.dart';
 
@@ -41,6 +43,13 @@ class TransferTracker {
   final TransferHost? _host;
   final _active = <Object, _Transfer>{};
   String? _shown;
+  var _epoch = 0;
+
+  /// The Android foreground service host; null on web and other platforms.
+  static TransferHost? platformHost({bool isWeb = kIsWeb, bool? isAndroid}) =>
+      (!isWeb && (isAndroid ?? Platform.isAndroid))
+      ? AndroidTransferHost()
+      : null;
 
   int get activeCount => _active.length;
 
@@ -56,8 +65,8 @@ class TransferTracker {
     final t = _active[handle];
     if (t == null) return;
     t
-      ..done = done
-      ..total = total;
+      ..done = done < 0 ? 0 : done
+      ..total = total < 0 ? 0 : total;
     _sync();
   }
 
@@ -86,6 +95,7 @@ class TransferTracker {
     if (host == null) return;
     if (_active.isEmpty) {
       if (_shown == null) return;
+      ++_epoch;
       _shown = null;
       _call(host.stop());
       return;
@@ -101,17 +111,26 @@ class TransferTracker {
     if (text == _shown) return;
     final first = _shown == null;
     _shown = text;
-    _call(
-      first
-          ? host.start(text, upload: upload)
-          : host.update(text, upload: upload),
-    );
+    if (first) {
+      final epoch = ++_epoch;
+      _call(
+        host.start(text, upload: upload),
+        onError: () {
+          if (_epoch == epoch && _active.isNotEmpty) _shown = null;
+        },
+      );
+    } else {
+      _call(host.update(text, upload: upload));
+    }
   }
 
   // Calls go out in order over one channel. A failed start (Android won't
   // start a foreground service from the background) only loses the
-  // notification; the transfer runs on while the app stays open.
-  void _call(Future<void> call) => unawaited(
-    call.catchError((Object e) => logger.w('[transfers] host call failed: $e')),
+  // notification; the next progress tick retries it.
+  void _call(Future<void> call, {VoidCallback? onError}) => unawaited(
+    call.catchError((Object e) {
+      logger.w('[transfers] host call failed: $e');
+      onError?.call();
+    }),
   );
 }

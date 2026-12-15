@@ -17,7 +17,11 @@ on `main`, the tag and the GitHub release.
    before the stores.
 6. Builds the app bundle and uploads it to Play `production` at 100%.
 7. Builds the signed ipa, uploads it, and submits the App Store version for review with automatic release.
-8. Commits `chore(release): vX.Y.Z+N`, tags it, pushes, and publishes a GitHub release with the APK.
+8. Runs only after every enabled store accepted the build. It builds and checks the release APK, commits
+   `chore(release): vX.Y.Z+N`, pushes `main`, tags it, and publishes a GitHub release with the APK.
+   `--beta` skips the GitHub release. `--rollout` publishes it as a prerelease (`--latest=false`).
+   If one store fails after the other accepted the build, nothing is committed: fix it and run
+   `/odin-release --ios-only --skip-bump` (or `--android-only --skip-bump`).
 
 Common variations:
 
@@ -54,8 +58,9 @@ make release-worktree        # prints the worktree path; cd there
 make release-preflight
 make release-notes-commits
 python3 tool/release/version.py plan --write
+(cd odin-worker && npx wrangler deploy)   # only if the worker changed
+make release-smoke           # production worker checks; stop here if it fails
 make build-aab-release && make build-ipa-release
-make release-smoke           # production worker checks
 make release-selftest        # offline self-check of tool/release
 ```
 
