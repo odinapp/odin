@@ -38,7 +38,6 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "D:\Desktop\Ubuntu\odin\build\windows\runner\Release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "D:\Desktop\Ubuntu\odin\build\windows\runner\Release\bitsdojo_window_windows_plugin.lib"; DestDir: "{app}"; Flags: ignoreversion
-Source: "D:\Desktop\Ubuntu\odin\build\windows\runner\Release\desktop_drop_plugin.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "D:\Desktop\Ubuntu\odin\build\windows\runner\Release\flutter_windows.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "D:\Desktop\Ubuntu\odin\build\windows\runner\Release\odin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "D:\Desktop\Ubuntu\odin\build\windows\runner\Release\odin.exp"; DestDir: "{app}"; Flags: ignoreversion

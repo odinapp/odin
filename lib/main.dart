@@ -67,64 +67,6 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> {
-  void initDynamicLinks() async {
-    // final toast = locator<ToastService>();
-    // final fileNotifier = context.read<FileNotifier>();
-
-    // FirebaseDynamicLinks.instance.onLink.listen(
-    //   (PendingDynamicLinkData? dynamicLink) async {
-    //     final Uri? deepLink = dynamicLink?.link;
-    //     if (deepLink != null) {
-    //       if (deepLink.pathSegments.isNotEmpty) {
-    //         if (deepLink.pathSegments[0] == "files") {
-    //           logger.i(deepLink.pathSegments.last);
-    //           final String token = deepLink.pathSegments.last;
-    //           final filePath = await fileNotifier.getFileFromToken(token.trim());
-    //           if (Platform.isWindows || Platform.isMacOS) {
-    //             launchUrlString(filePath);
-    //           } else {
-    //             toast.showMobileToast("Files saved in Downloads.");
-    //             await OpenFile.open(filePath);
-    //           }
-    //         }
-    //       }
-    //     }
-    //   },
-    //   onError: (e) async {
-    //     logger.e(e.message, e);
-    //   },
-    // );
-
-    // final PendingDynamicLinkData? data = await FirebaseDynamicLinks.instance.getInitialLink();
-    // final Uri? deepLink = data?.link;
-
-    // if (deepLink != null) {
-    //   if (deepLink.pathSegments.isNotEmpty) {
-    //     if (deepLink.pathSegments[0] == "files") {
-    //       logger.i(deepLink.pathSegments.last);
-    //       final String token = deepLink.pathSegments.last;
-    //       final filePath = await fileNotifier.getFileFromToken(token.trim());
-    //       if (Platform.isWindows || Platform.isMacOS) {
-    //         launchUrlString(filePath);
-    //       } else {
-    //         toast.showMobileToast("Files saved in Downloads.");
-    //         await OpenFile.open(filePath);
-    //       }
-    //     }
-    //   }
-    // }
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    if (!kIsWeb) {
-      if (Platform.isAndroid || Platform.isIOS) {
-        initDynamicLinks();
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final OTheme theme = locator<OTheme>();
