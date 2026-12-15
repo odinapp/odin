@@ -100,6 +100,7 @@ Short screen captures of the same flows live in [`docs/videos/`](docs/videos/) (
 - Android App Links support in the app: `https://odin.prismwalls.com/d/<ID>#<SECRET>` opens the download page with the link prefilled (once the worker serves `/.well-known/assetlinks.json`)
 - Preview of the decrypted file name, size and file list before downloading
 - Upload/download progress; an upload interrupted or killed resumes where it stopped
+- Android: transfers keep running in the background (foreground service with a progress notification), and Odin shows up in the share sheet for any files
 - Uploads expire (24 hours on the free tier, max 100 MiB) and can be deleted early from "Your uploads"
 
 ## Getting Started

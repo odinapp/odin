@@ -8,6 +8,7 @@ import 'package:odin/amenities/app_info/amenity.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
+import 'package:odin/services/transfer_tracker.dart';
 import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:path_provider/path_provider.dart';
@@ -23,12 +24,19 @@ class OdinNotifier with ChangeNotifier {
     core.OdinRepository Function(core.OdinClientConfig config)?
     repositoryFactory,
     Future<String> Function()? saveDirProvider,
+    TransferHost? transferHost,
   }) : _repositoryFactory = repositoryFactory,
-       _saveDirProvider = saveDirProvider;
+       _saveDirProvider = saveDirProvider,
+       transfers = TransferTracker(
+         transferHost ?? (Platform.isAndroid ? AndroidTransferHost() : null),
+       );
 
   final core.OdinRepository Function(core.OdinClientConfig config)?
   _repositoryFactory;
   final Future<String> Function()? _saveDirProvider;
+
+  /// Keeps Android's foreground service up while anything transfers.
+  final TransferTracker transfers;
 
   double _progress = 0;
   int _progressPercentage = 0;
@@ -221,6 +229,7 @@ class OdinNotifier with ChangeNotifier {
     uploadResult = null;
     uploadFailure = null;
     apiStatus = ApiStatus.loading;
+    final transfer = transfers.begin(upload: true);
 
     core.OdinRepository? repo;
     core.UploadJob? preparedJob;
@@ -253,6 +262,7 @@ class OdinNotifier with ChangeNotifier {
             activeRepo,
             value,
             cancel,
+            transfer: transfer,
             runFuture: done.future,
             onProgress: (sent, total) {
               if (cancel == _cancelToken) {
@@ -273,6 +283,7 @@ class OdinNotifier with ChangeNotifier {
         ),
       );
     } finally {
+      transfers.end(transfer);
       repo?.close();
       final id = preparedJob?.id;
       if (id != null && _runFutures[id] == done.future) {
@@ -314,6 +325,7 @@ class OdinNotifier with ChangeNotifier {
     core.OdinRepository repo,
     core.UploadJob job,
     CancelToken cancel, {
+    required Object transfer,
     DateTime? createdAt,
     Future<void>? runFuture,
     void Function(int done, int total)? onProgress,
@@ -339,6 +351,7 @@ class OdinNotifier with ChangeNotifier {
           if (id != null && total > 0) {
             _runningProgress[id] = (done / total).clamp(0.0, 1.0);
           }
+          transfers.progress(transfer, done, total);
           onProgress?.call(done, total);
           notifyListeners();
         },
@@ -491,6 +504,7 @@ class OdinNotifier with ChangeNotifier {
     _running[u.id] = cancel;
     _runFutures[u.id] = done.future;
     notifyListeners();
+    final transfer = transfers.begin(upload: true);
 
     core.OdinRepository? repo;
     try {
@@ -502,6 +516,7 @@ class OdinNotifier with ChangeNotifier {
         repo,
         job,
         cancel,
+        transfer: transfer,
         createdAt: u.createdAt,
         runFuture: done.future,
       );
@@ -514,6 +529,7 @@ class OdinNotifier with ChangeNotifier {
       logger.d('[OdinNotifier]: resume ${u.id} failed: $e');
       return core.OdinFailure(core.OdinFailureReason.unknown, message: '$e');
     } finally {
+      transfers.end(transfer);
       repo?.close();
       if (_running[u.id] == cancel) {
         _running.remove(u.id);
@@ -634,6 +650,7 @@ class OdinNotifier with ChangeNotifier {
     downloadResult = null;
     downloadFailure = null;
     apiStatus = ApiStatus.loading;
+    final transfer = transfers.begin(upload: false);
 
     core.OdinRepository? repo;
     try {
@@ -650,6 +667,7 @@ class OdinNotifier with ChangeNotifier {
         code,
         saveDir,
         onProgress: (done, total) {
+          transfers.progress(transfer, done, total);
           if (cancel == _cancelToken) _setProgress(done, total);
         },
         cancelToken: cancel,
@@ -673,6 +691,7 @@ class OdinNotifier with ChangeNotifier {
       );
       apiStatus = ApiStatus.init;
     } finally {
+      transfers.end(transfer);
       repo?.close();
       if (cancel == _cancelToken && _activeOp == _ForegroundOp.download) {
         _activeOp = _ForegroundOp.none;

@@ -14,6 +14,7 @@ import 'package:odin/router/router.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
+import 'package:odin/services/share_intake.dart';
 // import 'package:odin/services/toast_service.dart';
 import 'package:provider/provider.dart';
 
@@ -71,6 +72,25 @@ class MyApp extends StatefulWidget {
 }
 
 class _MyAppState extends State<MyApp> {
+  final _messenger = GlobalKey<ScaffoldMessengerState>();
+
+  @override
+  void initState() {
+    super.initState();
+    if (!kIsWeb && Platform.isAndroid) {
+      // After the first frame the router is up and can take the upload page.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        ShareIntake(
+          openUpload: (files) =>
+              locator<AppRouter>().push(UploadRoute(uploadFiles: files)),
+          showMessage: (message) => _messenger.currentState?.showSnackBar(
+            SnackBar(content: Text(message)),
+          ),
+        ).start();
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final OTheme theme = locator<OTheme>();
@@ -78,6 +98,7 @@ class _MyAppState extends State<MyApp> {
 
     return MaterialApp.router(
       debugShowCheckedModeBanner: false,
+      scaffoldMessengerKey: _messenger,
       title: 'Odin - Open-source easy file sharing for everyone.',
       theme: theme.lightTheme,
       darkTheme: theme.darkTheme,

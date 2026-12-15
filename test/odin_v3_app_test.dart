@@ -25,6 +25,8 @@ import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'background_and_share_test.dart' show FakeTransferHost;
+
 const _id1 = 'K7QM3XPA';
 const _secret1 = '7XK2QF9MPR4TW8ZDH3NV';
 const _id2 = 'M8RN4YQB';
@@ -712,6 +714,208 @@ void main() {
         }
       },
     );
+  });
+
+  group('background transfer service lifecycle', () {
+    late FakeTransferHost host;
+
+    setUp(() {
+      host = FakeTransferHost();
+      SharedPreferences.setMockInitialValues({});
+      locator.registerSingleton<EnvironmentService>(
+        EnvironmentService()..setEnvironmentForTesting(
+          core.OdinEnvironment(
+            apiUrl: 'https://odin.prismwalls.com/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        ),
+      );
+      locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+    });
+
+    File tempFile() {
+      final dir = Directory.systemTemp.createTempSync('odin_fgs_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      return File('${dir.path}/note.txt')..writeAsStringSync('hello');
+    }
+
+    void expectNoSecrets() {
+      for (final call in host.calls) {
+        expect(call, isNot(contains(_id1)));
+        expect(call, isNot(contains(_secret1)));
+        expect(call, isNot(contains('note.txt')));
+      }
+    }
+
+    test('a finished upload starts, updates and stops the service', () async {
+      final notifier = OdinNotifier(
+        transferHost: host,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onPrepareUpload: (paths, _) async => core.Success(
+            _makeJob(id: null, secret: _secret1, sourcePath: paths.first),
+          ),
+          onRunUpload: (job, onProgress, _, onJobUpdate) async {
+            job
+              ..id = _id1
+              ..ownerSecret = 'owner-1';
+            await onJobUpdate?.call(job);
+            onProgress?.call(42, 100);
+            onProgress?.call(100, 100);
+            return core.Success(
+              core.UploadResult(
+                code: core.ShareCode(job.id!, job.secret),
+                ownerSecret: 'owner-1',
+                expiresAt: DateTime.now().add(const Duration(hours: 24)),
+              ),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+
+      await notifier.upload([tempFile()]);
+      expect(notifier.apiStatus, ApiStatus.success);
+      expect(host.calls, [
+        'start:Uploading 0%:up',
+        'update:Uploading 42%:up',
+        'update:Uploading 100%:up',
+        'stop',
+      ]);
+      expectNoSecrets();
+    });
+
+    test('cancelling an upload stops the service', () async {
+      final started = Completer<void>();
+      final notifier = OdinNotifier(
+        transferHost: host,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+            job.id = _id1;
+            await onJobUpdate?.call(job);
+            started.complete();
+            await cancelToken!.whenCancel;
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.cancelled),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+
+      final upload = notifier.upload([tempFile()]);
+      await started.future;
+      expect(notifier.transfers.activeCount, 1);
+      notifier.cancelCurrentRequest();
+      await upload;
+      expect(notifier.transfers.activeCount, 0);
+      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+    });
+
+    test('a failed or throwing upload stops the service', () async {
+      final failing = OdinNotifier(
+        transferHost: host,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onPrepareUpload: (_, _) async => const core.Failure(
+            core.OdinFailure(core.OdinFailureReason.tooLarge),
+          ),
+        ),
+      );
+      addTearDown(failing.dispose);
+      await failing.upload([tempFile()]);
+      expect(failing.apiStatus, ApiStatus.failed);
+      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+
+      host.calls.clear();
+      final throwing = OdinNotifier(
+        transferHost: host,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onPrepareUpload: (_, _) => throw const FileSystemException('gone'),
+        ),
+      );
+      addTearDown(throwing.dispose);
+      await throwing.upload([tempFile()]);
+      expect(throwing.apiStatus, ApiStatus.failed);
+      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+    });
+
+    test('resumed uploads keep it running until the last ends', () async {
+      await locator<core.OdinStorage>().savePendingUploads([
+        _makePending(id: _id1, secret: _secret1),
+        _makePending(id: _id2, secret: _secret2),
+      ]);
+      final gates = {_id1: Completer<void>(), _id2: Completer<void>()};
+      final notifier = OdinNotifier(
+        transferHost: host,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onRunUpload: (job, _, _, _) async {
+            await gates[job.id]!.future;
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.unknown),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+      await notifier.refreshPendingUploads();
+
+      final runs = [
+        for (final u in notifier.pendingItems) notifier.resumeUpload(u),
+      ];
+      expect(notifier.transfers.activeCount, 2);
+      gates[_id1]!.complete();
+      await runs.first.catchError((_) => null);
+      await pumpEventQueue();
+      expect(host.calls, isNot(contains('stop')));
+
+      gates[_id2]!.complete();
+      await Future.wait(runs);
+      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+    });
+
+    test('a download starts and stops the service, success or not', () async {
+      final tmpDir = Directory.systemTemp.createTempSync('odin_fgs_dl_');
+      addTearDown(() => tmpDir.deleteSync(recursive: true));
+      var fail = false;
+      final notifier = OdinNotifier(
+        transferHost: host,
+        saveDirProvider: () async => tmpDir.path,
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onDownload: (code, saveDir, onProgress, _, _) async {
+            onProgress?.call(10, 100);
+            if (fail) {
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.unknown),
+              );
+            }
+            return core.Success(
+              core.DownloadResult(
+                path: '$saveDir/photo.jpg',
+                extracted: false,
+                info: _sampleFileInfo(),
+              ),
+            );
+          },
+        ),
+      );
+      addTearDown(notifier.dispose);
+
+      await notifier.lookUp(_sampleLink);
+      await notifier.download();
+      expect(notifier.downloadResult, isNotNull);
+      fail = true;
+      await notifier.download();
+      expect(notifier.downloadFailure, isNotNull);
+
+      const once = [
+        'start:Downloading 0%:down',
+        'update:Downloading 10%:down',
+        'stop',
+      ];
+      expect(host.calls, [...once, ...once]);
+      expect(host.calls.join(), isNot(contains('photo.jpg')));
+      expectNoSecrets();
+    });
   });
 
   group('pending uploads deletion and persistence safety', () {
