@@ -547,75 +547,41 @@ class OdinRepositoryImpl implements OdinRepository {
     CancelToken? cancelToken,
   }) async {
     if (cancelToken?.cancelError case final e?) throw e;
-    if (_ownsDio) {
-      final uri = Uri.parse(_config.baseUrl).resolve(OdinEndPoint.payload(id));
-      final req = await _client().getUrl(uri);
-      var done = false;
-      void abortReq() {
-        if (done) return;
-        done = true;
-        try {
-          req.abort();
-        } on Object {
-          // Already closed or aborted.
-        }
-      }
-
-      if (cancelToken?.cancelError case final e?) {
-        abortReq();
-        throw e;
-      }
-      cancelToken?.whenCancel.then((_) => abortReq());
-      req.headers.set('X-App-Version', _config.appVersion);
-      if (rangeStart != null && rangeStart > 0) {
-        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
-      }
-      final resp = await req.close();
-      if (cancelToken?.cancelError case final e?) {
-        final sub = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
-        abortReq();
-        await sub.cancel().catchError((_) {});
-        throw e;
-      }
-      return _PayloadStream(
-        statusCode: resp.statusCode,
-        stream: resp,
-        contentRange: resp.headers.value(HttpHeaders.contentRangeHeader),
-        retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
-        abort: abortReq,
-        onDone: () => done = true,
-      );
-    }
-
-    final inner = CancelToken();
+    final uri = Uri.parse(_config.baseUrl).resolve(OdinEndPoint.payload(id));
+    final req = await _client().getUrl(uri);
     var done = false;
-    void abortDio() {
+    void abortReq() {
       if (done) return;
       done = true;
-      if (!inner.isCancelled) inner.cancel();
+      try {
+        req.abort();
+      } on Object {
+        // Already closed or aborted.
+      }
     }
 
-    cancelToken?.whenCancel.then((e) {
-      if (!done && !inner.isCancelled) inner.cancel(e.error);
-    });
-    final r = await _dio.get<ResponseBody>(
-      OdinEndPoint.payload(id),
-      options: Options(
-        responseType: ResponseType.stream,
-        headers: {
-          if (rangeStart != null && rangeStart > 0)
-            'Range': 'bytes=$rangeStart-',
-        },
-      ),
-      cancelToken: inner,
-    );
-    final body = r.data;
+    if (cancelToken?.cancelError case final e?) {
+      abortReq();
+      throw e;
+    }
+    cancelToken?.whenCancel.then((_) => abortReq());
+    req.headers.set('X-App-Version', _config.appVersion);
+    if (rangeStart != null && rangeStart > 0) {
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
+    }
+    final resp = await req.close();
+    if (cancelToken?.cancelError case final e?) {
+      final sub = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
+      abortReq();
+      await sub.cancel().catchError((_) {});
+      throw e;
+    }
     return _PayloadStream(
-      statusCode: r.statusCode ?? 0,
-      stream: body?.stream ?? const Stream<List<int>>.empty(),
-      contentRange: r.headers.value(HttpHeaders.contentRangeHeader),
-      retryAfterHeader: r.headers.value(HttpHeaders.retryAfterHeader),
-      abort: abortDio,
+      statusCode: resp.statusCode,
+      stream: resp,
+      contentRange: resp.headers.value(HttpHeaders.contentRangeHeader),
+      retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
+      abort: abortReq,
       onDone: () => done = true,
     );
   }
