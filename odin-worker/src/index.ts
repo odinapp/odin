@@ -7,13 +7,14 @@ import { jsonError } from './lib/response';
 
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";
 
-function withSecurityHeaders(res: Response): Response {
+async function withSecurityHeaders(res: Response, method: string): Promise<Response> {
   const headers = new Headers(res.headers);
   if (!headers.has('X-Content-Type-Options')) headers.set('X-Content-Type-Options', 'nosniff');
   if (!headers.has('Referrer-Policy')) headers.set('Referrer-Policy', 'no-referrer');
   if (!headers.has('Content-Security-Policy')) headers.set('Content-Security-Policy', DEFAULT_CSP);
-  const body = res.status === 204 || res.status === 205 || res.status === 304 ? null : res.body;
-  return new Response(body, { status: res.status, statusText: res.statusText, headers });
+  const noBody = method === 'HEAD' || res.status === 204 || res.status === 205 || res.status === 304;
+  if (noBody && res.body) await res.body.cancel().catch(() => {});
+  return new Response(noBody ? null : res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
 async function route(req: Request, env: Env): Promise<Response> {
@@ -38,7 +39,7 @@ async function route(req: Request, env: Env): Promise<Response> {
   if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8})\/payload$/.exec(path)) && method === 'GET') {
     return handlePayload(req, env, m[1]);
   }
-  if (/^\/d\/[0-9A-Za-z]{8}$/.test(path) && (method === 'GET' || method === 'HEAD')) return handlePage(req, env);
+  if (/^\/d\/[0-9A-Za-z]{8}$/i.test(path) && (method === 'GET' || method === 'HEAD')) return handlePage(req, env);
   if (path === '/privacy' && (method === 'GET' || method === 'HEAD')) return handlePage(req, env, '/privacy');
   if (STATIC_FILES.has(path) && method === 'GET') return handleStatic(req, env, path);
   if (path === '/.well-known/assetlinks.json' && method === 'GET') return handleAssetLinks(env);
@@ -54,6 +55,6 @@ export default {
       console.error('unhandled', e);
       res = jsonError(500, 'internal error');
     }
-    return withSecurityHeaders(res);
+    return withSecurityHeaders(res, req.method);
   },
 };

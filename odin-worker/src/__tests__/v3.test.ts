@@ -5,7 +5,7 @@ import { signUploadToken, verifyUploadToken } from '../lib/upload_token';
 import { fromB64url, b64url } from '../lib/code';
 import { clientKey } from '../lib/ratelimit';
 import { parseRange } from '../handlers/files';
-import { handleComplete, handleDelete } from '../handlers/uploads';
+import { handleComplete, handleDelete, handlePart } from '../handlers/uploads';
 import worker from '../index';
 import { TIERS } from '../lib/tier';
 import lifecycle from '../../r2-lifecycle.json';
@@ -419,9 +419,18 @@ describe('helpers', () => {
 });
 
 describe('swarm hardening', () => {
-  it('a DELETE that lands while complete runs leaves no record that serves nothing', async () => {
+  it('a DELETE that lands while complete runs leaves no record and skips KV.put', async () => {
     const { u, parts } = await uploadAll(bytes(500));
     const bucket = env.R2_BUCKET;
+    let putCalls = 0;
+    const kv = {
+      get: (key: string, type?: 'json') => env.KV_METADATA.get(key, type as 'json'),
+      put: (key: string, value: string, options?: KVNamespacePutOptions) => {
+        putCalls++;
+        return env.KV_METADATA.put(key, value, options);
+      },
+      delete: (key: string) => env.KV_METADATA.delete(key),
+    } as unknown as KVNamespace;
     // R2 complete succeeds, then the owner's DELETE runs before complete writes the record.
     const racing = {
       head: (key: string) => bucket.head(key),
@@ -452,10 +461,80 @@ describe('swarm hardening', () => {
       headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
       body: json,
     });
-    const res = await handleComplete(req, { ...env, R2_BUCKET: racing }, u.id);
+    const res = await handleComplete(req, { ...env, R2_BUCKET: racing, KV_METADATA: kv }, u.id);
     expect(res.status).toBe(404);
+    expect(putCalls).toBe(0);
     expect(await env.KV_METADATA.get(u.id)).toBeNull();
     expect((await get(`/api/v3/files/${u.id}`)).status).toBe(404);
+  });
+
+  it('a DELETE that lands during KV_METADATA.put rolls back the KV write and returns 404', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    let putCalls = 0;
+    const kv = {
+      get: (key: string, type?: 'json') => env.KV_METADATA.get(key, type as 'json'),
+      put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+        putCalls++;
+        const d = await handleDelete(
+          new Request(`${BASE}/api/v3/uploads/${u.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${u.ownerSecret}`, 'CF-Connecting-IP': freshIp() },
+          }),
+          env,
+          u.id,
+        );
+        expect(d.status).toBe(204);
+        return env.KV_METADATA.put(key, value, options);
+      },
+      delete: (key: string) => env.KV_METADATA.delete(key),
+    } as unknown as KVNamespace;
+    const json = JSON.stringify({ parts });
+    const req = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+      body: json,
+    });
+    const res = await handleComplete(req, { ...env, KV_METADATA: kv }, u.id);
+    expect(res.status).toBe(404);
+    expect(putCalls).toBe(1);
+    expect(await env.KV_METADATA.get(u.id)).toBeNull();
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(404);
+  });
+
+  it('a DELETE during KV_METADATA.put still returns 404 if the rollback KV delete throws', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    const kv = {
+      get: (key: string, type?: 'json') => env.KV_METADATA.get(key, type as 'json'),
+      put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+        const d = await handleDelete(
+          new Request(`${BASE}/api/v3/uploads/${u.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${u.ownerSecret}`, 'CF-Connecting-IP': freshIp() },
+          }),
+          env,
+          u.id,
+        );
+        expect(d.status).toBe(204);
+        return env.KV_METADATA.put(key, value, options);
+      },
+      delete: () => Promise.reject(new Error('429 too many writes to key')),
+    } as unknown as KVNamespace;
+    const json = JSON.stringify({ parts });
+    const req = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+      body: json,
+    });
+    const res = await handleComplete(req, { ...env, KV_METADATA: kv }, u.id);
+    expect(res.status).toBe(404);
+    await env.KV_METADATA.delete(u.id);
+  });
+
+  it('complete rejects empty and oversized etags with 400', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    expect((await complete(u, [{ n: 1, etag: '' }])).status).toBe(400);
+    expect((await complete(u, [{ n: 1, etag: 'e'.repeat(257) }])).status).toBe(400);
+    expect((await complete(u, parts)).status).toBe(200);
   });
 
   it('complete takes only parts 1..partCount in order, and a bad list keeps the upload alive', async () => {
@@ -508,6 +587,105 @@ describe('swarm hardening', () => {
     expect(head.status).toBe(200);
     expect(head.headers.get('Content-Type')).toContain('text/html');
     expect(await head.text()).toBe('');
+  });
+
+  it('unauthenticated part PUTs and completes return 401 and do not exhaust RL_PART for that IP', async () => {
+    const u = await start(100);
+    const ip = freshIp();
+    for (let i = 0; i < 35; i++) {
+      const partRes = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+        method: 'PUT',
+        headers: { Authorization: 'Bearer invalid.token', 'CF-Connecting-IP': ip },
+        body: bytes(100),
+      });
+      expect(partRes.status).toBe(401);
+      const completeRes = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer invalid.token', 'CF-Connecting-IP': ip, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parts: [{ n: 1, etag: 'x' }] }),
+      });
+      expect(completeRes.status).toBe(401);
+    }
+
+    const validPart = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'CF-Connecting-IP': ip },
+      body: bytes(100),
+    });
+    expect(validPart.status).toBe(200);
+    const uploaded = (await validPart.json()) as { n: number; etag: string };
+
+    const validComplete = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'CF-Connecting-IP': ip, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parts: [uploaded] }),
+    });
+    expect(validComplete.status).toBe(200);
+  });
+
+  it('handlePart and handleComplete succeed when RL_PART binding is absent', async () => {
+    const ct = bytes(100);
+    const u = await start(ct.length);
+    const envWithoutRlPart = { ...env, RL_PART: undefined };
+    const partReq = new Request(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(ct.length) },
+      body: ct,
+    });
+    const partRes = await handlePart(partReq, envWithoutRlPart, u.id, '1');
+    expect(partRes.status).toBe(200);
+    const uploaded = (await partRes.json()) as { n: number; etag: string };
+
+    const json = JSON.stringify({ parts: [uploaded] });
+    const completeReq = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+      body: json,
+    });
+    const completeRes = await handleComplete(completeReq, envWithoutRlPart, u.id);
+    expect(completeRes.status).toBe(200);
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(200);
+  });
+
+  it('HEAD error responses (404 and 500) have a null body and security headers', async () => {
+    const notFound = await worker.fetch(new Request(`${BASE}/api/v3/nope`, { method: 'HEAD' }), env);
+    expect(notFound.status).toBe(404);
+    expect(notFound.body).toBeNull();
+    expect(notFound.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(notFound.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(notFound.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+
+    const missingAssets = await worker.fetch(new Request(`${BASE}/d/ABCDEFGH`, { method: 'HEAD' }), {
+      ...env,
+      ASSETS: undefined as unknown as Fetcher,
+    });
+    expect(missingAssets.status).toBe(500);
+    expect(missingAssets.body).toBeNull();
+    expect(missingAssets.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(missingAssets.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(missingAssets.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+
+    const thrown = await worker.fetch(new Request(`${BASE}/d/ABCDEFGH`, { method: 'HEAD' }), {
+      ...env,
+      ASSETS: { fetch: () => Promise.reject(new Error('assets down')) } as unknown as Fetcher,
+    });
+    expect(thrown.status).toBe(500);
+    expect(thrown.body).toBeNull();
+    expect(thrown.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(thrown.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(thrown.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+  });
+
+  it('answers GET and HEAD on uppercase /D/:id links', async () => {
+    const getRes = await SELF.fetch(`${BASE}/D/ABCDEFGH`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get('Content-Type')).toContain('text/html');
+    expect(await getRes.text()).toContain('<h1>Receive files</h1>');
+
+    const headRes = await SELF.fetch(`${BASE}/D/ABCDEFGH`, { method: 'HEAD' });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get('Content-Type')).toContain('text/html');
+    expect(await headRes.text()).toBe('');
   });
 
   it('parseRange treats the unit case-insensitively', () => {

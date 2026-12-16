@@ -38,9 +38,9 @@ function fromSymbols(id, secret) {
 
 /** Accepts a share link or a typed code. Returns {id, secret}. */
 export function parseShareCode(input) {
-  const at = input.indexOf('/d/');
-  if (at >= 0) {
-    const rest = input.slice(at + 3).trim();
+  const m = /\/d\//i.exec(input);
+  if (m) {
+    const rest = input.slice(m.index + 3).trim();
     const hash = rest.indexOf('#');
     if (hash < 0) throw new Error('That link is missing its secret.');
     const id = rest.slice(0, hash).split(/[/?]/)[0];

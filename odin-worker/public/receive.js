@@ -6,8 +6,9 @@ import { ctLen, parseShareCode, deriveKeys, openManifest, decryptStream } from '
 export const BLOB_MAX = 250 * 1024 * 1024;
 const APP_URL = 'https://github.com/odinapp/odin/releases';
 const SHOWN_FILES = 5;
-const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u061c\u00ad\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2069\ufeff]/g;
-const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\.|$)/i;
+const UNSAFE_TEXT =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]/gu;
+const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)/i;
 const UTF8 = new TextEncoder();
 
 // ---- Pure helpers (tested in src/__tests__/receive_page.test.ts) ----------
