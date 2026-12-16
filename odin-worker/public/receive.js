@@ -13,6 +13,17 @@ const UTF8 = new TextEncoder();
 
 // ---- Pure helpers (tested in src/__tests__/receive_page.test.ts) ----------
 
+/** The JSON body for POST /api/v3/reports. Empty optional fields are left out; the link only when `includeKey`. */
+export function buildReport({ id, reason, details, contact, includeKey, link }) {
+  const body = { id, reason };
+  const d = String(details ?? '').trim().slice(0, 1000);
+  const c = String(contact ?? '').trim().slice(0, 200);
+  if (d) body.details = d;
+  if (c) body.contact = c;
+  if (includeKey && link) body.link = String(link).slice(0, 300);
+  return body;
+}
+
 export function fromB64url(s) {
   if (typeof s !== 'string' || !/^[A-Za-z0-9_-]*={0,2}$/.test(s)) {
     throw new Error('The file metadata is invalid.');
@@ -153,6 +164,7 @@ let share = null; // {id, info, keys, manifest}
 let ctrl = null;
 let activeBlobUrl = null;
 let activeBlobTimer = null;
+let shareLink = null; // full link with the key. The address bar is stripped of it on load, so it is kept here for reports.
 
 function revokeActiveBlob() {
   if (activeBlobTimer !== null) {
@@ -206,6 +218,7 @@ async function open(code) {
     const manifest = await openManifest(keys, fromB64url(info.manifest));
     validateFileMeta(info, manifest);
     share = { id: code.id, info, keys, manifest };
+    shareLink = `${location.origin}/d/${code.id}#${code.secret}`;
     showCard();
     setStatus('');
     $('code').removeAttribute('aria-invalid');
@@ -385,6 +398,56 @@ async function download() {
   }
 }
 
+function setReportOpen(open) {
+  $('report-form').hidden = !open;
+  $('report-open').hidden = open;
+  $('report-open').setAttribute('aria-expanded', String(open));
+  if (open) $('report-reason').focus();
+  else $('report-open').focus();
+}
+
+async function sendReport(ev) {
+  ev.preventDefault();
+  const status = $('report-status');
+  const send = $('report-send');
+  send.disabled = true;
+  status.className = '';
+  status.textContent = 'Sending…';
+  try {
+    const res = await fetch('/api/v3/reports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(
+        buildReport({
+          id: share.id,
+          reason: $('report-reason').value,
+          details: $('report-details').value,
+          contact: $('report-contact').value,
+          includeKey: $('report-key').checked,
+          link: shareLink,
+        }),
+      ),
+    });
+    if (res.status === 202) {
+      $('report-form').reset();
+      status.textContent = 'Thanks. Your report was sent.';
+      send.hidden = true;
+      $('report-cancel').textContent = 'Close';
+    } else if (res.status === 429) {
+      throw new Error('Too many requests. Try again in a minute.');
+    } else if (res.status === 404) {
+      throw new Error('This file is no longer available.');
+    } else {
+      throw new Error("Couldn't send the report. Try again.");
+    }
+  } catch (e) {
+    status.className = 'error';
+    status.textContent = e instanceof TypeError ? "Couldn't reach Odin. Check your connection and try again." : e.message;
+  } finally {
+    send.disabled = false;
+  }
+}
+
 function main() {
   let code = null;
   let problem = null;
@@ -419,6 +482,14 @@ function main() {
   addEventListener('pagehide', revokeActiveBlob);
   $('download').addEventListener('click', () => download());
   $('cancel').addEventListener('click', () => ctrl?.abort());
+  $('report-open').addEventListener('click', () => {
+    $('report-status').textContent = '';
+    $('report-send').hidden = false;
+    $('report-cancel').textContent = 'Cancel';
+    setReportOpen(true);
+  });
+  $('report-cancel').addEventListener('click', () => setReportOpen(false));
+  $('report-form').addEventListener('submit', sendReport);
 
   if (code) return open(code);
   $('code-form').hidden = false;

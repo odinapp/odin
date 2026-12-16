@@ -5,6 +5,7 @@ import { PAGE_CSP, parseFingerprints } from '../handlers/web';
 import { ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
 import {
   BLOB_MAX,
+  buildReport,
   expiresIn,
   formatBytes,
   fromB64url,
@@ -94,6 +95,20 @@ describe('GET /d/:id', () => {
     expect(html).toContain('src="/receive.js"');
     expect(html).toMatch(/<main>[\s\S]*<noscript>[\s\S]*<\/noscript>[\s\S]*<\/main>/);
     expect(html).not.toMatch(/https?:\/\/(?!www\.w3\.org)/); // no third-party scripts, fonts or analytics
+  });
+
+  it('has a report form that needs no inline script or style, with the key switch on', async () => {
+    const html = await (await SELF.fetch(`${BASE}/d/K7QM3XPA`)).text();
+    expect(html).toContain('id="report-form"');
+    expect(html).toMatch(/<input id="report-key" type="checkbox" checked>/);
+    for (const r of ['illegal', 'csam', 'malware', 'copyright', 'harassment', 'other']) {
+      expect(html).toContain(`<option value="${r}">`);
+    }
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(html).not.toMatch(/\sstyle\s*=/i);
+    expect(html).not.toContain('<style');
+    expect(html).not.toMatch(/<script(?![^>]*\ssrc=)/);
+    expect(PAGE_CSP).toContain("connect-src 'self'");
   });
 
   it('ignores Range, If-None-Match and If-Modified-Since on /d/:id', async () => {
@@ -252,6 +267,19 @@ describe('GET /.well-known/assetlinks.json', () => {
 });
 
 describe('receive.js helpers', () => {
+  it('buildReport trims, caps, drops empties and sends the link only when asked', () => {
+    const base = { id: 'K7QM3XPA', reason: 'malware', link: 'https://x/d/K7QM3XPA#KEY' };
+    expect(buildReport({ ...base, details: '  ', contact: '', includeKey: false })).toEqual({ id: 'K7QM3XPA', reason: 'malware' });
+    expect(buildReport({ ...base, details: ' bad ', contact: ' a@b.c ', includeKey: true })).toEqual({
+      ...base,
+      details: 'bad',
+      contact: 'a@b.c',
+    });
+    const long: Record<string, string> = buildReport({ ...base, details: 'x'.repeat(2000), contact: 'y'.repeat(500), includeKey: true });
+    expect(long.details).toHaveLength(1000);
+    expect(long.contact).toHaveLength(200);
+  });
+
   it('formats bytes like the app', () => {
     expect(formatBytes(0)).toBe('0 B');
     expect(formatBytes(0.5)).toBe('0.5 B');

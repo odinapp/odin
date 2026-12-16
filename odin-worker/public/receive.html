@@ -31,6 +31,30 @@
       <ul id="files"></ul>
       <p id="expiry" class="muted"></p>
       <button id="download" type="button" class="primary">Download</button>
+      <button id="report-open" type="button" class="link report-link" aria-expanded="false" aria-controls="report-form">Report this file</button>
+      <form id="report-form" hidden>
+        <h3>Report this file</h3>
+        <label for="report-reason">Reason</label>
+        <select id="report-reason" required>
+          <option value="" disabled selected>Choose a reason</option>
+          <option value="illegal">Illegal content</option>
+          <option value="csam">Child sexual abuse material</option>
+          <option value="malware">Malware or phishing</option>
+          <option value="copyright">Copyright infringement</option>
+          <option value="harassment">Harassment</option>
+          <option value="other">Something else</option>
+        </select>
+        <label for="report-details">Details (optional)</label>
+        <textarea id="report-details" maxlength="1000" rows="3"></textarea>
+        <label for="report-contact">Your email (optional)</label>
+        <input id="report-contact" type="email" maxlength="200" autocomplete="email" class="plain">
+        <label class="check"><input id="report-key" type="checkbox" checked> Include the key so Odin can review the file</label>
+        <div class="row">
+          <button id="report-send" type="submit" class="primary">Send report</button>
+          <button id="report-cancel" type="button" class="link">Cancel</button>
+        </div>
+        <p id="report-status" role="status" aria-live="polite"></p>
+      </form>
       <div id="progress-row" hidden>
         <progress id="progress" max="1" value="0" aria-label="Download progress"></progress>
         <div class="row between">
