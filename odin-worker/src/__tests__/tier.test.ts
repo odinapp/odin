@@ -117,7 +117,7 @@ describe('resolveTier', () => {
 
   it('a missing or malformed header is free without calling RevenueCat', async () => {
     const spy = entitlements({ entitlement_id: MONTH, expires_at: null });
-    for (const bad of [null, '', 'has space', 'a/b', 'x'.repeat(101), 'tab\there']) {
+    for (const bad of [null, '', 'has space', 'a/b', 'x'.repeat(101), 'tab\there', '.', '..']) {
       expect(await resolveTier(req(bad), RC_ENV)).toEqual({ tier: 'free', unavailable: false });
     }
     expect(spy).not.toHaveBeenCalled();
@@ -134,7 +134,12 @@ describe('resolveTier', () => {
   it('a 500, a 429 or a network error is free and unavailable', async () => {
     for (const status of [500, 503, 429, 401]) {
       mockRc(() => new Response('nope', { status }));
-      expect(await resolveTier(req(customer()), RC_ENV)).toEqual({ tier: 'free', unavailable: true });
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const id = customer();
+      expect(await resolveTier(req(id), RC_ENV)).toEqual({ tier: 'free', unavailable: true });
+      // A bad key must show up in the logs, without the customer id.
+      expect(logged).toHaveBeenCalledWith('revenuecat status', status);
+      expect(JSON.stringify(logged.mock.calls)).not.toContain(id);
       vi.restoreAllMocks();
     }
     mockRc(() => Promise.reject(new TypeError('network down')));
@@ -206,6 +211,29 @@ describe('handleInit with RevenueCat', () => {
   it('a weekly customer may not pick 30 days', async () => {
     entitlements({ entitlement_id: WEEK, expires_at: inDays(5) });
     expect((await handleInit(req(customer(), { expiryDays: 30 }), RC_ENV)).status).toBe(400);
+  });
+
+  it('an upgrade from weekly to monthly counts at once, past the cached week', async () => {
+    const id = customer();
+    entitlements({ entitlement_id: WEEK, expires_at: inDays(5) });
+    expect((await handleInit(req(id, { expiryDays: 7 }), RC_ENV)).status).toBe(200);
+    vi.restoreAllMocks();
+
+    const spy = entitlements(
+      { entitlement_id: WEEK, expires_at: inDays(5) },
+      { entitlement_id: MONTH, expires_at: inDays(30) },
+    );
+    // A request the cached week covers still answers from KV.
+    expect((await handleInit(req(id, { expiryDays: 7 }), RC_ENV)).status).toBe(200);
+    expect(spy).not.toHaveBeenCalled();
+    const res = await handleInit(req(id, { expiryDays: 30 }), RC_ENV);
+    expect(res.status).toBe(200);
+    expect(spy).toHaveBeenCalledTimes(1);
+    const { id: fileId } = (await res.json()) as { id: string };
+    expect((await env.KV_METADATA.get<FileRecord>(fileId, 'json'))!.tier).toBe('month');
+    // The cache now holds month.
+    expect((await handleInit(req(id, { expiryDays: 30 }), RC_ENV)).status).toBe(200);
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 
   for (const [name, fail] of [

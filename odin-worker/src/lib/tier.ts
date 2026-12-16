@@ -18,8 +18,11 @@ export type TierResolution = { tier: TierName; unavailable: boolean };
 const FREE: TierResolution = { tier: 'free', unavailable: false };
 const UNAVAILABLE: TierResolution = { tier: 'free', unavailable: true };
 
-/** RevenueCat app user id: 1 to 100 printable ASCII characters, no whitespace and no `/`. */
-const CUSTOMER_ID = /^[\x21-\x2e\x30-\x7e]{1,100}$/;
+/**
+ * RevenueCat app user id: 1 to 100 printable ASCII characters, no whitespace and no `/`. Not `.` or
+ * `..`: encodeURIComponent keeps dots, and those two would change the request path.
+ */
+const CUSTOMER_ID = /^(?!\.{1,2}$)[\x21-\x2e\x30-\x7e]{1,100}$/;
 const TIMEOUT_MS = 3000;
 const MAX_CACHE_S = 300;
 const MIN_KV_TTL_S = 60;
@@ -32,9 +35,15 @@ async function cacheKey(customerId: string): Promise<string> {
 /**
  * The tier of the RevenueCat customer in `X-Odin-Customer`. No header, a bad header or no
  * REVENUECAT_SECRET_KEY: free. Only paid results are cached, so a fresh purchase counts at once.
+ * A cached tier that is not `enough` for the request is asked again, so an upgrade from weekly to
+ * monthly counts at once too.
  * The raw customer id is never logged or stored; the cache key is its SHA-256.
  */
-export async function resolveTier(req: Request, env: Env): Promise<TierResolution> {
+export async function resolveTier(
+  req: Request,
+  env: Env,
+  enough: (tier: TierName) => boolean = () => true,
+): Promise<TierResolution> {
   const customerId = req.headers.get('X-Odin-Customer');
   const key = env.REVENUECAT_SECRET_KEY;
   const project = env.REVENUECAT_PROJECT_ID;
@@ -42,7 +51,7 @@ export async function resolveTier(req: Request, env: Env): Promise<TierResolutio
 
   const kvKey = await cacheKey(customerId);
   const cached = await env.KV_METADATA.get(kvKey).catch(() => null);
-  if (cached === 'week' || cached === 'month') return { tier: cached, unavailable: false };
+  if ((cached === 'week' || cached === 'month') && enough(cached)) return { tier: cached, unavailable: false };
 
   // REST API v2, "Get a list of the customer's active entitlements" (permission
   // customer_information:customers:read). Items are {object, entitlement_id, expires_at}, with
@@ -60,7 +69,10 @@ export async function resolveTier(req: Request, env: Env): Promise<TierResolutio
     });
     if (res.status === 404) return FREE;
     // 5xx and 429, and also 401/403 (a bad key): never silently downgrade a paying customer.
-    if (!res.ok) return UNAVAILABLE;
+    if (!res.ok) {
+      console.error('revenuecat status', res.status);
+      return UNAVAILABLE;
+    }
     items = ((await res.json()) as { items?: unknown }).items;
   } catch {
     return UNAVAILABLE;

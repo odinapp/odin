@@ -1,6 +1,6 @@
 import type { Env, FileRecord } from '../types';
 import { PART_SIZE, UPLOAD_TTL_S, ctLen, partCountFor, partLength } from '../lib/v3';
-import { TIERS, resolveTier } from '../lib/tier';
+import { TIERS, resolveTier, type TierName } from '../lib/tier';
 import { hashSecret, hex, newId, newOwnerSecret, randomBytes, secretMatches } from '../lib/code';
 import { signUploadToken, verifyUploadToken, type UploadClaims } from '../lib/upload_token';
 import { rateLimited } from '../lib/ratelimit';
@@ -90,10 +90,11 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
     return jsonError(400, 'invalid manifest');
   }
 
-  const { tier: tierName, unavailable } = await resolveTier(req, env);
-  const tier = TIERS[tierName];
-  const tooBig = ctSize > ctLen(tier.maxBytes);
-  const badExpiry = !(tier.expiryDays as readonly number[]).includes(expiryDays);
+  const tooBigFor = (t: TierName) => ctSize > ctLen(TIERS[t].maxBytes);
+  const badExpiryFor = (t: TierName) => !(TIERS[t].expiryDays as readonly number[]).includes(expiryDays);
+  const { tier: tierName, unavailable } = await resolveTier(req, env, (t) => !tooBigFor(t) && !badExpiryFor(t));
+  const tooBig = tooBigFor(tierName);
+  const badExpiry = badExpiryFor(tierName);
   // RevenueCat was down: only a request that needs a paid tier has to wait; free-sized ones go ahead.
   if (unavailable && (tooBig || badExpiry)) {
     const res = jsonError(503, 'billing_unavailable');
