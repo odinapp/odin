@@ -1848,12 +1848,803 @@ void main() {
     test('safeFileName drops leading dots, C1 controls and more devices', () {
       expect(safeFileName('.npmrc'), 'npmrc');
       expect(safeFileName('..envrc'), 'envrc');
+      expect(safeFileName(' .npmrc'), 'npmrc');
+      expect(safeFileName('${' ' * 195}.npmrc'), 'npmrc');
+      expect(safeFileName('. .envrc'), 'envrc');
+      for (final raw in [' .npmrc', '${' ' * 195}.npmrc', '. .envrc']) {
+        final safe = safeFileName(raw);
+        expect(safe.startsWith('.'), isFalse, reason: raw);
+        expect(safe.startsWith(RegExp(r'\s')), isFalse, reason: raw);
+      }
       expect(safeFileName('a\u009bb.txt'), 'a_b.txt');
       expect(safeFileName('COM¹'), '_COM¹');
       expect(safeFileName('conin\$'), '_conin\$');
       expect(safeFileName('CONOUT\$.txt'), '_CONOUT\$.txt');
     });
+
+    test(
+      'extractZip handles file-before-descendant without explicit dir entries',
+      () async {
+        // Case 1: file `foo` precedes `foo/bar.txt` with no `foo/` dir entry.
+        final out1 = OutputMemoryStream();
+        final enc1 = ZipEncoder()..startEncode(out1, level: DeflateLevel.none);
+        enc1.add(ArchiveFile.bytes('foo', utf8.encode('file-foo')));
+        enc1.add(ArchiveFile.bytes('foo/bar.txt', utf8.encode('inside-bar')));
+        enc1.endEncode();
+        final zip1 = await writeFile('file_before_dir.zip', out1.getBytes());
+        final dest1 = outDir('file_before_dir');
+        await extractZip(zip1.path, dest1);
+        expect(
+          File(p.join(dest1, 'foo', 'bar.txt')).readAsStringSync(),
+          'inside-bar',
+        );
+        expect(File(p.join(dest1, 'foo (1)')).readAsStringSync(), 'file-foo');
+
+        // Case 2: duplicate `foo` collides with `foo (1)/bar.txt`.
+        final out2 = OutputMemoryStream();
+        final enc2 = ZipEncoder()..startEncode(out2, level: DeflateLevel.none);
+        enc2.add(ArchiveFile.bytes('foo', utf8.encode('first')));
+        enc2.add(ArchiveFile.bytes('foo', utf8.encode('second')));
+        enc2.add(ArchiveFile.bytes('foo (1)/bar.txt', utf8.encode('nested')));
+        enc2.endEncode();
+        final zip2 = await writeFile('dup_before_dir.zip', out2.getBytes());
+        final dest2 = outDir('dup_before_dir');
+        await extractZip(zip2.path, dest2);
+        expect(
+          File(p.join(dest2, 'foo (1)', 'bar.txt')).readAsStringSync(),
+          'nested',
+        );
+        expect(File(p.join(dest2, 'foo')).readAsStringSync(), 'first');
+        expect(File(p.join(dest2, 'foo (2)')).readAsStringSync(), 'second');
+      },
+    );
+
+    test(
+      'extractZip caps 255-byte colliding segments and preserves .gitignore',
+      () async {
+        final longName = '${'a' * 251}.txt';
+        expect(utf8.encode(longName).length, 255);
+        final out = OutputMemoryStream();
+        final enc = ZipEncoder()..startEncode(out, level: DeflateLevel.none);
+        enc.add(ArchiveFile.bytes(longName, utf8.encode('one')));
+        enc.add(ArchiveFile.bytes(longName, utf8.encode('two')));
+        enc.add(ArchiveFile.bytes('.gitignore', utf8.encode('*.log')));
+        enc.endEncode();
+        final zip = await writeFile('long_collide.zip', out.getBytes());
+        final dest = outDir('long_collide');
+        await extractZip(zip.path, dest);
+
+        expect(File(p.join(dest, '.gitignore')).readAsStringSync(), '*.log');
+        final txts = Directory(dest)
+            .listSync()
+            .whereType<File>()
+            .where((f) => p.basename(f.path).endsWith('.txt'))
+            .toList();
+        expect(txts, hasLength(2));
+        final contents = txts.map((f) => f.readAsStringSync()).toList()..sort();
+        expect(contents, ['one', 'two']);
+      },
+    );
+
+    test('extractZip extracts 500 duplicate 0-byte entries quickly', () async {
+      final out = OutputMemoryStream();
+      final enc = ZipEncoder()..startEncode(out, level: DeflateLevel.none);
+      for (var i = 0; i < 500; i++) {
+        enc.add(ArchiveFile.bytes('a.txt', const <int>[]));
+      }
+      enc.endEncode();
+      final zip = await writeFile('dup500.zip', out.getBytes());
+      final dest = outDir('dup500');
+      final sw = Stopwatch()..start();
+      await extractZip(zip.path, dest);
+      sw.stop();
+
+      expect(Directory(dest).listSync().whereType<File>(), hasLength(500));
+      expect(sw.elapsed, lessThan(const Duration(seconds: 5)));
+    });
+
+    test(
+      'extractZip rejects compressedSize larger than zip file size',
+      () async {
+        final zip = await writeFile(
+          'oversize_comp.zip',
+          _buildRawZip([
+            _RawZipEntry(
+              'bad.bin',
+              Uint8List(8),
+              compressedSizeOverride: 999999,
+            ),
+          ]),
+        );
+        final dest = outDir('oversize_comp');
+        await expectLater(
+          () => extractZip(zip.path, dest),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('Invalid size'),
+            ),
+          ),
+        );
+        expect(Directory(dest).existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'dotted archive directory collision appends (1) after full name',
+      () async {
+        final dir = Directory(p.join(tmp.path, 'src', 'v1.2'));
+        await writeFile('v1.2/hello.txt', utf8.encode('hi'));
+        final up = await upload([dir.path]);
+
+        final save = outDir('dotted_dir');
+        final first = ok(await repo.download(up.code, save));
+        final second = ok(await repo.download(up.code, save));
+        expect(first.extracted, isTrue);
+        expect(second.extracted, isTrue);
+        expect(p.basename(first.path), 'v1.2');
+        expect(p.basename(second.path), 'v1.2 (1)');
+        expect(File(p.join(second.path, 'hello.txt')).readAsStringSync(), 'hi');
+      },
+    );
+
+    test(
+      'download stall preserves .odin-part, aborts server stream, and resumes with Range',
+      () async {
+        final content = bytes(3 * mib + 7, 19);
+        final up = await upload([
+          (await writeFile('stall_resume.bin', content)).path,
+        ]);
+
+        // Grab encrypted metadata and ciphertext blob from FakeWorker.
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final infoReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+        );
+        final infoJson = await utf8.decodeStream(await infoReq.close());
+        final blobReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}/payload'),
+        );
+        final blob = Uint8List.fromList(
+          await (await blobReq.close()).expand((b) => b).toList(),
+        );
+
+        var payloadAttempts = 0;
+        String? secondRange;
+        final firstStreamAborted = Completer<bool>();
+        final probeFirstStream = Completer<void>();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((req) async {
+          await req.drain<void>();
+          final res = req.response;
+          if (req.uri.path == '/api/v3/files/${up.code.id}') {
+            res
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write(infoJson);
+            await res.close();
+            return;
+          }
+          if (req.uri.path == '/api/v3/files/${up.code.id}/payload') {
+            payloadAttempts++;
+            if (payloadAttempts == 1) {
+              res
+                ..statusCode = 200
+                ..headers.contentType = ContentType.binary
+                ..contentLength = blob.length;
+              // Send more than 1 full encrypted chunk so chunk 0 is written to
+              // .odin-part, then stall without sending further bytes.
+              final firstSlice = chunkCt + 64 * 1024;
+              res.add(Uint8List.sublistView(blob, 0, firstSlice));
+              await res.flush();
+              unawaited(
+                res.done.then(
+                  (_) {
+                    if (!firstStreamAborted.isCompleted) {
+                      firstStreamAborted.complete(true);
+                    }
+                  },
+                  onError: (_) {
+                    if (!firstStreamAborted.isCompleted) {
+                      firstStreamAborted.complete(true);
+                    }
+                  },
+                ),
+              );
+              await probeFirstStream.future;
+              if (!firstStreamAborted.isCompleted) {
+                try {
+                  res.add(
+                    Uint8List.sublistView(blob, firstSlice, firstSlice + 1),
+                  );
+                  await res.flush();
+                  await res.close();
+                  if (!firstStreamAborted.isCompleted) {
+                    firstStreamAborted.complete(false);
+                  }
+                } on Object {
+                  if (!firstStreamAborted.isCompleted) {
+                    firstStreamAborted.complete(true);
+                  }
+                }
+              }
+              return;
+            }
+            secondRange = req.headers.value(HttpHeaders.rangeHeader);
+            final m = RegExp(r'^bytes=(\d+)-$').firstMatch(secondRange ?? '');
+            final start = m == null ? 0 : int.parse(m[1]!);
+            res
+              ..statusCode = start > 0 ? 206 : 200
+              ..headers.contentType = ContentType.binary
+              ..contentLength = blob.length - start;
+            if (start > 0) {
+              res.headers.set(
+                HttpHeaders.contentRangeHeader,
+                'bytes $start-${blob.length - 1}/${blob.length}',
+              );
+            }
+            res.add(Uint8List.sublistView(blob, start));
+            await res.close();
+            return;
+          }
+          res.statusCode = 404;
+          await res.close();
+        });
+
+        final stallRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${server.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+          stallTimeout: const Duration(milliseconds: 300),
+        );
+        addTearDown(stallRepo.close);
+
+        final save = outDir('stall_resume');
+        final sw = Stopwatch()..start();
+        final first = await stallRepo.download(up.code, save);
+        sw.stop();
+        expect(err(first).reason, OdinFailureReason.unknown);
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+
+        final part = File(
+          p.join(save, 'stall_resume.bin.${up.code.id}.odin-part'),
+        );
+        expect(part.existsSync(), isTrue);
+        expect(part.lengthSync(), greaterThanOrEqualTo(chunkPt));
+
+        // Verify the stalled server stream was aborted on timeout.
+        probeFirstStream.complete();
+        expect(
+          await firstStreamAborted.future.timeout(const Duration(seconds: 2)),
+          isTrue,
+        );
+
+        final resumed = ok(await stallRepo.download(up.code, save));
+        expect(secondRange, 'bytes=$chunkCt-');
+        expect(File(resumed.path).readAsBytesSync(), content);
+        expect(part.existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'download cancelToken.cancel() during stalled payload returns cancelled promptly and aborts server stream',
+      () async {
+        final content = bytes(2 * mib + 11, 23);
+        final up = await upload([
+          (await writeFile('cancel_stall.bin', content)).path,
+        ]);
+
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final infoReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+        );
+        final infoJson = await utf8.decodeStream(await infoReq.close());
+        final blobReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}/payload'),
+        );
+        final blob = Uint8List.fromList(
+          await (await blobReq.close()).expand((b) => b).toList(),
+        );
+
+        final streamAborted = Completer<bool>();
+        final probeStream = Completer<void>();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((req) async {
+          await req.drain<void>();
+          final res = req.response;
+          if (req.uri.path == '/api/v3/files/${up.code.id}') {
+            res
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write(infoJson);
+            await res.close();
+            return;
+          }
+          if (req.uri.path == '/api/v3/files/${up.code.id}/payload') {
+            res
+              ..statusCode = 200
+              ..headers.contentType = ContentType.binary
+              ..contentLength = blob.length;
+            res.add(Uint8List.sublistView(blob, 0, 64 * 1024));
+            await res.flush();
+            unawaited(
+              res.done.then(
+                (_) {
+                  if (!streamAborted.isCompleted) streamAborted.complete(true);
+                },
+                onError: (_) {
+                  if (!streamAborted.isCompleted) streamAborted.complete(true);
+                },
+              ),
+            );
+            await probeStream.future;
+            if (!streamAborted.isCompleted) {
+              try {
+                res.add(Uint8List.sublistView(blob, 64 * 1024, 64 * 1024 + 1));
+                await res.flush();
+                await res.close();
+                if (!streamAborted.isCompleted) streamAborted.complete(false);
+              } on Object {
+                if (!streamAborted.isCompleted) streamAborted.complete(true);
+              }
+            }
+            return;
+          }
+          res.statusCode = 404;
+          await res.close();
+        });
+
+        final longTimeoutRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${server.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+          stallTimeout: const Duration(seconds: 5),
+        );
+        addTearDown(longTimeoutRepo.close);
+
+        final cancel = CancelToken();
+        final sw = Stopwatch()..start();
+        final r = await longTimeoutRepo.download(
+          up.code,
+          outDir('cancel_stall'),
+          cancelToken: cancel,
+          onProgress: (done, _) {
+            if (done > 0 && !cancel.isCancelled) {
+              cancel.cancel();
+            }
+          },
+        );
+        sw.stop();
+
+        expect(err(r).reason, OdinFailureReason.cancelled);
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        probeStream.complete();
+        expect(
+          await streamAborted.future.timeout(const Duration(seconds: 2)),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'stalled HTTP 500 error body on payload times out instead of hanging',
+      () async {
+        final up = await upload([
+          (await writeFile('err500.txt', utf8.encode('data'))).path,
+        ]);
+
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final infoReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+        );
+        final infoJson = await utf8.decodeStream(await infoReq.close());
+
+        final hang = Completer<void>();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() {
+          if (!hang.isCompleted) hang.complete();
+          return server.close(force: true);
+        });
+        server.listen((req) async {
+          await req.drain<void>();
+          final res = req.response;
+          if (req.uri.path == '/api/v3/files/${up.code.id}') {
+            res
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write(infoJson);
+            await res.close();
+            return;
+          }
+          res
+            ..statusCode = 500
+            ..headers.contentType = ContentType.json
+            ..contentLength = 100;
+          res.write('{"error":');
+          await res.flush();
+          await hang.future;
+          try {
+            await res.close();
+          } on Object {
+            // Client aborted after timeout.
+          }
+        });
+
+        final fastRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${server.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+          stallTimeout: const Duration(milliseconds: 300),
+        );
+        addTearDown(fastRepo.close);
+
+        final sw = Stopwatch()..start();
+        final r = await fastRepo.download(up.code, outDir('stalled_500'));
+        sw.stop();
+
+        final f = err(r);
+        expect(f.statusCode, 500);
+        expect(f.reason, OdinFailureReason.unknown);
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+      },
+    );
+
+    test(
+      'upload part PUT that stalls responding times out with unknown (not cancelled)',
+      () async {
+        final hang = Completer<void>();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() {
+          if (!hang.isCompleted) hang.complete();
+          return server.close(force: true);
+        });
+        server.listen((req) async {
+          await req.drain<void>();
+          final res = req.response;
+          if (req.method == 'POST' && req.uri.path == '/api/v3/uploads') {
+            res
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write(
+                jsonEncode({
+                  'id': 'K7QM3XPA',
+                  'ownerSecret': 'owner-secret',
+                  'uploadToken': 'upload-token',
+                  'partSize': partSize,
+                  'partCount': 1,
+                }),
+              );
+            await res.close();
+            return;
+          }
+          // Stall without sending response headers on the part PUT.
+          await hang.future;
+          try {
+            await res.close();
+          } on Object {
+            // Client timed out and closed socket.
+          }
+        });
+
+        final fastRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${server.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+          stallTimeout: const Duration(milliseconds: 300),
+        );
+        addTearDown(fastRepo.close);
+
+        final src = await writeFile('part_stall.bin', bytes(64));
+        final job = ok(await fastRepo.prepareUpload([src.path]));
+        final sw = Stopwatch()..start();
+        final r = await fastRepo.runUpload(job);
+        sw.stop();
+
+        final f = err(r);
+        expect(f.reason, OdinFailureReason.unknown);
+        expect(f.reason, isNot(OdinFailureReason.cancelled));
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+      },
+    );
+
+    test(
+      'upload part send-stall watchdog fails with unknown (not cancelled) even with injected Dio',
+      () async {
+        final dio = Dio(
+          BaseOptions(
+            baseUrl: 'http://127.0.0.1:1/',
+            validateStatus: (_) => true,
+          ),
+        )..httpClientAdapter = _StallingUploadAdapter();
+        addTearDown(() => dio.close(force: true));
+
+        final injectedRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:1/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+          dio: dio,
+          stallTimeout: const Duration(milliseconds: 250),
+        );
+        addTearDown(injectedRepo.close);
+
+        // 128 KiB -> 2 x 64 KiB slices so after the first slice sent < len.
+        final src = await writeFile('send_stall.bin', bytes(128 * 1024));
+        final job = ok(await injectedRepo.prepareUpload([src.path]));
+        final sw = Stopwatch()..start();
+        final r = await injectedRepo.runUpload(job);
+        sw.stop();
+
+        final f = err(r);
+        expect(f.reason, OdinFailureReason.unknown);
+        expect(f.message, 'The upload timed out.');
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+      },
+    );
+
+    test(
+      'truncated JSON 200/502, malformed complete expiresAt, and captive portal on fetchInfo are retryable unknown',
+      () async {
+        late Future<void> Function(HttpRequest req) handler;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((req) => handler(req));
+
+        final customRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${server.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+        );
+        addTearDown(customRepo.close);
+
+        final src = await writeFile('resp_class.txt', utf8.encode('hello'));
+
+        // 1. Truncated JSON on 200 with Content-Type: application/json -> unknown.
+        handler = (req) async {
+          await req.drain<void>();
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write('{"id":"K7QM3XPA"');
+          await req.response.close();
+        };
+        final rTrunc200 = await customRepo.runUpload(
+          ok(await customRepo.prepareUpload([src.path])),
+        );
+        expect(err(rTrunc200).reason, OdinFailureReason.unknown);
+
+        // 2. Non-JSON 502 with Content-Type: application/json -> unknown (not invalidRequest).
+        handler = (req) async {
+          await req.drain<void>();
+          req.response
+            ..statusCode = 502
+            ..headers.contentType = ContentType.json
+            ..write('<html>502 Bad Gateway</html>');
+          await req.response.close();
+        };
+        final rBad502 = await customRepo.runUpload(
+          ok(await customRepo.prepareUpload([src.path])),
+        );
+        expect(err(rBad502).reason, OdinFailureReason.unknown);
+        expect(err(rBad502).statusCode, 502);
+
+        // 3. Malformed expiresAt on /complete 200 -> unknown (not invalidRequest).
+        handler = (req) async {
+          await req.drain<void>();
+          final res = req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json;
+          if (req.uri.path == '/api/v3/uploads') {
+            res.write(
+              jsonEncode({
+                'id': 'K7QM3XPA',
+                'ownerSecret': 'owner-sec',
+                'uploadToken': 'upload-tok',
+                'partSize': partSize,
+                'partCount': 1,
+              }),
+            );
+          } else if (req.uri.path.contains('/parts/')) {
+            res.write(jsonEncode({'n': 1, 'etag': 'etag-1'}));
+          } else if (req.uri.path.endsWith('/complete')) {
+            res.write(
+              jsonEncode({'id': 'K7QM3XPA', 'expiresAt': 'not-a-timestamp'}),
+            );
+          }
+          await res.close();
+        };
+        final rBadExpiry = await customRepo.runUpload(
+          ok(await customRepo.prepareUpload([src.path])),
+        );
+        expect(err(rBadExpiry).reason, OdinFailureReason.unknown);
+
+        // 4. Empty etag on part PUT 200 -> unknown (not TypeError / empty etag).
+        handler = (req) async {
+          await req.drain<void>();
+          final res = req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json;
+          if (req.uri.path == '/api/v3/uploads') {
+            res.write(
+              jsonEncode({
+                'id': 'K7QM3XPA',
+                'ownerSecret': 'owner-sec',
+                'uploadToken': 'upload-tok',
+                'partSize': partSize,
+                'partCount': 1,
+              }),
+            );
+          } else if (req.uri.path.contains('/parts/')) {
+            res.write(jsonEncode({'n': 1, 'etag': ''}));
+          }
+          await res.close();
+        };
+        final emptyEtagJob = ok(await customRepo.prepareUpload([src.path]));
+        final rEmptyEtag = await customRepo.runUpload(emptyEtagJob);
+        expect(err(rEmptyEtag).reason, OdinFailureReason.unknown);
+        expect(emptyEtagJob.etags, isEmpty);
+
+        // 5. Captive portal HTML 200 on fetchInfo -> unknown (not corrupted).
+        handler = (req) async {
+          await req.drain<void>();
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.html
+            ..write('<html>Sign in to Wi-Fi</html>');
+          await req.response.close();
+        };
+        final code = ShareCode('K7QM3XPA', ShareCode.newSecret());
+        final rPortalInfo = await customRepo.fetchInfo(code);
+        expect(err(rPortalInfo).reason, OdinFailureReason.unknown);
+      },
+    );
+
+    test(
+      '_init with valid id but missing/empty ownerSecret or uploadToken returns unknown and leaves job.id null',
+      () async {
+        late Map<String, Object?> initBody;
+        final deletes = <String>[];
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((req) async {
+          await req.drain<void>();
+          if (req.method == 'DELETE') {
+            deletes.add(req.uri.path);
+            req.response.statusCode = 204;
+            await req.response.close();
+            return;
+          }
+          req.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode(initBody));
+          await req.response.close();
+        });
+
+        final customRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${server.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+        );
+        addTearDown(customRepo.close);
+
+        final src = await writeFile('init_bad.txt', utf8.encode('hi'));
+
+        for (final badPayload in <Map<String, Object?>>[
+          {
+            'id': 'K7QM3XPA',
+            'ownerSecret': null,
+            'uploadToken': 'upload-tok',
+            'partSize': partSize,
+            'partCount': 1,
+          },
+          {
+            'id': 'K7QM3XPA',
+            'ownerSecret': 'owner-sec',
+            'uploadToken': '',
+            'partSize': partSize,
+            'partCount': 1,
+          },
+          {'id': 'K7QM3XPA', 'partSize': partSize, 'partCount': 1},
+        ]) {
+          initBody = badPayload;
+          final job = ok(await customRepo.prepareUpload([src.path]));
+          final r = await customRepo.runUpload(job);
+          expect(err(r).reason, OdinFailureReason.unknown);
+          expect(job.id, isNull);
+          expect(job.ownerSecret, isNull);
+          expect(job.uploadToken, isNull);
+        }
+
+        // Part-layout mismatch with an invalid server id must not issue DELETE.
+        initBody = {
+          'id': '../evil',
+          'ownerSecret': 'owner-sec',
+          'uploadToken': 'upload-tok',
+          'partSize': 123,
+          'partCount': 1,
+        };
+        final mismatchJob = ok(await customRepo.prepareUpload([src.path]));
+        final rMismatch = await customRepo.runUpload(mismatchJob);
+        expect(err(rMismatch).reason, OdinFailureReason.unknown);
+        expect(deletes, isEmpty);
+      },
+    );
   });
+}
+
+final class _StallingUploadAdapter implements HttpClientAdapter {
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    if (options.method == 'POST' && options.path == OdinEndPoint.uploads) {
+      return ResponseBody.fromString(
+        jsonEncode({
+          'id': 'K7QM3XPA',
+          'ownerSecret': 'owner-sec',
+          'uploadToken': 'upload-tok',
+          'partSize': partSize,
+          'partCount': 1,
+        }),
+        200,
+        headers: {
+          Headers.contentTypeHeader: [Headers.jsonContentType],
+        },
+      );
+    }
+    // Consume the first chunk so onSendProgress fires with sent < len, then
+    // stall until the idle-progress watchdog cancels the request.
+    final iter = StreamIterator<Uint8List>(requestStream!);
+    await iter.moveNext();
+    try {
+      await cancelFuture;
+    } finally {
+      await iter.cancel();
+    }
+    throw DioException.requestCancelled(
+      requestOptions: options,
+      reason: 'cancelled',
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
 
 final class _RawZipEntry {

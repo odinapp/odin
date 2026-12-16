@@ -4,6 +4,9 @@ import 'dart:math';
 import 'package:archive/archive_io.dart';
 import 'package:path/path.dart' as p;
 
+/// Prefix for per-upload private temp directories created by [prepareSource].
+const tempZipDirPrefix = 'odin-upload-';
+
 /// The file to encrypt, and the v3 manifest that describes it.
 typedef PreparedSource = ({
   String path,
@@ -93,15 +96,17 @@ Future<PreparedSource> prepareSource(
   final root = tempDirectory ?? Directory.systemTemp;
   await root.create(recursive: true);
   // mkdtemp makes the directory 0700, so other local users can't read the zip.
-  final tmp = await root.createTemp('odin-');
+  final tmp = await root.createTemp(tempZipDirPrefix);
   final zipPath = p.join(
     tmp.path,
     'odin_upload_${DateTime.now().microsecondsSinceEpoch}_'
     '${Random.secure().nextInt(1 << 32).toRadixString(16)}.zip',
   );
-  final output = OutputFileStream(zipPath);
-  final encoder = ZipFileEncoder()..createWithStream(output);
+  OutputFileStream? output;
+  final FileStat zipStat;
   try {
+    output = OutputFileStream(zipPath);
+    final encoder = ZipFileEncoder()..createWithStream(output);
     for (final (file, name) in entries) {
       final input = InputFileStream(file.path);
       try {
@@ -116,13 +121,17 @@ Future<PreparedSource> prepareSource(
       }
     }
     await encoder.close();
+    zipStat = await File(zipPath).stat();
   } catch (_) {
-    await output.close().catchError((_) {});
+    try {
+      await output?.close();
+    } on Object {
+      // Best-effort close before removing tmp.
+    }
     await tmp.delete(recursive: true).catchError((_) => tmp);
     rethrow;
   }
 
-  final zipStat = await File(zipPath).stat();
   final onlyDir = inputPaths.length == 1;
   return (
     path: zipPath,
@@ -168,18 +177,103 @@ String _uniqueName(String base, Set<String> used, {required bool isDirectory}) {
   }
 }
 
-/// Deletes a temp zip made by [prepareSource], and its private folder once
-/// that is empty. A zip from an older version sits in the temp root, which is
-/// never empty, so only the file goes.
+/// Deletes a temp zip made by [prepareSource], and its private
+/// [tempZipDirPrefix] folder once that is empty. Never removes any other
+/// directory, even if it becomes empty.
 Future<void> deleteTempZip(String path) async {
   try {
     await File(path).delete();
   } on FileSystemException {
     // Already gone.
   }
+  final parent = Directory(p.dirname(p.normalize(path)));
+  if (!p.basename(parent.path).startsWith(tempZipDirPrefix)) return;
   try {
-    await Directory(p.dirname(path)).delete();
+    if (await FileSystemEntity.type(parent.path, followLinks: false) ==
+        FileSystemEntityType.directory) {
+      await parent.delete();
+    }
   } on FileSystemException {
     // Not empty, or already gone.
   }
+}
+
+/// Sweeps stale temp zips under [root], both legacy top-level
+/// `odin_upload_*` files and those inside [tempZipDirPrefix] subdirectories.
+/// Removes emptied [tempZipDirPrefix] subdirectories; never descends into
+/// unrelated directories and never follows symlinks. Returns the number of
+/// deleted files.
+Future<int> sweepTempZips(
+  Directory root, {
+  Duration maxAge = const Duration(days: 2),
+  bool Function(File file)? canDelete,
+  DateTime? now,
+}) async {
+  final cutoff = (now ?? DateTime.now()).subtract(maxAge);
+  var deleted = 0;
+  try {
+    if (!await root.exists()) return 0;
+    await for (final entity in root.list(
+      recursive: false,
+      followLinks: false,
+    )) {
+      if (entity is File) {
+        if (!p.basename(entity.path).startsWith('odin_upload_')) continue;
+        if (!(canDelete?.call(entity) ?? true)) continue;
+        try {
+          if ((await entity.lastModified()).isBefore(cutoff)) {
+            await entity.delete();
+            deleted++;
+          }
+        } on FileSystemException {
+          // Gone or locked; the next sweep tries again.
+        }
+        continue;
+      }
+      if (entity is Directory &&
+          p.basename(entity.path).startsWith(tempZipDirPrefix)) {
+        try {
+          if (await FileSystemEntity.type(entity.path, followLinks: false) !=
+              FileSystemEntityType.directory) {
+            continue;
+          }
+          var deletedChild = false;
+          await for (final child in entity.list(
+            recursive: false,
+            followLinks: false,
+          )) {
+            if (child is! File) continue;
+            if (!p.basename(child.path).startsWith('odin_upload_')) continue;
+            if (!(canDelete?.call(child) ?? true)) continue;
+            try {
+              if ((await child.lastModified()).isBefore(cutoff)) {
+                await child.delete();
+                deleted++;
+                deletedChild = true;
+              }
+            } on FileSystemException {
+              // Gone or locked; the next sweep tries again.
+            }
+          }
+          if (await entity.list(followLinks: false).isEmpty) {
+            var shouldDeleteDir = deletedChild;
+            if (!shouldDeleteDir) {
+              final stat = await entity.stat();
+              shouldDeleteDir =
+                  stat.type == FileSystemEntityType.directory &&
+                  stat.modified.isBefore(cutoff);
+            }
+            if (shouldDeleteDir) {
+              await entity.delete();
+            }
+          }
+        } on FileSystemException {
+          // Gone, unreadable, or non-empty; the next sweep tries again.
+        }
+      }
+    }
+  } on FileSystemException {
+    // Unreadable root.
+  }
+  return deleted;
 }
