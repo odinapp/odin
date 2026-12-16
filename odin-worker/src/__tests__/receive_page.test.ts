@@ -396,3 +396,12 @@ describe('odin-v3.js safe integer bounds', () => {
     expect(() => decryptStream(keys, { ctSize: 16, plainSize: 0, startChunk: unsafe })).toThrow(RangeError);
   });
 });
+
+describe('sanitizeDisplayText (swarm hardening)', () => {
+  it('strips invisible and zero-width characters a sender could use to disguise a name', () => {
+    for (const c of ['\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u00ad', '\u180e']) {
+      expect(sanitizeDisplayText(`in${c}voice.pdf`), JSON.stringify(c)).toBe('invoice.pdf');
+      expect(safeName(`in${c}voice.pdf`), JSON.stringify(c)).toBe('invoice.pdf');
+    }
+  });
+});
