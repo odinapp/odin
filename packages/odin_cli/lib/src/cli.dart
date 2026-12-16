@@ -132,7 +132,7 @@ Future<int> runCli(
           );
         }
         errSink
-          ..writeln('Unknown command: ${safeText(command.name!)}')
+          ..writeln('Unknown command: ${safeText(command.name ?? '')}')
           ..writeln(_usage(parser));
         return 64;
     }
@@ -342,7 +342,11 @@ Future<int> _runUpload(
     if (token.isCancelled) {
       final abortToken = CancelToken();
       activeToken = abortToken;
-      await repo.abortUpload(job, cancelToken: abortToken);
+      try {
+        await repo.abortUpload(job, cancelToken: abortToken);
+      } finally {
+        if (job.isTempZip) await deleteTempZip(job.sourcePath);
+      }
       return _fail(
         'Upload',
         const OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
@@ -362,7 +366,11 @@ Future<int> _runUpload(
         // A headless run cannot resume, so do not leave the upload behind.
         final abortToken = CancelToken();
         activeToken = abortToken;
-        await repo.abortUpload(job, cancelToken: abortToken);
+        try {
+          await repo.abortUpload(job, cancelToken: abortToken);
+        } finally {
+          if (job.isTempZip) await deleteTempZip(job.sourcePath);
+        }
         return _fail('Upload', value, isJson, err: err, progress: progress);
       case Success(:final value):
         try {
