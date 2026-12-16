@@ -1368,6 +1368,11 @@ void main() {
         sanitizeLogMessage('GET $_sampleLink failed'),
         'GET https://odin.prismwalls.com/d/$_id1#[REDACTED] failed',
       );
+      // ShareCode.parse accepts upper-cased links, so the logger must too.
+      expect(
+        sanitizeLogMessage('GET HTTPS://ODIN.PRISMWALLS.COM/D/$_id1#SECRET1'),
+        'GET HTTPS://ODIN.PRISMWALLS.COM/D/$_id1#[REDACTED]',
+      );
       expect(
         sanitizeLogMessage('Authorization: Bearer super_secret_token_99'),
         'Authorization: Bearer [REDACTED]',
