@@ -30,6 +30,12 @@ async function claimsFor(req: Request, env: Env, id: string): Promise<UploadClai
   return claims && claims.id === id ? claims : null;
 }
 
+function unavailable(message: string): Response {
+  const res = jsonError(503, message);
+  res.headers.set('Retry-After', '2');
+  return res;
+}
+
 export async function handleInit(req: Request, env: Env): Promise<Response> {
   const limited = await rateLimited(env.RL_INIT, req);
   if (limited) return limited;
@@ -116,7 +122,9 @@ export async function handlePart(req: Request, env: Env, id: string, nStr: strin
     const part = await env.R2_BUCKET.resumeMultipartUpload(claims.r2Key, claims.uploadId).uploadPart(n, req.body);
     return Response.json({ n, etag: part.etag });
   } catch {
-    return jsonError(400, 'part upload failed');
+    // The length and token checked out. A deleted upload is final (404); anything else is R2 failing, so retry.
+    if ((await env.KV_METADATA.get(id).catch(() => undefined)) === null) return jsonError(404, 'not found');
+    return unavailable('part upload failed, try again');
   }
 }
 
@@ -158,8 +166,12 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
       obj = await env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).complete(parts);
       completedNow = true;
     } catch {
-      obj = await env.R2_BUCKET.head(rec.r2Key);
-      if (!obj) return jsonError(400, 'could not complete upload');
+      obj = await env.R2_BUCKET.head(rec.r2Key).catch(() => null);
+      if (!obj) {
+        // Gone (deleted or expired meanwhile) is final; anything else may be a transient R2 error.
+        if ((await env.KV_METADATA.get(id).catch(() => undefined)) === null) return jsonError(404, 'not found');
+        return unavailable('could not complete upload, try again');
+      }
     }
   }
   if (obj.size !== rec.ctSize) {

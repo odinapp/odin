@@ -352,7 +352,7 @@ describe('DELETE /api/v3/uploads/:id', () => {
   it('aborts an upload in progress', async () => {
     const u = await start(1000);
     expect((await del(u.id, u.ownerSecret)).status).toBe(204);
-    expect((await putPart(u, 1, bytes(1000))).status).toBe(400);
+    expect((await putPart(u, 1, bytes(1000))).status).toBe(404);
   });
 });
 
@@ -621,6 +621,67 @@ describe('swarm hardening', () => {
       body: JSON.stringify({ parts: [uploaded] }),
     });
     expect(validComplete.status).toBe(200);
+  });
+
+  it('an R2 error on a part PUT is a retryable 503', async () => {
+    const u = await start(100);
+    const boom = {
+      resumeMultipartUpload: () => ({
+        uploadPart: async () => {
+          throw new Error('r2 down');
+        },
+      }),
+    } as unknown as R2Bucket;
+    const req = new Request(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': '100' },
+      body: bytes(100),
+    });
+    const res = await handlePart(req, { ...env, R2_BUCKET: boom }, u.id, '1');
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Retry-After')).toBe('2');
+    expect(((await res.json()) as { error: string }).error).toBeTruthy();
+  });
+
+  describe('complete when R2 fails', () => {
+    const failing = (): R2Bucket =>
+      ({
+        head: async () => null,
+        resumeMultipartUpload: () => ({
+          complete: async () => {
+            throw new Error('r2 down');
+          },
+        }),
+      }) as unknown as R2Bucket;
+    const completeReq = (u: InitRes, parts: { n: number; etag: string }[]) => {
+      const json = JSON.stringify({ parts });
+      return new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+        body: json,
+      });
+    };
+
+    it('is a retryable 503 while the record still exists', async () => {
+      const { u, parts } = await uploadAll(bytes(500));
+      const res = await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing() }, u.id);
+      expect(res.status).toBe(503);
+      expect(res.headers.get('Retry-After')).toBe('2');
+    });
+
+    it('is a 404 when the record is gone', async () => {
+      const { u, parts } = await uploadAll(bytes(500));
+      // The record vanishes (deleted) after the first read, before the fallback check.
+      let reads = 0;
+      const kv = {
+        get: async (key: string, type?: string) => {
+          if (reads++ === 0) return env.KV_METADATA.get(key, type as 'json');
+          return null;
+        },
+      } as unknown as KVNamespace;
+      const res = await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
+      expect(res.status).toBe(404);
+    });
   });
 
   it('handlePart and handleComplete succeed when RL_PART binding is absent', async () => {
