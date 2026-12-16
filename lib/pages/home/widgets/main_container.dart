@@ -34,6 +34,21 @@ class MainContainer extends StatelessWidget {
                 ],
               ),
             ),
+            if (_billing?.isAvailable ?? false)
+              Positioned(
+                top: 12,
+                right: 12,
+                child: mobileToolbarIconButton(
+                  context: context,
+                  tooltip: 'Odin Pro',
+                  onPressed: () => ProPage.open(context),
+                  icon: Icon(
+                    Icons.workspace_premium_outlined,
+                    size: 24,
+                    color: color.secondary,
+                  ),
+                ),
+              ),
           ],
         ),
       ),

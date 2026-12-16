@@ -24,6 +24,11 @@ ANDROID_CERT_SHA256 = ""
 # MIN_APP_VERSION = "2.0.1"
 # Optional Discord or Slack incoming-webhook URL, pinged with id, reason and country on each abuse report.
 # It is a secret in effect: prefer "npx wrangler secret put REPORT_WEBHOOK_URL" over putting it here.
+# Paid tiers (RevenueCat). The key is a secret: "npx wrangler secret put REVENUECAT_SECRET_KEY" (a V2 secret
+# key with read-only customer information access). Without it every upload is free.
+REVENUECAT_PROJECT_ID = "893141e1"
+REVENUECAT_ENTITLEMENT_MONTH = "entlf771fc2ef8"
+REVENUECAT_ENTITLEMENT_WEEK = "entle02447a417"
 
 [[r2_buckets]]
 binding = "R2_BUCKET"

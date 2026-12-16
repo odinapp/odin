@@ -46,6 +46,25 @@ Common variations:
   `odin-worker/wrangler.toml`. They are gitignored. Never create a new keystore: Play rejects updates
   signed with a different key.
 
+- **Subscriptions (Odin Pro).** Both subscriptions already have a paywall review screenshot (they
+  are Ready to Submit). The first App Store submission with the paywall must include them: add each
+  as a review item next to the version (`asc review items add --submission <id> --item-type
+  subscriptions --item-id 6848094420`, and `6848094527`).
+- **Privacy answers for subscriptions.** Publish these together with that first paywall release, not
+  before:
+  - App Store: `asc --profile prism web privacy apply --app 6761715226 --file
+    metadata/app-store/privacy.json`, then `asc --profile prism web privacy publish --app 6761715226`.
+    The answer is Purchase history for Analytics and App Functionality, not linked to the user, as
+    RevenueCat recommends for anonymous ids.
+  - Play: in Data safety, add "Purchase history" (collected, not shared, not optional, for app
+    functionality and analytics). RevenueCat keeps it under a random anonymous id; see
+    `odin-worker/public/privacy.html`.
+- **Terms of Use.** The App Store description must link Apple's standard EULA
+  (https://www.apple.com/legal/internet-services/itunes/dev/stdeula/).
+- **Worker secret.** Production has `REVENUECAT_SECRET_KEY`, a read-only V2 key (set 2026-12-16), and
+  the `REVENUECAT_*` vars are in the production `wrangler.toml`. Without the secret every upload is
+  free.
+
 App Review rejections also come back to you: fix the cause, then run `/odin-release --ios-only`.
 
 ## Without the agent

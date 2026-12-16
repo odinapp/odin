@@ -112,6 +112,7 @@ class _Repo extends Fake implements core.OdinRepository {
     core.OdinProgress? onProgress,
     CancelToken? cancelToken,
     FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
+    String? customerId,
   }) async =>
       runUploadResult ??
       const core.Failure(

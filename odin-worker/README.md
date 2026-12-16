@@ -12,7 +12,7 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 
 | Method | Path | Auth | Body / response |
 |--------|------|------|-----------------|
-| `POST` | `/api/v3/uploads` | `RL_INIT` + tier | `{ctSize, expiryDays, salt, manifest}` → `{id, ownerSecret, uploadToken, partSize, partCount}`. 426 `{error: "update_required", minAppVersion}` when `X-App-Version` is below `MIN_APP_VERSION` |
+| `POST` | `/api/v3/uploads` | `RL_INIT` + tier | `{ctSize, expiryDays, salt, manifest}` → `{id, ownerSecret, uploadToken, partSize, partCount}`. 426 `{error: "update_required", minAppVersion}` when `X-App-Version` is below `MIN_APP_VERSION`. Optional `X-Odin-Customer` for paid tiers; 503 `{error: "billing_unavailable"}` when the plan can't be checked |
 | `POST` | `/api/v3/reports` | `RL_INIT` | `{id, reason, details?, contact?, link?}` (at most 8 KB) → 202 `{ok: true}`. 400 bad input, 404 unknown or expired file |
 | `PUT` | `/api/v3/uploads/:id/parts/:n` | `Bearer <uploadToken>`, then optional `RL_PART` | Raw part bytes with an exact `Content-Length` → `{n, etag}` |
 | `POST` | `/api/v3/uploads/:id/complete` | `Bearer <uploadToken>`, then optional `RL_PART` | `{parts: [{n, etag}]}` → `{id, expiresAt}` |
@@ -45,7 +45,15 @@ The page is sent with `Content-Security-Policy: default-src 'none'; script-src '
 
 `ANDROID_CERT_SHA256` is a comma-separated list of 32-byte SHA-256 cert fingerprints (`AA:BB:...`, 64-char hex, or with an optional `SHA256:` prefix): the upload key and the Play App Signing key. Entries are normalized to uppercase colon-separated pairs, deduplicated, and invalid entries are dropped; `/.well-known/assetlinks.json` returns 404 when no valid fingerprints remain. Set it under `[vars]` in `wrangler.toml`, or in `.dev.vars` for `wrangler dev`.
 
-Tiers are in `src/lib/tier.ts`. Every upload is `free` (100 MiB, 1 day) until paid tiers exist.
+Tiers are in `src/lib/tier.ts`: `free` (100 MiB, 1 day), `week` (5 GiB, 1 or 7 days) and `month` (5 GiB, 1, 7 or 30 days).
+
+## Paid tiers (RevenueCat)
+
+- The app sends the subscriber's RevenueCat app user id in `X-Odin-Customer` on `POST /api/v3/uploads`. It must be 1 to 100 printable ASCII characters with no whitespace or `/`; anything else is free.
+- `resolveTier` calls `GET https://api.revenuecat.com/v2/projects/{REVENUECAT_PROJECT_ID}/customers/{id}/active_entitlements` with a 3-second timeout. `REVENUECAT_ENTITLEMENT_MONTH` and `REVENUECAT_ENTITLEMENT_WEEK` map entitlement ids to `month` and `week`; monthly wins, and entitlements whose `expires_at` has passed are ignored. A 404 (unknown customer) is free.
+- Paid results are cached in KV as `rc:<sha256 hex of the id>` for `min(300 s, time until the entitlement expires)`, and not at all below KV's 60 s minimum. Free is never cached, so a new purchase works at once. The raw id is never logged or stored, and the file record keeps only `tier`.
+- When RevenueCat times out, fails or returns 429 or 5xx, an upload that fits the free tier goes ahead as free. One that needs a paid tier gets 503 `{error: "billing_unavailable"}` with `Retry-After: 30`.
+- `REVENUECAT_SECRET_KEY` is a V2 secret key with read-only customer information access: `npx wrangler secret put REVENUECAT_SECRET_KEY`. Without it every upload is free.
 
 ## Reports and forced update
 
@@ -65,8 +73,10 @@ cd odin-worker
 npm install
 cp wrangler.toml.example wrangler.toml   # fill in bucket and KV ids and ANDROID_CERT_SHA256; gitignored
 
-# The only secret: signs upload tokens
+# Required secret: signs upload tokens
 openssl rand -base64 32 | npx wrangler secret put UPLOAD_TOKEN_KEY
+# Optional: paid tiers (RevenueCat V2 secret key, read-only customer information)
+npx wrangler secret put REVENUECAT_SECRET_KEY
 echo "UPLOAD_TOKEN_KEY=<random>" > .dev.vars   # for local wrangler dev; gitignored
 
 # Once per bucket. Without it, bytes are never deleted.

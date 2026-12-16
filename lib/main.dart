@@ -21,6 +21,11 @@ import 'package:provider/provider.dart';
 
 // import 'package:url_launcher/url_launcher_string.dart';
 
+/// Entry point for a duplicate Android MainActivity that is about to close
+/// (see `MainActivity.getDartEntrypointFunctionName`). It must do nothing.
+@pragma('vm:entry-point')
+void odinDuplicateNoop() {}
+
 void main() {
   runZonedGuarded(
     () async {
@@ -112,8 +117,8 @@ class _MyAppState extends State<MyApp> {
           files: files,
           hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
           isOnUploadRoute: router.current.name == UploadRoute.name,
-          pushUpload: (f) => router.push(UploadRoute(uploadFiles: f)),
-          replaceUpload: (f) => router.replace(UploadRoute(uploadFiles: f)),
+          pushUpload: (f) => router.push(sharedUploadRoute(f)),
+          replaceUpload: (f) => router.replace(sharedUploadRoute(f)),
           showMessage: showMessage,
         );
       },

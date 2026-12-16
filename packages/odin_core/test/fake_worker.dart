@@ -24,6 +24,9 @@ final class FakeWorker {
   final log = <String>[];
   final reports = <Map<String, Object?>>[];
 
+  /// `X-Odin-Customer` of each upload init, null when absent.
+  final initCustomers = <String?>[];
+
   /// Like the worker's `MIN_APP_VERSION`.
   String? minAppVersion;
   final ranges = <String?>[];
@@ -86,6 +89,9 @@ final class FakeWorker {
   Future<void> _handle(HttpRequest req) async {
     final path = req.uri.path;
     log.add('${req.method} $path');
+    if (path == '/api/v3/uploads' && req.method == 'POST') {
+      initCustomers.add(req.headers.value('X-Odin-Customer'));
+    }
     final res = req.response;
     try {
       if (forceNextStatus != null) {

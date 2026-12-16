@@ -176,6 +176,53 @@ void main() {
     });
   });
 
+  group('paid tiers', () {
+    Future<UploadJob> job() async {
+      tmp ??= await Directory.systemTemp.createTemp('odin_cfg_test');
+      final f = File('${tmp!.path}/a.txt')..writeAsStringSync('hello odin');
+      return (await repo.prepareUpload([
+        f.path,
+      ])).resolve((j) => j, (e) => fail('$e'));
+    }
+
+    test(
+      'sends X-Odin-Customer on init only when a customerId is set',
+      () async {
+        expect((await repo.runUpload(await job())).isSuccess(), isTrue);
+        expect(
+          (await repo.runUpload(
+            await job(),
+            customerId: r'$RCAnonymousID:abc',
+          )).isSuccess(),
+          isTrue,
+        );
+        expect(worker.initCustomers, [null, r'$RCAnonymousID:abc']);
+      },
+    );
+
+    test('503 billing_unavailable is a retryable billingUnavailable', () async {
+      final j = await job();
+      worker
+        ..forceNextStatus = 503
+        ..forceNextError = 'billing_unavailable'
+        ..forceNextHeaders = {'Retry-After': '30'};
+      final f = fail_(await repo.runUpload(j, customerId: 'cust'));
+      expect(f.reason, OdinFailureReason.billingUnavailable);
+      expect(f.retryAfter, const Duration(seconds: 30));
+      expect(j.id, isNull);
+      // The same job goes through once billing is back.
+      expect((await repo.runUpload(j, customerId: 'cust')).isSuccess(), isTrue);
+    });
+
+    test('any other 503 stays unknown', () async {
+      worker
+        ..forceNextStatus = 503
+        ..forceNextError = 'R2 unavailable';
+      final f = fail_(await repo.runUpload(await job()));
+      expect(f.reason, OdinFailureReason.unknown);
+    });
+  });
+
   group('parseAppVersion and isVersionBelow', () {
     test(
       'parses SemVer versions and rejects placeholders, huge ints, and CLI strings',

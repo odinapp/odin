@@ -15,8 +15,10 @@ import 'package:odin/pages/download/view.dart';
 import 'package:odin/pages/home/home_page.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
+import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/router/router.dart';
+import 'package:odin/services/share_intake.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
@@ -195,6 +197,9 @@ class _FakeOdinRepository implements core.OdinRepository {
   onDelete;
   final VoidCallback? onClose;
 
+  /// The customerId of each runUpload call, in order.
+  final List<String?> customerIds = [];
+
   @override
   Future<core.Result<core.UploadJob, core.OdinFailure>> prepareUpload(
     List<String> inputPaths, {
@@ -213,7 +218,9 @@ class _FakeOdinRepository implements core.OdinRepository {
     core.OdinProgress? onProgress,
     CancelToken? cancelToken,
     FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
+    String? customerId,
   }) async {
+    customerIds.add(customerId);
     if (onRunUpload != null) {
       return onRunUpload!(job, onProgress, cancelToken, onJobUpdate);
     }
@@ -338,6 +345,7 @@ void main() {
       locator.registerSingleton<EnvironmentService>(envService);
       locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
       locator.registerSingleton<OdinNotifier>(notifier);
+      locator.registerSingleton<BillingService>(NoBillingService());
 
       var booted = false;
       final bootFuture = ConfigBooter.instance.bootUp().then(
@@ -2138,6 +2146,68 @@ void main() {
         expect(systemPops, isEmpty);
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+
+    testWidgets(
+      'a share that replaces a finished UploadPage starts the new upload',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final envService = EnvironmentService()
+          ..setEnvironmentForTesting(
+            core.OdinEnvironment(
+              apiUrl: 'https://odin.prismwalls.com/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          );
+        final prepared = <String>[];
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => _FakeOdinRepository(
+            onPrepareUpload: (paths, _) async {
+              prepared.add(paths.first);
+              return core.Success(
+                _makeJob(id: null, sourcePath: paths.first, sourceSize: 5),
+              );
+            },
+          ),
+        );
+        final router = AppRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+        locator.registerSingleton<EnvironmentService>(envService);
+        locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerConfig: router.config(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        router.push(sharedUploadRoute([_FakeFile('/virtual/a.txt', 5)]));
+        await tester.pumpAndSettle();
+        expect(prepared, ['/virtual/a.txt']);
+        expect(notifier.hasForegroundTransfer, isFalse);
+
+        // A second share while the first result is on screen: the same path
+        // main.dart takes (openSharedUpload -> replaceUpload).
+        router.replace(sharedUploadRoute([_FakeFile('/virtual/b.txt', 5)]));
+        await tester.pumpAndSettle();
+        expect(prepared, ['/virtual/a.txt', '/virtual/b.txt']);
+        expect(find.byType(UploadPage), findsOneWidget);
+      },
     );
 
     testWidgets(

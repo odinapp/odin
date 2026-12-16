@@ -1,6 +1,8 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show UniqueKey;
 import 'package:flutter/services.dart';
+import 'package:odin/router/router.dart';
 import 'package:odin/services/logger.dart';
 
 /// Android "Share -> Odin". `MainActivity` copies each shared file into the
@@ -107,3 +109,10 @@ void openSharedUpload({
     pushUpload(files);
   }
 }
+
+/// The route a share opens. A fresh key, so replacing an `UploadPage` already
+/// on screen (say, showing the last upload's result) builds a new page that
+/// starts the new upload; auto_route reuses the page otherwise, and
+/// `UploadPage` only starts uploading in `initState`.
+UploadRoute sharedUploadRoute(List<File> files) =>
+    UploadRoute(key: UniqueKey(), uploadFiles: files);

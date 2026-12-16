@@ -11,9 +11,11 @@ import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
 import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:odin/router/router.dart';
+import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
@@ -62,7 +64,32 @@ class _UploadPageState extends State<UploadPage> {
   }
 
   Future<void> _uploadFiles() async {
+    if (!await _hasTierFor(widget.uploadFiles)) {
+      // Like cancelling the picker: back home, nothing uploaded.
+      if (mounted) locator<AppRouter>().pop();
+      return;
+    }
     await locator<OdinNotifier>().upload(widget.uploadFiles);
+  }
+
+  /// A free user over the free limit sees the paywall first. False when they
+  /// leave it without Pro.
+  Future<bool> _hasTierFor(List<File> files) async {
+    if (!locator.isRegistered<BillingService>()) return true;
+    final billing = locator<BillingService>();
+    if (!billing.isAvailable) return true;
+    await billing.configure();
+    if (billing.tier.isPaid) return true;
+    var total = 0;
+    try {
+      for (final f in files) {
+        total += await f.length();
+      }
+    } on Object {
+      return true; // The upload reports unreadable files itself.
+    }
+    if (total <= SharingPolicy.free.maxBytes || !mounted) return mounted;
+    return showPaywall(context, billing: billing);
   }
 
   @override
@@ -404,9 +431,13 @@ class _MobileFailedBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final message = uploadFailureMessage(
-      Provider.of<OdinNotifier>(context).uploadFailure,
-    );
+    final notifier = Provider.of<OdinNotifier>(context);
+    final message = uploadFailureMessage(notifier.uploadFailure);
+    // Nothing reached the server, so the same files go again.
+    final canRetry =
+        notifier.uploadFailure?.reason ==
+            core.OdinFailureReason.billingUnavailable &&
+        notifier.selectedFiles.isNotEmpty;
 
     return mobileClampedTextScale(
       context,
@@ -465,13 +496,44 @@ class _MobileFailedBody extends StatelessWidget {
                 ),
               ),
               const Spacer(),
+              if (canRetry) ...[
+                SizedBox(
+                  width: double.infinity,
+                  height: 52,
+                  child: ElevatedButton(
+                    onPressed: () => unawaited(
+                      locator<OdinNotifier>().upload(
+                        List.of(notifier.selectedFiles),
+                      ),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: color.primary,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      elevation: 0,
+                    ),
+                    child: Text(
+                      'Try again',
+                      style: GoogleFonts.inter(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
               SizedBox(
                 width: double.infinity,
                 height: 52,
                 child: ElevatedButton(
                   onPressed: () => locator<AppRouter>().pop(),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: color.primary,
+                    backgroundColor: canRetry
+                        ? color.cardOnBackground
+                        : color.primary,
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
                     ),
@@ -480,7 +542,7 @@ class _MobileFailedBody extends StatelessWidget {
                   child: Text(
                     'Back to home',
                     style: GoogleFonts.inter(
-                      color: Colors.white,
+                      color: canRetry ? color.secondary : Colors.white,
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
                     ),

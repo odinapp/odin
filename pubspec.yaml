@@ -62,6 +62,7 @@ dependencies:
   share_plus: ^10.0.0
   shared_preferences: ^2.0.15
   url_launcher: ^6.1.5
+  purchases_flutter: ^12.3.0
 
 dev_dependencies:
   auto_route_generator: ^10.5.0

@@ -15,6 +15,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -33,6 +34,9 @@ class MainActivity : FlutterActivity() {
 
         /** The live share channel. Main thread only. */
         private var activeShareChannel: MethodChannel? = null
+
+        /** The MainActivity whose engine owns shares and transfers. Main thread only. */
+        private var owner: WeakReference<MainActivity>? = null
 
         private class ShareTooLargeException : Exception()
 
@@ -148,6 +152,7 @@ class MainActivity : FlutterActivity() {
     private var transferChannel: MethodChannel? = null
     private var downloadsChannel: MethodChannel? = null
     private var frameworkHandlesBack = false
+    private var duplicate = false
     private val onTransferActiveChanged: () -> Unit = { syncBackHandling() }
 
     private fun syncBackHandling() {
@@ -167,6 +172,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        if (duplicate) return
         val messenger = flutterEngine.dartExecutor.binaryMessenger
 
         // A fresh engine owns no transfers yet; clear any left behind by a dying activity.
@@ -267,6 +273,7 @@ class MainActivity : FlutterActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         super.cleanUpFlutterEngine(flutterEngine)
+        if (duplicate) return
         shareChannel?.setMethodCallHandler(null)
         transferChannel?.setMethodCallHandler(null)
         downloadsChannel?.setMethodCallHandler(null)
@@ -282,7 +289,18 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // singleTop still stacks a second MainActivity when the launcher or the transfer
+        // notification fires while a picker, chooser or dialog sits on top of this one. Its
+        // engine would stop this one's transfer and resume the same uploads, so it closes in
+        // onCreate, before Dart runs (onStart), and the task shows what was on top.
+        val other = owner?.get()
+        duplicate = other != null && other !== this && !other.isFinishing && !other.isDestroyed
         super.onCreate(savedInstanceState)
+        if (duplicate) {
+            finish()
+            return
+        }
+        owner = WeakReference(this)
         // A recreated activity, or one reopened from Recents, gets its old
         // share intent again; only a fresh launch carries a new share.
         val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
@@ -291,6 +309,16 @@ class MainActivity : FlutterActivity() {
             copier.execute { cleanOldShares(appCacheDir) }
             if (!fromHistory) receiveShare(intent)
         }
+    }
+
+    // A duplicate finishes in onCreate, but its engine may still start Dart. Point it at an entry
+    // point that does nothing, so it can never boot, resume uploads or touch the router.
+    override fun getDartEntrypointFunctionName(): String =
+        if (duplicate) "odinDuplicateNoop" else super.getDartEntrypointFunctionName()
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (owner?.get() === this) owner = null
     }
 
     override fun onNewIntent(intent: Intent) {
