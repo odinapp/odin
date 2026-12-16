@@ -445,10 +445,10 @@ void main() {
 
         expect(imagePicker.lastMediaRequestFullMetadata, isFalse);
         expect(result.errorMessage, isNull);
-        expect(
-          result.files?.map((f) => f.path).toList(),
-          ['/tmp/image_picker_1.jpg', '/tmp/image_picker_2.MOV'],
-        );
+        expect(result.files?.map((f) => f.path).toList(), [
+          '/tmp/image_picker_1.jpg',
+          '/tmp/image_picker_2.MOV',
+        ]);
       },
     );
 
@@ -516,10 +516,9 @@ void main() {
         expect(imagePicker.lastImageSource, ImageSource.camera);
         expect(imagePicker.lastImageRequestFullMetadata, isFalse);
         expect(result.errorMessage, isNull);
-        expect(
-          result.files?.map((f) => f.path).toList(),
-          ['/tmp/image_picker_cam.jpg'],
-        );
+        expect(result.files?.map((f) => f.path).toList(), [
+          '/tmp/image_picker_cam.jpg',
+        ]);
       },
     );
 
