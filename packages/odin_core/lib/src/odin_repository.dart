@@ -50,11 +50,16 @@ abstract class OdinRepository {
   /// Starts or resumes [job]. [onJobUpdate] runs after init and after each
   /// part, one call at a time; persist the job there. On `cancelled` or a
   /// network error the job stays resumable; call this again with it.
+  ///
+  /// [customerId] is the RevenueCat app user id of a subscriber. It goes in
+  /// `X-Odin-Customer` on init only, so the server can check the plan. Leave
+  /// it null for free users.
   Future<Result<UploadResult, OdinFailure>> runUpload(
     UploadJob job, {
     OdinProgress? onProgress,
     CancelToken? cancelToken,
     FutureOr<void> Function(UploadJob job)? onJobUpdate,
+    String? customerId,
   });
 
   /// Gives up on [job]: deletes it on the server and removes its temp zip.
@@ -209,6 +214,7 @@ class OdinRepositoryImpl implements OdinRepository {
     OdinProgress? onProgress,
     CancelToken? cancelToken,
     FutureOr<void> Function(UploadJob job)? onJobUpdate,
+    String? customerId,
   }) async {
     var updates = Future<void>.value();
     Future<void> jobChanged() => updates = updates
@@ -247,6 +253,7 @@ class OdinRepositoryImpl implements OdinRepository {
               responseType: ResponseType.plain,
               sendTimeout: _dio.options.sendTimeout ?? _stallTimeout,
               receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
+              headers: {'X-Odin-Customer': ?customerId},
             ),
             cancelToken: cancelToken,
           );
@@ -1907,6 +1914,8 @@ OdinFailure _statusFailure(
     426 => OdinFailureReason.updateRequired,
     422 => OdinFailureReason.corrupted,
     429 => OdinFailureReason.rateLimited,
+    503 when message == 'billing_unavailable' =>
+      OdinFailureReason.billingUnavailable,
     _ => OdinFailureReason.unknown,
   };
   return OdinFailure(

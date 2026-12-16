@@ -21,6 +21,11 @@ enum OdinFailureReason {
   /// 429: too many requests from this address.
   rateLimited,
 
+  /// 503 `billing_unavailable`: the server could not check the subscription
+  /// and the upload needs a paid tier. Nothing was created; retry the same job
+  /// after [OdinFailure.retryAfter].
+  billingUnavailable,
+
   /// The source file changed since the upload started; it was aborted.
   sourceChanged,
 

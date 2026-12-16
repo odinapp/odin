@@ -116,6 +116,7 @@ final class _FakeRepo implements OdinRepository {
     OdinProgress? onProgress,
     CancelToken? cancelToken,
     FutureOr<void> Function(UploadJob job)? onJobUpdate,
+    String? customerId,
   }) async {
     runUploadCalls++;
     if (onRunUpload != null) {

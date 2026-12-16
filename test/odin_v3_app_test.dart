@@ -195,6 +195,9 @@ class _FakeOdinRepository implements core.OdinRepository {
   onDelete;
   final VoidCallback? onClose;
 
+  /// The customerId of each runUpload call, in order.
+  final List<String?> customerIds = [];
+
   @override
   Future<core.Result<core.UploadJob, core.OdinFailure>> prepareUpload(
     List<String> inputPaths, {
@@ -213,7 +216,9 @@ class _FakeOdinRepository implements core.OdinRepository {
     core.OdinProgress? onProgress,
     CancelToken? cancelToken,
     FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
+    String? customerId,
   }) async {
+    customerIds.add(customerId);
     if (onRunUpload != null) {
       return onRunUpload!(job, onProgress, cancelToken, onJobUpdate);
     }
