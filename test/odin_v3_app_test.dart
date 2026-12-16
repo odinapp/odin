@@ -15,6 +15,7 @@ import 'package:odin/pages/download/view.dart';
 import 'package:odin/pages/home/home_page.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
+import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/environment_service.dart';
@@ -343,6 +344,7 @@ void main() {
       locator.registerSingleton<EnvironmentService>(envService);
       locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
       locator.registerSingleton<OdinNotifier>(notifier);
+      locator.registerSingleton<BillingService>(NoBillingService());
 
       var booted = false;
       final bootFuture = ConfigBooter.instance.bootUp().then(

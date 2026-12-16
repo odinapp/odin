@@ -4,6 +4,7 @@ import 'package:odin/constants/theme.dart';
 import 'package:odin/providers/booter_notifier.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
+import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/file_service.dart';
 import 'package:odin/services/odin_storage_impl.dart';
@@ -23,6 +24,11 @@ void setupLocator() {
   locator.registerLazySingleton<FileService>(() => FileService());
   locator.registerLazySingleton<ToastService>(() => ToastService());
   locator.registerLazySingleton<core.OdinStorage>(() => OdinStorageImpl());
+  locator.registerLazySingleton<BillingService>(
+    () => platformSupportsBilling
+        ? RevenueCatBillingService()
+        : NoBillingService(),
+  );
 
   // Providers
   locator.registerSingleton<OdinNotifier>(OdinNotifier());

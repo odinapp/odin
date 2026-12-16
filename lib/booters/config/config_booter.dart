@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:odin/booters/booter.dart';
 import 'package:odin/providers/odin_notifier.dart';
+import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
@@ -18,6 +19,8 @@ class ConfigBooter implements Booter<void> {
 
     await locator<EnvironmentService>().init();
     await locator<core.OdinStorage>().init();
+    // Odin Pro: never blocks boot; uploads read the tier when they start.
+    unawaited(locator<BillingService>().configure());
     final notifier = locator<OdinNotifier>();
     // Forced-update check: short timeout, never blocks boot.
     unawaited(notifier.checkMinVersion());
