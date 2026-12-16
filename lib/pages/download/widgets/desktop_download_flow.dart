@@ -213,6 +213,8 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody> {
                                       notifier.fileInfoFailure,
                                     ),
                                   ),
+                                  if (miniStatus == ApiStatus.success)
+                                    ReportButton(color: color, fontSize: 16),
                                   if (notifier.downloadFailure != null) ...[
                                     SizedBox(height: 12.toAutoScaledHeight),
                                     Text(
@@ -852,6 +854,11 @@ class _DesktopDownloadSuccessCardState
                         ],
                       ],
                     ),
+                  ),
+                  Positioned(
+                    top: 4.toAutoScaledHeight,
+                    right: 19.toAutoScaledWidth,
+                    child: ReportButton(color: color, fontSize: 16),
                   ),
                 ],
               ),

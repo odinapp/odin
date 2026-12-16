@@ -1,10 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { env, SELF } from 'cloudflare:test';
+import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import worker from '../index';
 import { PAGE_CSP, parseFingerprints } from '../handlers/web';
 import { ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
 import {
   BLOB_MAX,
+  buildReport,
   expiresIn,
   formatBytes,
   fromB64url,
@@ -15,6 +16,7 @@ import {
   validateFileMeta,
 } from '../../public/receive.js';
 
+const run = (req: Request, e: typeof env) => worker.fetch(req, e, createExecutionContext());
 const BASE = 'https://odin.test';
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";
 const FP1 = 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99';
@@ -65,7 +67,7 @@ describe('GET /privacy', () => {
   });
 
   it('returns 500 with a generic error when /privacy assets are unavailable', async () => {
-    const missing = await worker.fetch(new Request(`${BASE}/privacy`), {
+    const missing = await run(new Request(`${BASE}/privacy`), {
       ...env,
       ASSETS: undefined as unknown as Fetcher,
     });
@@ -93,6 +95,20 @@ describe('GET /d/:id', () => {
     expect(html).toContain('src="/receive.js"');
     expect(html).toMatch(/<main>[\s\S]*<noscript>[\s\S]*<\/noscript>[\s\S]*<\/main>/);
     expect(html).not.toMatch(/https?:\/\/(?!www\.w3\.org)/); // no third-party scripts, fonts or analytics
+  });
+
+  it('has a report form that needs no inline script or style, with the key switch on', async () => {
+    const html = await (await SELF.fetch(`${BASE}/d/K7QM3XPA`)).text();
+    expect(html).toContain('id="report-form"');
+    expect(html).toMatch(/<input id="report-key" type="checkbox" checked>/);
+    for (const r of ['illegal', 'csam', 'malware', 'copyright', 'harassment', 'other']) {
+      expect(html).toContain(`<option value="${r}">`);
+    }
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(html).not.toMatch(/\sstyle\s*=/i);
+    expect(html).not.toContain('<style');
+    expect(html).not.toMatch(/<script(?![^>]*\ssrc=)/);
+    expect(PAGE_CSP).toContain("connect-src 'self'");
   });
 
   it('ignores Range, If-None-Match and If-Modified-Since on /d/:id', async () => {
@@ -129,7 +145,7 @@ describe('GET /d/:id', () => {
   });
 
   it('returns 500 with security headers when ASSETS is missing or returns non-200', async () => {
-    const missing = await worker.fetch(new Request(`${BASE}/d/K7QM3XPA`), {
+    const missing = await run(new Request(`${BASE}/d/K7QM3XPA`), {
       ...env,
       ASSETS: undefined as unknown as Fetcher,
     });
@@ -140,7 +156,7 @@ describe('GET /d/:id', () => {
     expect(missingText).not.toContain('wrangler.toml.example');
     expect(JSON.parse(missingText)).toEqual({ error: 'receive page unavailable' });
 
-    const missingStatic = await worker.fetch(new Request(`${BASE}/receive.js`), {
+    const missingStatic = await run(new Request(`${BASE}/receive.js`), {
       ...env,
       ASSETS: undefined as unknown as Fetcher,
     });
@@ -151,7 +167,7 @@ describe('GET /d/:id', () => {
     expect(staticText).not.toContain('wrangler.toml.example');
     expect(JSON.parse(staticText)).toEqual({ error: 'asset unavailable' });
 
-    const non200 = await worker.fetch(new Request(`${BASE}/d/K7QM3XPA`), {
+    const non200 = await run(new Request(`${BASE}/d/K7QM3XPA`), {
       ...env,
       ASSETS: {
         fetch: async () => new Response('<html>partial</html>', { status: 206 }),
@@ -238,7 +254,7 @@ describe('GET /.well-known/assetlinks.json', () => {
 
   it('is 404 when ANDROID_CERT_SHA256 has no valid fingerprints', async () => {
     for (const value of [undefined, '', ' , ', 'AA:BB:CC, not-a-fingerprint']) {
-      const res = await worker.fetch(new Request(`${BASE}/.well-known/assetlinks.json`), {
+      const res = await run(new Request(`${BASE}/.well-known/assetlinks.json`), {
         ...env,
         ANDROID_CERT_SHA256: value,
       });
@@ -251,6 +267,31 @@ describe('GET /.well-known/assetlinks.json', () => {
 });
 
 describe('receive.js helpers', () => {
+  it('buildReport trims, caps, drops empties and sends the link only when asked', () => {
+    const base = { id: 'K7QM3XPA', reason: 'malware', link: 'https://x/d/K7QM3XPA#KEY' };
+    expect(buildReport({ ...base, details: '  ', contact: '', includeKey: false })).toEqual({ id: 'K7QM3XPA', reason: 'malware' });
+    expect(buildReport({ ...base, link: '   \t\n ', details: 'bad', contact: '', includeKey: true })).toEqual({
+      id: 'K7QM3XPA',
+      reason: 'malware',
+      details: 'bad',
+    });
+    expect(buildReport({ ...base, link: `  ${base.link}  `, details: ' bad ', contact: ' a@b.c ', includeKey: false })).toEqual({
+      id: 'K7QM3XPA',
+      reason: 'malware',
+      details: 'bad',
+      contact: 'a@b.c',
+    });
+    expect(buildReport({ ...base, link: `  ${base.link}  `, details: ' bad ', contact: ' a@b.c ', includeKey: true })).toEqual({
+      ...base,
+      details: 'bad',
+      contact: 'a@b.c',
+    });
+    const long: Record<string, string> = buildReport({ ...base, details: 'x'.repeat(2000), contact: 'y'.repeat(500), link: 'z'.repeat(400), includeKey: true });
+    expect(long.details).toHaveLength(1000);
+    expect(long.contact).toHaveLength(200);
+    expect(long.link).toHaveLength(300);
+  });
+
   it('formats bytes like the app', () => {
     expect(formatBytes(0)).toBe('0 B');
     expect(formatBytes(0.5)).toBe('0.5 B');

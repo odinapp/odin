@@ -1,6 +1,7 @@
 import type { Env } from './types';
 import { handleConfig } from './handlers/config';
 import { handleComplete, handleDelete, handleInit, handlePart } from './handlers/uploads';
+import { handleReport } from './handlers/reports';
 import { handleInfo, handlePayload } from './handlers/files';
 import { handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
 import { jsonError } from './lib/response';
@@ -17,12 +18,13 @@ async function withSecurityHeaders(res: Response, method: string): Promise<Respo
   return new Response(noBody ? null : res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-async function route(req: Request, env: Env): Promise<Response> {
+async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const path = new URL(req.url).pathname;
   const method = req.method;
   let m: RegExpExecArray | null;
 
-  if (path === '/api/v3/config' && method === 'GET') return handleConfig();
+  if (path === '/api/v3/config' && method === 'GET') return handleConfig(env);
+  if (path === '/api/v3/reports' && method === 'POST') return handleReport(req, env, ctx);
   if (path === '/api/v3/uploads' && method === 'POST') return handleInit(req, env);
   if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8})\/parts\/(\d+)$/.exec(path)) && method === 'PUT') {
     return handlePart(req, env, m[1], m[2]);
@@ -47,10 +49,10 @@ async function route(req: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     let res: Response;
     try {
-      res = await route(req, env);
+      res = await route(req, env, ctx);
     } catch (e) {
       console.error('unhandled', e);
       res = jsonError(500, 'internal error');

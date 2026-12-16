@@ -7,6 +7,7 @@ import 'package:cryptography_flutter/cryptography_flutter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:odin/constants/theme.dart';
+import 'package:odin/pages/update/update_required_page.dart';
 import 'package:odin/providers/booter_notifier.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/route_observer.dart';
@@ -99,17 +100,23 @@ class _MyAppState extends State<MyApp> {
       _waitingForRoute = false;
       router.removeListener(_startShareIntake);
     }
-    void showMessage(String message) =>
-        _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
+    void showMessage(String message) {
+      if (locator<OdinNotifier>().updateRequired) return;
+      _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
+    }
+
     _shareIntake = ShareIntake(
-      openUpload: (files) => openSharedUpload(
-        files: files,
-        hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
-        isOnUploadRoute: router.current.name == UploadRoute.name,
-        pushUpload: (f) => router.push(UploadRoute(uploadFiles: f)),
-        replaceUpload: (f) => router.replace(UploadRoute(uploadFiles: f)),
-        showMessage: showMessage,
-      ),
+      openUpload: (files) {
+        if (locator<OdinNotifier>().updateRequired) return;
+        openSharedUpload(
+          files: files,
+          hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
+          isOnUploadRoute: router.current.name == UploadRoute.name,
+          pushUpload: (f) => router.push(UploadRoute(uploadFiles: f)),
+          replaceUpload: (f) => router.replace(UploadRoute(uploadFiles: f)),
+          showMessage: showMessage,
+        );
+      },
       showMessage: showMessage,
     )..start();
   }
@@ -136,6 +143,11 @@ class _MyAppState extends State<MyApp> {
       theme: theme.lightTheme,
       darkTheme: theme.darkTheme,
       themeMode: ThemeMode.dark,
+      // Covers every route, so a too-old app cannot get past it.
+      builder: (context, child) =>
+          context.select<OdinNotifier, bool>((n) => n.updateRequired)
+          ? const UpdateRequiredPage()
+          : (child ?? const SizedBox.shrink()),
       routerConfig: appRouter.config(
         navigatorObservers: () => [AppRouteObserver()],
         deepLinkBuilder: shareLinkDeepLink,

@@ -22,6 +22,10 @@ final class FakeWorker {
   final expiredTokens = <String>{};
   final infoOverrides = <String, Object>{};
   final log = <String>[];
+  final reports = <Map<String, Object?>>[];
+
+  /// Like the worker's `MIN_APP_VERSION`.
+  String? minAppVersion;
   final ranges = <String?>[];
 
   int failCompleteNotFoundCount = 0;
@@ -37,6 +41,7 @@ final class FakeWorker {
   int? overrideInitPartSize;
   Future<void> Function(String id, int partNumber)? onPartComplete;
   Duration payloadChunkDelay = Duration.zero;
+  Duration configDelay = Duration.zero;
   bool lastPayloadAborted = false;
   int lastPayloadBytesSent = 0;
 
@@ -90,7 +95,30 @@ final class FakeWorker {
         return _error(res, status, err);
       }
       RegExpMatch? m;
+      if (path == '/api/v3/config' && req.method == 'GET') {
+        if (configDelay > Duration.zero) {
+          await Future<void>.delayed(configDelay);
+        }
+        return _json(res, 200, {'minAppVersion': minAppVersion});
+      }
+      if (path == '/api/v3/reports' && req.method == 'POST') {
+        return await _report(req);
+      }
       if (path == '/api/v3/uploads' && req.method == 'POST') {
+        if (minAppVersion != null &&
+            isVersionBelow(req.headers.value('X-App-Version'), minAppVersion)) {
+          await req.drain<void>();
+          res.statusCode = 426;
+          res.headers.contentType = ContentType.json;
+          res.write(
+            jsonEncode({
+              'error': 'update_required',
+              'minAppVersion': minAppVersion,
+            }),
+          );
+          await res.close();
+          return;
+        }
         return await _init(req);
       }
       m = RegExp(
@@ -161,6 +189,22 @@ final class FakeWorker {
       _error(req.response, 400, 'invalid JSON');
       return null;
     }
+  }
+
+  Future<void> _report(HttpRequest req) async {
+    final body = await _jsonBody(req);
+    if (body == null) return;
+    final id = body['id'];
+    const reasons = ReportReason.values;
+    if (id is! String || !RegExp(r'^[0-9A-Z]{8}$').hasMatch(id)) {
+      return _error(req.response, 400, 'invalid id');
+    }
+    if (!reasons.any((r) => r.name == body['reason'])) {
+      return _error(req.response, 400, 'invalid reason');
+    }
+    if (!records.containsKey(id)) return _error(req.response, 404, 'not found');
+    reports.add(body.cast<String, Object?>());
+    _json(req.response, 202, {'ok': true});
   }
 
   Future<void> _init(HttpRequest req) async {

@@ -1,8 +1,13 @@
+import type { Env } from '../types';
 import { CHUNK_PT, PART_SIZE } from '../lib/v3';
 import { TIERS } from '../lib/tier';
+import { parseVersion } from '../lib/version';
 
-const CONFIG = { tiers: TIERS, chunkSize: CHUNK_PT, partSize: PART_SIZE };
+export function minAppVersion(env: Env): string | null {
+  const v = env.MIN_APP_VERSION?.trim();
+  return v && parseVersion(v) ? v : null;
+}
 
-export function handleConfig(): Response {
-  return Response.json(CONFIG);
+export function handleConfig(env: Env): Response {
+  return Response.json({ tiers: TIERS, chunkSize: CHUNK_PT, partSize: PART_SIZE, minAppVersion: minAppVersion(env) });
 }

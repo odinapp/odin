@@ -1,0 +1,264 @@
+import 'dart:io';
+
+import 'package:dio/dio.dart';
+import 'package:odin_core/odin_core.dart';
+import 'package:test/test.dart';
+
+import 'fake_worker.dart';
+
+void main() {
+  late FakeWorker worker;
+  late OdinRepository repo;
+  Directory? tmp;
+
+  OdinRepository repoFor(String version) => OdinRepositoryImpl(
+    config: OdinClientConfig(
+      environment: OdinEnvironment(
+        apiUrl: worker.baseUri.toString(),
+        apiVersion: 'v3',
+        successfulStatusCode: 200,
+      ),
+      appVersion: version,
+    ),
+  );
+
+  setUp(() async {
+    worker = await FakeWorker.start();
+    repo = repoFor('2.0.1');
+  });
+
+  tearDown(() async {
+    repo.close();
+    await worker.close();
+    await tmp?.delete(recursive: true);
+    tmp = null;
+  });
+
+  OdinFailure fail_<T>(Result<T, OdinFailure> r) =>
+      r.resolve((_) => throw StateError('expected a failure'), (f) => f);
+
+  group('reportFile', () {
+    test('sends the reason and only the fields that are filled in', () async {
+      tmp = await Directory.systemTemp.createTemp('odin_cfg_test');
+      final f = File('${tmp!.path}/a.txt')..writeAsStringSync('hello odin');
+      final job = (await repo.prepareUpload([
+        f.path,
+      ])).resolve((j) => j, (e) => fail('$e'));
+      final up = (await repo.runUpload(
+        job,
+      )).resolve((u) => u, (e) => fail('$e'));
+      final id = up.code.id;
+      final r = await repo.reportFile(
+        id: id,
+        reason: ReportReason.malware,
+        details: ' bad file ',
+        contact: '',
+        link: 'https://odin.test/d/ABCD1234#KEY',
+      );
+      expect(r.isSuccess(), isTrue);
+      expect(worker.reports.single, {
+        'id': id,
+        'reason': 'malware',
+        'details': 'bad file',
+        'link': 'https://odin.test/d/ABCD1234#KEY',
+      });
+    });
+
+    test('an unknown file is notFound', () async {
+      final r = await repo.reportFile(
+        id: 'NOPE0000',
+        reason: ReportReason.other,
+      );
+      expect(fail_(r).reason, OdinFailureReason.notFound);
+      expect(worker.reports, isEmpty);
+    });
+
+    test('a rate limit keeps Retry-After', () async {
+      worker.forceNextStatus = 429;
+      worker.forceNextHeaders = {'Retry-After': '60'};
+      final f = fail_(
+        await repo.reportFile(id: 'ABCD1234', reason: ReportReason.other),
+      );
+      expect(f.reason, OdinFailureReason.rateLimited);
+      expect(f.retryAfter, const Duration(seconds: 60));
+    });
+  });
+
+  group('getConfig and the forced update', () {
+    test('reads minAppVersion, null when unset', () async {
+      var c = (await repo.getConfig()).resolve((v) => v, (_) => fail('fail'));
+      expect(c.minAppVersion, isNull);
+      worker.minAppVersion = '2.0.2';
+      c = (await repo.getConfig()).resolve((v) => v, (_) => fail('fail'));
+      expect(c.minAppVersion, '2.0.2');
+    });
+
+    test('a server error or a dead server is a failure, not a throw', () async {
+      worker.forceNextStatus = 500;
+      expect(fail_(await repo.getConfig()).reason, OdinFailureReason.unknown);
+      await worker.close();
+      expect(
+        fail_(await repo.getConfig(timeout: const Duration(seconds: 1))).reason,
+        OdinFailureReason.unknown,
+      );
+    });
+
+    test(
+      'times out cleanly on a slow server without setting sendTimeout',
+      () async {
+        worker.configDelay = const Duration(milliseconds: 300);
+        final timedOut = await repo.getConfig(
+          timeout: const Duration(milliseconds: 50),
+        );
+        expect(fail_(timedOut).reason, OdinFailureReason.unknown);
+
+        worker.configDelay = Duration.zero;
+        final config = OdinClientConfig(
+          environment: OdinEnvironment(
+            apiUrl: worker.baseUri.toString(),
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+          appVersion: '2.0.1',
+        );
+        RequestOptions? captured;
+        final dio = Dio(
+          BaseOptions(
+            baseUrl: config.baseUrl,
+            validateStatus: (_) => true,
+            headers: {'X-App-Version': config.appVersion},
+          ),
+        );
+        dio.interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (options, handler) {
+              captured = options;
+              handler.next(options);
+            },
+          ),
+        );
+        final customRepo = OdinRepositoryImpl(config: config, dio: dio);
+        addTearDown(() {
+          customRepo.close();
+          dio.close(force: true);
+        });
+
+        const timeout = Duration(milliseconds: 250);
+        final res = await customRepo.getConfig(timeout: timeout);
+        expect(res.isSuccess(), isTrue);
+        expect(captured, isNotNull);
+        expect(captured!.sendTimeout, isNull);
+        expect(captured!.receiveTimeout, timeout);
+      },
+    );
+
+    test('an upload from an old version maps 426 to updateRequired', () async {
+      tmp = await Directory.systemTemp.createTemp('odin_cfg_test');
+      final f = File('${tmp!.path}/a.txt')..writeAsStringSync('hello odin');
+      worker.minAppVersion = '2.0.2';
+
+      Future<Result<UploadResult, OdinFailure>> run(OdinRepository r) async {
+        final job = (await r.prepareUpload([
+          f.path,
+        ])).resolve((j) => j, (e) => fail('$e'));
+        return r.runUpload(job);
+      }
+
+      final old = repoFor('2.0.1+9');
+      expect(fail_(await run(old)).reason, OdinFailureReason.updateRequired);
+      old.close();
+      final current = repoFor('2.0.2+10');
+      expect((await run(current)).isSuccess(), isTrue);
+      current.close();
+      final cli = repoFor('odin-cli/0.1.0');
+      expect((await run(cli)).isSuccess(), isTrue);
+      cli.close();
+    });
+  });
+
+  group('parseAppVersion and isVersionBelow', () {
+    test(
+      'parses SemVer versions and rejects placeholders, huge ints, and CLI strings',
+      () {
+        expect(parseAppVersion('2.0.1'), [2, 0, 1]);
+        expect(parseAppVersion(' 2.0.0 '), [2, 0, 0]);
+        expect(parseAppVersion('2.0.1+9'), [2, 0, 1]);
+        expect(parseAppVersion('2.0.1+build.1'), [2, 0, 1]);
+        expect(parseAppVersion('2.0.1-rc.1'), [2, 0, 1]);
+        expect(parseAppVersion('2.0.1-rc.1+9'), [2, 0, 1]);
+        expect(parseAppVersion('0.0.1'), [0, 0, 1]);
+
+        expect(parseAppVersion('0.0.0'), isNull);
+        expect(parseAppVersion('0.0.0+1'), isNull);
+        expect(parseAppVersion('0.0.0-rc.1'), isNull);
+        expect(parseAppVersion('999999999999999999999999999999.0.0'), isNull);
+        expect(parseAppVersion('odin-cli/0.1.0'), isNull);
+        expect(parseAppVersion('odin-cli-dev'), isNull);
+        expect(parseAppVersion(null), isNull);
+        expect(parseAppVersion(''), isNull);
+        expect(parseAppVersion('x'), isNull);
+      },
+    );
+
+    test(
+      'compares core versions numerically, trims whitespace, and ignores build metadata',
+      () {
+        expect(isVersionBelow('2.0.0', '2.0.1'), isTrue);
+        expect(isVersionBelow('2.0.9', '2.0.10'), isTrue);
+        expect(isVersionBelow('2.0.10', '2.0.9'), isFalse);
+        expect(isVersionBelow(' 2.0.0 ', ' 2.0.1 '), isTrue);
+        expect(isVersionBelow('1.9.9+99', '2.0.0'), isTrue);
+        expect(isVersionBelow('2.0.1+9', '2.0.1'), isFalse);
+        expect(isVersionBelow('2.0.1+1', '2.0.1+2'), isFalse);
+        expect(isVersionBelow('2.10.0', '2.9.0'), isFalse);
+      },
+    );
+
+    test('follows SemVer 2.0.0 prerelease precedence', () {
+      expect(isVersionBelow('2.0.0-rc.1', '2.0.1'), isTrue);
+      expect(isVersionBelow('2.0.1-rc.1', '2.0.1'), isTrue);
+      expect(isVersionBelow('2.0.1', '2.0.1-rc.1'), isFalse);
+      expect(isVersionBelow('2.0.1-rc.1+9', '2.0.1'), isTrue);
+      expect(isVersionBelow('2.0.1-rc.1', '2.0.1-rc.1'), isFalse);
+      expect(isVersionBelow('2.0.1-alpha.2', '2.0.1-alpha.10'), isTrue);
+      expect(isVersionBelow('2.0.1-alpha.10', '2.0.1-alpha.2'), isFalse);
+      expect(isVersionBelow('2.0.1-02', '2.0.1-10'), isTrue);
+      expect(isVersionBelow('2.0.1-00', '2.0.1-0'), isFalse);
+      expect(
+        isVersionBelow(
+          '2.0.1-999999999999999999999999999998',
+          '2.0.1-999999999999999999999999999999',
+        ),
+        isTrue,
+      );
+      expect(isVersionBelow('2.0.1-1', '2.0.1-alpha'), isTrue);
+      expect(isVersionBelow('2.0.1-alpha', '2.0.1-1'), isFalse);
+      expect(isVersionBelow('2.0.1-alpha', '2.0.1-alpha.1'), isTrue);
+      expect(isVersionBelow('2.0.1-alpha.1', '2.0.1-alpha'), isFalse);
+      expect(isVersionBelow('2.0.1-alpha', '2.0.1-beta'), isTrue);
+      expect(isVersionBelow('2.0.1-beta', '2.0.1-alpha'), isFalse);
+      expect(isVersionBelow('2.0.2-beta.1', '2.0.1'), isFalse);
+    });
+
+    test(
+      'returns false for placeholders, huge integers, CLI strings, and garbage',
+      () {
+        expect(isVersionBelow('0.0.0', '2.0.1'), isFalse);
+        expect(isVersionBelow('2.0.1', '0.0.0'), isFalse);
+        expect(
+          isVersionBelow('999999999999999999999999999999.0.0', '2.0.1'),
+          isFalse,
+        );
+        expect(
+          isVersionBelow('2.0.1', '999999999999999999999999999999.0.0'),
+          isFalse,
+        );
+        expect(isVersionBelow('odin-cli/0.1.0', '2.0.1'), isFalse);
+        expect(isVersionBelow('odin-cli-dev', '2.0.1'), isFalse);
+        expect(isVersionBelow(null, '2.0.1'), isFalse);
+        expect(isVersionBelow('1.0.0', null), isFalse);
+        expect(isVersionBelow('1.0.0', 'x'), isFalse);
+      },
+    );
+  });
+}

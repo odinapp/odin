@@ -1,5 +1,6 @@
 library;
 
+export 'src/app_version.dart';
 export 'src/end_points.dart';
 export 'src/environment.dart';
 export 'src/models/file_info.dart';

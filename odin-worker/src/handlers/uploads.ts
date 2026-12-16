@@ -5,6 +5,8 @@ import { hashSecret, hex, newId, newOwnerSecret, randomBytes, secretMatches } fr
 import { signUploadToken, verifyUploadToken, type UploadClaims } from '../lib/upload_token';
 import { rateLimited } from '../lib/ratelimit';
 import { jsonError } from '../lib/response';
+import { isBelowMin } from '../lib/version';
+import { minAppVersion } from './config';
 
 const B64URL = /^[A-Za-z0-9_-]+$/;
 const MAX_MANIFEST_B64 = Math.ceil((64 * 1024 * 4) / 3);
@@ -31,6 +33,15 @@ async function claimsFor(req: Request, env: Env, id: string): Promise<UploadClai
 export async function handleInit(req: Request, env: Env): Promise<Response> {
   const limited = await rateLimited(env.RL_INIT, req);
   if (limited) return limited;
+
+  // The apps send their plain version ("2.0.1"). The CLI's "odin-cli/..." and a missing header never parse, so they pass.
+  const min = minAppVersion(env);
+  if (min && isBelowMin(req.headers.get('X-App-Version'), min)) {
+    return Response.json(
+      { error: 'update_required', minAppVersion: min },
+      { status: 426, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
 
   const tooLarge = bodyTooLarge(req);
   if (tooLarge) return tooLarge;
