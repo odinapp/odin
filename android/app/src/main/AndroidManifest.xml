@@ -69,6 +69,8 @@
           android:scheme="https"
           android:host="odin.prismwalls.com"
           android:pathPrefix="/d/" />
+        <!-- pathPrefix is case-sensitive; the worker and router accept /D/ too. -->
+        <data android:pathPrefix="/D/" />
       </intent-filter>
       <!-- Share -> Odin from other apps, any file type. -->
       <intent-filter>
