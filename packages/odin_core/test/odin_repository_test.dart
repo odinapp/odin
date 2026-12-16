@@ -721,27 +721,24 @@ void main() {
         expect(job.abortedOnServer, isFalse);
       });
 
-      test(
-        'delayed runUpload refreshes createdAt so immediate abortUpload retries 404',
-        () async {
-          final job = ok(
-            await fast.prepareUpload([
-              (await writeFile('delayed.txt', [1])).path,
-            ]),
-          );
-          final stale = DateTime.now().subtract(const Duration(minutes: 5));
-          job.createdAt = stale;
+      test('delayed runUpload refreshes createdAt so immediate abortUpload retries 404', () async {
+        final job = ok(
+          await fast.prepareUpload([
+            (await writeFile('delayed.txt', [1])).path,
+          ]),
+        );
+        final stale = DateTime.now().subtract(const Duration(minutes: 5));
+        job.createdAt = stale;
 
-          ok(await fast.runUpload(job));
-          expect(job.createdAt, isNotNull);
-          expect(job.createdAt!.isAfter(stale), isTrue);
+        ok(await fast.runUpload(job));
+        expect(job.createdAt, isNotNull);
+        expect(job.createdAt!.isAfter(stale), isTrue);
 
-          worker.failDeleteNotFoundCount = 2;
-          ok(await fast.abortUpload(job));
-          expect(deletes(job.id!), 3);
-          expect(worker.records.containsKey(job.id!), isFalse);
-        },
-      );
+        worker.failDeleteNotFoundCount = 2;
+        ok(await fast.abortUpload(job));
+        expect(deletes(job.id!), 3);
+        expect(worker.records.containsKey(job.id!), isFalse);
+      });
 
       test(
         'delete on fresh upload fails immediately on 403 and 500 in 1 request',
@@ -1106,9 +1103,8 @@ void main() {
     test(
       'extractZip rejects deflated zip bomb and cleans up output dir',
       () async {
-        final compressed = ZLibCodec(
-          raw: true,
-        ).encoder.convert(Uint8List(16 * mib));
+        final compressed = ZLibCodec(raw: true).encoder
+            .convert(Uint8List(16 * mib));
         expect(compressed.length, lessThan(32 * 1024));
         final zip = await writeFile(
           'bomb.zip',
@@ -1134,9 +1130,9 @@ void main() {
         );
         expect(Directory(dest).existsSync(), isFalse);
         expect(
-          Directory(p.dirname(dest)).listSync().where(
-            (e) => p.basename(e.path).startsWith('.odin-extract-'),
-          ),
+          Directory(p.dirname(dest))
+              .listSync()
+              .where((e) => p.basename(e.path).startsWith('.odin-extract-')),
           isEmpty,
         );
       },
@@ -1275,68 +1271,61 @@ void main() {
       },
     );
 
-    test(
-      'extractZip preserves pre-existing files on cap overflow while cleaning partial output',
-      () async {
-        final archive = Archive()
-          ..add(ArchiveFile.directory('emptydir/'))
-          ..add(ArchiveFile.bytes('a.bin', Uint8List(10)))
-          ..add(ArchiveFile.bytes('sub/b.bin', Uint8List(10)));
-        final zip = await writeFile(
-          'preexisting_cap.zip',
-          ZipEncoder().encode(archive),
-        );
-        final dest = outDir('preexisting_out');
-        await Directory(dest).create(recursive: true);
-        final keep = File(p.join(dest, 'keep.txt'))
-          ..writeAsStringSync('keep me');
+    test('extractZip preserves pre-existing files on cap overflow while cleaning partial output', () async {
+      final archive = Archive()
+        ..add(ArchiveFile.directory('emptydir/'))
+        ..add(ArchiveFile.bytes('a.bin', Uint8List(10)))
+        ..add(ArchiveFile.bytes('sub/b.bin', Uint8List(10)));
+      final zip = await writeFile(
+        'preexisting_cap.zip',
+        ZipEncoder().encode(archive),
+      );
+      final dest = outDir('preexisting_out');
+      await Directory(dest).create(recursive: true);
+      final keep = File(p.join(dest, 'keep.txt'))..writeAsStringSync('keep me');
 
-        await expectLater(
-          () => extractZip(zip.path, dest, maxBytes: 15),
-          throwsA(
-            isA<ArchiveException>().having(
-              (e) => e.message,
-              'message',
-              contains('expands to more than 15 bytes'),
-            ),
+      await expectLater(
+        () => extractZip(zip.path, dest, maxBytes: 15),
+        throwsA(
+          isA<ArchiveException>().having(
+            (e) => e.message,
+            'message',
+            contains('expands to more than 15 bytes'),
           ),
-        );
-        expect(keep.existsSync(), isTrue);
-        expect(keep.readAsStringSync(), 'keep me');
-        expect(File(p.join(dest, 'a.bin')).existsSync(), isFalse);
-        expect(File(p.join(dest, 'sub', 'b.bin')).existsSync(), isFalse);
-        expect(Directory(p.join(dest, 'sub')).existsSync(), isFalse);
-        expect(Directory(p.join(dest, 'emptydir')).existsSync(), isFalse);
-      },
-    );
+        ),
+      );
+      expect(keep.existsSync(), isTrue);
+      expect(keep.readAsStringSync(), 'keep me');
+      expect(File(p.join(dest, 'a.bin')).existsSync(), isFalse);
+      expect(File(p.join(dest, 'sub', 'b.bin')).existsSync(), isFalse);
+      expect(Directory(p.join(dest, 'sub')).existsSync(), isFalse);
+      expect(Directory(p.join(dest, 'emptydir')).existsSync(), isFalse);
+    });
 
-    test(
-      'extractZip cleans up earlier files when a later entry has corrupt deflate data',
-      () async {
-        final zip = await writeFile(
-          'corrupt_deflate.zip',
-          _buildRawZip([
-            _RawZipEntry('ok.txt', utf8.encode('fine')),
-            _RawZipEntry('corrupt.bin', const [
-              0xff,
-              0xff,
-              0xff,
-              0xff,
-            ], compression: ZipFile.zipCompressionDeflate),
-          ]),
-        );
-        final dest = outDir('corrupt_deflate_out');
-        await expectLater(() => extractZip(zip.path, dest), throwsException);
-        expect(Directory(dest).existsSync(), isFalse);
-        expect(File(p.join(dest, 'ok.txt')).existsSync(), isFalse);
-        expect(
-          Directory(p.dirname(dest)).listSync().where(
-            (e) => p.basename(e.path).startsWith('.odin-extract-'),
-          ),
-          isEmpty,
-        );
-      },
-    );
+    test('extractZip cleans up earlier files when a later entry has corrupt deflate data', () async {
+      final zip = await writeFile(
+        'corrupt_deflate.zip',
+        _buildRawZip([
+          _RawZipEntry('ok.txt', utf8.encode('fine')),
+          _RawZipEntry('corrupt.bin', const [
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+          ], compression: ZipFile.zipCompressionDeflate),
+        ]),
+      );
+      final dest = outDir('corrupt_deflate_out');
+      await expectLater(() => extractZip(zip.path, dest), throwsException);
+      expect(Directory(dest).existsSync(), isFalse);
+      expect(File(p.join(dest, 'ok.txt')).existsSync(), isFalse);
+      expect(
+        Directory(p.dirname(dest))
+            .listSync()
+            .where((e) => p.basename(e.path).startsWith('.odin-extract-')),
+        isEmpty,
+      );
+    });
 
     test('extractZip rejects encrypted zip entries', () async {
       final zip = await writeFile(
@@ -1382,43 +1371,40 @@ void main() {
       },
     );
 
-    test(
-      'download recovers from ignored Range (200), 416, and bad Content-Range',
-      () async {
-        final content = bytes(3 * mib + 7, 13);
-        final up = await upload([(await writeFile('range.bin', content)).path]);
+    test('download recovers from ignored Range (200), 416, and bad Content-Range', () async {
+      final content = bytes(3 * mib + 7, 13);
+      final up = await upload([(await writeFile('range.bin', content)).path]);
 
-        Future<void> seedPartial(String dir) async {
-          await Directory(dir).create(recursive: true);
-          final part = File(p.join(dir, 'range.bin.${up.code.id}.odin-part'));
-          await part.writeAsBytes(bytes(chunkPt, 0));
-        }
+      Future<void> seedPartial(String dir) async {
+        await Directory(dir).create(recursive: true);
+        final part = File(p.join(dir, 'range.bin.${up.code.id}.odin-part'));
+        await part.writeAsBytes(bytes(chunkPt, 0));
+      }
 
-        // 1. Server ignores Range and responds 200 with full body.
-        final dir200 = outDir('range_200');
-        await seedPartial(dir200);
-        worker.ignoreRange = true;
-        final d200 = ok(await repo.download(up.code, dir200));
-        expect(File(d200.path).readAsBytesSync(), content);
-        worker.ignoreRange = false;
+      // 1. Server ignores Range and responds 200 with full body.
+      final dir200 = outDir('range_200');
+      await seedPartial(dir200);
+      worker.ignoreRange = true;
+      final d200 = ok(await repo.download(up.code, dir200));
+      expect(File(d200.path).readAsBytesSync(), content);
+      worker.ignoreRange = false;
 
-        // 2. Server responds 416 on ranged request; client retries full download.
-        final dir416 = outDir('range_416');
-        await seedPartial(dir416);
-        worker.force416 = true;
-        final d416 = ok(await repo.download(up.code, dir416));
-        expect(File(d416.path).readAsBytesSync(), content);
-        worker.force416 = false;
+      // 2. Server responds 416 on ranged request; client retries full download.
+      final dir416 = outDir('range_416');
+      await seedPartial(dir416);
+      worker.force416 = true;
+      final d416 = ok(await repo.download(up.code, dir416));
+      expect(File(d416.path).readAsBytesSync(), content);
+      worker.force416 = false;
 
-        // 3. Server responds 206 with mismatched Content-Range; client retries full.
-        final dirBadCr = outDir('range_bad_cr');
-        await seedPartial(dirBadCr);
-        worker.overrideContentRange = 'bytes 0-100/999';
-        final dBadCr = ok(await repo.download(up.code, dirBadCr));
-        expect(File(dBadCr.path).readAsBytesSync(), content);
-        worker.overrideContentRange = null;
-      },
-    );
+      // 3. Server responds 206 with mismatched Content-Range; client retries full.
+      final dirBadCr = outDir('range_bad_cr');
+      await seedPartial(dirBadCr);
+      worker.overrideContentRange = 'bytes 0-100/999';
+      final dBadCr = ok(await repo.download(up.code, dirBadCr));
+      expect(File(dBadCr.path).readAsBytesSync(), content);
+      worker.overrideContentRange = null;
+    });
 
     test('download retries 404 on /payload after /info succeeded', () async {
       final fastRepo = OdinRepositoryImpl(

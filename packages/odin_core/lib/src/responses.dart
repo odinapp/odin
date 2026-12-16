@@ -15,6 +15,9 @@ enum OdinFailureReason {
   /// 413: the upload is over the tier's size limit.
   tooLarge,
 
+  /// 426: this app version is below the server's minimum. The user must update.
+  updateRequired,
+
   /// 429: too many requests from this address.
   rateLimited,
 
@@ -60,3 +63,13 @@ final class UploadResult {
   @override
   String toString() => 'UploadResult(${code.id})';
 }
+
+/// What `GET /api/v3/config` says that the app acts on.
+final class RemoteConfig {
+  const RemoteConfig({this.minAppVersion});
+
+  /// Semver like `2.0.1`. Null: no minimum.
+  final String? minAppVersion;
+}
+
+enum ReportReason { illegal, csam, malware, copyright, harassment, other }

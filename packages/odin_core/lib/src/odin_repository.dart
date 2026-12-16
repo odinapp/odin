@@ -85,6 +85,23 @@ abstract class OdinRepository {
     CancelToken? cancelToken,
   });
 
+  /// Reports a file to the moderators. [link] (the full share link or code,
+  /// key included) is sent only when the reporter opts in.
+  Future<Result<void, OdinFailure>> reportFile({
+    required String id,
+    required ReportReason reason,
+    String? details,
+    String? contact,
+    String? link,
+    CancelToken? cancelToken,
+  });
+
+  /// The server's config. Short [timeout] for boot-time checks.
+  Future<Result<RemoteConfig, OdinFailure>> getConfig({
+    Duration timeout = const Duration(seconds: 5),
+    CancelToken? cancelToken,
+  });
+
   /// Releases underlying HTTP clients owned by this repository.
   void close();
 }
@@ -1026,6 +1043,55 @@ class OdinRepositoryImpl implements OdinRepository {
   }
 
   @override
+  Future<Result<void, OdinFailure>> reportFile({
+    required String id,
+    required ReportReason reason,
+    String? details,
+    String? contact,
+    String? link,
+    CancelToken? cancelToken,
+  }) async {
+    String? opt(String? s) => (s == null || s.trim().isEmpty) ? null : s.trim();
+    try {
+      final r = await _dio.post<Object?>(
+        OdinEndPoint.reports,
+        data: {
+          'id': id,
+          'reason': reason.name,
+          'details': ?opt(details),
+          'contact': ?opt(contact),
+          'link': ?opt(link),
+        },
+        options: Options(contentType: Headers.jsonContentType),
+        cancelToken: cancelToken,
+      );
+      if (r.statusCode == 202) return const Success(null);
+      return Failure(_httpFailure(r));
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  @override
+  Future<Result<RemoteConfig, OdinFailure>> getConfig({
+    Duration timeout = const Duration(seconds: 5),
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      final r = await _dio.get<Object?>(
+        OdinEndPoint.config,
+        options: Options(sendTimeout: timeout, receiveTimeout: timeout),
+        cancelToken: cancelToken,
+      );
+      if (r.statusCode != 200) return Failure(_httpFailure(r));
+      final min = _map(r)['minAppVersion'];
+      return Success(RemoteConfig(minAppVersion: min is String ? min : null));
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  @override
   Future<Result<void, OdinFailure>> delete(
     String id,
     String ownerSecret, {
@@ -1310,9 +1376,8 @@ Future<void> extractZip(
               writeChunk(raw.readBytes(take).toUint8List());
             }
           case CompressionType.deflate:
-            final inSink = ZLibCodec(
-              raw: true,
-            ).decoder.startChunkedConversion(_CappedByteSink(writeChunk));
+            final inSink = ZLibCodec(raw: true).decoder
+                .startChunkedConversion(_CappedByteSink(writeChunk));
             while (!raw.isEOS) {
               final take = min(16384, raw.length);
               if (take <= 0) break;
@@ -1727,6 +1792,7 @@ OdinFailure _statusFailure(
     400 || 411 => OdinFailureReason.invalidRequest,
     403 => OdinFailureReason.wrongCode,
     413 => OdinFailureReason.tooLarge,
+    426 => OdinFailureReason.updateRequired,
     422 => OdinFailureReason.corrupted,
     429 => OdinFailureReason.rateLimited,
     _ => OdinFailureReason.unknown,
