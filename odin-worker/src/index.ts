@@ -38,7 +38,7 @@ async function route(req: Request, env: Env): Promise<Response> {
   if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8})\/payload$/.exec(path)) && method === 'GET') {
     return handlePayload(req, env, m[1]);
   }
-  if (/^\/d\/[0-9A-Za-z]{8}$/.test(path) && method === 'GET') return handlePage(req, env);
+  if (/^\/d\/[0-9A-Za-z]{8}$/.test(path) && (method === 'GET' || method === 'HEAD')) return handlePage(req, env);
   if (path === '/privacy' && (method === 'GET' || method === 'HEAD')) return handlePage(req, env, '/privacy');
   if (STATIC_FILES.has(path) && method === 'GET') return handleStatic(req, env, path);
   if (path === '/.well-known/assetlinks.json' && method === 'GET') return handleAssetLinks(env);
@@ -47,6 +47,13 @@ async function route(req: Request, env: Env): Promise<Response> {
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
-    return withSecurityHeaders(await route(req, env));
+    let res: Response;
+    try {
+      res = await route(req, env);
+    } catch (e) {
+      console.error('unhandled', e);
+      res = jsonError(500, 'internal error');
+    }
+    return withSecurityHeaders(res);
   },
 };

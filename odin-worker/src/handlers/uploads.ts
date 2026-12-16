@@ -87,6 +87,8 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
 }
 
 export async function handlePart(req: Request, env: Env, id: string, nStr: string): Promise<Response> {
+  const limited = env.RL_PART && (await rateLimited(env.RL_PART, req));
+  if (limited) return limited;
   const claims = await claimsFor(req, env, id);
   if (!claims) return jsonError(401, 'invalid upload token');
   const n = Number(nStr);
@@ -108,6 +110,8 @@ export async function handlePart(req: Request, env: Env, id: string, nStr: strin
 }
 
 export async function handleComplete(req: Request, env: Env, id: string): Promise<Response> {
+  const limited = env.RL_PART && (await rateLimited(env.RL_PART, req));
+  if (limited) return limited;
   const claims = await claimsFor(req, env, id);
   if (!claims) return jsonError(401, 'invalid upload token');
   const tooLarge = bodyTooLarge(req);
@@ -123,6 +127,11 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
     });
   } catch {
     return jsonError(400, 'invalid parts');
+  }
+  // R2 would happily complete a short or reordered list; a short one then fails the size check and deletes
+  // an upload the client could still have finished.
+  if (parts.length !== claims.partCount || parts.some((p, i) => p.partNumber !== i + 1)) {
+    return jsonError(400, 'parts must be 1..partCount in order');
   }
 
   const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
@@ -147,6 +156,12 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
   const expiration = Math.floor(Date.now() / 1000) + rec.expiryDays * 86400;
   const done: FileRecord = { ...rec, status: 'complete', expiresAt: new Date(expiration * 1000).toISOString() };
   await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
+  // A DELETE that ran during this complete removed the object (it deletes R2 before KV). Don't publish a
+  // record with nothing behind it.
+  if (!(await env.R2_BUCKET.head(rec.r2Key))) {
+    await env.KV_METADATA.delete(id);
+    return jsonError(404, 'not found');
+  }
   return Response.json({ id, expiresAt: done.expiresAt });
 }
 
