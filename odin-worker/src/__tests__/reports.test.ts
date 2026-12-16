@@ -47,6 +47,25 @@ async function postWithEnv(extra: Partial<Env>, id: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('POST /api/v3/reports', () => {
+  it('caps stored reports per file, separately with and without the key', async () => {
+    await seedFile('RPTCAP01');
+    for (let i = 0; i < 7; i++) {
+      expect((await post({ id: 'RPTCAP01', reason: 'other' })).status).toBe(202);
+    }
+    // Keyless reports are full, but a keyed report still gets in.
+    expect((await post({ id: 'RPTCAP01', reason: 'csam', link: `${BASE}/d/RPTCAP01#K` })).status).toBe(202);
+    const all = await reportsFor('RPTCAP01');
+    expect(all.filter(r => r.key.startsWith('report:RPTCAP01:n:'))).toHaveLength(5);
+    expect(all.filter(r => r.key.startsWith('report:RPTCAP01:k:'))).toHaveLength(1);
+  });
+
+  it('sends no webhook for a report dropped by the cap', async () => {
+    await seedFile('RPTCAP02');
+    const hook = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    for (let i = 0; i < 6; i++) expect((await postWithEnv({ REPORT_WEBHOOK_URL: WEBHOOK }, 'RPTCAP02')).status).toBe(202);
+    expect(hook.mock.calls.filter(c => String(c[0]) === WEBHOOK)).toHaveLength(5);
+  });
+
   it('stores the report under report:<id>:… with a 90-day expiry and no IP', async () => {
     await seedFile('RPT00001');
     const ip = '203.0.113.77';
@@ -54,7 +73,7 @@ describe('POST /api/v3/reports', () => {
     expect(res.status).toBe(202);
     expect(await res.json()).toEqual({ ok: true });
     const [r] = await reportsFor('RPT00001');
-    expect(r.key).toMatch(/^report:RPT00001:\d+-[0-9a-f]{8}$/);
+    expect(r.key).toMatch(/^report:RPT00001:[kn]:\d+-[0-9a-f]{8}$/);
     expect(r.value).toMatchObject({ id: 'RPT00001', reason: 'csam', details: 'bad', contact: 'a@b.c', link: 'https://x/d/RPT00001#K' });
     expect(Date.parse(r.value.at)).toBeGreaterThan(0);
     expect(JSON.stringify(r)).not.toContain(ip);

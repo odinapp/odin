@@ -5,6 +5,8 @@ import { jsonError } from '../lib/response';
 export const REPORT_REASONS = ['illegal', 'csam', 'malware', 'copyright', 'harassment', 'other'] as const;
 const MAX_BODY = 8 * 1024;
 const TTL_S = 90 * 86400;
+/** Stored reports per file, counted separately for keyed and keyless reports. */
+export const REPORTS_PER_KIND = 5;
 const ID = /^[0-9A-Z]{8}$/;
 
 function optString(v: unknown, max: number): string | null | undefined {
@@ -83,12 +85,21 @@ export async function handleReport(req: Request, env: Env, ctx: ExecutionContext
     return jsonError(404, 'not found');
   }
 
+  // Per-file cap, separate for reports with and without the key, so an uploader who floods their own
+  // file with keyless reports can't crowd out a keyed one. Past the cap: 202, nothing stored, no webhook.
+  const kind = link ? 'k' : 'n';
+  const prefix = `report:${id}:${kind}:`;
+  const { keys } = await env.KV_METADATA.list({ prefix, limit: REPORTS_PER_KIND });
+  if (keys.length >= REPORTS_PER_KIND) {
+    return Response.json({ ok: true }, { status: 202, headers: { 'Cache-Control': 'no-store' } });
+  }
+
   const at = new Date().toISOString();
   const country = (req as Request & { cf?: { country?: string } }).cf?.country;
   const rand = crypto.randomUUID().slice(0, 8);
   // Never the IP: only what the reporter typed plus the country.
   await env.KV_METADATA.put(
-    `report:${id}:${Date.now()}-${rand}`,
+    `${prefix}${Date.now()}-${rand}`,
     JSON.stringify({ id, reason, details, contact, link, at, country }),
     { expirationTtl: TTL_S },
   );

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { env, SELF } from 'cloudflare:test';
+import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import { PART_SIZE, ctLen, partCountFor } from '../lib/v3';
 import { signUploadToken, verifyUploadToken } from '../lib/upload_token';
 import { fromB64url, b64url } from '../lib/code';
@@ -575,7 +575,7 @@ describe('swarm hardening', () => {
       ...env,
       KV_METADATA: { get: () => Promise.reject(new Error('kv down')) } as unknown as KVNamespace,
     };
-    const res = await worker.fetch(new Request(`${BASE}/api/v3/files/ABCDEFGH`), broken);
+    const res = await worker.fetch(new Request(`${BASE}/api/v3/files/ABCDEFGH`), broken, createExecutionContext());
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ error: 'internal error' });
     expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
@@ -648,7 +648,7 @@ describe('swarm hardening', () => {
   });
 
   it('HEAD error responses (404 and 500) have a null body and security headers', async () => {
-    const notFound = await worker.fetch(new Request(`${BASE}/api/v3/nope`, { method: 'HEAD' }), env);
+    const notFound = await worker.fetch(new Request(`${BASE}/api/v3/nope`, { method: 'HEAD' }), env, createExecutionContext());
     expect(notFound.status).toBe(404);
     expect(notFound.body).toBeNull();
     expect(notFound.headers.get('X-Content-Type-Options')).toBe('nosniff');
@@ -658,7 +658,7 @@ describe('swarm hardening', () => {
     const missingAssets = await worker.fetch(new Request(`${BASE}/d/ABCDEFGH`, { method: 'HEAD' }), {
       ...env,
       ASSETS: undefined as unknown as Fetcher,
-    });
+    }, createExecutionContext());
     expect(missingAssets.status).toBe(500);
     expect(missingAssets.body).toBeNull();
     expect(missingAssets.headers.get('X-Content-Type-Options')).toBe('nosniff');
@@ -668,7 +668,7 @@ describe('swarm hardening', () => {
     const thrown = await worker.fetch(new Request(`${BASE}/d/ABCDEFGH`, { method: 'HEAD' }), {
       ...env,
       ASSETS: { fetch: () => Promise.reject(new Error('assets down')) } as unknown as Fetcher,
-    });
+    }, createExecutionContext());
     expect(thrown.status).toBe(500);
     expect(thrown.body).toBeNull();
     expect(thrown.headers.get('X-Content-Type-Options')).toBe('nosniff');
