@@ -1080,7 +1080,7 @@ class OdinRepositoryImpl implements OdinRepository {
     try {
       final r = await _dio.get<Object?>(
         OdinEndPoint.config,
-        options: Options(sendTimeout: timeout, receiveTimeout: timeout),
+        options: Options(receiveTimeout: timeout),
         cancelToken: cancelToken,
       );
       if (r.statusCode != 200) return Failure(_httpFailure(r));

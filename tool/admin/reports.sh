@@ -16,26 +16,54 @@ done
 
 cd "$(dirname "$0")/../../odin-worker"
 [ -f wrangler.toml ] || { echo "odin-worker/wrangler.toml is missing (copy wrangler.toml.example)" >&2; exit 2; }
-kvflag=""; [ "$scope" = "--local" ] && kvflag="--preview" # wrangler dev stores under the preview namespace
-wr() { npx --no-install wrangler "$@" $scope; }
+kvflags=()
+if [ "$scope" = "--local" ]; then kvflags=(--preview); fi
+wr() { npx --no-install wrangler "$@" "$scope"; }
 
-keys="$(wr kv key list --binding KV_METADATA $kvflag --prefix report: 2>/dev/null | node -e '
+list_json="$(wr kv key list --binding KV_METADATA ${kvflags[@]+"${kvflags[@]}"} --prefix report:)"
+keys="$(printf '%s' "$list_json" | node -e '
   const k = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  console.log(k.map(x => x.name).join("\n"));')"
+  if (!Array.isArray(k)) throw new Error("unexpected kv list output");
+  console.log(k.map(x => x && typeof x.name === "string" ? x.name : "").filter(Boolean).join("\n"));')"
 [ -n "$keys" ] || { echo "no reports"; exit 0; }
 
-tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
+tmp="$(mktemp)"
+trap 'rm -f "${tmp:-}"' EXIT
 while IFS= read -r key; do
-  wr kv key get "$key" --binding KV_METADATA $kvflag --text 2>/dev/null >> "$tmp" && echo >> "$tmp"
+  [ -n "$key" ] || continue
+  val="$(wr kv key get "$key" --binding KV_METADATA ${kvflags[@]+"${kvflags[@]}"} --text)"
+  if [ -z "$val" ] || [ "$val" = "Value not found" ]; then continue; fi
+  printf '%s\n' "$val" >> "$tmp"
 done <<< "$keys"
 
 node -e '
-  const rows = require("fs").readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean)
-    .map(l => JSON.parse(l)).sort((a, b) => b.at.localeCompare(a.at));
+  const clean = v => String(v ?? "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/\x9b[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x9d[^\x07\x9c]*(?:\x07|\x9c)/g, "")
+    .replace(/[\x90\x98\x9e\x9f][\s\S]*?(?:\x9c|\x07)/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "");
+  const rows = [];
+  for (const line of require("fs").readFileSync(process.argv[1], "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const v = JSON.parse(line);
+      if (v && typeof v === "object" && !Array.isArray(v)) rows.push(v);
+    } catch {}
+  }
+  if (rows.length === 0) {
+    console.log("no reports");
+    process.exit(0);
+  }
+  rows.sort((a, b) => String(b.at ?? "").localeCompare(String(a.at ?? "")));
   for (const r of rows) {
-    console.log(`${r.at}  ${r.id}  ${r.reason}  ${r.country ?? "-"}`);
-    if (r.details) console.log(`    details: ${r.details}`);
-    if (r.contact) console.log(`    contact: ${r.contact}`);
-    console.log(`    link: ${r.link ?? "(key not shared)"}`);
+    console.log(`${clean(r.at)}  ${clean(r.id)}  ${clean(r.reason)}  ${clean(r.country ?? "-")}`);
+    if (r.details) console.log(`    details: ${clean(r.details)}`);
+    if (r.contact) console.log(`    contact: ${clean(r.contact)}`);
+    console.log(`    link: ${r.link ? clean(r.link) : "(key not shared)"}`);
   }
 ' "$tmp"

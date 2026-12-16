@@ -270,14 +270,26 @@ describe('receive.js helpers', () => {
   it('buildReport trims, caps, drops empties and sends the link only when asked', () => {
     const base = { id: 'K7QM3XPA', reason: 'malware', link: 'https://x/d/K7QM3XPA#KEY' };
     expect(buildReport({ ...base, details: '  ', contact: '', includeKey: false })).toEqual({ id: 'K7QM3XPA', reason: 'malware' });
-    expect(buildReport({ ...base, details: ' bad ', contact: ' a@b.c ', includeKey: true })).toEqual({
+    expect(buildReport({ ...base, link: '   \t\n ', details: 'bad', contact: '', includeKey: true })).toEqual({
+      id: 'K7QM3XPA',
+      reason: 'malware',
+      details: 'bad',
+    });
+    expect(buildReport({ ...base, link: `  ${base.link}  `, details: ' bad ', contact: ' a@b.c ', includeKey: false })).toEqual({
+      id: 'K7QM3XPA',
+      reason: 'malware',
+      details: 'bad',
+      contact: 'a@b.c',
+    });
+    expect(buildReport({ ...base, link: `  ${base.link}  `, details: ' bad ', contact: ' a@b.c ', includeKey: true })).toEqual({
       ...base,
       details: 'bad',
       contact: 'a@b.c',
     });
-    const long: Record<string, string> = buildReport({ ...base, details: 'x'.repeat(2000), contact: 'y'.repeat(500), includeKey: true });
+    const long: Record<string, string> = buildReport({ ...base, details: 'x'.repeat(2000), contact: 'y'.repeat(500), link: 'z'.repeat(400), includeKey: true });
     expect(long.details).toHaveLength(1000);
     expect(long.contact).toHaveLength(200);
+    expect(long.link).toHaveLength(300);
   });
 
   it('formats bytes like the app', () => {

@@ -9,8 +9,12 @@ let ipSeq = 0;
 const freshIp = () => `10.9.${Math.floor(++ipSeq / 250)}.${ipSeq % 250}`;
 const WEBHOOK = 'https://hooks.example/odin';
 
-async function seedFile(id: string) {
-  await env.KV_METADATA.put(id, JSON.stringify({ status: 'complete' }), { expirationTtl: 3600 });
+async function seedFile(id: string, record: Record<string, unknown> = {}) {
+  await env.KV_METADATA.put(
+    id,
+    JSON.stringify({ status: 'complete', expiresAt: new Date(Date.now() + 3600_000).toISOString(), ...record }),
+    { expirationTtl: 3600 },
+  );
 }
 
 function post(body: unknown, ip = freshIp()) {
@@ -84,6 +88,9 @@ describe('POST /api/v3/reports', () => {
       expect(res.status, JSON.stringify(bad)).toBe(400);
       expect(await res.json()).toHaveProperty('error');
     }
+    const arr = await post('[]');
+    expect(arr.status).toBe(400);
+    expect(await arr.json()).toEqual({ error: 'invalid JSON' });
     expect(await reportsFor('RPT00003')).toEqual([]);
   });
 
@@ -110,10 +117,42 @@ describe('POST /api/v3/reports', () => {
     expect(noLen.status).toBe(411);
   });
 
-  it('404 when the file is unknown or expired', async () => {
+  it('413 when a streamed body exceeds 8 KB despite a small Content-Length', async () => {
+    await seedFile('RPT00009');
+    const payload = new TextEncoder().encode(JSON.stringify({ id: 'RPT00009', reason: 'other', extra: 'x'.repeat(9000) }));
+    const res = await worker.fetch(
+      new Request(`${BASE}/api/v3/reports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': '10', 'CF-Connecting-IP': freshIp() },
+        body: new ReadableStream({
+          start(c) {
+            c.enqueue(payload.subarray(0, 4096));
+            c.enqueue(payload.subarray(4096));
+            c.close();
+          },
+        }),
+        // @ts-expect-error duplex is needed for stream bodies
+        duplex: 'half',
+      }),
+      env,
+      createExecutionContext(),
+    );
+    expect(res.status).toBe(413);
+    expect(await reportsFor('RPT00009')).toEqual([]);
+  });
+
+  it('404 when the file is unknown, uploading, or expired', async () => {
     const res = await post({ id: 'NOPE0000', reason: 'illegal' });
     expect(res.status).toBe(404);
     expect(await reportsFor('NOPE0000')).toEqual([]);
+
+    await seedFile('RPTUPL01', { status: 'uploading' });
+    expect((await post({ id: 'RPTUPL01', reason: 'illegal' })).status).toBe(404);
+    expect(await reportsFor('RPTUPL01')).toEqual([]);
+
+    await seedFile('RPTEXP01', { expiresAt: new Date(Date.now() - 1000).toISOString() });
+    expect((await post({ id: 'RPTEXP01', reason: 'illegal' })).status).toBe(404);
+    expect(await reportsFor('RPTEXP01')).toEqual([]);
   });
 
   it('429 past 5 per minute per IP', async () => {
@@ -140,18 +179,26 @@ describe('POST /api/v3/reports', () => {
     for (const secret of ['secret details', 'me@example.com', 'KEY', '/d/']) expect(init.body).not.toContain(secret);
   });
 
-  it('does not call a webhook when REPORT_WEBHOOK_URL is unset', async () => {
+  it('does not call a webhook when REPORT_WEBHOOK_URL is unset or whitespace', async () => {
     await seedFile('RPT00007');
     const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
     expect((await postWithEnv({}, 'RPT00007')).status).toBe(202);
+    expect((await postWithEnv({ REPORT_WEBHOOK_URL: '   \t\n ' }, 'RPT00007')).status).toBe(202);
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('ignores webhook failures', async () => {
+  it('ignores webhook fetch and body.cancel failures', async () => {
     await seedFile('RPT00008');
-    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('down'));
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('down'));
     expect((await postWithEnv({ REPORT_WEBHOOK_URL: WEBHOOK }, 'RPT00008')).status).toBe(202);
     expect(await reportsFor('RPT00008')).toHaveLength(1);
+
+    const cancel = vi.fn(() => Promise.reject(new Error('cancel failed')));
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({ body: { cancel } } as unknown as Response);
+    expect((await postWithEnv({ REPORT_WEBHOOK_URL: ` ${WEBHOOK} ` }, 'RPT00008')).status).toBe(202);
+    expect(spy).toHaveBeenCalledWith(WEBHOOK, expect.any(Object));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(await reportsFor('RPT00008')).toHaveLength(2);
   });
 });
 
@@ -159,6 +206,13 @@ describe('version gate', () => {
   it('parseVersion reads app versions and rejects the rest', () => {
     expect(parseVersion('2.0.1')).toEqual([2, 0, 1]);
     expect(parseVersion('2.0.1+9')).toEqual([2, 0, 1]);
+    expect(parseVersion(' 2.0.0 ')).toEqual([2, 0, 0]);
+    expect(parseVersion('2.0.1+build.42')).toEqual([2, 0, 1]);
+    expect(parseVersion('2.0.1-rc.1')).toEqual([2, 0, 1]);
+    expect(parseVersion('2.0.1-rc.1+9')).toEqual([2, 0, 1]);
+    expect(parseVersion('0.0.0')).toBeNull();
+    expect(parseVersion('0.0.0+1')).toBeNull();
+    expect(parseVersion('999999999999999999999999.0.0')).toBeNull();
     expect(parseVersion('odin-cli/0.1.0')).toBeNull();
     expect(parseVersion('odin-cli-dev')).toBeNull();
     expect(parseVersion('')).toBeNull();
@@ -167,11 +221,29 @@ describe('version gate', () => {
 
   it('isBelowMin', () => {
     expect(isBelowMin('2.0.0', '2.0.1')).toBe(true);
+    expect(isBelowMin(' 2.0.0 ', '2.0.1')).toBe(true);
+    expect(isBelowMin('2.0.9', '2.0.10')).toBe(true);
+    expect(isBelowMin('2.0.10', '2.0.9')).toBe(false);
     expect(isBelowMin('1.9.9+99', '2.0.0')).toBe(true);
     expect(isBelowMin('2.0.1', '2.0.1')).toBe(false);
     expect(isBelowMin('2.0.1+9', '2.0.1')).toBe(false);
+    expect(isBelowMin('2.0.1+build.1', '2.0.1')).toBe(false);
     expect(isBelowMin('2.10.0', '2.9.0')).toBe(false);
     expect(isBelowMin('3.0.0', '2.9.9')).toBe(false);
+    expect(isBelowMin('2.0.0-rc.1', '2.0.1')).toBe(true);
+    expect(isBelowMin('2.0.1-rc.1', '2.0.1')).toBe(true);
+    expect(isBelowMin('2.0.1', '2.0.1-rc.1')).toBe(false);
+    expect(isBelowMin('2.0.1-alpha.2', '2.0.1-alpha.10')).toBe(true);
+    expect(isBelowMin('2.0.1-alpha.10', '2.0.1-alpha.2')).toBe(false);
+    expect(isBelowMin('2.0.1-1', '2.0.1-alpha')).toBe(true);
+    expect(isBelowMin('2.0.1-alpha', '2.0.1-1')).toBe(false);
+    expect(isBelowMin('2.0.1-alpha', '2.0.1-alpha.1')).toBe(true);
+    expect(isBelowMin('2.0.1-alpha.1', '2.0.1-alpha')).toBe(false);
+    expect(isBelowMin('2.0.2-beta.1', '2.0.1')).toBe(false);
+    expect(isBelowMin('2.0.1-rc.1+9', '2.0.1')).toBe(true);
+    expect(isBelowMin('0.0.0', '2.0.1')).toBe(false);
+    expect(isBelowMin('999999999999999999999999.0.0', '2.0.1')).toBe(false);
+    expect(isBelowMin('2.0.0', '999999999999999999999999.0.0')).toBe(false);
     expect(isBelowMin('odin-cli/0.1.0', '2.0.1')).toBe(false);
     expect(isBelowMin(null, '2.0.1')).toBe(false);
     expect(isBelowMin('1.0.0', undefined)).toBe(false);
@@ -190,11 +262,12 @@ describe('version gate', () => {
       createExecutionContext(),
     );
 
-  it('POST /uploads is 426 below MIN_APP_VERSION, and the CLI and a missing header pass', async () => {
+  it('POST /uploads is 426 below MIN_APP_VERSION, and 0.0.0, the CLI and a missing header pass', async () => {
     const res = await init({ MIN_APP_VERSION: '2.0.1' }, '2.0.0+8');
     expect(res.status).toBe(426);
     expect(await res.json()).toEqual({ error: 'update_required', minAppVersion: '2.0.1' });
     expect((await init({ MIN_APP_VERSION: '2.0.1' }, '2.0.1+9')).status).toBe(200);
+    expect((await init({ MIN_APP_VERSION: '2.0.1' }, '0.0.0')).status).toBe(200);
     expect((await init({ MIN_APP_VERSION: '2.0.1' }, 'odin-cli/0.1.0')).status).toBe(200);
     expect((await init({ MIN_APP_VERSION: '2.0.1' })).status).toBe(200);
     expect((await init({}, '0.0.1')).status).toBe(200);
@@ -204,6 +277,8 @@ describe('version gate', () => {
     const cfg = async (e: Partial<Env>) =>
       (await (await worker.fetch(new Request(`${BASE}/api/v3/config`), { ...env, ...e } as Env, createExecutionContext())).json()) as any;
     expect((await cfg({ MIN_APP_VERSION: '2.0.1' })).minAppVersion).toBe('2.0.1');
+    expect((await cfg({ MIN_APP_VERSION: '2.0.1-rc.1' })).minAppVersion).toBe('2.0.1-rc.1');
+    expect((await cfg({ MIN_APP_VERSION: '0.0.0' })).minAppVersion).toBeNull();
     expect((await cfg({})).minAppVersion).toBeNull();
     expect((await cfg({ MIN_APP_VERSION: 'nonsense' })).minAppVersion).toBeNull();
   });

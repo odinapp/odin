@@ -616,11 +616,6 @@ class _DesktopDownloadSuccessCardState
                 children: [
                   Positioned(
                     top: 4.toAutoScaledHeight,
-                    right: 19.toAutoScaledWidth,
-                    child: ReportButton(color: color, fontSize: 16),
-                  ),
-                  Positioned(
-                    top: 4.toAutoScaledHeight,
                     left: 19.toAutoScaledWidth,
                     child: TextButton(
                       onPressed: () => locator<AppRouter>().popUntilRoot(),
@@ -859,6 +854,11 @@ class _DesktopDownloadSuccessCardState
                         ],
                       ],
                     ),
+                  ),
+                  Positioned(
+                    top: 4.toAutoScaledHeight,
+                    right: 19.toAutoScaledWidth,
+                    child: ReportButton(color: color, fontSize: 16),
                   ),
                 ],
               ),

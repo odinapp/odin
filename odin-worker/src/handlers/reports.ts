@@ -1,4 +1,4 @@
-import type { Env } from '../types';
+import type { Env, FileRecord } from '../types';
 import { rateLimited } from '../lib/ratelimit';
 import { jsonError } from '../lib/response';
 
@@ -13,6 +13,34 @@ function optString(v: unknown, max: number): string | null | undefined {
   return v;
 }
 
+async function readBoundedText(req: Request, max: number): Promise<string | null> {
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > max) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(out);
+}
+
 export async function handleReport(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const limited = await rateLimited(env.RL_INIT, req);
   if (limited) return limited;
@@ -21,13 +49,22 @@ export async function handleReport(req: Request, env: Env, ctx: ExecutionContext
   if (cl === null) return jsonError(411, 'Content-Length required');
   if (!/^\d+$/.test(cl) || Number(cl) > MAX_BODY) return jsonError(413, 'request body too large');
 
-  let body: Record<string, unknown>;
+  let raw: string | null;
   try {
-    body = await req.json();
+    raw = await readBoundedText(req, MAX_BODY);
   } catch {
     return jsonError(400, 'invalid JSON');
   }
-  if (!body || typeof body !== 'object') return jsonError(400, 'invalid JSON');
+  if (raw === null) return jsonError(413, 'request body too large');
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return jsonError(400, 'invalid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return jsonError(400, 'invalid JSON');
+  const body = parsed as Record<string, unknown>;
 
   const { id, reason } = body;
   if (typeof id !== 'string' || !ID.test(id)) return jsonError(400, 'invalid id');
@@ -41,7 +78,10 @@ export async function handleReport(req: Request, env: Env, ctx: ExecutionContext
   const link = optString(body.link, 300);
   if (link === undefined) return jsonError(400, 'invalid link');
 
-  if (!(await env.KV_METADATA.get(id))) return jsonError(404, 'not found');
+  const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
+  if (!rec || rec.status !== 'complete' || !(Date.parse(rec.expiresAt ?? '') > Date.now())) {
+    return jsonError(404, 'not found');
+  }
 
   const at = new Date().toISOString();
   const country = (req as Request & { cf?: { country?: string } }).cf?.country;
@@ -53,17 +93,17 @@ export async function handleReport(req: Request, env: Env, ctx: ExecutionContext
     { expirationTtl: TTL_S },
   );
 
-  if (env.REPORT_WEBHOOK_URL) {
+  const webhook = env.REPORT_WEBHOOK_URL?.trim();
+  if (webhook) {
     const text = `Odin abuse report: file ${id}, reason ${reason}, country ${country ?? 'unknown'}`;
     ctx.waitUntil(
-      fetch(env.REPORT_WEBHOOK_URL, {
+      fetch(webhook, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: text, text }),
-      }).then(
-        r => r.body?.cancel(),
-        () => {},
-      ),
+      })
+        .then(r => r.body?.cancel())
+        .catch(() => {}),
     );
   }
   return Response.json({ ok: true }, { status: 202, headers: { 'Cache-Control': 'no-store' } });

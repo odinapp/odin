@@ -41,6 +41,7 @@ final class FakeWorker {
   int? overrideInitPartSize;
   Future<void> Function(String id, int partNumber)? onPartComplete;
   Duration payloadChunkDelay = Duration.zero;
+  Duration configDelay = Duration.zero;
   bool lastPayloadAborted = false;
   int lastPayloadBytesSent = 0;
 
@@ -95,6 +96,9 @@ final class FakeWorker {
       }
       RegExpMatch? m;
       if (path == '/api/v3/config' && req.method == 'GET') {
+        if (configDelay > Duration.zero) {
+          await Future<void>.delayed(configDelay);
+        }
         return _json(res, 200, {'minAppVersion': minAppVersion});
       }
       if (path == '/api/v3/reports' && req.method == 'POST') {

@@ -100,17 +100,23 @@ class _MyAppState extends State<MyApp> {
       _waitingForRoute = false;
       router.removeListener(_startShareIntake);
     }
-    void showMessage(String message) =>
-        _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
+    void showMessage(String message) {
+      if (locator<OdinNotifier>().updateRequired) return;
+      _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
+    }
+
     _shareIntake = ShareIntake(
-      openUpload: (files) => openSharedUpload(
-        files: files,
-        hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
-        isOnUploadRoute: router.current.name == UploadRoute.name,
-        pushUpload: (f) => router.push(UploadRoute(uploadFiles: f)),
-        replaceUpload: (f) => router.replace(UploadRoute(uploadFiles: f)),
-        showMessage: showMessage,
-      ),
+      openUpload: (files) {
+        if (locator<OdinNotifier>().updateRequired) return;
+        openSharedUpload(
+          files: files,
+          hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
+          isOnUploadRoute: router.current.name == UploadRoute.name,
+          pushUpload: (f) => router.push(UploadRoute(uploadFiles: f)),
+          replaceUpload: (f) => router.replace(UploadRoute(uploadFiles: f)),
+          showMessage: showMessage,
+        );
+      },
       showMessage: showMessage,
     )..start();
   }
@@ -141,7 +147,7 @@ class _MyAppState extends State<MyApp> {
       builder: (context, child) =>
           context.select<OdinNotifier, bool>((n) => n.updateRequired)
           ? const UpdateRequiredPage()
-          : child!,
+          : (child ?? const SizedBox.shrink()),
       routerConfig: appRouter.config(
         navigatorObservers: () => [AppRouteObserver()],
         deepLinkBuilder: shareLinkDeepLink,

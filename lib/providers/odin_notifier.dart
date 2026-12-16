@@ -91,6 +91,7 @@ class OdinNotifier with ChangeNotifier {
     Future<String?> Function(String path)? publishDownload,
     List<String>? cachedCopyRoots,
     List<String>? directCopyRoots,
+    String Function()? appVersion,
   }) : _repositoryFactory = repositoryFactory,
        _saveDirProvider = saveDirProvider,
        _publishDownload =
@@ -98,6 +99,7 @@ class OdinNotifier with ChangeNotifier {
            (!kIsWeb && Platform.isAndroid ? _publishToDownloads : null),
        _cachedCopyRoots = cachedCopyRoots,
        _directCopyRoots = directCopyRoots,
+       _appVersion = appVersion ?? _defaultAppVersion,
        transfers = TransferTracker(
          transferHost ?? TransferTracker.platformHost(),
        );
@@ -105,6 +107,9 @@ class OdinNotifier with ChangeNotifier {
   final core.OdinRepository Function(core.OdinClientConfig config)?
   _repositoryFactory;
   final Future<String> Function()? _saveDirProvider;
+  final String Function() _appVersion;
+
+  static String _defaultAppVersion() => AppInfoAmenity.instance.info.version;
 
   /// Moves a finished download somewhere the user can find it (Android: the
   /// public Downloads folder). Returns the new path, or null to keep it.
@@ -294,7 +299,7 @@ class OdinNotifier with ChangeNotifier {
     }
     final config = core.OdinClientConfig(
       environment: envService.environment,
-      appVersion: AppInfoAmenity.instance.info.version,
+      appVersion: _appVersion(),
     );
     return _repositoryFactory?.call(config) ??
         core.OdinRepositoryImpl(config: config);
@@ -548,6 +553,9 @@ class OdinNotifier with ChangeNotifier {
             ),
           );
         case core.Failure(:final value):
+          if (value.reason == core.OdinFailureReason.updateRequired) {
+            requireUpdate();
+          }
           if (job.id == null) {
             // It never reached the server, so there is nothing to resume.
             await _withDeleteToken(
@@ -1168,10 +1176,7 @@ class OdinNotifier with ChangeNotifier {
       repo = await _createRepository();
       final result = await repo.getConfig();
       if (result case core.Success(:final value)) {
-        if (core.isVersionBelow(
-          AppInfoAmenity.instance.info.version,
-          value.minAppVersion,
-        )) {
+        if (core.isVersionBelow(_appVersion(), value.minAppVersion)) {
           requireUpdate();
         }
       }

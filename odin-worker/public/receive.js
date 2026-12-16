@@ -18,9 +18,10 @@ export function buildReport({ id, reason, details, contact, includeKey, link }) 
   const body = { id, reason };
   const d = String(details ?? '').trim().slice(0, 1000);
   const c = String(contact ?? '').trim().slice(0, 200);
+  const l = String(link ?? '').trim().slice(0, 300);
   if (d) body.details = d;
   if (c) body.contact = c;
-  if (includeKey && link) body.link = String(link).slice(0, 300);
+  if (includeKey && l) body.link = l;
   return body;
 }
 
@@ -203,11 +204,16 @@ async function getJson(url) {
 }
 
 async function open(code) {
+  share = null;
+  shareLink = null;
   const form = $('code-form');
   const button = form.querySelector('button');
   button.disabled = true;
   form.setAttribute('aria-busy', 'true');
   $('card').hidden = true;
+  $('report-form').hidden = true;
+  $('report-open').hidden = false;
+  $('report-open').setAttribute('aria-expanded', 'false');
   setStatus('Opening…');
   try {
     const info = await getJson(`/api/v3/files/${code.id}`);
@@ -408,8 +414,9 @@ function setReportOpen(open) {
 
 async function sendReport(ev) {
   ev.preventDefault();
-  const status = $('report-status');
   const send = $('report-send');
+  if (!share || send.disabled || send.hidden) return;
+  const status = $('report-status');
   send.disabled = true;
   status.className = '';
   status.textContent = 'Sending…';

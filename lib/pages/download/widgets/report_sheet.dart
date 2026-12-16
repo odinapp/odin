@@ -78,7 +78,7 @@ Future<void> showReportSheet(BuildContext context) async {
       ),
     );
   }
-  if (message != null) {
+  if (message != null && messenger.mounted) {
     messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 }
