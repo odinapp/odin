@@ -1,4 +1,11 @@
 import 'package:auto_route/auto_route.dart';
+import 'package:file_picker/file_picker.dart' show FileType;
+import 'package:flutter/cupertino.dart'
+    show
+        CupertinoActionSheet,
+        CupertinoActionSheetAction,
+        showCupertinoModalPopup;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/svg.dart';
@@ -23,6 +30,45 @@ part 'widgets/primary_button.dart';
 part 'widgets/header_title.dart';
 part 'widgets/divider.dart';
 part 'widgets/secondary_button.dart';
+
+/// Opens the Send picker. On iOS, the document picker can't reach the photo
+/// library or the camera, so an action sheet offers them first. Returns null
+/// when the user cancels the sheet.
+Future<FilePickResult?> pickFilesToSend(BuildContext context) async {
+  final picker = locator<FileService>();
+  if (defaultTargetPlatform != TargetPlatform.iOS) {
+    return picker.pickMultipleFiles();
+  }
+  final source =
+      await showCupertinoModalPopup<Future<FilePickResult> Function()>(
+        context: context,
+        builder: (sheet) => CupertinoActionSheet(
+          actions: [
+            CupertinoActionSheetAction(
+              onPressed: () => Navigator.pop(
+                sheet,
+                () => picker.pickMultipleFiles(type: FileType.media),
+              ),
+              child: const Text('Photo Library'),
+            ),
+            CupertinoActionSheetAction(
+              onPressed: () => Navigator.pop(sheet, picker.takePhoto),
+              child: const Text('Take Photo'),
+            ),
+            CupertinoActionSheetAction(
+              onPressed: () => Navigator.pop(sheet, picker.pickMultipleFiles),
+              child: const Text('Choose Files'),
+            ),
+          ],
+          cancelButton: CupertinoActionSheetAction(
+            isDefaultAction: true,
+            onPressed: () => Navigator.pop(sheet),
+            child: const Text('Cancel'),
+          ),
+        ),
+      );
+  return source?.call();
+}
 
 void showOdinHomeSnackBar(BuildContext context, String message) {
   if (!context.mounted) return;
@@ -157,8 +203,8 @@ class _MobileBody extends StatelessWidget {
   final OColor color;
 
   Future<void> _onSend(BuildContext context) async {
-    final pick = await locator<FileService>().pickMultipleFiles();
-    if (!context.mounted) return;
+    final pick = await pickFilesToSend(context);
+    if (pick == null || !context.mounted) return;
     if (pick.errorMessage != null) {
       showOdinHomeSnackBar(context, pick.errorMessage!);
       return;

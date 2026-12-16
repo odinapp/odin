@@ -2,6 +2,7 @@ import 'dart:io';
 
 // import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:image_picker/image_picker.dart';
 // import 'package:odin/services/download_service.dart';
 // import 'package:odin/services/encryption_service.dart';
 // import 'package:odin/services/github_service.dart';
@@ -82,7 +83,25 @@ class FileService {
     }
   }
 
-  Future<FilePickResult> pickMultipleFiles() async {
+  /// Takes one photo with the camera (iOS Send menu).
+  Future<FilePickResult> takePhoto() async {
+    try {
+      final photo = await ImagePicker().pickImage(source: ImageSource.camera);
+      if (photo == null) return const FilePickResult();
+      return FilePickResult(files: [File(photo.path)]);
+    } catch (e, st) {
+      logger.e('$e', error: e, stackTrace: st);
+      return const FilePickResult(
+        errorMessage:
+            'Could not open the camera. Check camera access for Odin in Settings.',
+      );
+    }
+  }
+
+  /// [type] [FileType.media] opens the photo library on iOS.
+  Future<FilePickResult> pickMultipleFiles({
+    FileType type = FileType.any,
+  }) async {
     if (Platform.isLinux) {
       final ok = await _linuxFilePickerAvailable();
       if (!ok) {
@@ -99,7 +118,7 @@ class FileService {
     }
     try {
       final FilePickerResult? result = await FilePicker.platform.pickFiles(
-        type: FileType.any,
+        type: type,
         allowMultiple: true,
       );
       if (result == null) {

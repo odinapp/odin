@@ -73,7 +73,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Odin reads only the photos and videos you pick, to encrypt and send them.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Odin doesn't use the camera. The file picker it uses includes camera support, so iOS needs this note.</string>
+	<string>Odin uses the camera only when you tap Take Photo, to send that photo.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Odin doesn't use your location. The file picker it uses includes camera geotagging support, so iOS needs this note.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>

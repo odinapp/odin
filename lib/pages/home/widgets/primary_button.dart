@@ -19,8 +19,8 @@ class PrimaryButton extends StatelessWidget {
         height: 96.toAutoScaledHeight,
         child: ElevatedButton(
           onPressed: () async {
-            final pick = await locator<FileService>().pickMultipleFiles();
-            if (!context.mounted) return;
+            final pick = await pickFilesToSend(context);
+            if (pick == null || !context.mounted) return;
             if (pick.errorMessage != null) {
               showOdinHomeSnackBar(context, pick.errorMessage!);
               return;
