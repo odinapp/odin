@@ -61,6 +61,18 @@
       <meta-data
         android:name="flutter_deeplinking_enabled"
         android:value="true" />
+    </activity>
+    <!-- App Links and Share -> Odin land here first, then go to the single MainActivity in
+         Odin's own task (see IntentTrampoline.kt). Without it, singleTop would start a second
+         MainActivity and Flutter engine inside the sharing app's task. -->
+    <activity
+      android:name=".IntentTrampoline"
+      android:exported="true"
+      android:excludeFromRecents="true"
+      android:noHistory="true"
+      android:taskAffinity=""
+      android:launchMode="standard"
+      android:theme="@android:style/Theme.Translucent.NoTitleBar">
       <intent-filter android:autoVerify="true">
         <action android:name="android.intent.action.VIEW" />
         <category android:name="android.intent.category.DEFAULT" />
