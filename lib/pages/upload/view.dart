@@ -542,7 +542,7 @@ class _MobileFailedBody extends StatelessWidget {
                   child: Text(
                     'Back to home',
                     style: GoogleFonts.inter(
-                      color: Colors.white,
+                      color: canRetry ? color.secondary : Colors.white,
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
                     ),
