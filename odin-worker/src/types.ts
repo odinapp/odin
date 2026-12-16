@@ -11,6 +11,10 @@ export interface Env {
   ASSETS: Fetcher;
   /** Comma-separated SHA-256 signing-cert fingerprints for Android App Links. */
   ANDROID_CERT_SHA256?: string;
+  /** Semver like "2.0.1". Apps reporting a lower X-App-Version get 426 on upload init. Unset: no minimum. */
+  MIN_APP_VERSION?: string;
+  /** Discord or Slack incoming-webhook URL, pinged with id, reason and country on each abuse report. */
+  REPORT_WEBHOOK_URL?: string;
 }
 
 export interface FileRecord {

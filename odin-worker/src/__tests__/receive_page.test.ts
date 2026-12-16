@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { env, SELF } from 'cloudflare:test';
+import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import worker from '../index';
 import { PAGE_CSP, parseFingerprints } from '../handlers/web';
 import { ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
@@ -15,6 +15,7 @@ import {
   validateFileMeta,
 } from '../../public/receive.js';
 
+const run = (req: Request, e: typeof env) => worker.fetch(req, e, createExecutionContext());
 const BASE = 'https://odin.test';
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";
 const FP1 = 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99';
@@ -65,7 +66,7 @@ describe('GET /privacy', () => {
   });
 
   it('returns 500 with a generic error when /privacy assets are unavailable', async () => {
-    const missing = await worker.fetch(new Request(`${BASE}/privacy`), {
+    const missing = await run(new Request(`${BASE}/privacy`), {
       ...env,
       ASSETS: undefined as unknown as Fetcher,
     });
@@ -129,7 +130,7 @@ describe('GET /d/:id', () => {
   });
 
   it('returns 500 with security headers when ASSETS is missing or returns non-200', async () => {
-    const missing = await worker.fetch(new Request(`${BASE}/d/K7QM3XPA`), {
+    const missing = await run(new Request(`${BASE}/d/K7QM3XPA`), {
       ...env,
       ASSETS: undefined as unknown as Fetcher,
     });
@@ -140,7 +141,7 @@ describe('GET /d/:id', () => {
     expect(missingText).not.toContain('wrangler.toml.example');
     expect(JSON.parse(missingText)).toEqual({ error: 'receive page unavailable' });
 
-    const missingStatic = await worker.fetch(new Request(`${BASE}/receive.js`), {
+    const missingStatic = await run(new Request(`${BASE}/receive.js`), {
       ...env,
       ASSETS: undefined as unknown as Fetcher,
     });
@@ -151,7 +152,7 @@ describe('GET /d/:id', () => {
     expect(staticText).not.toContain('wrangler.toml.example');
     expect(JSON.parse(staticText)).toEqual({ error: 'asset unavailable' });
 
-    const non200 = await worker.fetch(new Request(`${BASE}/d/K7QM3XPA`), {
+    const non200 = await run(new Request(`${BASE}/d/K7QM3XPA`), {
       ...env,
       ASSETS: {
         fetch: async () => new Response('<html>partial</html>', { status: 206 }),
@@ -238,7 +239,7 @@ describe('GET /.well-known/assetlinks.json', () => {
 
   it('is 404 when ANDROID_CERT_SHA256 has no valid fingerprints', async () => {
     for (const value of [undefined, '', ' , ', 'AA:BB:CC, not-a-fingerprint']) {
-      const res = await worker.fetch(new Request(`${BASE}/.well-known/assetlinks.json`), {
+      const res = await run(new Request(`${BASE}/.well-known/assetlinks.json`), {
         ...env,
         ANDROID_CERT_SHA256: value,
       });
