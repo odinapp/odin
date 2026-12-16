@@ -430,6 +430,44 @@ void main() {
       },
     );
 
+    testWidgets('upper-case /D/ App Link opens DownloadPage', (tester) async {
+      tester.view.physicalSize = const Size(1200, 2400);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+
+      final (router, notifier, fetchedCodes) = await setUpRouter();
+      addTearDown(() {
+        router.dispose();
+        notifier.dispose();
+      });
+
+      final link = _sampleLink.replaceFirst('/d/', '/D/');
+      final provider = _TestRouteInformationProvider(
+        RouteInformation(uri: Uri.parse(link)),
+      );
+      addTearDown(provider.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<OdinNotifier>.value(
+          value: notifier,
+          child: MaterialApp.router(
+            theme: ThemeData.dark(),
+            routerDelegate: router.delegate(deepLinkBuilder: shareLinkDeepLink),
+            routeInformationParser: router.defaultRouteParser(),
+            routeInformationProvider: provider,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(DownloadPage), findsOneWidget);
+      expect(
+        tester.widget<DownloadPage>(find.byType(DownloadPage)).initialCode,
+        link,
+      );
+      expect(fetchedCodes, [core.ShareCode(_id1, _secret1)]);
+    });
+
     testWidgets(
       'warm-start App Link routes to DownloadPage with fragment preserved',
       (tester) async {

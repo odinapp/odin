@@ -557,6 +557,9 @@ class _DesktopDownloadSuccessCardState
   String _subtitle(core.DownloadResult r) {
     // Android moves finished downloads into the public Downloads folder.
     final where = r.path.contains('/Download/') ? ' in Downloads' : '';
+    if (r.extractionFailed) {
+      return "Couldn't unpack the folder, so Odin saved the .zip instead.";
+    }
     if (!r.extracted) return 'Saved as ${_basename(r.path)}$where';
     final count = r.info.fileCount;
     return count == 1

@@ -474,6 +474,7 @@ class OdinNotifier with ChangeNotifier {
         core.OdinFailureReason.sourceChanged ||
         core.OdinFailureReason.tooLarge ||
         core.OdinFailureReason.invalidRequest ||
+        core.OdinFailureReason.tooManyFiles ||
         core.OdinFailureReason.corrupted => true,
         _ => false,
       };
@@ -826,6 +827,7 @@ class OdinNotifier with ChangeNotifier {
       return core.DownloadResult(
         path: published,
         extracted: result.extracted,
+        extractionFailed: result.extractionFailed,
         info: result.info,
       );
     } on Object catch (e) {

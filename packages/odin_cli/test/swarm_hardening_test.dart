@@ -210,6 +210,49 @@ void main() {
     },
   );
 
+  test('upload of more than 10,000 files fails with the zip advice', () async {
+    final dir = await Directory.systemTemp.createTemp('odin_cli_many');
+    addTearDown(() => dir.delete(recursive: true));
+    for (var i = 0; i <= maxShareEntries; i++) {
+      File(p.join(dir.path, 'f$i')).createSync();
+    }
+    final err = StringBuffer();
+    final code = await runCli(
+      ['--no-tui', '--api-url', 'http://127.0.0.1:9/', 'upload', dir.path],
+      storage: _MemoryStorage(),
+      out: StringBuffer(),
+      err: err,
+    );
+    expect(code, 66);
+    expect(
+      err.toString(),
+      contains(
+        'Odin can send up to 10,000 files at once. Zip the folder first, '
+        'then send the zip.',
+      ),
+    );
+  });
+
+  test('downloadDone says when the .zip was kept', () {
+    final model =
+        OdinTuiModel.initial(
+          repo: _FakeRepo(),
+          linkBase: Uri.parse('https://odin.prismwalls.com/'),
+          send: (_) {},
+          storage: _MemoryStorage(),
+          pendingUploads: const <PendingUpload>[],
+          plainUi: true,
+        ).copyWith(
+          screen: TuiScreen.downloadDone,
+          lastPath: '/tmp/a.zip',
+          keptArchive: true,
+        );
+    expect(
+      _stripSgr(model.view().content),
+      contains("Couldn't unpack the folder, so Odin saved the .zip instead."),
+    );
+  });
+
   group('OdinTuiModel sanitization', () {
     OdinTuiModel createModel({
       List<PendingUpload> pending = const <PendingUpload>[],

@@ -17,6 +17,32 @@ void main() {
       await tempDir.delete(recursive: true);
     });
 
+    test('rejects more than $maxShareEntries files', () async {
+      final dir = Directory(p.join(tempDir.path, 'many'))..createSync();
+      for (var i = 0; i <= maxShareEntries; i++) {
+        File(p.join(dir.path, 'f$i')).createSync();
+      }
+      await expectLater(
+        prepareSource([dir.path], tempDirectory: tempDir),
+        throwsA(isA<TooManyFilesException>()),
+      );
+      expect(
+        tempDir.listSync().whereType<Directory>().where(
+          (d) => p.basename(d.path).startsWith(tempZipDirPrefix),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('exactly $maxShareEntries files is allowed', () async {
+      final dir = Directory(p.join(tempDir.path, 'cap'))..createSync();
+      for (var i = 0; i < maxShareEntries; i++) {
+        File(p.join(dir.path, 'f$i')).createSync();
+      }
+      final src = await prepareSource([dir.path], tempDirectory: tempDir);
+      expect(src.manifest['fileCount'], maxShareEntries);
+    });
+
     test('uses a single file in place', () async {
       final file = File(p.join(tempDir.path, 'a.txt'))..writeAsStringSync('ab');
 

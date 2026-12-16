@@ -26,6 +26,9 @@ enum OdinFailureReason {
 
   cancelled,
 
+  /// The selection holds more files than one share may (`maxShareEntries`).
+  tooManyFiles,
+
   /// The payload or archive failed authentication or is unsafe to extract.
   corrupted,
 }

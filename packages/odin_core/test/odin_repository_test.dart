@@ -281,14 +281,18 @@ void main() {
       job.manifest['zipped'] = true; // A hostile sender can claim anything.
       final up = ok(await repo.runUpload(job));
 
-      final save = outDir('save');
-      final r = await repo.download(up.code, save);
-      expect(err(r).reason, OdinFailureReason.corrupted, reason: evil);
-      expect(err(r).message, contains('Unsafe path'), reason: evil);
+      final save = outDir('save-${evil.hashCode}');
+      final r = ok(await repo.download(up.code, save));
+      // Decryption passed, so the archive is kept as a .zip, nothing unpacked.
+      expect(r.extractionFailed, isTrue, reason: evil);
+      expect(r.extracted, isFalse, reason: evil);
+      expect(p.basename(r.path), 'evil.zip', reason: evil);
       expect(File(p.join(tmp.path, 'evil.txt')).existsSync(), isFalse);
       expect(File(p.join(save, '..', 'evil.txt')).existsSync(), isFalse);
       expect(File(outside).existsSync(), isFalse);
-      expect(Directory(save).listSync(), isEmpty, reason: evil);
+      expect(Directory(save).listSync().map((e) => p.basename(e.path)), [
+        'evil.zip',
+      ], reason: evil);
     }
   });
 
@@ -407,7 +411,7 @@ void main() {
     );
 
     test(
-      'server-side delete during upload returns 400 invalidRequest and stops',
+      'server-side delete during upload returns 404 notFound and stops',
       () async {
         final src = await writeFile('vanish.bin', bytes(32 * mib, 5));
         final job = ok(await repo.prepareUpload([src.path]));
@@ -422,9 +426,9 @@ void main() {
 
         final r = await repo.runUpload(job);
         final f = err(r);
-        expect(f.reason, OdinFailureReason.invalidRequest);
-        expect(f.statusCode, 400);
-        expect(f.message, 'part upload failed');
+        expect(f.reason, OdinFailureReason.notFound);
+        expect(f.statusCode, 404);
+        expect(f.message, 'not found');
         expect(worker.log.where((l) => l.endsWith('/complete')), isEmpty);
       },
     );
@@ -1681,9 +1685,12 @@ void main() {
       expect(zip.length, lessThan(64 * 1024));
       final up = await uploadZip(zip);
       final save = outDir('bomb');
-      final r = await repo.download(up.code, save);
-      expect(err(r).reason, OdinFailureReason.corrupted);
-      expect(Directory(save).listSync(), isEmpty);
+      final r = ok(await repo.download(up.code, save));
+      expect(r.extractionFailed, isTrue);
+      expect(Directory(save).listSync().map((e) => p.basename(e.path)), [
+        's.zip',
+      ]);
+      expect(File(r.path).readAsBytesSync(), zip);
     });
 
     test(
@@ -2604,6 +2611,479 @@ void main() {
       },
     );
   });
+
+  group('followups', () {
+    test('a 503 on a part PUT is retryable and deletes nothing', () async {
+      final src = await writeFile('r.bin', bytes(2000));
+      final job = ok(await repo.prepareUpload([src.path]));
+      worker.failPart503Count = 1;
+      final f = err(await repo.runUpload(job));
+      expect(f.reason, OdinFailureReason.unknown);
+      expect(f.statusCode, 503);
+      expect(f.retryAfter, const Duration(seconds: 2));
+      expect(worker.log.where((l) => l.startsWith('DELETE')), isEmpty);
+      final up = ok(await repo.runUpload(job));
+      expect(up.code.id, job.id);
+    });
+
+    test('a 503 on complete is retryable and the job resumes', () async {
+      final src = await writeFile('c.bin', bytes(2000));
+      final job = ok(await repo.prepareUpload([src.path]));
+      worker.failComplete503Count = 1;
+      final f = err(await repo.runUpload(job));
+      expect(f.reason, OdinFailureReason.unknown);
+      expect(f.retryAfter, const Duration(seconds: 2));
+      expect(worker.log.where((l) => l.startsWith('DELETE')), isEmpty);
+      ok(await repo.runUpload(job));
+    });
+
+    Future<UploadResult> uploadZip(List<int> zip, String name) async {
+      final job = ok(
+        await repo.prepareUpload([(await writeFile(name, zip)).path]),
+      );
+      job.manifest['zipped'] = true;
+      return ok(await repo.runUpload(job));
+    }
+
+    List<int> zipOf(int n) {
+      final a = Archive();
+      for (var i = 0; i < n; i++) {
+        a.add(ArchiveFile.bytes('f$i', const <int>[]));
+      }
+      return ZipEncoder().encode(a, level: DeflateLevel.none);
+    }
+
+    test('checkZipEntryCount accepts the cap and refuses one more', () async {
+      final okZip = await writeFile('cap.zip', zipOf(maxShareEntries));
+      await checkZipEntryCount(okZip.path);
+      final big = await writeFile('big.zip', zipOf(maxShareEntries + 1));
+      await expectLater(
+        checkZipEntryCount(big.path),
+        throwsA(isA<ArchiveException>()),
+      );
+      final dest = outDir('big');
+      await expectLater(extractZip(big.path, dest), throwsA(anything));
+      expect(Directory(dest).existsSync(), isFalse);
+    });
+
+    test('a declared count that cannot fit the directory is refused', () async {
+      final z = Uint8List.fromList(zipOf(3));
+      // EOCD is the last 22 bytes; bump the declared total entries (offset 10).
+      final bd = ByteData.sublistView(z, z.length - 22);
+      bd.setUint16(10, 9000, Endian.little);
+      final f = await writeFile('lie.zip', z);
+      await expectLater(
+        checkZipEntryCount(f.path),
+        throwsA(isA<ArchiveException>()),
+      );
+    });
+
+    test('the ZIP64 entry count is read and capped', () async {
+      final body = BytesBuilder()..add(Uint8List(100));
+      final z64 = ByteData(56)
+        ..setUint32(0, 0x06064b50, Endian.little)
+        ..setUint64(4, 44, Endian.little)
+        ..setUint64(24, 2000000, Endian.little)
+        ..setUint64(32, 2000000, Endian.little)
+        ..setUint64(40, 100, Endian.little);
+      body.add(z64.buffer.asUint8List());
+      final loc = ByteData(20)
+        ..setUint32(0, 0x07064b50, Endian.little)
+        ..setUint64(8, 100, Endian.little)
+        ..setUint32(16, 1, Endian.little);
+      body.add(loc.buffer.asUint8List());
+      final eocd = ByteData(22)
+        ..setUint32(0, 0x06054b50, Endian.little)
+        ..setUint16(8, 0xFFFF, Endian.little)
+        ..setUint16(10, 0xFFFF, Endian.little)
+        ..setUint32(12, 0xFFFFFFFF, Endian.little)
+        ..setUint32(16, 0xFFFFFFFF, Endian.little);
+      body.add(eocd.buffer.asUint8List());
+      final f = await writeFile('z64.zip', body.takeBytes());
+      await expectLater(
+        checkZipEntryCount(f.path),
+        throwsA(
+          isA<ArchiveException>().having(
+            (e) => e.message,
+            'message',
+            contains('more than'),
+          ),
+        ),
+      );
+    });
+
+    test('too many entries keeps the decrypted zip', () async {
+      final zip = zipOf(maxShareEntries + 1);
+      final up = await uploadZip(zip, 'many.zip');
+      final save = outDir('many');
+      final r = ok(await repo.download(up.code, save));
+      expect(r.extractionFailed, isTrue);
+      expect(r.extracted, isFalse);
+      expect(Directory(save).listSync().map((e) => p.basename(e.path)), [
+        'many.zip',
+      ]);
+      expect(File(r.path).readAsBytesSync(), zip);
+    });
+
+    test('a kept archive gets a unique name on collision', () async {
+      final zip = zipOf(maxShareEntries + 1);
+      final up = await uploadZip(zip, 'dup.zip');
+      final save = outDir('dupsave');
+      final a = ok(await repo.download(up.code, save));
+      final b = ok(await repo.download(up.code, save));
+      expect(a.path, isNot(b.path));
+      expect(Directory(save).listSync(), hasLength(2));
+    });
+
+    test('integrity failure still saves nothing', () async {
+      final up = await upload([(await writeFile('i.bin', bytes(500))).path]);
+      final rec = worker.records[up.code.id]!;
+      rec.blob![rec.blob!.length - 1] ^= 1;
+      final save = outDir('tamper');
+      expect(
+        err(await repo.download(up.code, save)).reason,
+        OdinFailureReason.corrupted,
+      );
+      expect(
+        Directory(save).existsSync() ? Directory(save).listSync() : [],
+        isEmpty,
+      );
+    });
+  });
+
+  group('zip directory hardening and retry parity', () {
+    Future<UploadResult> uploadZip(List<int> zip, String name) async {
+      final job = ok(
+        await repo.prepareUpload([(await writeFile(name, zip)).path]),
+      );
+      job.manifest['zipped'] = true;
+      return ok(await repo.runUpload(job));
+    }
+
+    test(
+      'an archive comment is refused, so an EOCD spoofed in it cannot hide entries',
+      () async {
+        // 1. Odin writes no comment; any comment is refused.
+        final commented = await writeFile(
+          'comment.zip',
+          _buildRawZip([
+            _RawZipEntry('hello.txt', utf8.encode('hi')),
+          ], comment: Uint8List(30)),
+        );
+        await expectLater(
+          checkZipEntryCount(commented.path),
+          throwsA(isA<ArchiveException>()),
+        );
+
+        // 2. Spoofed benign EOCD at size - 1029 (the archive 1024-byte chunk
+        // blind spot) inside a 10,001-entry zip's comment must still be
+        // rejected by both checkZipEntryCount and extractZip.
+        for (final spoofCommentLen in [0, 1007]) {
+          final comment = Uint8List(2000);
+          const spoofAt = 2000 - 1029; // absolute offset == size - 1029
+          ByteData.sublistView(comment, spoofAt, spoofAt + 22)
+            ..setUint32(0, ZipDirectory.eocdSignature, Endian.little)
+            ..setUint16(4, 0, Endian.little)
+            ..setUint16(6, 0, Endian.little)
+            ..setUint16(8, 1, Endian.little)
+            ..setUint16(10, 1, Endian.little)
+            ..setUint32(12, 46, Endian.little)
+            ..setUint32(16, 0, Endian.little)
+            ..setUint16(20, spoofCommentLen, Endian.little);
+          final spoofed = await writeFile(
+            'spoof_1029_$spoofCommentLen.zip',
+            _buildFastManyEntryZip(maxShareEntries + 1, comment: comment),
+          );
+          await expectLater(
+            checkZipEntryCount(spoofed.path),
+            throwsA(isA<ArchiveException>()),
+            reason: 'spoofCommentLen=$spoofCommentLen',
+          );
+          final dest = outDir('spoof_1029_out_$spoofCommentLen');
+          await expectLater(
+            extractZip(spoofed.path, dest),
+            throwsA(isA<ArchiveException>()),
+            reason: 'spoofCommentLen=$spoofCommentLen',
+          );
+          expect(Directory(dest).existsSync(), isFalse);
+        }
+      },
+    );
+
+    test(
+      'sentinel-less ZIP64 locator and partial cdOffset sentinel are rejected',
+      () async {
+        // 1. Real 10,001-entry CD + ZIP64 EOCD + locator, with a sentinel-less
+        // 32-bit EOCD claiming count = 1, cdSize = 46.
+        final sentinelLess = await writeFile(
+          'z64_sentinelless.zip',
+          _buildFastManyEntryZip64(
+            maxShareEntries + 1,
+            eocdEntriesOnDisk: 1,
+            eocdTotalEntries: 1,
+            eocdCdSize: 46,
+            useCdStartForEocdOffset: true,
+          ),
+        );
+        await expectLater(
+          checkZipEntryCount(sentinelLess.path),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('more than'),
+            ),
+          ),
+        );
+        final dest = outDir('z64_sentinelless_out');
+        await expectLater(
+          extractZip(sentinelLess.path, dest),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('more than'),
+            ),
+          ),
+        );
+        expect(Directory(dest).existsSync(), isFalse);
+
+        // 2. Partial sentinel: only cdOffset == 0xFFFFFFFF triggers ZIP64 read.
+        final partialSentinel = await writeFile(
+          'z64_partial_sentinel.zip',
+          _buildRawZip64(
+            [_RawZipEntry('a.txt', utf8.encode('hi'))],
+            z64EntriesOnDiskOverride: maxShareEntries + 1,
+            z64TotalEntriesOverride: maxShareEntries + 1,
+            eocdDisk: 0,
+            eocdStartDisk: 0,
+            eocdEntriesOnDisk: 1,
+            eocdTotalEntries: 1,
+            eocdCdSize: 46,
+            eocdCdOffset: 0xFFFFFFFF,
+          ),
+        );
+        await expectLater(
+          checkZipEntryCount(partialSentinel.path),
+          throwsA(
+            isA<ArchiveException>().having(
+              (e) => e.message,
+              'message',
+              contains('more than'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'spoofed EOCD count = 1 with huge cdSize holding 10,001 CD headers is rejected by checkZipEntryCount',
+      () async {
+        final spoofed = await writeFile(
+          'spoof_cd_count.zip',
+          _buildFastManyEntryZip(
+            maxShareEntries + 1,
+            eocdEntriesOnDisk: 1,
+            eocdTotalEntries: 1,
+          ),
+        );
+        await expectLater(
+          checkZipEntryCount(spoofed.path),
+          throwsA(isA<ArchiveException>()),
+        );
+        final dest = outDir('spoof_cd_count_out');
+        await expectLater(
+          extractZip(spoofed.path, dest),
+          throwsA(isA<ArchiveException>()),
+        );
+        expect(Directory(dest).existsSync(), isFalse);
+      },
+    );
+
+    test(
+      'ZIP64 locator overlapping ZIP64 EOCD and negative/overflowed uint64 fields are rejected',
+      () async {
+        // 1. Overlapping ZIP64 EOCD (at eocdAbs - 60) and 20-byte locator
+        // (at eocdAbs - 20): off > eocdAbs - 76, even though off <= eocdAbs - 56.
+        final overlap = Uint8List(182);
+        // 100 bytes prefix, z64 starts at 100, locator at 140, EOCD at 160.
+        ByteData.sublistView(overlap, 100, 140)
+          ..setUint32(0, ZipDirectory.zip64EocdSignature, Endian.little)
+          ..setUint64(4, 44, Endian.little)
+          ..setUint64(24, 1, Endian.little)
+          ..setUint64(32, 1, Endian.little);
+        ByteData.sublistView(overlap, 140, 160)
+          ..setUint32(0, ZipDirectory.zip64EocdLocatorSignature, Endian.little)
+          ..setUint32(4, 0, Endian.little)
+          ..setUint64(8, 100, Endian.little)
+          ..setUint32(16, 1, Endian.little);
+        ByteData.sublistView(overlap, 160, 182)
+          ..setUint32(0, ZipDirectory.eocdSignature, Endian.little)
+          ..setUint16(8, 0xFFFF, Endian.little)
+          ..setUint16(10, 0xFFFF, Endian.little)
+          ..setUint32(12, 0xFFFFFFFF, Endian.little)
+          ..setUint32(16, 0xFFFFFFFF, Endian.little);
+        final overlapFile = await writeFile('z64_overlap.zip', overlap);
+        await expectLater(
+          checkZipEntryCount(overlapFile.path),
+          throwsA(isA<ArchiveException>()),
+        );
+
+        // 2. Negative / high-bit-set uint64 values across every ZIP64 64-bit
+        // field (0x8000000000000000 and 0xFFFFFFFFFFFFFFFF).
+        const badU64s = [('min_neg', 1 << 63), ('all_ones', -1)];
+        final entry = _RawZipEntry('a.txt', utf8.encode('hi'));
+        for (final (tag, bad) in badU64s) {
+          final cases = <String, Uint8List>{
+            'z64Offset_$tag': _buildRawZip64([entry], z64OffsetOverride: bad),
+            'z64TotalEntries_$tag': _buildRawZip64([
+              entry,
+            ], z64TotalEntriesOverride: bad),
+            'z64CdSize_$tag': _buildRawZip64([entry], z64CdSizeOverride: bad),
+            'z64CdOffset_$tag': _buildRawZip64([
+              entry,
+            ], z64CdOffsetOverride: bad),
+          };
+          for (final c in cases.entries) {
+            final f = await writeFile('z64_u64_${c.key}.zip', c.value);
+            await expectLater(
+              checkZipEntryCount(f.path),
+              throwsA(isA<ArchiveException>()),
+              reason: c.key,
+            );
+          }
+        }
+      },
+    );
+
+    test(
+      'prepended data before 32-bit and ZIP64 zips is rejected and download keeps the zip',
+      () async {
+        final prefix = Uint8List.fromList(List.filled(64, 0x41));
+        final entry = _RawZipEntry('a.txt', utf8.encode('hello'));
+
+        // Sanity check: valid un-prepended ZIP64 archive extracts cleanly.
+        final validZ64Bytes = _buildRawZip64([entry]);
+        final validZ64File = await writeFile('valid_z64.zip', validZ64Bytes);
+        await checkZipEntryCount(validZ64File.path);
+        final validZ64Dest = outDir('valid_z64_out');
+        await extractZip(validZ64File.path, validZ64Dest);
+        expect(File(p.join(validZ64Dest, 'a.txt')).readAsStringSync(), 'hello');
+
+        // 1. Prepended data before a 32-bit zip.
+        final zip32 = _buildRawZip([entry]);
+        final prepended32 = Uint8List.fromList([...prefix, ...zip32]);
+        final prep32File = await writeFile('prep32.zip', prepended32);
+        await expectLater(
+          checkZipEntryCount(prep32File.path),
+          throwsA(isA<ArchiveException>()),
+        );
+        final up32 = await uploadZip(prepended32, 'prep32_up.zip');
+        final save32 = outDir('prep32_save');
+        final r32 = ok(await repo.download(up32.code, save32));
+        expect(r32.extractionFailed, isTrue);
+        expect(r32.extracted, isFalse);
+        expect(File(r32.path).readAsBytesSync(), prepended32);
+
+        // 2. Prepended data before a ZIP64 zip (raw and with adjusted locator).
+        final prependedZ64 = Uint8List.fromList([...prefix, ...validZ64Bytes]);
+        final prepZ64File = await writeFile('prep64.zip', prependedZ64);
+        await expectLater(
+          checkZipEntryCount(prepZ64File.path),
+          throwsA(isA<ArchiveException>()),
+        );
+        final adjustedLocZ64 = Uint8List.fromList(prependedZ64);
+        final locPos = adjustedLocZ64.length - 22 - 20;
+        final origOff = ByteData.sublistView(
+          adjustedLocZ64,
+          locPos,
+          locPos + 20,
+        ).getUint64(8, Endian.little);
+        ByteData.sublistView(
+          adjustedLocZ64,
+          locPos,
+          locPos + 20,
+        ).setUint64(8, origOff + prefix.length, Endian.little);
+        final adjZ64File = await writeFile('prep64_adj.zip', adjustedLocZ64);
+        await expectLater(
+          checkZipEntryCount(adjZ64File.path),
+          throwsA(isA<ArchiveException>()),
+        );
+
+        final up64 = await uploadZip(prependedZ64, 'prep64_up.zip');
+        final save64 = outDir('prep64_save');
+        final r64 = ok(await repo.download(up64.code, save64));
+        expect(r64.extractionFailed, isTrue);
+        expect(r64.extracted, isFalse);
+        expect(File(r64.path).readAsBytesSync(), prependedZ64);
+      },
+    );
+
+    test(
+      '404 on part PUT sets skipNotFoundRetry so abortUpload does not retry DELETE',
+      () async {
+        final slow = OdinRepositoryImpl(
+          config: testConfig(),
+          completeRetryWindow: const Duration(seconds: 30),
+          completeRetryInitialWait: const Duration(seconds: 10),
+        );
+        addTearDown(slow.close);
+
+        final src = await writeFile('part404.txt', utf8.encode('abc'));
+        final job = ok(await slow.prepareUpload([src.path]));
+        final cancel = CancelToken();
+        final paused = await slow.runUpload(
+          job,
+          cancelToken: cancel,
+          onJobUpdate: (_) => cancel.cancel(),
+        );
+        expect(err(paused).reason, OdinFailureReason.cancelled);
+        expect(job.id, isNotNull);
+        expect(job.etags, isEmpty);
+
+        worker.records.remove(job.id!);
+        final f = err(await slow.runUpload(job));
+        expect(f.statusCode, 404);
+        expect(f.reason, OdinFailureReason.notFound);
+        expect(job.skipNotFoundRetry, isTrue);
+
+        final sw = Stopwatch()..start();
+        ok(await slow.abortUpload(job));
+        sw.stop();
+        expect(
+          worker.log.where((l) => l == 'DELETE /api/v3/uploads/${job.id}'),
+          hasLength(1),
+        );
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+      },
+    );
+
+    test(
+      'retrying a part PUT after 503 sends byte-identical ciphertext and downloads intact',
+      () async {
+        final content = bytes(100 * 1024, 17);
+        final src = await writeFile('retry503_exact.bin', content);
+        final job = ok(await repo.prepareUpload([src.path]));
+        worker.failPart503Count = 1;
+
+        final f = err(await repo.runUpload(job));
+        expect(f.reason, OdinFailureReason.unknown);
+        expect(f.statusCode, 503);
+        expect(f.retryAfter, const Duration(seconds: 2));
+
+        final up = ok(await repo.runUpload(job));
+        final part1Bodies = [
+          for (final (n, body) in worker.partBodies)
+            if (n == 1) body,
+        ];
+        expect(part1Bodies, hasLength(2));
+        expect(part1Bodies[1], orderedEquals(part1Bodies[0]));
+
+        final down = ok(await repo.download(up.code, outDir('retry503_out')));
+        expect(File(down.path).readAsBytesSync(), content);
+      },
+    );
+  });
 }
 
 final class _StallingUploadAdapter implements HttpClientAdapter {
@@ -2673,7 +3153,7 @@ final class _RawZipEntry {
   final List<int> localExtra;
 }
 
-Uint8List _buildRawZip(List<_RawZipEntry> entries) {
+Uint8List _buildRawZip(List<_RawZipEntry> entries, {Uint8List? comment}) {
   final out = OutputMemoryStream();
   final offsets = <int>[];
   final names = <Uint8List>[];
@@ -2743,7 +3223,217 @@ Uint8List _buildRawZip(List<_RawZipEntry> entries) {
     ..writeUint16(entries.length)
     ..writeUint32(cdSize)
     ..writeUint32(cdStart)
-    ..writeUint16(0);
+    ..writeUint16(comment?.length ?? 0);
+  if (comment != null) out.writeBytes(comment);
 
   return out.getBytes();
+}
+
+Uint8List _buildRawZip64(
+  List<_RawZipEntry> entries, {
+  int? z64OffsetOverride,
+  int? z64EntriesOnDiskOverride,
+  int? z64TotalEntriesOverride,
+  int? z64CdSizeOverride,
+  int? z64CdOffsetOverride,
+  int eocdDisk = 0xFFFF,
+  int eocdStartDisk = 0xFFFF,
+  int eocdEntriesOnDisk = 0xFFFF,
+  int eocdTotalEntries = 0xFFFF,
+  int eocdCdSize = 0xFFFFFFFF,
+  int eocdCdOffset = 0xFFFFFFFF,
+  Uint8List? comment,
+}) {
+  final out = OutputMemoryStream();
+  final offsets = <int>[];
+  final names = <Uint8List>[];
+  final crcs = <int>[];
+
+  for (final e in entries) {
+    offsets.add(out.length);
+    final nameBytes = Uint8List.fromList(utf8.encode(e.name));
+    names.add(nameBytes);
+    final crc = getCrc32(e.payload);
+    crcs.add(crc);
+    final compSize = e.compressedSizeOverride ?? e.payload.length;
+    final uncompSize = e.uncompressedSizeOverride ?? e.payload.length;
+
+    out
+      ..writeUint32(ZipFile.zipSignature)
+      ..writeUint16(45)
+      ..writeUint16(e.flags)
+      ..writeUint16(e.compression)
+      ..writeUint16(0)
+      ..writeUint16(0)
+      ..writeUint32(crc)
+      ..writeUint32(compSize)
+      ..writeUint32(uncompSize)
+      ..writeUint16(nameBytes.length)
+      ..writeUint16(e.localExtra.length)
+      ..writeBytes(nameBytes)
+      ..writeBytes(e.localExtra)
+      ..writeBytes(e.payload);
+  }
+
+  final cdStart = out.length;
+  for (var i = 0; i < entries.length; i++) {
+    final e = entries[i];
+    final nameBytes = names[i];
+    final compSize = e.compressedSizeOverride ?? e.payload.length;
+    final uncompSize = e.uncompressedSizeOverride ?? e.payload.length;
+
+    out
+      ..writeUint32(ZipFileHeader.signature)
+      ..writeUint16(e.versionMadeBy)
+      ..writeUint16(45)
+      ..writeUint16(e.flags)
+      ..writeUint16(e.compression)
+      ..writeUint16(0)
+      ..writeUint16(0)
+      ..writeUint32(crcs[i])
+      ..writeUint32(compSize)
+      ..writeUint32(uncompSize)
+      ..writeUint16(nameBytes.length)
+      ..writeUint16(e.cdExtra.length)
+      ..writeUint16(0)
+      ..writeUint16(0)
+      ..writeUint16(0)
+      ..writeUint32(e.externalFileAttributes)
+      ..writeUint32(offsets[i])
+      ..writeBytes(nameBytes)
+      ..writeBytes(e.cdExtra);
+  }
+  final cdSize = out.length - cdStart;
+  final z64Start = out.length;
+
+  final z64 = ByteData(56)
+    ..setUint32(0, ZipDirectory.zip64EocdSignature, Endian.little)
+    ..setUint64(4, 44, Endian.little)
+    ..setUint16(12, 45, Endian.little)
+    ..setUint16(14, 45, Endian.little)
+    ..setUint64(24, z64EntriesOnDiskOverride ?? entries.length, Endian.little)
+    ..setUint64(32, z64TotalEntriesOverride ?? entries.length, Endian.little)
+    ..setUint64(40, z64CdSizeOverride ?? cdSize, Endian.little)
+    ..setUint64(48, z64CdOffsetOverride ?? cdStart, Endian.little);
+  out.writeBytes(z64.buffer.asUint8List());
+
+  final loc = ByteData(20)
+    ..setUint32(0, ZipDirectory.zip64EocdLocatorSignature, Endian.little)
+    ..setUint64(8, z64OffsetOverride ?? z64Start, Endian.little)
+    ..setUint32(16, 1, Endian.little);
+  out.writeBytes(loc.buffer.asUint8List());
+
+  final eocd = ByteData(22)
+    ..setUint32(0, ZipDirectory.eocdSignature, Endian.little)
+    ..setUint16(4, eocdDisk, Endian.little)
+    ..setUint16(6, eocdStartDisk, Endian.little)
+    ..setUint16(8, eocdEntriesOnDisk, Endian.little)
+    ..setUint16(10, eocdTotalEntries, Endian.little)
+    ..setUint32(12, eocdCdSize, Endian.little)
+    ..setUint32(16, eocdCdOffset, Endian.little)
+    ..setUint16(20, comment?.length ?? 0, Endian.little);
+  out.writeBytes(eocd.buffer.asUint8List());
+  if (comment != null) out.writeBytes(comment);
+
+  return out.getBytes();
+}
+
+(Uint8List body, int cdStart, int cdSize) _buildFastManyEntryBody(int count) {
+  final body = BytesBuilder(copy: false);
+  final offsets = Int32List(count);
+  final names = List<Uint8List>.generate(
+    count,
+    (i) => Uint8List.fromList(utf8.encode('f$i')),
+  );
+  final localBuf = Uint8List(30);
+  final localBd = ByteData.sublistView(localBuf)
+    ..setUint32(0, ZipFile.zipSignature, Endian.little)
+    ..setUint16(4, 20, Endian.little);
+  for (var i = 0; i < count; i++) {
+    offsets[i] = body.length;
+    localBd.setUint16(26, names[i].length, Endian.little);
+    body
+      ..add(Uint8List.fromList(localBuf))
+      ..add(names[i]);
+  }
+  final cdStart = body.length;
+  final cdBuf = Uint8List(46);
+  final cdBd = ByteData.sublistView(cdBuf)
+    ..setUint32(0, ZipFileHeader.signature, Endian.little)
+    ..setUint16(4, 20, Endian.little)
+    ..setUint16(6, 20, Endian.little);
+  for (var i = 0; i < count; i++) {
+    cdBd
+      ..setUint16(28, names[i].length, Endian.little)
+      ..setUint32(42, offsets[i], Endian.little);
+    body
+      ..add(Uint8List.fromList(cdBuf))
+      ..add(names[i]);
+  }
+  final cdSize = body.length - cdStart;
+  return (body.takeBytes(), cdStart, cdSize);
+}
+
+Uint8List _buildFastManyEntryZip(
+  int count, {
+  int? eocdEntriesOnDisk,
+  int? eocdTotalEntries,
+  Uint8List? comment,
+}) {
+  final (prefix, cdStart, cdSize) = _buildFastManyEntryBody(count);
+  final out = BytesBuilder(copy: false)..add(prefix);
+  final eocd = ByteData(22)
+    ..setUint32(0, ZipDirectory.eocdSignature, Endian.little)
+    ..setUint16(8, eocdEntriesOnDisk ?? count, Endian.little)
+    ..setUint16(10, eocdTotalEntries ?? count, Endian.little)
+    ..setUint32(12, cdSize, Endian.little)
+    ..setUint32(16, cdStart, Endian.little)
+    ..setUint16(20, comment?.length ?? 0, Endian.little);
+  out.add(eocd.buffer.asUint8List());
+  if (comment != null) out.add(comment);
+  return out.takeBytes();
+}
+
+Uint8List _buildFastManyEntryZip64(
+  int count, {
+  int eocdDisk = 0,
+  int eocdStartDisk = 0,
+  int eocdEntriesOnDisk = 0xFFFF,
+  int eocdTotalEntries = 0xFFFF,
+  int eocdCdSize = 0xFFFFFFFF,
+  int eocdCdOffset = 0xFFFFFFFF,
+  bool useCdStartForEocdOffset = false,
+}) {
+  final (prefix, cdStart, cdSize) = _buildFastManyEntryBody(count);
+  final z64Start = prefix.length;
+  final out = BytesBuilder(copy: false)..add(prefix);
+  final z64 = ByteData(56)
+    ..setUint32(0, ZipDirectory.zip64EocdSignature, Endian.little)
+    ..setUint64(4, 44, Endian.little)
+    ..setUint16(12, 45, Endian.little)
+    ..setUint16(14, 45, Endian.little)
+    ..setUint64(24, count, Endian.little)
+    ..setUint64(32, count, Endian.little)
+    ..setUint64(40, cdSize, Endian.little)
+    ..setUint64(48, cdStart, Endian.little);
+  out.add(z64.buffer.asUint8List());
+  final loc = ByteData(20)
+    ..setUint32(0, ZipDirectory.zip64EocdLocatorSignature, Endian.little)
+    ..setUint64(8, z64Start, Endian.little)
+    ..setUint32(16, 1, Endian.little);
+  out.add(loc.buffer.asUint8List());
+  final eocd = ByteData(22)
+    ..setUint32(0, ZipDirectory.eocdSignature, Endian.little)
+    ..setUint16(4, eocdDisk, Endian.little)
+    ..setUint16(6, eocdStartDisk, Endian.little)
+    ..setUint16(8, eocdEntriesOnDisk, Endian.little)
+    ..setUint16(10, eocdTotalEntries, Endian.little)
+    ..setUint32(12, eocdCdSize, Endian.little)
+    ..setUint32(
+      16,
+      useCdStartForEocdOffset ? cdStart : eocdCdOffset,
+      Endian.little,
+    );
+  out.add(eocd.buffer.asUint8List());
+  return out.takeBytes();
 }
