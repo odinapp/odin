@@ -47,6 +47,7 @@ metadata/            Store listing copy and screenshots (play/, app-store/)
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
 - Expiry: KV `expiration` decides access (24h TTL while uploading, `now + expiryDays` once complete). R2 lifecycle rules in `r2-lifecycle.json` delete the bytes; apply them once with `npx wrangler r2 bucket lifecycle set <bucket> --file r2-lifecycle.json`. There is no cron.
 - `REPORT_WEBHOOK_URL` is optional; treat it as a secret (`npx wrangler secret put REPORT_WEBHOOK_URL`).
+- `REVENUECAT_SECRET_KEY` is optional; without it every upload is free. See "Paid tiers" below.
 - `UPLOAD_TOKEN_KEY` is the only required secret. Set it with `npx wrangler secret put UPLOAD_TOKEN_KEY`. Never commit it or put it in `wrangler.toml` (use gitignored `.dev.vars` for local `wrangler dev`).
 - `odin-worker/wrangler.toml` is gitignored and not tracked. Copy `wrangler.toml.example` to create it.
 - Tests: `cd odin-worker && npm test` (configured directly in `vitest.config.ts`; does not require `wrangler.toml`).
@@ -61,6 +62,14 @@ Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source 
 - The worker stores and serves only ciphertext. Never add a server-side key or decrypt path.
 - Migration status: all spec slices (1 to 6) have landed.
 
+## Paid tiers (Phase 3, RevenueCat)
+
+- Products `odin_pro_weekly` and `odin_pro_monthly` (Play base plans `p1w`, `p1m`). RevenueCat entitlement lookup keys `weekly` and `monthly` map to tiers `week` and `month`; monthly wins.
+- App: `lib/services/billing_service.dart`. `RevenueCatBillingService` on iOS and Android (anonymous app user ids, public SDK keys in the file), `NoBillingService` on desktop and web (always free, no billing UI). `ConfigBooter` starts it without blocking. It exposes `currentTier`, `appUserId`, `offerings()`, `purchase()`, `restore()`, `managementUrl`, and the default link duration (`default_expiry_days` in shared preferences, clamped to the tier).
+- `OdinNotifier` sends `appUserId` as `customerId` (header `X-Odin-Customer`) only when the tier is paid. A free upload over 100 MB opens the paywall (`lib/pages/pro/paywall_sheet.dart`) before it starts. The mobile home header opens the Odin Pro screen (`lib/pages/pro/pro_page.dart`).
+- Worker: `resolveTier` in `src/lib/tier.ts` asks RevenueCat's REST API v2 for the customer's active entitlements (3 s timeout) and caches paid results in KV as `rc:<sha256 of the id>` for up to 300 s. It never caches free and never stores the raw id. When RevenueCat fails and the upload needs a paid tier, init returns 503 `{error: "billing_unavailable"}` with `Retry-After: 30` (`OdinFailureReason.billingUnavailable`).
+- Worker vars: `REVENUECAT_PROJECT_ID`, `REVENUECAT_ENTITLEMENT_MONTH`, `REVENUECAT_ENTITLEMENT_WEEK` (values in `wrangler.toml.example`). Secret: `REVENUECAT_SECRET_KEY`, a V2 secret key with read-only customer information access (`npx wrangler secret put REVENUECAT_SECRET_KEY`). Without it every upload is free.
+
 ## App architecture
 
 ```
@@ -68,11 +77,11 @@ lib/
   amenities/   Device capabilities: app info, auth, connectivity, device info
   booters/     Boot sequence (AmenitiesBooter, ConfigBooter)
   constants/   Colors, theme, sizes, images, sharing policy
-  pages/       Home, Upload, Download (each has widgets/)
+  pages/       Home, Upload, Download (each has widgets/), Pro (paywall, Odin Pro screen)
   painters/    Custom painters
   providers/   BooterNotifier, OdinNotifier
   router/      auto_route (router.gr.dart is generated)
-  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker
+  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, billing
   utilities/   byte_formatter, debounce, mobile_a11y, networking, responsive, persistent_storage
   widgets/     Shared UI
 ```
@@ -80,7 +89,7 @@ lib/
 ### DI (`lib/services/locator.dart`, GetIt)
 
 - Singletons: `AppRouter`, `OdinNotifier`, `BooterNotifier`.
-- Lazy singletons: `EnvironmentService`, `FileService`, `ToastService`, `core.OdinStorage` (impl: `OdinStorageImpl`), `OColor`, `OTheme`.
+- Lazy singletons: `EnvironmentService`, `FileService`, `ToastService`, `core.OdinStorage` (impl: `OdinStorageImpl`), `BillingService`, `OColor`, `OTheme`.
 
 Use `locator<T>()`.
 
@@ -158,7 +167,7 @@ Only run `make android-keystore` before the first Play upload. Once an upload ke
 
 ## Tests
 
-- `test/`: Flutter app tests (`test/widget_test.dart`, `test/share_flow_test.dart`, `test/odin_v3_app_test.dart`, `test/background_and_share_test.dart`; `make test`).
+- `test/`: Flutter app tests (`test/widget_test.dart`, `test/share_flow_test.dart`, `test/odin_v3_app_test.dart`, `test/background_and_share_test.dart`, `test/pro_billing_test.dart`; `make test`).
 - `packages/odin_core/test/`: core tests (`make cli-test`).
 - `packages/odin_cli/test/`: CLI tests (`cd packages/odin_cli && fvm dart test`).
 - `odin-worker/src/__tests__/`: worker tests (`npm test`).

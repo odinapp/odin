@@ -46,6 +46,16 @@ Common variations:
   `odin-worker/wrangler.toml`. They are gitignored. Never create a new keystore: Play rejects updates
   signed with a different key.
 
+- **Subscriptions (Odin Pro).** The first App Store submission that includes `odin_pro_weekly` and
+  `odin_pro_monthly` must attach each subscription to the app version and give each one a review
+  screenshot of the paywall (App Store Connect > Subscriptions > the product > Review Information).
+- **Privacy answers for subscriptions.** Add "Purchase history" to the App Privacy answers in App
+  Store Connect and to the Play Data safety form (collected, not shared for advertising, used for app
+  functionality). RevenueCat keeps it under a random anonymous id; see `odin-worker/public/privacy.html`.
+- **Worker secret.** Production needs `REVENUECAT_SECRET_KEY` (`npx wrangler secret put
+  REVENUECAT_SECRET_KEY`) and the `REVENUECAT_*` vars from `odin-worker/wrangler.toml.example`.
+  Without the secret every upload is free.
+
 App Review rejections also come back to you: fix the cause, then run `/odin-release --ios-only`.
 
 ## Without the agent
