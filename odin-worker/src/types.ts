@@ -6,6 +6,8 @@ export interface Env {
   UPLOAD_TOKEN_KEY: string;
   RL_INIT: RateLimit;
   RL_READ: RateLimit;
+  /** Optional so a deploy without the binding keeps working; see wrangler.toml.example. */
+  RL_PART?: RateLimit;
   ASSETS: Fetcher;
   /** Comma-separated SHA-256 signing-cert fingerprints for Android App Links. */
   ANDROID_CERT_SHA256?: string;

@@ -14,6 +14,7 @@ export default defineWorkersConfig({
           ratelimits: {
             RL_INIT: { simple: { limit: 5, period: 60 } },
             RL_READ: { simple: { limit: 60, period: 60 } },
+            RL_PART: { simple: { limit: 30, period: 60 } },
           },
           assets: {
             directory: './public',

@@ -22,7 +22,7 @@ export async function handleInfo(req: Request, env: Env, id: string): Promise<Re
 type Range = { offset: number; length: number } | 'unsatisfiable' | null;
 
 export function parseRange(header: string | null, size: number): Range {
-  const m = header && /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  const m = header && /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
   if (!m || (m[1] === '' && m[2] === '')) return null;
   if (m[1] === '') {
     const n = Number(m[2]);

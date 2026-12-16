@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { env, SELF } from 'cloudflare:test';
 import worker from '../index';
 import { PAGE_CSP, parseFingerprints } from '../handlers/web';
-import { ctLen, decryptStream, deriveKeys } from '../../public/odin-v3.js';
+import { ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
 import {
   BLOB_MAX,
   expiresIn,
@@ -286,6 +286,10 @@ describe('receive.js helpers', () => {
     expect(safeName('nul.zip', true)).toBe('_nul.zip');
     expect(safeName('com1')).toBe('_com1');
     expect(safeName('LPT9.log')).toBe('_LPT9.log');
+    expect(safeName('COM¹')).toBe('_COM¹');
+    expect(safeName('LPT²')).toBe('_LPT²');
+    expect(safeName('CONIN$')).toBe('_CONIN$');
+    expect(safeName('CONOUT$.txt')).toBe('_CONOUT$.txt');
 
     const truncReserved = safeName('a'.repeat(50) + '.CON.' + 'b'.repeat(195));
     expect(truncReserved).toBe('_CON.' + 'b'.repeat(195));
@@ -394,5 +398,45 @@ describe('odin-v3.js safe integer bounds', () => {
     expect(() => decryptStream(keys, { ctSize: unsafe, plainSize: 0 })).toThrow(/Ciphertext size/);
     expect(() => decryptStream(keys, { ctSize: unsafe, plainSize: unsafe })).toThrow(/Ciphertext size/);
     expect(() => decryptStream(keys, { ctSize: 16, plainSize: 0, startChunk: unsafe })).toThrow(RangeError);
+  });
+});
+
+describe('sanitizeDisplayText (swarm hardening)', () => {
+  it('strips invisible and zero-width characters a sender could use to disguise a name', () => {
+    for (const c of [
+      '\u200b',
+      '\u200c',
+      '\u200d',
+      '\u2060',
+      '\ufeff',
+      '\u00ad',
+      '\u180e',
+      '\u034f',
+      '\u115f',
+      '\u1160',
+      '\u17b4',
+      '\u17b5',
+      '\u206a',
+      '\u206f',
+      '\u3164',
+      '\uffa0',
+      '\u{e0000}',
+      '\u{e0041}',
+      '\u{e007f}',
+    ]) {
+      expect(sanitizeDisplayText(`in${c}voice.pdf`), JSON.stringify(c)).toBe('invoice.pdf');
+      expect(safeName(`in${c}voice.pdf`), JSON.stringify(c)).toBe('invoice.pdf');
+    }
+    expect(safeName('\u3164')).toBe('odin-download');
+    expect(sanitizeDisplayText('a\u2764\ufe0fb')).toBe('a\u2764\ufe0fb');
+    expect(safeName('a\u2764\ufe0fb.txt')).toBe('a\u2764\ufe0fb.txt');
+  });
+
+  it('parseShareCode accepts uppercase /D/ share links identically to lowercase /d/', () => {
+    const id = 'K7QM3XPA';
+    const secret = '7XK2QF9MPR4TW8ZDH3NV';
+    expect(parseShareCode(`HTTPS://ODIN.PRISMWALLS.COM/D/${id}#${secret}`)).toEqual(
+      parseShareCode(`https://odin.prismwalls.com/d/${id}#${secret}`),
+    );
   });
 });

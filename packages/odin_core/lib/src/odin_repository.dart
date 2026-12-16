@@ -95,7 +95,9 @@ class OdinRepositoryImpl implements OdinRepository {
     Dio? dio,
     Duration completeRetryWindow = _defaultCompleteRetryWindow,
     Duration completeRetryInitialWait = const Duration(seconds: 1),
+    Duration stallTimeout = const Duration(seconds: 60),
   }) : _config = config,
+       _stallTimeout = stallTimeout,
        _ownsDio = dio == null,
        _completeRetryWindow = completeRetryWindow,
        _completeRetryInitialWait = completeRetryInitialWait,
@@ -106,6 +108,8 @@ class OdinRepositoryImpl implements OdinRepository {
                baseUrl: config.baseUrl,
                validateStatus: (_) => true,
                connectTimeout: config.connectTimeout,
+               receiveTimeout: stallTimeout,
+               responseType: ResponseType.plain,
                headers: {'X-App-Version': config.appVersion},
              ),
            );
@@ -114,10 +118,18 @@ class OdinRepositoryImpl implements OdinRepository {
   final bool _ownsDio;
   final Duration _completeRetryWindow;
   final Duration _completeRetryInitialWait;
+
+  /// How long a transfer may go without progress before it fails (and can be
+  /// resumed). Without it a half-open connection hangs forever.
+  final Duration _stallTimeout;
   final Dio _dio;
   HttpClient? _httpClient;
 
   static const _parallelParts = 3;
+
+  /// Lower bound used to budget OS socket-buffer drain time on slow uplinks
+  /// after the request stream has handed off its last byte.
+  static const _minDrainBytesPerSecond = 8 * 1024;
   static const _defaultCompleteRetryWindow = Duration(seconds: 90);
   static const _freshUploadAge = Duration(minutes: 2);
 
@@ -193,7 +205,10 @@ class OdinRepositoryImpl implements OdinRepository {
         final keys = await V3Keys.derive(job.secret, job.salt);
 
         if (job.id == null) {
-          final r = await _dio.post<Object?>(
+          // Use `<dynamic>` so Dio preserves `ResponseType.plain` instead of
+          // forcing `ResponseType.json` (which Dio does for any non-dynamic,
+          // non-String type argument).
+          final r = await _dio.post<dynamic>(
             OdinEndPoint.uploads,
             data: {
               'ctSize': job.ctSize,
@@ -201,7 +216,12 @@ class OdinRepositoryImpl implements OdinRepository {
               'salt': _b64(job.salt),
               'manifest': _b64(await sealManifest(keys, job.manifest)),
             },
-            options: Options(contentType: Headers.jsonContentType),
+            options: Options(
+              contentType: Headers.jsonContentType,
+              responseType: ResponseType.plain,
+              sendTimeout: _dio.options.sendTimeout ?? _stallTimeout,
+              receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
+            ),
             cancelToken: cancelToken,
           );
           if (r.statusCode != 200) return Failure(_httpFailure(r));
@@ -210,13 +230,24 @@ class OdinRepositoryImpl implements OdinRepository {
               body['partCount'] != job.partCount) {
             final serverId = body['id'];
             final serverOwner = body['ownerSecret'];
-            if (serverId is String && serverOwner is String) {
-              await delete(
-                serverId,
-                serverOwner,
-                createdAt: DateTime.now(),
-                cancelToken: cancelToken,
-              );
+            if (serverId is String &&
+                serverOwner is String &&
+                serverOwner.isNotEmpty) {
+              var validId = false;
+              try {
+                ShareCode(serverId, job.secret);
+                validId = true;
+              } on Object {
+                // Ignore invalid server id instead of sending a bogus DELETE.
+              }
+              if (validId) {
+                await delete(
+                  serverId,
+                  serverOwner,
+                  createdAt: DateTime.now(),
+                  cancelToken: cancelToken,
+                );
+              }
             }
             return const Failure(
               OdinFailure(
@@ -225,10 +256,25 @@ class OdinRepositoryImpl implements OdinRepository {
               ),
             );
           }
+          final id = body['id'];
+          final ownerSecret = body['ownerSecret'];
+          final uploadToken = body['uploadToken'];
+          if (id is! String ||
+              ownerSecret is! String ||
+              ownerSecret.isEmpty ||
+              uploadToken is! String ||
+              uploadToken.isEmpty) {
+            throw const _BadResponse();
+          }
+          try {
+            ShareCode(id, job.secret);
+          } on Object {
+            throw const _BadResponse();
+          }
           job
-            ..id = body['id'] as String
-            ..ownerSecret = body['ownerSecret'] as String
-            ..uploadToken = body['uploadToken'] as String
+            ..id = id
+            ..ownerSecret = ownerSecret
+            ..uploadToken = uploadToken
             ..createdAt = DateTime.now()
             ..abortedOnServer = false
             ..skipNotFoundRetry = false;
@@ -261,7 +307,7 @@ class OdinRepositoryImpl implements OdinRepository {
       final done = await _complete(job, cancelToken);
       if (done is Failure) return done;
       await updates.catchError((_) {});
-      if (job.isTempZip) await _deleteQuietly(job.sourcePath);
+      if (job.isTempZip) await deleteTempZip(job.sourcePath);
       return done;
     } on Object catch (e) {
       return Failure(_failureFrom(e, cancelToken));
@@ -321,20 +367,62 @@ class OdinRepositoryImpl implements OdinRepository {
           break;
         }
         final len = _partLength(job, n);
+        final partCancel = CancelToken();
+        void cancelPart([Object? reason]) {
+          if (!partCancel.isCancelled) partCancel.cancel(reason);
+        }
+
+        if (inner.isCancelled) {
+          cancelPart(inner.cancelError?.error);
+        } else {
+          inner.whenCancel.then((e) => cancelPart(e.error));
+        }
+
+        var stalled = false;
+        var partDone = false;
+        Timer? stallTimer;
+        void armStallTimer() {
+          stallTimer?.cancel();
+          if (partDone || partCancel.isCancelled) return;
+          stallTimer = Timer(_stallTimeout, () {
+            stalled = true;
+            cancelPart('upload stalled');
+          });
+        }
+
+        armStallTimer();
         try {
-          final r = await _dio.put<Object?>(
+          final r = await _dio.put<dynamic>(
             OdinEndPoint.part(job.id!, n),
-            data: encryptPart(keys, File(job.sourcePath), job.sourceSize, n),
+            data: _sliceStream(
+              encryptPart(keys, File(job.sourcePath), job.sourceSize, n),
+            ),
             options: Options(
               contentType: 'application/octet-stream',
+              responseType: ResponseType.plain,
+              receiveTimeout: Duration(
+                milliseconds: max(
+                  _stallTimeout.inMilliseconds,
+                  min(len, 4 * 1024 * 1024) * 1000 ~/ _minDrainBytesPerSecond,
+                ),
+              ),
               headers: {
                 Headers.contentLengthHeader: '$len',
                 'Authorization': 'Bearer ${job.uploadToken}',
               },
             ),
-            cancelToken: inner,
+            cancelToken: partCancel,
             onSendProgress: (sent, _) {
-              if (cancelToken?.isCancelled ?? false) return;
+              if ((cancelToken?.isCancelled ?? false) ||
+                  partCancel.isCancelled) {
+                return;
+              }
+              if (sent >= len) {
+                stallTimer?.cancel();
+                stallTimer = null;
+              } else {
+                armStallTimer();
+              }
               inFlight[n] = sent;
               report();
             },
@@ -363,14 +451,28 @@ class OdinRepositoryImpl implements OdinRepository {
               );
               break;
             }
-            job.etags[n] = _map(r)['etag'] as String;
+            final etag = _map(r)['etag'];
+            if (etag is! String || etag.isEmpty) {
+              throw const _BadResponse();
+            }
+            job.etags[n] = etag;
             doneBytes += len;
             report();
             await jobChanged();
           }
         } on Object catch (e) {
           inFlight.remove(n);
-          failure ??= _failureFrom(e, cancelToken);
+          if (stalled && !(cancelToken?.isCancelled ?? false)) {
+            failure ??= const OdinFailure(
+              OdinFailureReason.unknown,
+              message: 'The upload timed out.',
+            );
+          } else {
+            failure ??= _failureFrom(e, cancelToken);
+          }
+        } finally {
+          partDone = true;
+          stallTimer?.cancel();
         }
         if (failure != null && !inner.isCancelled) inner.cancel();
       }
@@ -401,21 +503,30 @@ class OdinRepositoryImpl implements OdinRepository {
           OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
         );
       }
-      final r = await _dio.post<Object?>(
+      final r = await _dio.post<dynamic>(
         OdinEndPoint.complete(job.id!),
         data: {'parts': parts},
         options: Options(
           contentType: Headers.jsonContentType,
+          responseType: ResponseType.plain,
+          sendTimeout: _dio.options.sendTimeout ?? _stallTimeout,
+          receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
           headers: {'Authorization': 'Bearer ${job.uploadToken}'},
         ),
         cancelToken: cancelToken,
       );
       if (r.statusCode == 200) {
+        final DateTime expiresAt;
+        try {
+          expiresAt = DateTime.parse(_map(r)['expiresAt'] as String);
+        } on Object {
+          throw const _BadResponse();
+        }
         return Success(
           UploadResult(
             code: ShareCode(job.id!, job.secret),
             ownerSecret: job.ownerSecret!,
-            expiresAt: DateTime.parse(_map(r)['expiresAt'] as String),
+            expiresAt: expiresAt,
           ),
         );
       }
@@ -461,7 +572,7 @@ class OdinRepositoryImpl implements OdinRepository {
       }
     }
     if (result is Success && job.isTempZip) {
-      await _deleteQuietly(job.sourcePath);
+      await deleteTempZip(job.sourcePath);
     }
     return result;
   }
@@ -505,18 +616,22 @@ class OdinRepositoryImpl implements OdinRepository {
     ShareCode code,
     CancelToken? cancelToken,
   ) async {
-    final r = await _dio.get<Object?>(
+    final r = await _dio.get<dynamic>(
       OdinEndPoint.info(code.id),
+      options: Options(
+        responseType: ResponseType.plain,
+        receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
+      ),
       cancelToken: cancelToken,
     );
     if (r.statusCode != 200) return Failure(_httpFailure(r));
+    final body = _map(r);
 
     final V3Keys keys;
     final List<int> sealedManifest;
     final int ctSize;
     final DateTime expiresAt;
     try {
-      final body = _map(r);
       if (body['v'] != 3) {
         return const Failure(
           OdinFailure(
@@ -570,7 +685,10 @@ class OdinRepositoryImpl implements OdinRepository {
         ),
       );
     }
-    if (info.size < 0 || info.ctSize != ctLen(info.size)) {
+    // The cap also keeps ctLen() far from integer overflow.
+    if (info.size < 0 ||
+        info.size > maxExtractedBytes ||
+        info.ctSize != ctLen(info.size)) {
       return const Failure(
         OdinFailure(
           OdinFailureReason.corrupted,
@@ -609,20 +727,75 @@ class OdinRepositoryImpl implements OdinRepository {
     if (rangeStart != null && rangeStart > 0) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
     }
-    final resp = await req.close();
+    final resp = await req.close().timeout(
+      _stallTimeout,
+      onTimeout: () {
+        abortReq();
+        throw TimeoutException('The server stopped responding.');
+      },
+    );
+    done = true;
     if (cancelToken?.cancelError case final e?) {
-      final sub = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
-      abortReq();
-      await sub.cancel().catchError((_) {});
+      final s = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
+      await s.cancel().catchError((_) {});
       throw e;
     }
+
+    var respClosed = false;
+    StreamSubscription<List<int>>? sub;
+    late final StreamController<List<int>> controller;
+
+    void abortResp([Object? error]) {
+      if (respClosed) return;
+      respClosed = true;
+      final active = sub;
+      sub = null;
+      if (active != null) {
+        unawaited(active.cancel().catchError((_) {}));
+      } else {
+        final s = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
+        unawaited(s.cancel().catchError((_) {}));
+      }
+      if (!controller.isClosed) {
+        if (error != null) controller.addError(error);
+        unawaited(controller.close());
+      }
+    }
+
+    controller = StreamController<List<int>>(
+      onListen: () {
+        if (respClosed) return;
+        sub = resp.listen(
+          controller.add,
+          onError: (Object error, StackTrace st) {
+            if (!controller.isClosed) controller.addError(error, st);
+          },
+          onDone: () {
+            respClosed = true;
+            sub = null;
+            if (!controller.isClosed) unawaited(controller.close());
+          },
+        );
+      },
+      onPause: () => sub?.pause(),
+      onResume: () => sub?.resume(),
+      onCancel: () {
+        respClosed = true;
+        final active = sub;
+        sub = null;
+        return active?.cancel().catchError((_) {});
+      },
+    );
+
+    cancelToken?.whenCancel.then((e) => abortResp(e));
+
     return _PayloadStream(
       statusCode: resp.statusCode,
-      stream: resp,
+      stream: controller.stream,
       contentRange: resp.headers.value(HttpHeaders.contentRangeHeader),
       retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
-      abort: abortReq,
-      onDone: () => done = true,
+      abort: () => abortResp(),
+      onDone: () => respClosed = true,
     );
   }
 
@@ -659,7 +832,23 @@ class OdinRepositoryImpl implements OdinRepository {
           ),
         );
       }
-      final have = await partFile.exists() ? await partFile.length() : 0;
+      // A planted symlink here would get its target truncated and overwritten.
+      final partType = await FileSystemEntity.type(
+        partFile.path,
+        followLinks: false,
+      );
+      if (partType != FileSystemEntityType.notFound &&
+          partType != FileSystemEntityType.file) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'The partial download is not a regular file.',
+          ),
+        );
+      }
+      final have = partType == FileSystemEntityType.file
+          ? await partFile.length()
+          : 0;
       final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
       var startChunk = min(have ~/ chunkPt, chunks - 1);
 
@@ -727,7 +916,7 @@ class OdinRepositoryImpl implements OdinRepository {
           );
           continue;
         }
-        final errBody = await _readErrorBody(resp);
+        final errBody = await _readErrorBody(resp, timeout: _stallTimeout);
         return Failure(
           _statusFailure(
             resp.statusCode,
@@ -744,7 +933,7 @@ class OdinRepositoryImpl implements OdinRepository {
         await out.setPosition(startChunk * chunkPt);
 
         var received = startChunk * chunkCt;
-        final body = payload.stream.map((b) {
+        final body = payload.stream.timeout(_stallTimeout).map((b) {
           if (cancelToken?.cancelError case final e?) throw e;
           received += b.length;
           onProgress?.call(received, info.ctSize);
@@ -801,7 +990,10 @@ class OdinRepositoryImpl implements OdinRepository {
         );
       }
       final dirName = safeFileName(p.basenameWithoutExtension(name));
-      final outDir = await _freePath(p.join(saveDir, dirName));
+      final outDir = await _freePath(
+        p.join(saveDir, dirName),
+        isDirectory: true,
+      );
       if (!p.isWithin(saveRoot, p.normalize(p.absolute(outDir)))) {
         await _deleteQuietly(partFile.path);
         return const Failure(
@@ -812,7 +1004,8 @@ class OdinRepositoryImpl implements OdinRepository {
         );
       }
       try {
-        await extractZip(partFile.path, outDir);
+        // Odin writes STORE zips, so nothing honest expands past the archive.
+        await extractZip(partFile.path, outDir, maxBytes: info.size);
       } on Object catch (e) {
         await _deleteQuietly(partFile.path);
         return Failure(
@@ -854,9 +1047,13 @@ class OdinRepositoryImpl implements OdinRepository {
             OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
           );
         }
-        final r = await _dio.delete<Object?>(
+        final r = await _dio.delete<dynamic>(
           OdinEndPoint.upload(id),
-          options: Options(headers: {'Authorization': 'Bearer $ownerSecret'}),
+          options: Options(
+            responseType: ResponseType.plain,
+            receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
+            headers: {'Authorization': 'Bearer $ownerSecret'},
+          ),
           cancelToken: cancelToken,
         );
         if (r.statusCode == 204) return const Success(null);
@@ -939,12 +1136,35 @@ Future<void> _discardPayload(_PayloadStream payload) async {
   await sub.cancel().catchError((_) {});
 }
 
-Future<String?> _readErrorBody(_PayloadStream payload) async {
+Stream<List<int>> _sliceStream(
+  Stream<List<int>> source, [
+  int chunkSize = 65536,
+]) async* {
+  await for (final chunk in source) {
+    if (chunk.length <= chunkSize) {
+      yield chunk;
+      continue;
+    }
+    final bytes = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
+    for (var off = 0; off < bytes.length; off += chunkSize) {
+      yield Uint8List.sublistView(
+        bytes,
+        off,
+        min(off + chunkSize, bytes.length),
+      );
+    }
+  }
+}
+
+Future<String?> _readErrorBody(
+  _PayloadStream payload, {
+  Duration timeout = const Duration(seconds: 60),
+}) async {
   const limit = 64 * 1024;
   final buf = BytesBuilder(copy: false);
   var completed = false;
   try {
-    await for (final chunk in payload.stream) {
+    await for (final chunk in payload.stream.timeout(timeout)) {
       final take = min(chunk.length, limit - buf.length);
       if (take > 0) {
         buf.add(take == chunk.length ? chunk : chunk.sublist(0, take));
@@ -1008,7 +1228,9 @@ Future<void> extractZip(
       }
       if (zfh.compressedSize < 0 ||
           zfh.uncompressedSize < 0 ||
-          zfh.localHeaderOffset < 0) {
+          zfh.localHeaderOffset < 0 ||
+          zfh.compressedSize > zipSize ||
+          zfh.localHeaderOffset > zipSize) {
         throw ArchiveException('Invalid size in zip entry: ${zfh.filename}');
       }
       if (zf.filename != zfh.filename) {
@@ -1035,27 +1257,24 @@ Future<void> extractZip(
       if (isDir && (name.isEmpty || name == '.' || name == './')) {
         continue;
       }
-      if (name.isEmpty ||
-          name.contains('\x00') ||
+      final norm = p.posix.normalize(name);
+      if (name.contains('\x00') ||
           name.startsWith('/') ||
-          name.contains(':') ||
+          RegExp(r'^[A-Za-z]:/').hasMatch(name) ||
           p.isAbsolute(name) ||
-          p.posix.isAbsolute(name)) {
+          norm == '.' ||
+          norm == '..' ||
+          norm.startsWith('../')) {
         throw ArchiveException('Unsafe path in archive: ${zf.filename}');
       }
-      for (final segment in name.split('/')) {
-        if (segment.isNotEmpty &&
-            _windowsReserved.hasMatch(
-              segment.replaceAll(RegExp(r'[. ]+$'), ''),
-            )) {
-          throw ArchiveException('Unsafe path in archive: ${zf.filename}');
-        }
-      }
-      final target = p.normalize(p.join(root, name));
-      if (!p.isWithin(root, target)) {
+      // A name legal where it was zipped (`a:b.txt` on Linux, `aux.c` on
+      // macOS) is mapped to one every OS can create, instead of failing the
+      // whole archive for every recipient. Mapping before the join also keeps
+      // a drive-relative `C:x` from re-rooting it on Windows.
+      final rel = p.joinAll(norm.split('/').map(_safeSegment));
+      if (!p.isWithin(root, p.normalize(p.join(root, rel)))) {
         throw ArchiveException('Unsafe path in archive: ${zf.filename}');
       }
-      final rel = p.relative(target, from: root);
       if (isDir) {
         dirs.add(rel);
       } else {
@@ -1131,9 +1350,25 @@ Future<void> extractZip(
         for (final rel in dirs) {
           await Directory(p.join(staging.path, rel)).create(recursive: true);
         }
+        final createdParents = <String>{};
+        for (final (_, rel) in targets) {
+          final parentRel = p.dirname(rel);
+          if (parentRel != '.' &&
+              parentRel.isNotEmpty &&
+              createdParents.add(parentRel)) {
+            await Directory(
+              p.join(staging.path, parentRel),
+            ).create(recursive: true);
+          }
+        }
+        final nextIndex = <String, int>{};
         for (final (zf, rel) in targets) {
-          final dest = p.join(staging.path, rel);
-          await Directory(p.dirname(dest)).create(recursive: true);
+          // Duplicate entries, or names that differ only in case or Unicode
+          // normalization on this file system, must not overwrite each other.
+          final dest = await _freePath(
+            p.join(staging.path, rel),
+            nextIndex: nextIndex,
+          );
           await writeEntry(zf, dest);
         }
         await staging.rename(root);
@@ -1313,20 +1548,33 @@ final class _CappedOutputStream extends OutputStream {
 }
 
 final _unsafeNameChars = RegExp(
-  r'[\x00-\x1f\x7f<>:"|?*\u202A-\u202E\u2066-\u2069]',
+  r'[\x00-\x1f\x7f-\x9f<>:"|?*\u202A-\u202E\u2066-\u2069]',
 );
 final _windowsReserved = RegExp(
-  r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\.|$)',
+  r'^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)',
   caseSensitive: false,
 );
+
+/// One path segment inside an archive, made creatable on every OS.
+String _safeSegment(String segment) {
+  var s = segment
+      .replaceAll(_unsafeNameChars, '_')
+      .replaceAll(RegExp(r'[. ]+$'), '');
+  if (s.isEmpty) return '_';
+  if (_windowsReserved.hasMatch(s)) s = '_$s';
+  return _truncateUtf8(s, 200, stripLeadingDots: false, fallback: '_');
+}
 
 /// The sender's name reduced to one safe file name.
 String safeFileName(String raw) {
   final segments = raw.split(RegExp(r'[/\\]+')).where((s) => s.isNotEmpty);
   if (segments.isEmpty) return 'download';
+  // Leading dots go too (as in browsers): a share must not drop `.npmrc` or
+  // `.envrc` into the folder it is saved in.
   var name = segments.last
       .replaceAll(_unsafeNameChars, '_')
-      .replaceAll(RegExp(r'[. ]+$'), '');
+      .replaceAll(RegExp(r'[. ]+$'), '')
+      .replaceAll(RegExp(r'^[\s.]+'), '');
   if (name.isEmpty || name == '.' || name == '..') return 'download';
   if (_windowsReserved.hasMatch(name)) {
     name = '_$name';
@@ -1334,7 +1582,12 @@ String safeFileName(String raw) {
   return _truncateUtf8(name, 200);
 }
 
-String _truncateUtf8(String name, int maxBytes) {
+String _truncateUtf8(
+  String name,
+  int maxBytes, {
+  bool stripLeadingDots = true,
+  String fallback = 'download',
+}) {
   if (utf8.encode(name).length <= maxBytes) return name;
   final ext = p.posix.extension(name);
   final extBytes = utf8.encode(ext).length;
@@ -1352,32 +1605,48 @@ String _truncateUtf8(String name, int maxBytes) {
     out.write(char);
     used += len;
   }
-  var result = '${out.toString().replaceAll(RegExp(r'[. ]+$'), '')}$suffix'
-      .replaceAll(RegExp(r'[. ]+$'), '');
-  if (result.isEmpty || result == '.' || result == '..') return 'download';
+  var result = '${out.toString().replaceAll(RegExp(r'[. ]+$'), '')}$suffix';
+  result = stripLeadingDots
+      ? result.replaceAll(RegExp(r'^[\s.]+|[. ]+$'), '')
+      : result.replaceAll(RegExp(r'[. ]+$'), '');
+  if (result.isEmpty || result == '.' || result == '..') return fallback;
   if (_windowsReserved.hasMatch(result)) {
     result = '_$result';
     if (utf8.encode(result).length > maxBytes) {
-      return _truncateUtf8(result, maxBytes);
+      return _truncateUtf8(
+        result,
+        maxBytes,
+        stripLeadingDots: stripLeadingDots,
+        fallback: fallback,
+      );
     }
   }
   return result;
 }
 
 /// [path] if it is free, otherwise `name (1).ext`, `name (2).ext`, ...
-Future<String> _freePath(String path) async {
-  final ext = p.extension(path);
-  final stem = path.substring(0, path.length - ext.length);
-  var candidate = path;
-  for (
-    var i = 1;
-    await FileSystemEntity.type(candidate, followLinks: false) !=
-        FileSystemEntityType.notFound;
-    i++
-  ) {
-    candidate = '$stem ($i)$ext';
+Future<String> _freePath(
+  String path, {
+  bool isDirectory = false,
+  Map<String, int>? nextIndex,
+}) async {
+  if (await FileSystemEntity.type(path, followLinks: false) ==
+      FileSystemEntityType.notFound) {
+    return path;
   }
-  return candidate;
+  final ext = isDirectory ? '' : p.extension(path);
+  final stem = path.substring(0, path.length - ext.length);
+  final key = path.toLowerCase();
+  var i = nextIndex?[key] ?? 1;
+  while (true) {
+    final candidate = '$stem ($i)$ext';
+    if (await FileSystemEntity.type(candidate, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      if (nextIndex != null) nextIndex[key] = i + 1;
+      return candidate;
+    }
+    i++;
+  }
 }
 
 int _partLength(UploadJob job, int n) =>
@@ -1390,11 +1659,27 @@ Uint8List _randomBytes(int n) {
   return Uint8List.fromList(List.generate(n, (_) => r.nextInt(256)));
 }
 
+/// A 200 whose body isn't what the worker sends: a captive portal, a proxy,
+/// a broken server. Retryable, unlike a request the worker rejected.
+final class _BadResponse implements Exception {
+  const _BadResponse();
+
+  @override
+  String toString() => 'Unexpected response from the server.';
+}
+
 Map<String, dynamic> _map(Response<Object?> r) {
   final data = r.data;
   if (data is Map) return data.cast<String, dynamic>();
-  if (data is String) return (jsonDecode(data) as Map).cast<String, dynamic>();
-  throw FormatException('Unexpected response from the server.');
+  if (data is String) {
+    try {
+      final decoded = jsonDecode(data);
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+    } on FormatException {
+      // Falls through.
+    }
+  }
+  throw const _BadResponse();
 }
 
 Duration? _parseRetryAfter(String? raw) {
@@ -1472,6 +1757,9 @@ OdinFailure _failureFrom(Object e, CancelToken? cancelToken) {
       (cancelToken?.isCancelled ?? false)) {
     return const OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled');
   }
+  if (e is _BadResponse || e is TimeoutException) {
+    return OdinFailure(OdinFailureReason.unknown, message: '$e');
+  }
   if (e is FormatException) {
     return OdinFailure(
       OdinFailureReason.invalidRequest,
@@ -1500,7 +1788,8 @@ OdinFailure _failureFrom(Object e, CancelToken? cancelToken) {
 
 Future<void> _deleteQuietly(String path) async {
   try {
-    await (FileSystemEntity.isDirectorySync(path)
+    await (FileSystemEntity.typeSync(path, followLinks: false) ==
+            FileSystemEntityType.directory
         ? Directory(path).delete(recursive: true)
         : File(path).delete());
   } on FileSystemException {

@@ -550,11 +550,13 @@ class OdinNotifier with ChangeNotifier {
             await _withDeleteToken(
               (token) => repo.abortUpload(job, cancelToken: token),
             );
+            if (job.isTempZip) await core.deleteTempZip(job.sourcePath);
           } else if (_isPermanentUploadFailure(value.reason)) {
             await _withDeleteToken(
               (token) => repo.abortUpload(job, cancelToken: token),
             );
             await _removePending(job.id!);
+            if (job.isTempZip) await core.deleteTempZip(job.sourcePath);
           }
         // Retryable failures (cancelled, unknown, rateLimited) stay saved.
       }
@@ -786,8 +788,7 @@ class OdinNotifier with ChangeNotifier {
         }
       }
       if (job != null && job.isTempZip) {
-        final zip = File(job.sourcePath);
-        await zip.delete().catchError((Object _) => zip);
+        await core.deleteTempZip(job.sourcePath);
       }
     } finally {
       _deletedIds.removeAll(markedIds);
@@ -904,15 +905,18 @@ class OdinNotifier with ChangeNotifier {
       final keep = await _referencedUploadPaths();
       bool canDelete(File f) => !keep.contains(p.normalize(f.path));
 
+      Future<Directory> resolveDir(Directory dir) async {
+        try {
+          return Directory(p.normalize(await dir.resolveSymbolicLinks()));
+        } on FileSystemException {
+          return Directory(p.normalize(dir.path));
+        }
+      }
+
       final seenDirs = <String>{};
       Future<Directory?> resolveOnce(Directory dir) async {
-        String key;
-        try {
-          key = p.normalize(await dir.resolveSymbolicLinks());
-        } on FileSystemException {
-          key = p.normalize(dir.path);
-        }
-        return seenDirs.add(key) ? Directory(key) : null;
+        final resolved = await resolveDir(dir);
+        return seenDirs.add(resolved.path) ? resolved : null;
       }
 
       final roots = await _copyRoots();
@@ -926,15 +930,12 @@ class OdinNotifier with ChangeNotifier {
           await sweepOldFiles(dir, recursive: false, where: canDelete);
         }
       }
-      final tmp = await resolveOnce(systemTemp ?? Directory.systemTemp);
-      if (tmp != null) {
-        await sweepOldFiles(
-          tmp,
-          recursive: false,
-          where: (f) =>
-              p.basename(f.path).startsWith('odin_upload_') && canDelete(f),
-        );
-      }
+      final tmpDir = await resolveDir(systemTemp ?? Directory.systemTemp);
+      await core.sweepTempZips(
+        tmpDir,
+        maxAge: cacheMaxAge,
+        canDelete: canDelete,
+      );
       await sweepOldFiles(
         Directory(await getSaveDirectory()),
         recursive: false,
@@ -1032,7 +1033,7 @@ class OdinNotifier with ChangeNotifier {
 
   static bool _looksFinished(String input) {
     final symbols = input.replaceAll(RegExp('[^0-9A-Za-z]'), '');
-    return input.contains('/d/') ||
+    return RegExp('/d/', caseSensitive: false).hasMatch(input) ||
         symbols.length >= 28 ||
         symbols.toUpperCase().contains('U');
   }
@@ -1173,6 +1174,9 @@ class OdinNotifier with ChangeNotifier {
       logger.d('[OdinNotifier]: stale upload cleanup failed: $e');
     } finally {
       repo?.close();
+      for (final job in stale) {
+        if (job.isTempZip) await core.deleteTempZip(job.sourcePath);
+      }
     }
   }
 

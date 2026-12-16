@@ -1,0 +1,4 @@
+# Standalone harness package: does not inherit the Flutter app lints.
+analyzer:
+  language:
+    strict-casts: false

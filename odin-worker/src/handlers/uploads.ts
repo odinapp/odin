@@ -89,6 +89,8 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
 export async function handlePart(req: Request, env: Env, id: string, nStr: string): Promise<Response> {
   const claims = await claimsFor(req, env, id);
   if (!claims) return jsonError(401, 'invalid upload token');
+  const limited = env.RL_PART && (await rateLimited(env.RL_PART, req));
+  if (limited) return limited;
   const n = Number(nStr);
   if (!Number.isInteger(n) || n < 1 || n > claims.partCount) return jsonError(400, 'invalid part number');
 
@@ -110,6 +112,8 @@ export async function handlePart(req: Request, env: Env, id: string, nStr: strin
 export async function handleComplete(req: Request, env: Env, id: string): Promise<Response> {
   const claims = await claimsFor(req, env, id);
   if (!claims) return jsonError(401, 'invalid upload token');
+  const limited = env.RL_PART && (await rateLimited(env.RL_PART, req));
+  if (limited) return limited;
   const tooLarge = bodyTooLarge(req);
   if (tooLarge) return tooLarge;
 
@@ -118,21 +122,30 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
     const body = (await req.json()) as { parts?: { n?: unknown; etag?: unknown }[] };
     if (!Array.isArray(body?.parts) || body.parts.length === 0) throw new Error();
     parts = body.parts.map(p => {
-      if (!Number.isInteger(p?.n) || typeof p?.etag !== 'string') throw new Error();
+      if (!Number.isInteger(p?.n) || typeof p?.etag !== 'string' || p.etag.length === 0 || p.etag.length > 256) {
+        throw new Error();
+      }
       return { partNumber: p.n as number, etag: p.etag };
     });
   } catch {
     return jsonError(400, 'invalid parts');
+  }
+  // R2 would happily complete a short or reordered list; a short one then fails the size check and deletes
+  // an upload the client could still have finished.
+  if (parts.length !== claims.partCount || parts.some((p, i) => p.partNumber !== i + 1)) {
+    return jsonError(400, 'parts must be 1..partCount in order');
   }
 
   const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
   if (!rec || rec.uploadId !== claims.uploadId) return jsonError(404, 'not found');
   if (rec.status === 'complete') return Response.json({ id, expiresAt: rec.expiresAt });
 
+  let completedNow = false;
   let obj: R2Object | null = await env.R2_BUCKET.head(rec.r2Key);
   if (!obj) {
     try {
       obj = await env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).complete(parts);
+      completedNow = true;
     } catch {
       obj = await env.R2_BUCKET.head(rec.r2Key);
       if (!obj) return jsonError(400, 'could not complete upload');
@@ -144,9 +157,20 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
     return jsonError(422, `stored ${obj.size} bytes, expected ${rec.ctSize}`);
   }
 
+  // A DELETE that ran during mp.complete removed the object (it deletes R2 before KV). Check before
+  // writing KV to avoid a rapid put+delete (1-write/sec/key limit) and edge cache poisoning.
+  if (completedNow && !(await env.R2_BUCKET.head(rec.r2Key))) {
+    return jsonError(404, 'not found');
+  }
+
   const expiration = Math.floor(Date.now() / 1000) + rec.expiryDays * 86400;
   const done: FileRecord = { ...rec, status: 'complete', expiresAt: new Date(expiration * 1000).toISOString() };
   await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
+  // Catch the narrower race where DELETE lands during KV_METADATA.put.
+  if (!(await env.R2_BUCKET.head(rec.r2Key))) {
+    await env.KV_METADATA.delete(id).catch(() => {});
+    return jsonError(404, 'not found');
+  }
   return Response.json({ id, expiresAt: done.expiresAt });
 }
 

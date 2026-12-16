@@ -25,9 +25,9 @@ final class ShareCode {
   }
 
   static ShareCode parse(String input) {
-    final at = input.indexOf('/d/');
-    if (at >= 0) {
-      final rest = input.substring(at + 3).trim();
+    final marker = RegExp('/d/', caseSensitive: false).firstMatch(input);
+    if (marker != null) {
+      final rest = input.substring(marker.end).trim();
       final hash = rest.indexOf('#');
       if (hash < 0) {
         throw const FormatException('That link is missing its secret.');

@@ -40,3 +40,10 @@ simple = { limit = 5, period = 60 }
 name = "RL_READ"
 namespace_id = "1002"
 simple = { limit = 60, period = 60 }
+
+# Part PUTs and completes, per IP. Caps what one token holder can spend on R2 operations; 1200 a minute
+# still allows about 160 MB/s of 8 MiB parts. Without this binding the limit is skipped.
+[[ratelimits]]
+name = "RL_PART"
+namespace_id = "1003"
+simple = { limit = 1200, period = 60 }

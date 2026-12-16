@@ -5,7 +5,8 @@ import { signUploadToken, verifyUploadToken } from '../lib/upload_token';
 import { fromB64url, b64url } from '../lib/code';
 import { clientKey } from '../lib/ratelimit';
 import { parseRange } from '../handlers/files';
-import { handleComplete } from '../handlers/uploads';
+import { handleComplete, handleDelete, handlePart } from '../handlers/uploads';
+import worker from '../index';
 import { TIERS } from '../lib/tier';
 import lifecycle from '../../r2-lifecycle.json';
 import type { FileRecord } from '../types';
@@ -45,7 +46,7 @@ async function start(ctSize: number): Promise<InitRes> {
 function putPart(u: InitRes, n: number, body: BodyInit, token = u.uploadToken) {
   return SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/parts/${n}`, {
     method: 'PUT',
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${token}`, 'CF-Connecting-IP': freshIp() },
     body,
   });
 }
@@ -53,7 +54,7 @@ function putPart(u: InitRes, n: number, body: BodyInit, token = u.uploadToken) {
 function complete(u: InitRes, parts: { n: number; etag: string }[]) {
   return SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/complete`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Type': 'application/json', 'CF-Connecting-IP': freshIp() },
     body: JSON.stringify({ parts }),
   });
 }
@@ -304,9 +305,13 @@ describe('round trip', () => {
   it('422 and deletes the upload when the stored size does not match ctSize', async () => {
     const ct = bytes(PART_SIZE + 100);
     const { u, parts } = await uploadAll(ct);
-    const res = await complete(u, parts.slice(0, 1));
-    expect(res.status).toBe(422);
+    // complete() itself refuses a short list, so complete R2 with part 1 only behind its back.
     const claims = (await verifyUploadToken(u.uploadToken, env.UPLOAD_TOKEN_KEY))!;
+    await env.R2_BUCKET.resumeMultipartUpload(claims.r2Key, claims.uploadId).complete([
+      { partNumber: 1, etag: parts[0].etag },
+    ]);
+    const res = await complete(u, parts);
+    expect(res.status).toBe(422);
     expect(await env.R2_BUCKET.head(claims.r2Key)).toBeNull();
     expect(await env.KV_METADATA.get(u.id)).toBeNull();
   });
@@ -410,5 +415,281 @@ describe('helpers', () => {
     expect(parseRange('bytes=-0', 100)).toBe('unsatisfiable');
     expect(parseRange(`bytes=${'9'.repeat(400)}-`, 100)).toBe('unsatisfiable');
     expect(parseRange(`bytes=5-${'9'.repeat(400)}`, 100)).toEqual({ offset: 5, length: 95 });
+  });
+});
+
+describe('swarm hardening', () => {
+  it('a DELETE that lands while complete runs leaves no record and skips KV.put', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    const bucket = env.R2_BUCKET;
+    let putCalls = 0;
+    const kv = {
+      get: (key: string, type?: 'json') => env.KV_METADATA.get(key, type as 'json'),
+      put: (key: string, value: string, options?: KVNamespacePutOptions) => {
+        putCalls++;
+        return env.KV_METADATA.put(key, value, options);
+      },
+      delete: (key: string) => env.KV_METADATA.delete(key),
+    } as unknown as KVNamespace;
+    // R2 complete succeeds, then the owner's DELETE runs before complete writes the record.
+    const racing = {
+      head: (key: string) => bucket.head(key),
+      delete: (key: string) => bucket.delete(key),
+      resumeMultipartUpload: (key: string, id: string) => {
+        const mp = bucket.resumeMultipartUpload(key, id);
+        return {
+          abort: () => mp.abort(),
+          complete: async (ps: R2UploadedPart[]) => {
+            const obj = await mp.complete(ps);
+            const d = await handleDelete(
+              new Request(`${BASE}/api/v3/uploads/${u.id}`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${u.ownerSecret}`, 'CF-Connecting-IP': freshIp() },
+              }),
+              env,
+              u.id,
+            );
+            expect(d.status).toBe(204);
+            return obj;
+          },
+        };
+      },
+    } as unknown as R2Bucket;
+    const json = JSON.stringify({ parts });
+    const req = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+      body: json,
+    });
+    const res = await handleComplete(req, { ...env, R2_BUCKET: racing, KV_METADATA: kv }, u.id);
+    expect(res.status).toBe(404);
+    expect(putCalls).toBe(0);
+    expect(await env.KV_METADATA.get(u.id)).toBeNull();
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(404);
+  });
+
+  it('a DELETE that lands during KV_METADATA.put rolls back the KV write and returns 404', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    let putCalls = 0;
+    const kv = {
+      get: (key: string, type?: 'json') => env.KV_METADATA.get(key, type as 'json'),
+      put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+        putCalls++;
+        const d = await handleDelete(
+          new Request(`${BASE}/api/v3/uploads/${u.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${u.ownerSecret}`, 'CF-Connecting-IP': freshIp() },
+          }),
+          env,
+          u.id,
+        );
+        expect(d.status).toBe(204);
+        return env.KV_METADATA.put(key, value, options);
+      },
+      delete: (key: string) => env.KV_METADATA.delete(key),
+    } as unknown as KVNamespace;
+    const json = JSON.stringify({ parts });
+    const req = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+      body: json,
+    });
+    const res = await handleComplete(req, { ...env, KV_METADATA: kv }, u.id);
+    expect(res.status).toBe(404);
+    expect(putCalls).toBe(1);
+    expect(await env.KV_METADATA.get(u.id)).toBeNull();
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(404);
+  });
+
+  it('a DELETE during KV_METADATA.put still returns 404 if the rollback KV delete throws', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    const kv = {
+      get: (key: string, type?: 'json') => env.KV_METADATA.get(key, type as 'json'),
+      put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
+        const d = await handleDelete(
+          new Request(`${BASE}/api/v3/uploads/${u.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${u.ownerSecret}`, 'CF-Connecting-IP': freshIp() },
+          }),
+          env,
+          u.id,
+        );
+        expect(d.status).toBe(204);
+        return env.KV_METADATA.put(key, value, options);
+      },
+      delete: () => Promise.reject(new Error('429 too many writes to key')),
+    } as unknown as KVNamespace;
+    const json = JSON.stringify({ parts });
+    const req = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+      body: json,
+    });
+    const res = await handleComplete(req, { ...env, KV_METADATA: kv }, u.id);
+    expect(res.status).toBe(404);
+    await env.KV_METADATA.delete(u.id);
+  });
+
+  it('complete rejects empty and oversized etags with 400', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    expect((await complete(u, [{ n: 1, etag: '' }])).status).toBe(400);
+    expect((await complete(u, [{ n: 1, etag: 'e'.repeat(257) }])).status).toBe(400);
+    expect((await complete(u, parts)).status).toBe(200);
+  });
+
+  it('complete takes only parts 1..partCount in order, and a bad list keeps the upload alive', async () => {
+    const { u, parts } = await uploadAll(bytes(PART_SIZE * 2 + 50));
+    const [p1, p2, p3] = parts;
+    for (const bad of [[p2, p1, p3], [p1, p2], [p1, p1, p2, p3], [p1, p2, p3, { n: 4, etag: p3.etag }], [p1, p3, p2]]) {
+      expect((await complete(u, bad)).status, JSON.stringify(bad.map(p => p.n))).toBe(400);
+    }
+    expect((await complete(u, parts)).status).toBe(200);
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(200);
+  });
+
+  it('429 past the RL_PART limit on part PUTs and completes from one IP', async () => {
+    const u = await start(100);
+    const ip = freshIp();
+    const statuses: number[] = [];
+    for (let i = 0; i < 31; i++) {
+      const res = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${u.uploadToken}`, 'CF-Connecting-IP': ip },
+        body: bytes(100),
+      });
+      statuses.push(res.status);
+    }
+    expect(statuses.slice(0, 30).every(s => s === 200)).toBe(true);
+    expect(statuses[30]).toBe(429);
+    const c = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'CF-Connecting-IP': ip, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parts: [{ n: 1, etag: 'x' }] }),
+    });
+    expect(c.status).toBe(429);
+    expect(c.headers.get('Retry-After')).toBe('60');
+  });
+
+  it('an exception becomes a JSON 500 with the security headers', async () => {
+    const broken = {
+      ...env,
+      KV_METADATA: { get: () => Promise.reject(new Error('kv down')) } as unknown as KVNamespace,
+    };
+    const res = await worker.fetch(new Request(`${BASE}/api/v3/files/ABCDEFGH`), broken);
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: 'internal error' });
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+  });
+
+  it('answers HEAD /d/:id (link unfurlers) like GET, with no body', async () => {
+    const head = await SELF.fetch(`${BASE}/d/ABCDEFGH`, { method: 'HEAD' });
+    expect(head.status).toBe(200);
+    expect(head.headers.get('Content-Type')).toContain('text/html');
+    expect(await head.text()).toBe('');
+  });
+
+  it('unauthenticated part PUTs and completes return 401 and do not exhaust RL_PART for that IP', async () => {
+    const u = await start(100);
+    const ip = freshIp();
+    for (let i = 0; i < 35; i++) {
+      const partRes = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+        method: 'PUT',
+        headers: { Authorization: 'Bearer invalid.token', 'CF-Connecting-IP': ip },
+        body: bytes(100),
+      });
+      expect(partRes.status).toBe(401);
+      const completeRes = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer invalid.token', 'CF-Connecting-IP': ip, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parts: [{ n: 1, etag: 'x' }] }),
+      });
+      expect(completeRes.status).toBe(401);
+    }
+
+    const validPart = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'CF-Connecting-IP': ip },
+      body: bytes(100),
+    });
+    expect(validPart.status).toBe(200);
+    const uploaded = (await validPart.json()) as { n: number; etag: string };
+
+    const validComplete = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'CF-Connecting-IP': ip, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parts: [uploaded] }),
+    });
+    expect(validComplete.status).toBe(200);
+  });
+
+  it('handlePart and handleComplete succeed when RL_PART binding is absent', async () => {
+    const ct = bytes(100);
+    const u = await start(ct.length);
+    const envWithoutRlPart = { ...env, RL_PART: undefined };
+    const partReq = new Request(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(ct.length) },
+      body: ct,
+    });
+    const partRes = await handlePart(partReq, envWithoutRlPart, u.id, '1');
+    expect(partRes.status).toBe(200);
+    const uploaded = (await partRes.json()) as { n: number; etag: string };
+
+    const json = JSON.stringify({ parts: [uploaded] });
+    const completeReq = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
+      body: json,
+    });
+    const completeRes = await handleComplete(completeReq, envWithoutRlPart, u.id);
+    expect(completeRes.status).toBe(200);
+    expect((await get(`/api/v3/files/${u.id}`)).status).toBe(200);
+  });
+
+  it('HEAD error responses (404 and 500) have a null body and security headers', async () => {
+    const notFound = await worker.fetch(new Request(`${BASE}/api/v3/nope`, { method: 'HEAD' }), env);
+    expect(notFound.status).toBe(404);
+    expect(notFound.body).toBeNull();
+    expect(notFound.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(notFound.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(notFound.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+
+    const missingAssets = await worker.fetch(new Request(`${BASE}/d/ABCDEFGH`, { method: 'HEAD' }), {
+      ...env,
+      ASSETS: undefined as unknown as Fetcher,
+    });
+    expect(missingAssets.status).toBe(500);
+    expect(missingAssets.body).toBeNull();
+    expect(missingAssets.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(missingAssets.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(missingAssets.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+
+    const thrown = await worker.fetch(new Request(`${BASE}/d/ABCDEFGH`, { method: 'HEAD' }), {
+      ...env,
+      ASSETS: { fetch: () => Promise.reject(new Error('assets down')) } as unknown as Fetcher,
+    });
+    expect(thrown.status).toBe(500);
+    expect(thrown.body).toBeNull();
+    expect(thrown.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(thrown.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(thrown.headers.get('Content-Security-Policy')).toBe("default-src 'none'; frame-ancestors 'none'");
+  });
+
+  it('answers GET and HEAD on uppercase /D/:id links', async () => {
+    const getRes = await SELF.fetch(`${BASE}/D/ABCDEFGH`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get('Content-Type')).toContain('text/html');
+    expect(await getRes.text()).toContain('<h1>Receive files</h1>');
+
+    const headRes = await SELF.fetch(`${BASE}/D/ABCDEFGH`, { method: 'HEAD' });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get('Content-Type')).toContain('text/html');
+    expect(await headRes.text()).toBe('');
+  });
+
+  it('parseRange treats the unit case-insensitively', () => {
+    expect(parseRange('Bytes=0-9', 100)).toEqual({ offset: 0, length: 10 });
+    expect(parseRange('BYTES=-10', 100)).toEqual({ offset: 90, length: 10 });
   });
 });

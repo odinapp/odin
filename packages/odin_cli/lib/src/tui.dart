@@ -7,9 +7,17 @@ import 'package:path/path.dart' as p;
 
 import 'cli_storage.dart';
 
+final _terminalControls = RegExp(
+  r'[\x00-\x1f\x7f-\x9f\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]',
+);
+
+/// Replaces control and bidi-override characters in untrusted text (server
+/// errors, manifest names, zip entry names) so they can't drive the terminal.
+String safeText(String s) => s.replaceAll(_terminalControls, '\uFFFD');
+
 /// The first line of pasted text: a link or a typed code.
 String _normalizeClipboardToToken(String raw) =>
-    raw.split(RegExp(r'[\r\n]+')).first.trim();
+    safeText(raw.split(RegExp(r'[\r\n]+')).first.trim());
 
 String _pendingTimeLeft(PendingUpload u) {
   final d = u.expiresAt.difference(DateTime.now());
@@ -30,12 +38,12 @@ String _fileSummaryFromPaths(List<String> paths) {
 }
 
 String _pendingLineLabel(PendingUpload u) {
-  final summary = u.fileSummary ?? '';
+  final summary = safeText(u.fileSummary ?? '');
   final short = summary.length > 40
       ? '${summary.substring(0, 37)}...'
       : summary;
   final time = _pendingTimeLeft(u);
-  final code = u.code?.typed ?? '${u.id} (unfinished)';
+  final code = u.code?.typed ?? '${safeText(u.id)} (unfinished)';
   if (short.isEmpty) return '$code  ($time)';
   return '$code  ($time)  $short';
 }
@@ -890,8 +898,8 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           final rows = <List<String>>[
             for (final file in success.files)
               <String>[
-                p.basename(file.path),
-                file.path,
+                safeText(p.basename(file.path)),
+                safeText(file.path),
                 formatBytes(file.size),
               ],
           ];
@@ -1067,6 +1075,8 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
               await repo.abortUpload(value, cancelToken: shutdownToken);
             } on Object {
               // Best-effort cleanup of temp zip / server record.
+            } finally {
+              if (value.isTempZip) await deleteTempZip(value.sourcePath);
             }
             result = const Failure<UploadResult, OdinFailure>(
               OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
@@ -1083,6 +1093,8 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
                 await repo.abortUpload(value, cancelToken: shutdownToken);
               } on Object {
                 // Best-effort cleanup of temp zip / server record.
+              } finally {
+                if (value.isTempZip) await deleteTempZip(value.sourcePath);
               }
             }
             result = runResult;
@@ -1200,7 +1212,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             final isDir = FileSystemEntity.isDirectorySync(input);
             body.writeln(
               '  ${const Style(foregroundRgb: RgbColor(166, 227, 161)).render('-')} '
-              '${p.basename(input)}${isDir ? '/' : ''}',
+              '${safeText(p.basename(input))}${isDir ? '/' : ''}',
             );
           }
           if (selectedInputs.length > 8) {
@@ -1261,7 +1273,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       case TuiScreen.uploadDone:
         body.writeln(_sectionTitle('Upload complete'));
         body.writeln();
-        final tok = lastCode?.link(linkBase).toString() ?? '';
+        final tok = safeText(lastCode?.link(linkBase).toString() ?? '');
         final tokenLine = joinHorizontal(0.0, <String>[
           const Style(isBold: true).render('Link  '),
           if (plainUi)
@@ -1280,7 +1292,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         if (banner != null) {
           body.writeln();
           body.writeln(
-            const Style(foregroundRgb: RgbColor(166, 227, 161)).render(banner),
+            const Style(
+              foregroundRgb: RgbColor(166, 227, 161),
+            ).render(safeText(banner)),
           );
         }
         body.writeln();
@@ -1302,7 +1316,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         if (notice != null && notice.isNotEmpty) {
           body.writeln();
           body.writeln(
-            const Style(foregroundRgb: RgbColor(166, 227, 161)).render(notice),
+            const Style(
+              foregroundRgb: RgbColor(166, 227, 161),
+            ).render(safeText(notice)),
           );
         }
       case TuiScreen.downloadToken:
@@ -1329,7 +1345,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         if (metadataTable != null) {
           body.writeln(metadataTable!.view().content);
         } else if (metadataError != null) {
-          body.writeln('  $metadataError');
+          body.writeln('  ${safeText(metadataError!)}');
         } else {
           body.writeln(const Style(isDim: true).render('  Loading...'));
         }
@@ -1355,7 +1371,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       case TuiScreen.downloadDone:
         body.writeln(_sectionTitle('Download complete'));
         body.writeln();
-        body.writeln('Saved to: ${lastPath ?? ''}');
+        body.writeln('Saved to: ${safeText(lastPath ?? '')}');
         body.writeln();
         body.writeln(const Style(isDim: true).render('enter · esc → menu'));
       case TuiScreen.error:
@@ -1366,7 +1382,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           ).render('Error'),
         );
         body.writeln();
-        body.writeln(errorMessage ?? 'Unknown error');
+        body.writeln(safeText(errorMessage ?? 'Unknown error'));
         body.writeln();
         body.writeln(const Style(isDim: true).render('enter · esc → menu'));
     }

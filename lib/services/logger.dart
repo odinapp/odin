@@ -15,7 +15,10 @@ Logger get logger => _logger ??= Logger(
 LogOutputPrinter? _printer;
 LogOutputPrinter get printer => _printer ??= LogOutputPrinter();
 
-final _shareLinkSecretPattern = RegExp(r'(/d/[0-9A-Za-z]{8})#[^\s"\x27<>)\]]+');
+final _shareLinkSecretPattern = RegExp(
+  r'(/d/[0-9A-Za-z]{8})#[^\s"\x27<>)\]]+',
+  caseSensitive: false,
+);
 final _bearerTokenPattern = RegExp(
   r'\b(Bearer)\s+[^\s,"\x27\}\])]+',
   caseSensitive: false,
