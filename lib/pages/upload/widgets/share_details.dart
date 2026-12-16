@@ -253,6 +253,7 @@ String uploadFailureMessage(core.OdinFailure? failure) {
       'Too many uploads from this network. Wait a minute and try again.',
     core.OdinFailureReason.sourceChanged =>
       'A file changed during the upload. Send it again.',
+    core.OdinFailureReason.tooManyFiles => core.tooManyFilesMessage,
     core.OdinFailureReason.invalidRequest =>
       'Could not read the selected files.',
     _ =>

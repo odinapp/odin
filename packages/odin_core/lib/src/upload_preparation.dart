@@ -7,6 +7,23 @@ import 'package:path/path.dart' as p;
 /// Prefix for per-upload private temp directories created by [prepareSource].
 const tempZipDirPrefix = 'odin-upload-';
 
+/// The most files one share may hold. Checked when sending, and again from the
+/// zip's own directory before a receiver builds any per-entry objects.
+const maxShareEntries = 10000;
+
+/// Shown to the user when a selection holds more than [maxShareEntries] files.
+const tooManyFilesMessage =
+    'Odin can send up to 10,000 files at once. Zip the folder first, then send '
+    'the zip.';
+
+/// The selection holds more than [maxShareEntries] files.
+class TooManyFilesException implements Exception {
+  const TooManyFilesException();
+
+  @override
+  String toString() => tooManyFilesMessage;
+}
+
 /// The file to encrypt, and the v3 manifest that describes it.
 typedef PreparedSource = ({
   String path,
@@ -28,6 +45,10 @@ Future<PreparedSource> prepareSource(
     throw ArgumentError.value(inputPaths, 'inputPaths', 'Must not be empty.');
   }
   final entries = <(File, String)>[];
+  void checkCount() {
+    if (entries.length > maxShareEntries) throw const TooManyFilesException();
+  }
+
   final usedTop = <String>{};
   var single = inputPaths.length == 1;
   for (final raw in inputPaths) {
@@ -39,6 +60,7 @@ Future<PreparedSource> prepareSource(
             ? _uniqueName(base, usedTop, isDirectory: false)
             : base;
         entries.add((File(path), name));
+        checkCount();
       case FileSystemEntityType.directory:
         single = false;
         // A lone folder extracts into a directory named after it already.
@@ -52,6 +74,7 @@ Future<PreparedSource> prepareSource(
           if (e is! File) continue;
           final rel = p.split(p.relative(e.path, from: path));
           entries.add((e, p.posix.joinAll([...root, ...rel])));
+          checkCount();
         }
       case FileSystemEntityType.notFound:
         throw FileSystemException('Input path not found', path);

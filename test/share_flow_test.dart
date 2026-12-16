@@ -11,6 +11,16 @@ import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 void main() {
+  test('too many files shows the zip advice', () {
+    expect(
+      uploadFailureMessage(
+        const core.OdinFailure(core.OdinFailureReason.tooManyFiles),
+      ),
+      'Odin can send up to 10,000 files at once. Zip the folder first, then '
+      'send the zip.',
+    );
+  });
+
   testWidgets('the success screen shows the link, its QR code and the code', (
     tester,
   ) async {
