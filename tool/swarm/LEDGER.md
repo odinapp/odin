@@ -98,6 +98,38 @@ matched in every case.
 | 17 | low | `share_code.dart` | upper-case link rejected | same file |
 | 18 | low | `public/receive.js` | zero-width characters in shown names | `receive_page.test.ts` |
 
+## Code review (gemini-4-neon, xhigh) and follow-ups
+
+The reviewer verified each fix above and found more, fixed with tests in `ef5c02d`, `b663cc3`, `ff98297`;
+the logger follow-up is in its own commit:
+
+- **Worker:** complete now checks the object before the KV write too (no put+delete on one key);
+  RL_PART runs after the token check, so unauthenticated peers on a shared IP can't use up an uploader's
+  quota; empty or oversized etags are refused; HEAD error responses have no body; `/D/:id` routes.
+- **Receive page:** more invisible characters stripped; Windows device names aligned with `odin_core`;
+  `parseShareCode` accepts `/D/`.
+- **Core:** `safeFileName(' ' * 195 + '.npmrc')` still produced `.npmrc`, now fixed. Archives with `foo`
+  and `foo/bar.txt` (implicit parent folders) failed to extract, now fixed. `_freePath` was O(n²) on
+  many duplicate entries. Dotted folder collisions now give `v1.2 (1)`. Zip64 offsets past the file are
+  rejected. Cancel during a stalled download now returns at once. Error bodies have a timeout. The part
+  upload uses an idle-progress watchdog instead of a total send budget, which had broken 30–45 KiB/s
+  links. Dio JSON parsing is off, so a truncated JSON 200 is retryable instead of deleting the upload.
+  `init`, etag and `expiresAt` responses are validated.
+- **Temp zips:** private folders are named `odin-upload-*`; `deleteTempZip` removes only those; the app's
+  cache sweep (`sweepTempZips`) now also finds zips inside them (my first fix had stopped that); temp zips
+  are removed after permanent failures and stale-upload cleanup, and in CLI/TUI abort paths.
+- **CLI/TUI:** the remaining unsanitized outputs are wrapped, and bidi marks and line separators are added.
+- **App logger (follow-up):** secrets in upper-cased `/D/` links were not redacted in logs.
+
+Reported, not fixed:
+- **O6, product decision:** a transient R2 error in PUT part or complete returns 400, which the app
+  treats as permanent and deletes the upload. (a) map unknown R2 errors to 503; (b) on error, check the
+  record and return 404 / 400 / 503.
+- **O7:** DELETE and complete still aren't linearizable across KV and R2 (narrow windows remain).
+  (a) accept and document; (b) a Durable Object per upload.
+- **O8:** app deep links (`router.dart`) don't route `/D/` links. Odin's own links are lower-case.
+- **O9:** `odin-worker/README.md` doesn't mention RL_PART yet (it is in `wrangler.toml.example`).
+
 ## Open (not fixed here)
 
 - **O1, product decision: maximum entries per share.** A hostile 100 MiB share holding about 1.3M empty

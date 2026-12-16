@@ -591,10 +591,14 @@ final cases = <String, Future<void> Function()>{
       [Entry('a.txt', utf8.encode('one')), Entry('a.txt', utf8.encode('two'))],
       (r, c) => r is Failure || c.where((x) => x.startsWith('w/a')).length == 2,
     );
-    await run('file then dir with same name', [
-      Entry('x', [1]),
-      Entry('x/y', [2]),
-    ], (r, c) => r is Failure);
+    await run(
+      'file then dir with same name',
+      [
+        Entry('x', [1]),
+        Entry('x/y', [2]),
+      ],
+      (r, c) => r is Failure || c.length == 4,
+    ); // x/, x/y and x (1): nothing lost
     await run('dir then file with same name', [
       Entry('x/', []),
       Entry('x', [2]),
