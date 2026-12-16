@@ -489,9 +489,8 @@ class _LegalText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final account = defaultTargetPlatform == TargetPlatform.iOS
-        ? 'Apple ID'
-        : 'Google Play account';
+    final isIOS = defaultTargetPlatform == TargetPlatform.iOS;
+    final account = isIOS ? 'Apple ID' : 'Google Play account';
     final style = GoogleFonts.inter(
       color: color.secondaryOnBackground,
       fontSize: 11,
@@ -509,8 +508,9 @@ class _LegalText extends StatelessWidget {
         Wrap(
           alignment: WrapAlignment.center,
           children: [
+            // Apple's standard EULA applies only to App Store purchases.
             for (final (label, url) in [
-              ('Terms of Use', termsUrl),
+              if (isIOS) ('Terms of Use', termsUrl),
               ('Privacy', privacyUrl),
             ])
               TextButton(

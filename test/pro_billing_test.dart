@@ -268,7 +268,8 @@ void main() {
           hasTapAction: true,
         ),
       );
-      expect(find.text('Terms of Use'), findsOneWidget);
+      // Apple's EULA is only for App Store purchases.
+      expect(find.text('Terms of Use'), findsNothing);
       expect(find.text('Privacy'), findsOneWidget);
       expect(find.textContaining('Google Play account'), findsOneWidget);
     });
@@ -276,6 +277,7 @@ void main() {
     testWidgets('names the Apple ID on iOS', (tester) async {
       await _pumpPaywall(tester, FakeBilling());
       expect(find.textContaining('your Apple ID'), findsOneWidget);
+      expect(find.text('Terms of Use'), findsOneWidget);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('no badge when monthly is not cheaper per week', (
