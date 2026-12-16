@@ -6,7 +6,7 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 |-------|---------|
 | R2 (`R2_BUCKET`) | Ciphertext, uploaded in 8 MiB parts with the multipart API |
 | KV (`KV_METADATA`) | One record per file: status, salt, sealed manifest, size, owner secret hash |
-| Rate limits (`RL_INIT`, `RL_READ`) | Per IP (IPv6 per /64): 5 inits and 60 reads per minute |
+| Rate limits (`RL_INIT`, `RL_READ`, `RL_PART`) | Per IP (IPv6 per /64): 5 inits, 60 reads and the part/complete limit in `wrangler.toml.example` per minute. `RL_PART` guards part PUT and complete; it is optional, and the worker skips it when the binding is absent |
 
 ## API
 
