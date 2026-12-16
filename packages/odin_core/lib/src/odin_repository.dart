@@ -95,7 +95,9 @@ class OdinRepositoryImpl implements OdinRepository {
     Dio? dio,
     Duration completeRetryWindow = _defaultCompleteRetryWindow,
     Duration completeRetryInitialWait = const Duration(seconds: 1),
+    Duration stallTimeout = const Duration(seconds: 60),
   }) : _config = config,
+       _stallTimeout = stallTimeout,
        _ownsDio = dio == null,
        _completeRetryWindow = completeRetryWindow,
        _completeRetryInitialWait = completeRetryInitialWait,
@@ -106,6 +108,7 @@ class OdinRepositoryImpl implements OdinRepository {
                baseUrl: config.baseUrl,
                validateStatus: (_) => true,
                connectTimeout: config.connectTimeout,
+               receiveTimeout: stallTimeout,
                headers: {'X-App-Version': config.appVersion},
              ),
            );
@@ -114,10 +117,19 @@ class OdinRepositoryImpl implements OdinRepository {
   final bool _ownsDio;
   final Duration _completeRetryWindow;
   final Duration _completeRetryInitialWait;
+
+  /// How long a transfer may go without progress before it fails (and can be
+  /// resumed). Without it a half-open connection hangs forever.
+  final Duration _stallTimeout;
   final Dio _dio;
   HttpClient? _httpClient;
 
   static const _parallelParts = 3;
+
+  /// A part PUT fails if it averages less than this. Dio's send timeout is a
+  /// total, not an idle timeout.
+  // ponytail: total-time budget per part; a per-byte watchdog if slow links need it.
+  static const _minSendBytesPerSecond = 16 * 1024;
   static const _defaultCompleteRetryWindow = Duration(seconds: 90);
   static const _freshUploadAge = Duration(minutes: 2);
 
@@ -225,8 +237,14 @@ class OdinRepositoryImpl implements OdinRepository {
               ),
             );
           }
+          final id = body['id'];
+          try {
+            ShareCode(id as String, job.secret);
+          } on Object {
+            throw const _BadResponse();
+          }
           job
-            ..id = body['id'] as String
+            ..id = id
             ..ownerSecret = body['ownerSecret'] as String
             ..uploadToken = body['uploadToken'] as String
             ..createdAt = DateTime.now()
@@ -261,7 +279,7 @@ class OdinRepositoryImpl implements OdinRepository {
       final done = await _complete(job, cancelToken);
       if (done is Failure) return done;
       await updates.catchError((_) {});
-      if (job.isTempZip) await _deleteQuietly(job.sourcePath);
+      if (job.isTempZip) await deleteTempZip(job.sourcePath);
       return done;
     } on Object catch (e) {
       return Failure(_failureFrom(e, cancelToken));
@@ -327,6 +345,12 @@ class OdinRepositoryImpl implements OdinRepository {
             data: encryptPart(keys, File(job.sourcePath), job.sourceSize, n),
             options: Options(
               contentType: 'application/octet-stream',
+              sendTimeout: Duration(
+                milliseconds: max(
+                  _stallTimeout.inMilliseconds,
+                  len * 1000 ~/ _minSendBytesPerSecond,
+                ),
+              ),
               headers: {
                 Headers.contentLengthHeader: '$len',
                 'Authorization': 'Bearer ${job.uploadToken}',
@@ -461,7 +485,7 @@ class OdinRepositoryImpl implements OdinRepository {
       }
     }
     if (result is Success && job.isTempZip) {
-      await _deleteQuietly(job.sourcePath);
+      await deleteTempZip(job.sourcePath);
     }
     return result;
   }
@@ -570,7 +594,10 @@ class OdinRepositoryImpl implements OdinRepository {
         ),
       );
     }
-    if (info.size < 0 || info.ctSize != ctLen(info.size)) {
+    // The cap also keeps ctLen() far from integer overflow.
+    if (info.size < 0 ||
+        info.size > maxExtractedBytes ||
+        info.ctSize != ctLen(info.size)) {
       return const Failure(
         OdinFailure(
           OdinFailureReason.corrupted,
@@ -609,7 +636,13 @@ class OdinRepositoryImpl implements OdinRepository {
     if (rangeStart != null && rangeStart > 0) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
     }
-    final resp = await req.close();
+    final resp = await req.close().timeout(
+      _stallTimeout,
+      onTimeout: () {
+        abortReq();
+        throw TimeoutException('The server stopped responding.');
+      },
+    );
     if (cancelToken?.cancelError case final e?) {
       final sub = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
       abortReq();
@@ -659,7 +692,23 @@ class OdinRepositoryImpl implements OdinRepository {
           ),
         );
       }
-      final have = await partFile.exists() ? await partFile.length() : 0;
+      // A planted symlink here would get its target truncated and overwritten.
+      final partType = await FileSystemEntity.type(
+        partFile.path,
+        followLinks: false,
+      );
+      if (partType != FileSystemEntityType.notFound &&
+          partType != FileSystemEntityType.file) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'The partial download is not a regular file.',
+          ),
+        );
+      }
+      final have = partType == FileSystemEntityType.file
+          ? await partFile.length()
+          : 0;
       final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
       var startChunk = min(have ~/ chunkPt, chunks - 1);
 
@@ -744,7 +793,7 @@ class OdinRepositoryImpl implements OdinRepository {
         await out.setPosition(startChunk * chunkPt);
 
         var received = startChunk * chunkCt;
-        final body = payload.stream.map((b) {
+        final body = payload.stream.timeout(_stallTimeout).map((b) {
           if (cancelToken?.cancelError case final e?) throw e;
           received += b.length;
           onProgress?.call(received, info.ctSize);
@@ -812,7 +861,8 @@ class OdinRepositoryImpl implements OdinRepository {
         );
       }
       try {
-        await extractZip(partFile.path, outDir);
+        // Odin writes STORE zips, so nothing honest expands past the archive.
+        await extractZip(partFile.path, outDir, maxBytes: info.size);
       } on Object catch (e) {
         await _deleteQuietly(partFile.path);
         return Failure(
@@ -1035,27 +1085,24 @@ Future<void> extractZip(
       if (isDir && (name.isEmpty || name == '.' || name == './')) {
         continue;
       }
-      if (name.isEmpty ||
-          name.contains('\x00') ||
+      final norm = p.posix.normalize(name);
+      if (name.contains('\x00') ||
           name.startsWith('/') ||
-          name.contains(':') ||
+          RegExp(r'^[A-Za-z]:/').hasMatch(name) ||
           p.isAbsolute(name) ||
-          p.posix.isAbsolute(name)) {
+          norm == '.' ||
+          norm == '..' ||
+          norm.startsWith('../')) {
         throw ArchiveException('Unsafe path in archive: ${zf.filename}');
       }
-      for (final segment in name.split('/')) {
-        if (segment.isNotEmpty &&
-            _windowsReserved.hasMatch(
-              segment.replaceAll(RegExp(r'[. ]+$'), ''),
-            )) {
-          throw ArchiveException('Unsafe path in archive: ${zf.filename}');
-        }
-      }
-      final target = p.normalize(p.join(root, name));
-      if (!p.isWithin(root, target)) {
+      // A name legal where it was zipped (`a:b.txt` on Linux, `aux.c` on
+      // macOS) is mapped to one every OS can create, instead of failing the
+      // whole archive for every recipient. Mapping before the join also keeps
+      // a drive-relative `C:x` from re-rooting it on Windows.
+      final rel = p.joinAll(norm.split('/').map(_safeSegment));
+      if (!p.isWithin(root, p.normalize(p.join(root, rel)))) {
         throw ArchiveException('Unsafe path in archive: ${zf.filename}');
       }
-      final rel = p.relative(target, from: root);
       if (isDir) {
         dirs.add(rel);
       } else {
@@ -1132,8 +1179,11 @@ Future<void> extractZip(
           await Directory(p.join(staging.path, rel)).create(recursive: true);
         }
         for (final (zf, rel) in targets) {
-          final dest = p.join(staging.path, rel);
+          var dest = p.join(staging.path, rel);
           await Directory(p.dirname(dest)).create(recursive: true);
+          // Duplicate entries, or names that differ only in case or Unicode
+          // normalization on this file system, must not overwrite each other.
+          dest = await _freePath(dest);
           await writeEntry(zf, dest);
         }
         await staging.rename(root);
@@ -1313,20 +1363,33 @@ final class _CappedOutputStream extends OutputStream {
 }
 
 final _unsafeNameChars = RegExp(
-  r'[\x00-\x1f\x7f<>:"|?*\u202A-\u202E\u2066-\u2069]',
+  r'[\x00-\x1f\x7f-\x9f<>:"|?*\u202A-\u202E\u2066-\u2069]',
 );
 final _windowsReserved = RegExp(
-  r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\.|$)',
+  r'^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)',
   caseSensitive: false,
 );
+
+/// One path segment inside an archive, made creatable on every OS.
+String _safeSegment(String segment) {
+  var s = segment
+      .replaceAll(_unsafeNameChars, '_')
+      .replaceAll(RegExp(r'[. ]+$'), '');
+  if (s.isEmpty) return '_';
+  if (_windowsReserved.hasMatch(s)) s = '_$s';
+  return s;
+}
 
 /// The sender's name reduced to one safe file name.
 String safeFileName(String raw) {
   final segments = raw.split(RegExp(r'[/\\]+')).where((s) => s.isNotEmpty);
   if (segments.isEmpty) return 'download';
+  // Leading dots go too (as in browsers): a share must not drop `.npmrc` or
+  // `.envrc` into the folder it is saved in.
   var name = segments.last
       .replaceAll(_unsafeNameChars, '_')
-      .replaceAll(RegExp(r'[. ]+$'), '');
+      .replaceAll(RegExp(r'[. ]+$'), '')
+      .replaceAll(RegExp(r'^\.+'), '');
   if (name.isEmpty || name == '.' || name == '..') return 'download';
   if (_windowsReserved.hasMatch(name)) {
     name = '_$name';
@@ -1390,11 +1453,27 @@ Uint8List _randomBytes(int n) {
   return Uint8List.fromList(List.generate(n, (_) => r.nextInt(256)));
 }
 
+/// A 200 whose body isn't what the worker sends: a captive portal, a proxy,
+/// a broken server. Retryable, unlike a request the worker rejected.
+final class _BadResponse implements Exception {
+  const _BadResponse();
+
+  @override
+  String toString() => 'Unexpected response from the server.';
+}
+
 Map<String, dynamic> _map(Response<Object?> r) {
   final data = r.data;
   if (data is Map) return data.cast<String, dynamic>();
-  if (data is String) return (jsonDecode(data) as Map).cast<String, dynamic>();
-  throw FormatException('Unexpected response from the server.');
+  if (data is String) {
+    try {
+      final decoded = jsonDecode(data);
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+    } on FormatException {
+      // Falls through.
+    }
+  }
+  throw const _BadResponse();
 }
 
 Duration? _parseRetryAfter(String? raw) {
@@ -1471,6 +1550,9 @@ OdinFailure _failureFrom(Object e, CancelToken? cancelToken) {
   if ((e is DioException && e.type == DioExceptionType.cancel) ||
       (cancelToken?.isCancelled ?? false)) {
     return const OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled');
+  }
+  if (e is _BadResponse || e is TimeoutException) {
+    return OdinFailure(OdinFailureReason.unknown, message: '$e');
   }
   if (e is FormatException) {
     return OdinFailure(

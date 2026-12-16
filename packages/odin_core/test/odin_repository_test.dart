@@ -1029,7 +1029,7 @@ void main() {
           'backslash': Archive()
             ..add(ArchiveFile.bytes(r'..\evil.txt', utf8.encode('pwn'))),
           'drive': Archive()
-            ..add(ArchiveFile.bytes('C:evil.txt', utf8.encode('pwn'))),
+            ..add(ArchiveFile.bytes(r'C:\evil.txt', utf8.encode('pwn'))),
           'null': Archive()
             ..add(ArchiveFile.bytes('ok\x00.txt', utf8.encode('pwn'))),
           'symlink': Archive()
@@ -1358,31 +1358,6 @@ void main() {
       );
       expect(Directory(dest).existsSync(), isFalse);
     });
-
-    test('extractZip rejects Windows reserved path segments', () async {
-      for (final badName in ['sub/CON.txt', 'NUL']) {
-        final archive = Archive()
-          ..add(ArchiveFile.bytes(badName, utf8.encode('nope')));
-        final tag = badName.replaceAll('/', '_');
-        final zip = await writeFile(
-          'reserved_$tag.zip',
-          ZipEncoder().encode(archive),
-        );
-        final dest = outDir('reserved_$tag');
-        await expectLater(
-          () => extractZip(zip.path, dest),
-          throwsA(
-            isA<ArchiveException>().having(
-              (e) => e.message,
-              'message',
-              contains('Unsafe path'),
-            ),
-          ),
-          reason: badName,
-        );
-        expect(Directory(dest).existsSync(), isFalse, reason: badName);
-      }
-    });
   });
 
   group('download streaming, Range recovery, and _freePath', () {
@@ -1688,6 +1663,196 @@ void main() {
         expect(del.message, isNot(contains('Bearer ')));
       },
     );
+  });
+
+  group('swarm hardening', () {
+    Future<UploadResult> uploadZip(List<int> zip) async {
+      final job = ok(
+        await repo.prepareUpload([(await writeFile('s.zip', zip)).path]),
+      );
+      job.manifest['zipped'] = true; // A hostile sender can claim anything.
+      return ok(await repo.runUpload(job));
+    }
+
+    test('a deflate bomb cannot expand past the downloaded archive', () async {
+      final archive = Archive()
+        ..add(ArchiveFile.bytes('bomb.bin', Uint8List(4 * mib)));
+      final zip = ZipEncoder().encode(archive); // deflate: a few KiB
+      expect(zip.length, lessThan(64 * 1024));
+      final up = await uploadZip(zip);
+      final save = outDir('bomb');
+      final r = await repo.download(up.code, save);
+      expect(err(r).reason, OdinFailureReason.corrupted);
+      expect(Directory(save).listSync(), isEmpty);
+    });
+
+    test(
+      'duplicate and case- or normalization-colliding entries all survive',
+      () async {
+        // Archive.add() replaces a same-named entry, so stream them instead.
+        final out = OutputMemoryStream();
+        final enc = ZipEncoder()..startEncode(out, level: DeflateLevel.none);
+        for (final (n, v) in [
+          ('d/a.txt', 'one'),
+          ('d/a.txt', 'two'),
+          ('d/A.txt', 'three'),
+          ('d/\u00fc.txt', 'four'),
+          ('d/u\u0308.txt', 'five'),
+        ]) {
+          enc.add(ArchiveFile.bytes(n, utf8.encode(v)));
+        }
+        enc.endEncode();
+        final zip = await writeFile('dup.zip', out.getBytes());
+        final dest = outDir('dup');
+        await extractZip(zip.path, dest);
+        final got =
+            Directory(p.join(dest, 'd'))
+                .listSync()
+                .whereType<File>()
+                .map((f) => f.readAsStringSync())
+                .toList()
+              ..sort();
+        expect(got, ['five', 'four', 'one', 'three', 'two']);
+      },
+    );
+
+    test('names that only some OSes allow are mapped, not fatal', () async {
+      final archive = Archive();
+      for (final n in [
+        'sub/CON.txt',
+        'NUL',
+        'a:b.txt',
+        'C:evil.txt',
+        'src/aux.c',
+        'x?.md',
+      ]) {
+        archive.add(ArchiveFile.bytes(n, utf8.encode(n)));
+      }
+      final zip = await writeFile(
+        'names.zip',
+        ZipEncoder().encode(archive, level: DeflateLevel.none),
+      );
+      final dest = outDir('names');
+      await extractZip(zip.path, dest);
+      String read(String rel) => File(p.join(dest, rel)).readAsStringSync();
+      expect(read('sub/_CON.txt'), 'sub/CON.txt');
+      expect(read('_NUL'), 'NUL');
+      expect(read('a_b.txt'), 'a:b.txt');
+      expect(read('C_evil.txt'), 'C:evil.txt'); // drive-relative on Windows
+      expect(read('src/_aux.c'), 'src/aux.c');
+      expect(read('x_.md'), 'x?.md');
+    });
+
+    test('a stalled payload fails (resumable) instead of hanging', () async {
+      repo.close();
+      repo = OdinRepositoryImpl(
+        config: testConfig(),
+        stallTimeout: const Duration(milliseconds: 300),
+      );
+      final up = await upload([
+        (await writeFile('slow.bin', bytes(3 * mib))).path,
+      ]);
+      worker.payloadChunkDelay = const Duration(seconds: 5);
+      final sw = Stopwatch()..start();
+      final r = await repo.download(up.code, outDir('slow'));
+      expect(err(r).reason, OdinFailureReason.unknown);
+      expect(sw.elapsed, lessThan(const Duration(seconds: 4)));
+    });
+
+    test(
+      'a non-JSON 200 (captive portal) is retryable, not permanent',
+      () async {
+        final portal = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        portal.listen((req) async {
+          await req.drain<void>();
+          req.response
+            ..headers.contentType = ContentType.html
+            ..write('<html>Sign in to Wi-Fi</html>');
+          await req.response.close();
+        });
+        final portalRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${portal.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+        );
+        try {
+          final job = ok(
+            await portalRepo.prepareUpload([
+              (await writeFile('p.txt', [1, 2, 3])).path,
+            ]),
+          );
+          final f = err(await portalRepo.runUpload(job));
+          expect(f.reason, OdinFailureReason.unknown);
+        } finally {
+          portalRepo.close();
+          await portal.close(force: true);
+        }
+      },
+    );
+
+    test('a manifest size past the largest tier is rejected', () async {
+      final up = await upload([
+        (await writeFile('s.txt', [1])).path,
+      ]);
+      final code = up.code;
+      final salt = List<int>.filled(16, 3);
+      final keys = await V3Keys.derive(code.secret, salt);
+      const huge = 0x7fffffffffffffff;
+      final sealed = await sealManifest(keys, {
+        'name': 'h.bin',
+        'size': huge,
+        'zipped': false,
+        'fileCount': 1,
+        'files': <Object>[],
+      });
+      worker.infoOverrides[code.id] = {
+        'v': 3,
+        'salt': base64Url.encode(salt).replaceAll('=', ''),
+        'manifest': base64Url.encode(sealed).replaceAll('=', ''),
+        'ctSize': ctLen(huge), // overflows without the cap
+        'expiresAt': DateTime.now()
+            .toUtc()
+            .add(const Duration(days: 1))
+            .toIso8601String(),
+      };
+      expect(
+        err(await repo.fetchInfo(code)).reason,
+        OdinFailureReason.corrupted,
+      );
+    });
+
+    test(
+      'a symlink planted as the partial download is never followed',
+      () async {
+        if (Platform.isWindows) return;
+        final up = await upload([
+          (await writeFile('t.txt', utf8.encode('payload'))).path,
+        ]);
+        final save = outDir('planted');
+        Directory(save).createSync();
+        final victim = File(p.join(tmp.path, 'victim.txt'))
+          ..writeAsStringSync('keep me');
+        Link(
+          p.join(save, 't.txt.${up.code.id}.odin-part'),
+        ).createSync(victim.path);
+        final r = await repo.download(up.code, save);
+        expect(r, isA<Failure<DownloadResult, OdinFailure>>());
+        expect(victim.readAsStringSync(), 'keep me');
+      },
+    );
+
+    test('safeFileName drops leading dots, C1 controls and more devices', () {
+      expect(safeFileName('.npmrc'), 'npmrc');
+      expect(safeFileName('..envrc'), 'envrc');
+      expect(safeFileName('a\u009bb.txt'), 'a_b.txt');
+      expect(safeFileName('COM¹'), '_COM¹');
+      expect(safeFileName('conin\$'), '_conin\$');
+      expect(safeFileName('CONOUT\$.txt'), '_CONOUT\$.txt');
+    });
   });
 }
 
