@@ -90,8 +90,10 @@ Future<PreparedSource> prepareSource(
     );
   }
 
-  final tmp = tempDirectory ?? Directory.systemTemp;
-  await tmp.create(recursive: true);
+  final root = tempDirectory ?? Directory.systemTemp;
+  await root.create(recursive: true);
+  // mkdtemp makes the directory 0700, so other local users can't read the zip.
+  final tmp = await root.createTemp('odin-');
   final zipPath = p.join(
     tmp.path,
     'odin_upload_${DateTime.now().microsecondsSinceEpoch}_'
@@ -116,7 +118,7 @@ Future<PreparedSource> prepareSource(
     await encoder.close();
   } catch (_) {
     await output.close().catchError((_) {});
-    await File(zipPath).delete().catchError((_) => File(zipPath));
+    await tmp.delete(recursive: true).catchError((_) => tmp);
     rethrow;
   }
 
@@ -163,5 +165,21 @@ String _uniqueName(String base, Set<String> used, {required bool isDirectory}) {
   for (var i = 1; ; i++) {
     final candidate = '$stem ($i)$ext';
     if (used.add(candidate)) return candidate;
+  }
+}
+
+/// Deletes a temp zip made by [prepareSource], and its private folder once
+/// that is empty. A zip from an older version sits in the temp root, which is
+/// never empty, so only the file goes.
+Future<void> deleteTempZip(String path) async {
+  try {
+    await File(path).delete();
+  } on FileSystemException {
+    // Already gone.
+  }
+  try {
+    await Directory(p.dirname(path)).delete();
+  } on FileSystemException {
+    // Not empty, or already gone.
   }
 }

@@ -786,8 +786,7 @@ class OdinNotifier with ChangeNotifier {
         }
       }
       if (job != null && job.isTempZip) {
-        final zip = File(job.sourcePath);
-        await zip.delete().catchError((Object _) => zip);
+        await core.deleteTempZip(job.sourcePath);
       }
     } finally {
       _deletedIds.removeAll(markedIds);
