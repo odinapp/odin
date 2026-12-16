@@ -311,6 +311,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // A duplicate finishes in onCreate, but its engine may still start Dart. Point it at an entry
+    // point that does nothing, so it can never boot, resume uploads or touch the router.
+    override fun getDartEntrypointFunctionName(): String =
+        if (duplicate) "odinDuplicateNoop" else super.getDartEntrypointFunctionName()
+
     override fun onDestroy() {
         super.onDestroy()
         if (owner?.get() === this) owner = null
