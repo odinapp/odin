@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/app.dart';
 import 'package:odin/constants/sharing_policy.dart';
@@ -18,6 +19,7 @@ import 'package:odin/services/locator.dart';
 import 'package:odin/services/odin_storage_impl.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
+import 'package:purchases_flutter/purchases_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _id = 'K7QM3XPA';
@@ -312,6 +314,20 @@ void main() {
       expect(find.text('Continue'), findsOneWidget);
     });
 
+    testWidgets('a double tap buys once', (tester) async {
+      final billing = FakeBilling();
+      await _pumpPaywall(tester, billing);
+
+      final subscribe = tester.widget<ElevatedButton>(
+        find.widgetWithText(ElevatedButton, 'Subscribe'),
+      );
+      subscribe.onPressed!();
+      subscribe.onPressed!(); // Before the frame that disables the button.
+      await tester.pumpAndSettle();
+
+      expect(billing.purchased, hasLength(1));
+    });
+
     testWidgets('a cancelled purchase is quiet', (tester) async {
       final billing = FakeBilling()..purchaseResult = BillingResult.cancelled;
       await _pumpPaywall(tester, billing);
@@ -368,6 +384,92 @@ void main() {
       await tester.pumpAndSettle();
       expect(billing.offeringsCalls, 2);
       expect(find.text('Subscribe'), findsOneWidget);
+    });
+  });
+
+  group('RevenueCat', () {
+    Map<String, Object?> customerInfo(Map<String, String> entitlements) {
+      final active = {
+        for (final MapEntry(:key, :value) in entitlements.entries)
+          key: {
+            'identifier': key,
+            'isActive': true,
+            'willRenew': true,
+            'latestPurchaseDate': '2026-12-16T00:00:00Z',
+            'originalPurchaseDate': '2026-12-16T00:00:00Z',
+            'productIdentifier': value,
+            'isSandbox': true,
+          },
+      };
+      return {
+        'entitlements': {'all': active, 'active': active},
+        'allPurchaseDates': <String, String?>{},
+        'activeSubscriptions': <String>[],
+        'allPurchasedProductIdentifiers': <String>[],
+        'nonSubscriptionTransactions': <Object>[],
+        'firstSeen': '2026-12-16T00:00:00Z',
+        'originalAppUserId': r'$RCAnonymousID:test',
+        'allExpirationDates': <String, String?>{},
+        'requestDate': '2026-12-16T00:00:00Z',
+      };
+    }
+
+    ProPlan plan(SharingTier tier, String productId) => ProPlan(
+      tier: tier,
+      priceString: r'$4.99',
+      price: 4.99,
+      package: Package(
+        'pkg',
+        PackageType.custom,
+        StoreProduct(productId, '', '', 4.99, r'$4.99', 'USD'),
+        const PresentedOfferingContext('default', null, null),
+      ),
+    );
+
+    test('an upgrade from weekly names the weekly product, so Google Play '
+        'replaces it instead of billing both', () async {
+      const channel = MethodChannel('purchases_flutter');
+      final purchases = <Map<Object?, Object?>>[];
+      var owned = {'weekly': 'odin_pro_weekly'};
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'getAppUserID':
+            return r'$RCAnonymousID:test';
+          case 'getCustomerInfo':
+            return customerInfo(owned);
+          case 'purchasePackage':
+            purchases.add(call.arguments as Map<Object?, Object?>);
+            owned = {'monthly': 'odin_pro_monthly'};
+            return {
+              'customerInfo': customerInfo(owned),
+              'transaction': {
+                'productIdentifier': 'odin_pro_monthly',
+                'purchaseDate': '2026-12-16T00:00:00Z',
+              },
+            };
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final billing = RevenueCatBillingService();
+      await billing.configure();
+      expect(billing.tier, SharingPolicy.week);
+      expect(billing.appUserId, r'$RCAnonymousID:test');
+
+      final result = await billing.purchase(
+        plan(SharingPolicy.month, 'odin_pro_monthly:p1m'),
+      );
+      expect(result.status, BillingStatus.done);
+      // The tier comes from the purchase's own CustomerInfo, not a listener.
+      expect(billing.tier, SharingPolicy.month);
+      expect(purchases.single['googleOldProductIdentifier'], 'odin_pro_weekly');
+
+      // Buying the plan they already have is not a product change.
+      await billing.purchase(plan(SharingPolicy.month, 'odin_pro_monthly:p1m'));
+      expect(purchases.last['googleOldProductIdentifier'], isNull);
     });
   });
 
@@ -636,6 +738,53 @@ void main() {
       await tester.tap(find.byTooltip('Odin Pro'));
       await tester.pumpAndSettle();
       expect(find.text('DEFAULT LINK DURATION'), findsOneWidget);
+    });
+
+    Future<void> pumpDesktopHome(
+      WidgetTester tester,
+      BillingService billing,
+    ) async {
+      tester.view.physicalSize = const Size(1366, 1024); // iPad landscape.
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      _registerEnv();
+      final notifier = OdinNotifier(repositoryFactory: (_) => _Repo());
+      addTearDown(notifier.dispose);
+      locator.registerSingleton<BillingService>(billing);
+      locator.registerSingleton<OdinNotifier>(notifier);
+      await tester.pumpWidget(
+        ChangeNotifierProvider<OdinNotifier>.value(
+          value: notifier,
+          child: MaterialApp(theme: ThemeData.dark(), home: const HomePage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('the desktop layout (iPad landscape) has the same Odin Pro '
+        'button and policy line where Pro can be bought', (tester) async {
+      final billing = FakeBilling();
+      await pumpDesktopHome(tester, billing);
+
+      expect(
+        find.text('Free: 100 MB, 24 hours · Pro: 5 GB, up to 30 days'),
+        findsOneWidget,
+      );
+      billing.setTier(SharingPolicy.month);
+      await tester.pump();
+      expect(find.text('Odin Pro: 5 GB, up to 30 days'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Odin Pro'));
+      await tester.pumpAndSettle();
+      expect(find.text('DEFAULT LINK DURATION'), findsOneWidget);
+    });
+
+    testWidgets('the desktop layout has no Odin Pro button without billing', (
+      tester,
+    ) async {
+      await pumpDesktopHome(tester, NoBillingService());
+      expect(find.byTooltip('Odin Pro'), findsNothing);
+      expect(find.text('24h expiry · 100 MB max'), findsOneWidget);
     });
   });
 }

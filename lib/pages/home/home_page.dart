@@ -208,17 +208,23 @@ class _DesktopPolicyStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final billing = _billing;
+    if (billing == null) return _strip(mobilePolicyCopy(null));
+    return ValueListenableBuilder(
+      valueListenable: billing.currentTier,
+      builder: (_, _, _) => _strip(mobilePolicyCopy(billing)),
+    );
+  }
+
+  Widget _strip(({String text, String label}) copy) {
     return Semantics(
-      label:
-          'Files expire after ${SharingPolicy.fileLifetimeHours} hours. '
-          'Maximum upload size ${SharingPolicy.maxUploadShortLabel}.',
+      label: copy.label,
       child: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           ExcludeSemantics(
             child: Text(
-              '${SharingPolicy.fileLifetimeHours}h expiry · '
-              '${SharingPolicy.maxUploadShortLabel} max',
+              copy.text,
               textAlign: TextAlign.center,
               style: color.textStyle(
                 color: color.secondaryOnBackground,
@@ -454,7 +460,7 @@ class _MobilePendingUploadsAction extends StatelessWidget {
 BillingService? get _billing =>
     locator.isRegistered<BillingService>() ? locator<BillingService>() : null;
 
-/// The mobile policy line: limits, and that Pro exists where it can be bought.
+/// The home policy line: limits, and that Pro exists where it can be bought.
 ({String text, String label}) mobilePolicyCopy(BillingService? billing) {
   final tier = billing?.tier ?? SharingPolicy.free;
   final longest = SharingPolicy.expiryLabel(tier.expiryDays.last);
