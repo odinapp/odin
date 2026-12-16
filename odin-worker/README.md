@@ -6,7 +6,7 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 |-------|---------|
 | R2 (`R2_BUCKET`) | Ciphertext, uploaded in 8 MiB parts with the multipart API |
 | KV (`KV_METADATA`) | One record per file: status, salt, sealed manifest, size, owner secret hash |
-| Rate limits (`RL_INIT`, `RL_READ`, `RL_PART`) | Per IP (IPv6 per /64): 5 inits, 60 reads and the part/complete limit in `wrangler.toml.example` per minute. `RL_PART` guards part PUT and complete; it is optional, and the worker skips it when the binding is absent |
+| Rate limits (`RL_INIT`, `RL_READ`, `RL_PART`) | Per IP (IPv6 per /64): 5 inits, 60 reads, and 1200 part PUTs/completes per minute (see `wrangler.toml.example`). `RL_PART` is optional and skipped when the binding is absent |
 
 ## API
 
@@ -14,8 +14,8 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 |--------|------|------|-----------------|
 | `POST` | `/api/v3/uploads` | `RL_INIT` + tier | `{ctSize, expiryDays, salt, manifest}` → `{id, ownerSecret, uploadToken, partSize, partCount}`. 426 `{error: "update_required", minAppVersion}` when `X-App-Version` is below `MIN_APP_VERSION` |
 | `POST` | `/api/v3/reports` | `RL_INIT` | `{id, reason, details?, contact?, link?}` (at most 8 KB) → 202 `{ok: true}`. 400 bad input, 404 unknown or expired file |
-| `PUT` | `/api/v3/uploads/:id/parts/:n` | `Bearer <uploadToken>` | Raw part bytes with an exact `Content-Length` → `{n, etag}` |
-| `POST` | `/api/v3/uploads/:id/complete` | `Bearer <uploadToken>` | `{parts: [{n, etag}]}` → `{id, expiresAt}` |
+| `PUT` | `/api/v3/uploads/:id/parts/:n` | `Bearer <uploadToken>`, then optional `RL_PART` | Raw part bytes with an exact `Content-Length` → `{n, etag}` |
+| `POST` | `/api/v3/uploads/:id/complete` | `Bearer <uploadToken>`, then optional `RL_PART` | `{parts: [{n, etag}]}` → `{id, expiresAt}` |
 | `DELETE` | `/api/v3/uploads/:id` | `RL_READ` + `Bearer <ownerSecret>` | Aborts an upload or deletes a file → 204 |
 | `GET` | `/api/v3/files/:id` | `RL_READ` | `{v: 3, salt, manifest, ctSize, expiresAt}` |
 | `GET` | `/api/v3/files/:id/payload` | `RL_READ` | Ciphertext. One `Range` → 206 with `Content-Range`. `Cache-Control: no-store` |
@@ -32,7 +32,7 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 - Complete is idempotent, including a retry that races the first call. Info and payload return 404 while uploading, after expiry and after delete.
 - A delete that races an in-flight complete can leave the record behind with no bytes: info returns 200 and payload 404 until it expires. Delete again to remove it.
 - Every response sets baseline security headers: `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` (`/d/:id` overrides the CSP with the page policy below).
-- Errors are `{"error": "..."}` with `Cache-Control: no-store`. 429 responses carry `Retry-After`.
+- Errors are `{"error": "..."}` with `Cache-Control: no-store`. 429 and 503 responses carry `Retry-After`.
 
 ## Receive page
 

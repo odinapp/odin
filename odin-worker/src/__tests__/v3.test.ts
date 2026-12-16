@@ -643,13 +643,81 @@ describe('swarm hardening', () => {
     expect(((await res.json()) as { error: string }).error).toBeTruthy();
   });
 
+  it('PUT part after upload completion returns 400 (not 503)', async () => {
+    const u = await uploadSmall();
+    const res = await putPart(u, 1, bytes(1000));
+    expect(res.status).toBe(400);
+  });
+
+  it('PUT part with mismatched uploadId in KV returns 404', async () => {
+    const u = await start(100);
+    const rec = (await env.KV_METADATA.get<FileRecord>(u.id, 'json'))!;
+    await env.KV_METADATA.put(u.id, JSON.stringify({ ...rec, uploadId: 'different-upload-id' }));
+    const boom = {
+      resumeMultipartUpload: () => ({
+        uploadPart: async () => {
+          throw new Error('r2 down');
+        },
+      }),
+    } as unknown as R2Bucket;
+    const req = new Request(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': '100' },
+      body: bytes(100),
+    });
+    const res = await handlePart(req, { ...env, R2_BUCKET: boom }, u.id, '1');
+    expect(res.status).toBe(404);
+  });
+
+  it('PUT part classifies R2 error codes (10024 -> 404, client -> 400, transient -> 503)', async () => {
+    const u = await start(100);
+    const runWith = async (err: Error) => {
+      const r2 = {
+        resumeMultipartUpload: () => ({
+          uploadPart: async () => {
+            throw err;
+          },
+        }),
+      } as unknown as R2Bucket;
+      const req = new Request(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': '100' },
+        body: bytes(100),
+      });
+      return handlePart(req, { ...env, R2_BUCKET: r2 }, u.id, '1');
+    };
+
+    expect((await runWith(new Error('uploadPart: NoSuchUpload (10024)'))).status).toBe(404);
+    for (const code of [10011, 10025, 10029, 10037, 100100]) {
+      expect((await runWith(new Error(`uploadPart: client error (${code})`))).status, String(code)).toBe(400);
+    }
+    for (const code of [10001, 10048]) {
+      const res = await runWith(new Error(`uploadPart: transient error (${code})`));
+      expect(res.status, String(code)).toBe(503);
+      expect(res.headers.get('Retry-After')).toBe('2');
+    }
+  });
+
+  it('complete with a wrong etag returns 400 and keeps the upload alive', async () => {
+    const { u, parts } = await uploadAll(bytes(500));
+    const bad = await complete(u, [{ n: 1, etag: 'bogus' }]);
+    expect(bad.status).toBe(400);
+    expect((await complete(u, parts)).status).toBe(200);
+  });
+
+  it('complete with an unuploaded part returns 400', async () => {
+    const u = await start(500);
+    const bad = await complete(u, [{ n: 1, etag: 'bogus' }]);
+    expect(bad.status).toBe(400);
+  });
+
   describe('complete when R2 fails', () => {
-    const failing = (): R2Bucket =>
+    const failing = (err: Error = new Error('r2 down')): R2Bucket =>
       ({
         head: async () => null,
         resumeMultipartUpload: () => ({
           complete: async () => {
-            throw new Error('r2 down');
+            throw err;
           },
         }),
       }) as unknown as R2Bucket;
@@ -669,6 +737,30 @@ describe('swarm hardening', () => {
       expect(res.headers.get('Retry-After')).toBe('2');
     });
 
+    it('classifies R2 error codes (10024 -> 404, client -> 400, transient -> 503)', async () => {
+      const { u, parts } = await uploadAll(bytes(500));
+      expect(
+        (await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing(new Error('completeMultipartUpload: NoSuchUpload (10024)')) }, u.id)).status,
+      ).toBe(404);
+      for (const code of [10011, 10025, 10029, 10037, 100100]) {
+        const res = await handleComplete(
+          completeReq(u, parts),
+          { ...env, R2_BUCKET: failing(new Error(`completeMultipartUpload: client error (${code})`)) },
+          u.id,
+        );
+        expect(res.status, String(code)).toBe(400);
+      }
+      for (const code of [10001, 10048]) {
+        const res = await handleComplete(
+          completeReq(u, parts),
+          { ...env, R2_BUCKET: failing(new Error(`completeMultipartUpload: transient error (${code})`)) },
+          u.id,
+        );
+        expect(res.status, String(code)).toBe(503);
+        expect(res.headers.get('Retry-After')).toBe('2');
+      }
+    });
+
     it('is a 404 when the record is gone', async () => {
       const { u, parts } = await uploadAll(bytes(500));
       // The record vanishes (deleted) after the first read, before the fallback check.
@@ -681,6 +773,77 @@ describe('swarm hardening', () => {
       } as unknown as KVNamespace;
       const res = await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
       expect(res.status).toBe(404);
+    });
+
+    it('is a 404 when the fallback KV record has a mismatched uploadId', async () => {
+      const { u, parts } = await uploadAll(bytes(500));
+      let reads = 0;
+      const kv = {
+        get: async (key: string, type?: string) => {
+          const rec = await env.KV_METADATA.get<FileRecord>(key, type as 'json');
+          if (reads++ === 0) return rec;
+          return rec ? { ...rec, uploadId: 'other-upload-id' } : null;
+        },
+      } as unknown as KVNamespace;
+      const res = await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
+      expect(res.status).toBe(404);
+    });
+
+    it('is a 200 when the fallback KV record is already complete', async () => {
+      const { u, parts } = await uploadAll(bytes(500));
+      const expiresAt = new Date(Date.now() + 86400_000).toISOString();
+      let reads = 0;
+      const kv = {
+        get: async (key: string, type?: string) => {
+          const rec = await env.KV_METADATA.get<FileRecord>(key, type as 'json');
+          if (reads++ === 0) return rec;
+          return rec ? { ...rec, status: 'complete', expiresAt } : null;
+        },
+      } as unknown as KVNamespace;
+      const res = await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ id: u.id, expiresAt });
+    });
+
+    it('is a retryable 503 when head() throws at any stage of complete', async () => {
+      const { u: u1, parts: p1 } = await uploadAll(bytes(500));
+      const failInitialHead = {
+        head: async () => {
+          throw new Error('r2 head down');
+        },
+        resumeMultipartUpload: (key: string, id: string) => env.R2_BUCKET.resumeMultipartUpload(key, id),
+      } as unknown as R2Bucket;
+      const r1 = await handleComplete(completeReq(u1, p1), { ...env, R2_BUCKET: failInitialHead }, u1.id);
+      expect(r1.status).toBe(503);
+      expect(r1.headers.get('Retry-After')).toBe('2');
+
+      const { u: u2, parts: p2 } = await uploadAll(bytes(500));
+      let h2 = 0;
+      const failPrePutHead = {
+        head: async (key: string) => {
+          if (h2++ === 0) return env.R2_BUCKET.head(key);
+          throw new Error('r2 head down');
+        },
+        resumeMultipartUpload: (key: string, id: string) => env.R2_BUCKET.resumeMultipartUpload(key, id),
+      } as unknown as R2Bucket;
+      const r2 = await handleComplete(completeReq(u2, p2), { ...env, R2_BUCKET: failPrePutHead }, u2.id);
+      expect(r2.status).toBe(503);
+      expect(r2.headers.get('Retry-After')).toBe('2');
+
+      const { u: u3, parts: p3 } = await uploadAll(bytes(500));
+      let h3 = 0;
+      const failPostPutHead = {
+        head: async (key: string) => {
+          if (h3++ < 2) return env.R2_BUCKET.head(key);
+          throw new Error('r2 head down');
+        },
+        resumeMultipartUpload: (key: string, id: string) => env.R2_BUCKET.resumeMultipartUpload(key, id),
+      } as unknown as R2Bucket;
+      const r3 = await handleComplete(completeReq(u3, p3), { ...env, R2_BUCKET: failPostPutHead }, u3.id);
+      expect(r3.status).toBe(503);
+      expect(r3.headers.get('Retry-After')).toBe('2');
+      const rec3 = await env.KV_METADATA.get<FileRecord>(u3.id, 'json');
+      expect(rec3?.status).toBe('complete');
     });
   });
 

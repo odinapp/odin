@@ -30,6 +30,26 @@ async function claimsFor(req: Request, env: Env, id: string): Promise<UploadClai
   return claims && claims.id === id ? claims : null;
 }
 
+const R2_CLIENT_ERRORS = new Set([10011, 10025, 10029, 10037, 100100]);
+
+function r2ErrorCode(err: unknown): number | null {
+  if (typeof err === 'object' && err !== null) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'number' && Number.isInteger(code)) return code;
+  }
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const m = /\((\d+)\)\s*$/.exec(msg);
+  return m ? Number(m[1]) : null;
+}
+
+async function r2Head(bucket: R2Bucket, key: string): Promise<{ ok: true; obj: R2Object | null } | { ok: false }> {
+  try {
+    return { ok: true, obj: await bucket.head(key) };
+  } catch {
+    return { ok: false };
+  }
+}
+
 function unavailable(message: string): Response {
   const res = jsonError(503, message);
   res.headers.set('Retry-After', '2');
@@ -121,9 +141,17 @@ export async function handlePart(req: Request, env: Env, id: string, nStr: strin
   try {
     const part = await env.R2_BUCKET.resumeMultipartUpload(claims.r2Key, claims.uploadId).uploadPart(n, req.body);
     return Response.json({ n, etag: part.etag });
-  } catch {
-    // The length and token checked out. A deleted upload is final (404); anything else is R2 failing, so retry.
-    if ((await env.KV_METADATA.get(id).catch(() => undefined)) === null) return jsonError(404, 'not found');
+  } catch (err) {
+    const rec = await env.KV_METADATA.get<FileRecord>(id, 'json').catch(() => undefined);
+    if (rec === null || (rec !== undefined && rec.uploadId !== claims.uploadId)) {
+      return jsonError(404, 'not found');
+    }
+    if (rec !== undefined && rec.status === 'complete') {
+      return jsonError(400, 'upload already complete');
+    }
+    const code = r2ErrorCode(err);
+    if (code === 10024) return jsonError(404, 'not found');
+    if (code !== null && R2_CLIENT_ERRORS.has(code)) return jsonError(400, 'part upload failed');
     return unavailable('part upload failed, try again');
   }
 }
@@ -160,16 +188,28 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
   if (rec.status === 'complete') return Response.json({ id, expiresAt: rec.expiresAt });
 
   let completedNow = false;
-  let obj: R2Object | null = await env.R2_BUCKET.head(rec.r2Key);
+  const initial = await r2Head(env.R2_BUCKET, rec.r2Key);
+  if (!initial.ok) return unavailable('could not complete upload, try again');
+  let obj = initial.obj;
   if (!obj) {
     try {
       obj = await env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).complete(parts);
       completedNow = true;
-    } catch {
-      obj = await env.R2_BUCKET.head(rec.r2Key).catch(() => null);
+    } catch (err) {
+      const raced = await r2Head(env.R2_BUCKET, rec.r2Key);
+      obj = raced.ok ? raced.obj : null;
       if (!obj) {
-        // Gone (deleted or expired meanwhile) is final; anything else may be a transient R2 error.
-        if ((await env.KV_METADATA.get(id).catch(() => undefined)) === null) return jsonError(404, 'not found');
+        const latest = await env.KV_METADATA.get<FileRecord>(id, 'json').catch(() => undefined);
+        if (latest === null || (latest !== undefined && latest.uploadId !== claims.uploadId)) {
+          return jsonError(404, 'not found');
+        }
+        if (latest !== undefined && latest.status === 'complete') {
+          return Response.json({ id, expiresAt: latest.expiresAt });
+        }
+        if (!raced.ok) return unavailable('could not complete upload, try again');
+        const code = r2ErrorCode(err);
+        if (code === 10024) return jsonError(404, 'not found');
+        if (code !== null && R2_CLIENT_ERRORS.has(code)) return jsonError(400, 'could not complete upload');
         return unavailable('could not complete upload, try again');
       }
     }
@@ -182,15 +222,19 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
 
   // A DELETE that ran during mp.complete removed the object (it deletes R2 before KV). Check before
   // writing KV to avoid a rapid put+delete (1-write/sec/key limit) and edge cache poisoning.
-  if (completedNow && !(await env.R2_BUCKET.head(rec.r2Key))) {
-    return jsonError(404, 'not found');
+  if (completedNow) {
+    const check = await r2Head(env.R2_BUCKET, rec.r2Key);
+    if (!check.ok) return unavailable('could not complete upload, try again');
+    if (!check.obj) return jsonError(404, 'not found');
   }
 
   const expiration = Math.floor(Date.now() / 1000) + rec.expiryDays * 86400;
   const done: FileRecord = { ...rec, status: 'complete', expiresAt: new Date(expiration * 1000).toISOString() };
   await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
   // Catch the narrower race where DELETE lands during KV_METADATA.put.
-  if (!(await env.R2_BUCKET.head(rec.r2Key))) {
+  const check = await r2Head(env.R2_BUCKET, rec.r2Key);
+  if (!check.ok) return unavailable('could not complete upload, try again');
+  if (!check.obj) {
     await env.KV_METADATA.delete(id).catch(() => {});
     return jsonError(404, 'not found');
   }
