@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:dio/dio.dart';
 import 'package:odin_core/odin_core.dart';
 import 'package:test/test.dart';
 
@@ -41,10 +40,12 @@ void main() {
     test('sends the reason and only the fields that are filled in', () async {
       tmp = await Directory.systemTemp.createTemp('odin_cfg_test');
       final f = File('${tmp!.path}/a.txt')..writeAsStringSync('hello odin');
-      final job = (await repo.prepareUpload([f.path]))
-          .resolve((j) => j, (e) => fail('$e'));
-      final up = (await repo.runUpload(job))
-          .resolve((u) => u, (e) => fail('$e'));
+      final job = (await repo.prepareUpload([
+        f.path,
+      ])).resolve((j) => j, (e) => fail('$e'));
+      final up = (await repo.runUpload(
+        job,
+      )).resolve((u) => u, (e) => fail('$e'));
       final id = up.code.id;
       final r = await repo.reportFile(
         id: id,
@@ -107,8 +108,9 @@ void main() {
       worker.minAppVersion = '2.0.2';
 
       Future<Result<UploadResult, OdinFailure>> run(OdinRepository r) async {
-        final job = (await r.prepareUpload([f.path]))
-            .resolve((j) => j, (e) => fail('$e'));
+        final job = (await r.prepareUpload([
+          f.path,
+        ])).resolve((j) => j, (e) => fail('$e'));
         return r.runUpload(job);
       }
 

@@ -1376,8 +1376,9 @@ Future<void> extractZip(
               writeChunk(raw.readBytes(take).toUint8List());
             }
           case CompressionType.deflate:
-            final inSink = ZLibCodec(raw: true).decoder
-                .startChunkedConversion(_CappedByteSink(writeChunk));
+            final inSink = ZLibCodec(
+              raw: true,
+            ).decoder.startChunkedConversion(_CappedByteSink(writeChunk));
             while (!raw.isEOS) {
               final take = min(16384, raw.length);
               if (take <= 0) break;

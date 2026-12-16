@@ -204,6 +204,22 @@ final class _FakeRepo implements OdinRepository {
   }
 
   @override
+  Future<Result<void, OdinFailure>> reportFile({
+    required String id,
+    required ReportReason reason,
+    String? details,
+    String? contact,
+    String? link,
+    CancelToken? cancelToken,
+  }) async => const Success(null);
+
+  @override
+  Future<Result<RemoteConfig, OdinFailure>> getConfig({
+    Duration timeout = const Duration(seconds: 5),
+    CancelToken? cancelToken,
+  }) async => const Success(RemoteConfig());
+
+  @override
   void close() {
     closed = true;
   }

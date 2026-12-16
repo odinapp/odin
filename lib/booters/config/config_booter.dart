@@ -19,6 +19,8 @@ class ConfigBooter implements Booter<void> {
     await locator<EnvironmentService>().init();
     await locator<core.OdinStorage>().init();
     final notifier = locator<OdinNotifier>();
+    // Forced-update check: short timeout, never blocks boot.
+    unawaited(notifier.checkMinVersion());
     await notifier.refreshPendingUploads();
     // Uploads the app was killed in the middle of carry on in the background.
     unawaited(notifier.resumePendingUploads());

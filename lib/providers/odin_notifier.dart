@@ -457,6 +457,9 @@ class OdinNotifier with ChangeNotifier {
         uploadFailure = value;
         apiStatus = ApiStatus.failed;
         logger.d('[OdinNotifier]: upload failed: ${value.reason} $value');
+        if (value.reason == core.OdinFailureReason.updateRequired) {
+          requireUpdate();
+        }
     }
   }
 
@@ -1108,6 +1111,75 @@ class OdinNotifier with ChangeNotifier {
     }
     // Download UI checks downloadResult/downloadFailure rather than apiStatus.
     apiStatus = ApiStatus.init;
+  }
+
+  /// The share opened by [lookUp], kept through a finished download so the
+  /// receive flow can report it. Null until a valid code has been looked up.
+  core.ShareCode? get reportableCode => _code;
+
+  /// Reports the share from [reportableCode]. The full link (key included)
+  /// goes along only when [includeKey] is set.
+  Future<core.Result<void, core.OdinFailure>> reportFile({
+    required core.ReportReason reason,
+    String? details,
+    String? contact,
+    bool includeKey = false,
+  }) async {
+    final code = _code;
+    if (code == null) {
+      return const core.Failure(
+        core.OdinFailure(core.OdinFailureReason.invalidRequest),
+      );
+    }
+    core.OdinRepository? repo;
+    try {
+      repo = await _createRepository();
+      return await repo.reportFile(
+        id: code.id,
+        reason: reason,
+        details: details,
+        contact: contact,
+        link: includeKey ? code.link(linkBase).toString() : null,
+      );
+    } on Object catch (e) {
+      return core.Failure(
+        core.OdinFailure(core.OdinFailureReason.unknown, message: '$e'),
+      );
+    } finally {
+      repo?.close();
+    }
+  }
+
+  /// True once the server said this app version is too old. The app then
+  /// shows a full-screen "Update Odin" page that cannot be dismissed.
+  bool updateRequired = false;
+
+  void requireUpdate() {
+    if (updateRequired) return;
+    updateRequired = true;
+    notifyListeners();
+  }
+
+  /// Boot-time check against `MIN_APP_VERSION`. Never blocks and never throws:
+  /// offline, a slow server or a bad value all mean "carry on".
+  Future<void> checkMinVersion() async {
+    core.OdinRepository? repo;
+    try {
+      repo = await _createRepository();
+      final result = await repo.getConfig();
+      if (result case core.Success(:final value)) {
+        if (core.isVersionBelow(
+          AppInfoAmenity.instance.info.version,
+          value.minAppVersion,
+        )) {
+          requireUpdate();
+        }
+      }
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: min version check skipped: $e');
+    } finally {
+      repo?.close();
+    }
   }
 
   void resetDownload() {

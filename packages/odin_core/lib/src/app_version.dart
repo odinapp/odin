@@ -1,7 +1,8 @@
 /// "2.0.1" or "2.0.1+9" to [2, 0, 1]; null when it is not a version.
 List<int>? parseAppVersion(String? raw) {
-  final m = RegExp(r'^(\d+)\.(\d+)\.(\d+)(?:\+\d+)?$')
-      .firstMatch((raw ?? '').trim());
+  final m = RegExp(
+    r'^(\d+)\.(\d+)\.(\d+)(?:\+\d+)?$',
+  ).firstMatch((raw ?? '').trim());
   return m == null ? null : [for (var i = 1; i <= 3; i++) int.parse(m[i]!)];
 }
 

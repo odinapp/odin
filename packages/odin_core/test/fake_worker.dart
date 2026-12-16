@@ -117,8 +117,9 @@ final class FakeWorker {
         }
         return await _init(req);
       }
-      m = RegExp(r'^/api/v3/uploads/([0-9A-Z]{8})/parts/(\d+)$')
-          .firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/uploads/([0-9A-Z]{8})/parts/(\d+)$',
+      ).firstMatch(path);
       if (m != null && req.method == 'PUT') {
         return await _part(req, m[1]!, int.parse(m[2]!));
       }

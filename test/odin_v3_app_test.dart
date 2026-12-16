@@ -280,6 +280,22 @@ class _FakeOdinRepository implements core.OdinRepository {
   }
 
   @override
+  Future<core.Result<void, core.OdinFailure>> reportFile({
+    required String id,
+    required core.ReportReason reason,
+    String? details,
+    String? contact,
+    String? link,
+    CancelToken? cancelToken,
+  }) async => const core.Success(null);
+
+  @override
+  Future<core.Result<core.RemoteConfig, core.OdinFailure>> getConfig({
+    Duration timeout = const Duration(seconds: 5),
+    CancelToken? cancelToken,
+  }) async => const core.Success(core.RemoteConfig());
+
+  @override
   void close() => onClose?.call();
 }
 

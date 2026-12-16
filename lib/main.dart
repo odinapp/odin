@@ -7,6 +7,7 @@ import 'package:cryptography_flutter/cryptography_flutter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:odin/constants/theme.dart';
+import 'package:odin/pages/update/update_required_page.dart';
 import 'package:odin/providers/booter_notifier.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/route_observer.dart';
@@ -136,6 +137,11 @@ class _MyAppState extends State<MyApp> {
       theme: theme.lightTheme,
       darkTheme: theme.darkTheme,
       themeMode: ThemeMode.dark,
+      // Covers every route, so a too-old app cannot get past it.
+      builder: (context, child) =>
+          context.select<OdinNotifier, bool>((n) => n.updateRequired)
+          ? const UpdateRequiredPage()
+          : child!,
       routerConfig: appRouter.config(
         navigatorObservers: () => [AppRouteObserver()],
         deepLinkBuilder: shareLinkDeepLink,

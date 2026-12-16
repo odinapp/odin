@@ -9,6 +9,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
+import 'package:odin/pages/download/widgets/report_sheet.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/locator.dart';
@@ -272,6 +273,10 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
                     if (miniStatus == ApiStatus.success) ...[
                       const SizedBox(height: 10),
                       _MobileMetadataHint(color: color),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: ReportButton(color: color),
+                      ),
                     ] else if (miniStatus == ApiStatus.failed) ...[
                       const SizedBox(height: 8),
                       Text(
@@ -695,6 +700,7 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
                 ),
                 const SizedBox(height: 12),
               ],
+              Center(child: ReportButton(color: color)),
               SizedBox(
                 width: double.infinity,
                 height: 52,
