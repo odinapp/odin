@@ -90,10 +90,18 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
     return jsonError(400, 'invalid manifest');
   }
 
-  const tierName = await resolveTier(req, env);
+  const { tier: tierName, unavailable } = await resolveTier(req, env);
   const tier = TIERS[tierName];
-  if (ctSize > ctLen(tier.maxBytes)) return jsonError(413, 'file too large for tier');
-  if (!(tier.expiryDays as readonly number[]).includes(expiryDays)) {
+  const tooBig = ctSize > ctLen(tier.maxBytes);
+  const badExpiry = !(tier.expiryDays as readonly number[]).includes(expiryDays);
+  // RevenueCat was down: only a request that needs a paid tier has to wait; free-sized ones go ahead.
+  if (unavailable && (tooBig || badExpiry)) {
+    const res = jsonError(503, 'billing_unavailable');
+    res.headers.set('Retry-After', '30');
+    return res;
+  }
+  if (tooBig) return jsonError(413, 'file too large for tier');
+  if (badExpiry) {
     return jsonError(400, 'expiryDays not allowed for tier');
   }
 
