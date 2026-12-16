@@ -6,6 +6,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:odin/amenities/app_info/amenity.dart';
 import 'package:flutter/services.dart';
+import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
@@ -92,7 +93,9 @@ class OdinNotifier with ChangeNotifier {
     List<String>? cachedCopyRoots,
     List<String>? directCopyRoots,
     String Function()? appVersion,
+    BillingService? billing,
   }) : _repositoryFactory = repositoryFactory,
+       _billingOverride = billing,
        _saveDirProvider = saveDirProvider,
        _publishDownload =
            publishDownload ??
@@ -110,6 +113,20 @@ class OdinNotifier with ChangeNotifier {
   final String Function() _appVersion;
 
   static String _defaultAppVersion() => AppInfoAmenity.instance.info.version;
+
+  final BillingService? _billingOverride;
+  BillingService? get _billing =>
+      _billingOverride ??
+      (locator.isRegistered<BillingService>()
+          ? locator<BillingService>()
+          : null);
+
+  /// The RevenueCat id, sent only for subscribers so the server can check the
+  /// plan. Free users never send it.
+  String? get _customerId {
+    final billing = _billing;
+    return billing != null && billing.tier.isPaid ? billing.appUserId : null;
+  }
 
   /// Moves a finished download somewhere the user can find it (Android: the
   /// public Downloads folder). Returns the new path, or null to keep it.
@@ -395,7 +412,7 @@ class OdinNotifier with ChangeNotifier {
 
       final prepared = await activeRepo.prepareUpload([
         for (final f in files) f.path,
-      ]);
+      ], expiryDays: _billing?.defaultExpiryDays ?? 1);
       switch (prepared) {
         case core.Success(:final value):
           preparedJob = value;
@@ -506,6 +523,7 @@ class OdinNotifier with ChangeNotifier {
       final result = await repo.runUpload(
         job,
         cancelToken: cancel,
+        customerId: _customerId,
         onProgress: (done, total) {
           firstDone ??= done;
           final id = job.id;

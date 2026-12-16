@@ -13,7 +13,9 @@ import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
 import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/pages/pro/pro_page.dart';
 import 'package:odin/router/router.dart';
+import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/constants/size.dart';
@@ -289,6 +291,17 @@ class _MobileBody extends StatelessWidget {
                           ),
                         ),
                       ),
+                      if (_billing?.isAvailable ?? false)
+                        mobileToolbarIconButton(
+                          context: context,
+                          tooltip: 'Odin Pro',
+                          onPressed: () => ProPage.open(context),
+                          icon: Icon(
+                            Icons.workspace_premium_outlined,
+                            size: 24,
+                            color: color.secondaryOnBackground,
+                          ),
+                        ),
                       _MobilePendingUploadsAction(color: color),
                     ],
                   ),
@@ -438,6 +451,37 @@ class _MobilePendingUploadsAction extends StatelessWidget {
   }
 }
 
+BillingService? get _billing =>
+    locator.isRegistered<BillingService>() ? locator<BillingService>() : null;
+
+/// The mobile policy line: limits, and that Pro exists where it can be bought.
+({String text, String label}) mobilePolicyCopy(BillingService? billing) {
+  final tier = billing?.tier ?? SharingPolicy.free;
+  final longest = SharingPolicy.expiryLabel(tier.expiryDays.last);
+  if (tier.isPaid) {
+    return (
+      text: 'Odin Pro: ${tier.maxLabel}, up to $longest',
+      label:
+          'Odin Pro. Upload up to ${tier.maxLabel}. Links last up to $longest.',
+    );
+  }
+  if (billing?.isAvailable ?? false) {
+    return (
+      text: 'Free: 100 MB, 24 hours · Pro: 5 GB, up to 30 days',
+      label:
+          'Free uploads: up to 100 MB, links last 24 hours. '
+          'Odin Pro: up to 5 GB, links last up to 30 days.',
+    );
+  }
+  return (
+    text:
+        '${SharingPolicy.fileLifetimeHours}h expiry · ${SharingPolicy.maxUploadShortLabel} max',
+    label:
+        'Files expire after ${SharingPolicy.fileLifetimeHours} hours. '
+        'Maximum upload size ${SharingPolicy.maxUploadShortLabel}.',
+  );
+}
+
 /// Single muted line; full wording in [Semantics] for screen readers.
 class _MobilePolicyStrip extends StatelessWidget {
   const _MobilePolicyStrip({required this.color});
@@ -446,23 +490,32 @@ class _MobilePolicyStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final billing = _billing;
+    if (billing == null) return _strip(mobilePolicyCopy(null));
+    return ValueListenableBuilder(
+      valueListenable: billing.currentTier,
+      builder: (_, _, _) => _strip(mobilePolicyCopy(billing)),
+    );
+  }
+
+  Widget _strip(({String text, String label}) copy) {
     return Semantics(
-      label:
-          'Files expire after ${SharingPolicy.fileLifetimeHours} hours. '
-          'Maximum upload size ${SharingPolicy.maxUploadShortLabel}.',
+      label: copy.label,
       child: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          ExcludeSemantics(
-            child: Text(
-              '${SharingPolicy.fileLifetimeHours}h expiry · ${SharingPolicy.maxUploadShortLabel} max',
-              textAlign: TextAlign.center,
-              style: GoogleFonts.inter(
-                color: color.secondaryOnBackground,
-                fontSize: 12,
-                fontWeight: FontWeight.w400,
-                height: 1.25,
-                letterSpacing: 0.15,
+          Flexible(
+            child: ExcludeSemantics(
+              child: Text(
+                copy.text,
+                textAlign: TextAlign.center,
+                style: GoogleFonts.inter(
+                  color: color.secondaryOnBackground,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w400,
+                  height: 1.25,
+                  letterSpacing: 0.15,
+                ),
               ),
             ),
           ),

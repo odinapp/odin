@@ -242,13 +242,19 @@ class _CopyButton extends StatelessWidget {
   }
 }
 
+SharingTier _uploadTier() => locator.isRegistered<BillingService>()
+    ? locator<BillingService>().tier
+    : SharingPolicy.free;
+
 /// Plain-language reason an upload stopped.
 String uploadFailureMessage(core.OdinFailure? failure) {
   return switch (failure?.reason) {
     core.OdinFailureReason.cancelled =>
       'Upload paused. You can resume it from Your uploads.',
     core.OdinFailureReason.tooLarge =>
-      'That is over the ${SharingPolicy.maxUploadShortLabel} limit.',
+      'That is over the ${_uploadTier().maxLabel} limit.',
+    core.OdinFailureReason.billingUnavailable =>
+      "Couldn't check your Odin Pro subscription. Try again in a moment.",
     core.OdinFailureReason.rateLimited =>
       'Too many uploads from this network. Wait a minute and try again.',
     core.OdinFailureReason.sourceChanged =>
