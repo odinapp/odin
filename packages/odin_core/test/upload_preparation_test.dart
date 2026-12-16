@@ -59,7 +59,7 @@ void main() {
       ]);
     });
 
-    test('zips several files into files.zip', () async {
+    test('zips several files into Odin files.zip', () async {
       final a = File(p.join(tempDir.path, 'top.txt'))..writeAsStringSync('t');
       final b = File(p.join(tempDir.path, 'two.txt'))..writeAsStringSync('tw');
 
@@ -69,7 +69,7 @@ void main() {
         File(src.path).readAsBytesSync(),
       );
       expect(archive.files.map((f) => f.name), ['top.txt', 'two.txt']);
-      expect(src.manifest['name'], 'files.zip');
+      expect(src.manifest['name'], 'Odin files.zip');
       expect(src.manifest['fileCount'], 2);
       expect(src.summary, '2 files');
     });

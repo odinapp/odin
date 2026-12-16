@@ -2480,6 +2480,29 @@ void main() {
       expect(await sweepOldFiles(Directory('${dir.path}/missing')), 0);
     });
 
+    test(
+      'sweepOldFiles prunes old empty subfolders only when recursive',
+      () async {
+        final dir = tempDir('odin_sweep_dirs_');
+        final nested = Directory('${dir.path}/a/b')
+          ..createSync(recursive: true);
+        final keep = File('${dir.path}/c/keep.bin')
+          ..createSync(recursive: true);
+        final later = DateTime.now().add(const Duration(days: 3));
+
+        expect(await sweepOldFiles(dir), 0, reason: 'folders are not old yet');
+        expect(nested.existsSync(), isTrue);
+
+        await sweepOldFiles(dir, recursive: false, now: later);
+        expect(nested.existsSync(), isTrue, reason: 'flat sweeps keep folders');
+
+        await sweepOldFiles(dir, now: later, where: (_) => false);
+        expect(Directory('${dir.path}/a').existsSync(), isFalse);
+        expect(keep.existsSync(), isTrue);
+        expect(dir.existsSync(), isTrue, reason: 'the root stays');
+      },
+    );
+
     test('isCachedCopy only matches files inside a copy root', () {
       const roots = ['/data/cache/file_picker', '/data/cache/shared'];
       const direct = ['/var/mobile/app/tmp'];

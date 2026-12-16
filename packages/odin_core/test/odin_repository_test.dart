@@ -115,7 +115,7 @@ void main() {
       expect(File(job.sourcePath).existsSync(), isFalse, reason: 'temp zip');
 
       final info = ok(await repo.fetchInfo(up.code));
-      expect(info.name, 'files.zip');
+      expect(info.name, 'Odin files.zip');
       expect(info.files.map((f) => f.path).toSet(), {
         'photos/a.txt',
         'photos/nested/b.bin',
@@ -124,7 +124,7 @@ void main() {
 
       final down = ok(await repo.download(up.code, outDir()));
       expect(down.extracted, isTrue);
-      expect(p.basename(down.path), 'files');
+      expect(p.basename(down.path), 'Odin files');
       String read(String rel) =>
           File(p.join(down.path, rel)).readAsStringSync(encoding: latin1);
       expect(read('photos/a.txt'), 'alpha');
@@ -134,7 +134,7 @@ void main() {
         bytes(3 * mib),
       );
       expect(Directory(outDir()).listSync().map((e) => p.basename(e.path)), [
-        'files',
+        'Odin files',
       ], reason: 'no .odin-part left behind');
     });
   });
@@ -679,35 +679,32 @@ void main() {
         },
       );
 
-      test(
-        'abortUpload respects cancelToken during 404 backoff',
-        () async {
-          final slow = OdinRepositoryImpl(
-            config: testConfig(),
-            completeRetryWindow: const Duration(seconds: 30),
-            completeRetryInitialWait: const Duration(seconds: 10),
-          );
-          addTearDown(slow.close);
+      test('abortUpload respects cancelToken during 404 backoff', () async {
+        final slow = OdinRepositoryImpl(
+          config: testConfig(),
+          completeRetryWindow: const Duration(seconds: 30),
+          completeRetryInitialWait: const Duration(seconds: 10),
+        );
+        addTearDown(slow.close);
 
-          final job = ok(
-            await slow.prepareUpload([
-              (await writeFile('abort_cancel.txt', [1])).path,
-            ]),
-          );
-          ok(await slow.runUpload(job));
-          worker.failDeleteNotFoundCount = 1000;
+        final job = ok(
+          await slow.prepareUpload([
+            (await writeFile('abort_cancel.txt', [1])).path,
+          ]),
+        );
+        ok(await slow.runUpload(job));
+        worker.failDeleteNotFoundCount = 1000;
 
-          final cancel = CancelToken();
-          Timer(const Duration(milliseconds: 100), cancel.cancel);
-          final sw = Stopwatch()..start();
-          final r = await slow.abortUpload(job, cancelToken: cancel);
-          sw.stop();
+        final cancel = CancelToken();
+        Timer(const Duration(milliseconds: 100), cancel.cancel);
+        final sw = Stopwatch()..start();
+        final r = await slow.abortUpload(job, cancelToken: cancel);
+        sw.stop();
 
-          expect(err(r).reason, OdinFailureReason.cancelled);
-          expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
-          expect(job.abortedOnServer, isFalse);
-        },
-      );
+        expect(err(r).reason, OdinFailureReason.cancelled);
+        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        expect(job.abortedOnServer, isFalse);
+      });
 
       test(
         'delayed runUpload refreshes createdAt so immediate abortUpload retries 404',
@@ -1122,9 +1119,9 @@ void main() {
         );
         expect(Directory(dest).existsSync(), isFalse);
         expect(
-          Directory(p.dirname(dest))
-              .listSync()
-              .where((e) => p.basename(e.path).startsWith('.odin-extract-')),
+          Directory(p.dirname(dest)).listSync().where(
+            (e) => p.basename(e.path).startsWith('.odin-extract-'),
+          ),
           isEmpty,
         );
       },
@@ -1224,21 +1221,22 @@ void main() {
     test(
       'extractZip rejects Zip64 entry with negative compressedSize',
       () async {
-        final zip64Extra = (OutputMemoryStream()
-              ..writeUint16(0x0001)
-              ..writeUint16(16)
-              ..writeUint64(10)
-              ..writeBytes(const [
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0xff,
-                0xff,
-                0xff,
-                0xff,
-              ]))
-            .getBytes();
+        final zip64Extra =
+            (OutputMemoryStream()
+                  ..writeUint16(0x0001)
+                  ..writeUint16(16)
+                  ..writeUint64(10)
+                  ..writeBytes(const [
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00,
+                    0xff,
+                    0xff,
+                    0xff,
+                    0xff,
+                  ]))
+                .getBytes();
         final zip = await writeFile(
           'zip64_neg.zip',
           _buildRawZip([
@@ -1304,11 +1302,12 @@ void main() {
           'corrupt_deflate.zip',
           _buildRawZip([
             _RawZipEntry('ok.txt', utf8.encode('fine')),
-            _RawZipEntry(
-              'corrupt.bin',
-              const [0xff, 0xff, 0xff, 0xff],
-              compression: ZipFile.zipCompressionDeflate,
-            ),
+            _RawZipEntry('corrupt.bin', const [
+              0xff,
+              0xff,
+              0xff,
+              0xff,
+            ], compression: ZipFile.zipCompressionDeflate),
           ]),
         );
         final dest = outDir('corrupt_deflate_out');
@@ -1316,9 +1315,9 @@ void main() {
         expect(Directory(dest).existsSync(), isFalse);
         expect(File(p.join(dest, 'ok.txt')).existsSync(), isFalse);
         expect(
-          Directory(p.dirname(dest))
-              .listSync()
-              .where((e) => p.basename(e.path).startsWith('.odin-extract-')),
+          Directory(p.dirname(dest)).listSync().where(
+            (e) => p.basename(e.path).startsWith('.odin-extract-'),
+          ),
           isEmpty,
         );
       },

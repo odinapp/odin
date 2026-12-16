@@ -158,6 +158,11 @@ object PublicDownloads {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
+        // Without a title the share sheet shows the content URI's MediaStore id.
+        intent.putExtra(
+            Intent.EXTRA_TITLE,
+            if (uris.size == 1) File(path).name else "${uris.size} files",
+        )
         val chooser = Intent.createChooser(intent, null).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }

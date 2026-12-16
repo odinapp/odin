@@ -128,7 +128,7 @@ Future<PreparedSource> prepareSource(
     size: zipStat.size,
     mtimeMs: zipStat.modified.millisecondsSinceEpoch,
     manifest: {
-      'name': onlyDir ? '$summary.zip' : 'files.zip',
+      'name': onlyDir ? '$summary.zip' : 'Odin files.zip',
       'size': zipStat.size,
       'zipped': true,
       'fileCount': files.length,

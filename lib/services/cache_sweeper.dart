@@ -7,9 +7,11 @@ import 'package:path/path.dart' as p;
 const cacheMaxAge = Duration(days: 2);
 
 /// Deletes files under [dir] last modified more than [maxAge] before [now].
-/// Only files that pass [where] go; folders stay. Set [recursive] to false
-/// for big shared folders (the user's Downloads, the system temp folder). Errors are swallowed: a
-/// cache sweep must never break boot. Returns how many files were deleted.
+/// Only files that pass [where] go. A recursive sweep also removes empty
+/// subfolders that are older than [maxAge]; [dir] itself stays. Set
+/// [recursive] to false for big shared folders (the user's Downloads, the
+/// system temp folder). Errors are swallowed: a cache sweep must never break
+/// boot. Returns how many files were deleted.
 Future<int> sweepOldFiles(
   Directory dir, {
   Duration maxAge = cacheMaxAge,
@@ -19,12 +21,16 @@ Future<int> sweepOldFiles(
 }) async {
   final cutoff = (now ?? DateTime.now()).subtract(maxAge);
   var deleted = 0;
+  final subdirs = <Directory>[];
   try {
     if (!await dir.exists()) return 0;
     await for (final entity in dir.list(
       recursive: recursive,
       followLinks: false,
     )) {
+      // Only recursive sweeps own their subfolders; the shared folders swept
+      // flat (Downloads, temp) hold the user's and the system's own folders.
+      if (recursive && entity is Directory) subdirs.add(entity);
       if (entity is! File || (where != null && !where(entity))) continue;
       try {
         if ((await entity.lastModified()).isBefore(cutoff)) {
@@ -33,6 +39,20 @@ Future<int> sweepOldFiles(
         }
       } on FileSystemException {
         // Gone or locked; the next sweep tries again.
+      }
+    }
+    // Deepest first, so a parent is empty once its children are gone. The
+    // age check keeps a folder a picker just created. Deleting a file
+    // updates its folder's time, so that folder goes on a later sweep.
+    subdirs.sort((a, b) => b.path.length.compareTo(a.path.length));
+    for (final sub in subdirs) {
+      try {
+        if ((await sub.stat()).modified.isBefore(cutoff) &&
+            await sub.list().isEmpty) {
+          await sub.delete();
+        }
+      } on FileSystemException {
+        // Not empty yet or locked; the next sweep tries again.
       }
     }
   } on FileSystemException {
