@@ -139,31 +139,49 @@ object PublicDownloads {
         val uris = findUris(activity.contentResolver, path, extracted)
         if (uris.isEmpty()) return false
         val resolver = activity.contentResolver
+        val title: String
         val intent = if (uris.size == 1) {
             val uri = uris[0]
+            // Extracted single-file folders pass the folder path, so read the
+            // file's MediaStore name instead of using File(path).name.
+            val displayName = displayNameOf(resolver, uri)
+            title = displayName ?: File(path).name
             Intent(Intent.ACTION_SEND).apply {
-                type = mimeTypeOf(resolver, uri, if (extracted) "" else path)
+                type = mimeTypeOf(resolver, uri, displayName ?: if (extracted) "" else path)
                 putExtra(Intent.EXTRA_STREAM, uri)
-                clipData = ClipData.newRawUri(null, uri)
+                clipData = ClipData.newRawUri(title.takeIf { it.isNotEmpty() }, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         } else {
             val mimes = uris.map { mimeTypeOf(resolver, it, "") }
+            title = "${uris.size} files"
             Intent(Intent.ACTION_SEND_MULTIPLE).apply {
                 type = commonMimeType(mimes)
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-                val clip = ClipData.newRawUri(null, uris[0])
+                val clip = ClipData.newRawUri(title, uris[0])
                 for (i in 1 until uris.size) clip.addItem(ClipData.Item(uris[i]))
                 clipData = clip
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
+        // Without a title the share sheet shows the content URI's MediaStore id.
+        if (title.isNotEmpty()) intent.putExtra(Intent.EXTRA_TITLE, title)
         val chooser = Intent.createChooser(intent, null).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         activity.startActivity(chooser)
         return true
     }
+
+    private fun displayNameOf(resolver: ContentResolver, uri: Uri): String? =
+        try {
+            resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0)?.takeIf { it.isNotEmpty() } else null
+                }
+        } catch (_: Exception) {
+            null
+        }
 
     private fun remember(path: String, uris: List<Uri>) {
         if (publishedUris.size >= MAX_CACHED_PATHS) publishedUris.clear()

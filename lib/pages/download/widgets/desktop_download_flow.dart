@@ -583,7 +583,9 @@ class _DesktopDownloadSuccessCardState
     if (Platform.isMacOS) {
       await Process.run('open', ['-R', path]);
     } else if (Platform.isWindows) {
-      await Process.run('explorer', ['/select,$path']);
+      // Separate args: Dart quotes an arg with spaces, and explorer ignores a
+      // quoted "/select,<path>".
+      await Process.run('explorer', ['/select,', path]);
     } else if (Platform.isLinux) {
       await Process.run('xdg-open', [File(path).parent.path]);
     }
