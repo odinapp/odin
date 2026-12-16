@@ -78,6 +78,7 @@ class _PaywallSheetState extends State<PaywallSheet> {
   }
 
   Future<void> _run(Future<BillingResult> Function() action) async {
+    if (_busy) return; // A second tap before the button rebuilds as disabled.
     setState(() {
       _busy = true;
       _message = null;

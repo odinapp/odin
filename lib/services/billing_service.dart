@@ -156,6 +156,7 @@ class RevenueCatBillingService extends BillingService {
   bool _sdkReady = false;
   String? _appUserId;
   String? _managementUrl;
+  String? _activeProductId;
 
   @override
   bool get isAvailable => true;
@@ -189,7 +190,10 @@ class RevenueCatBillingService extends BillingService {
 
   void _apply(CustomerInfo info) {
     _managementUrl = info.managementURL;
-    tier = BillingService.tierFor(info.entitlements.active.keys);
+    final active = info.entitlements.active;
+    _activeProductId =
+        (active['monthly'] ?? active['weekly'])?.productIdentifier;
+    tier = BillingService.tierFor(active.keys);
   }
 
   Future<void> _ready() async {
@@ -224,8 +228,17 @@ class RevenueCatBillingService extends BillingService {
   Future<BillingResult> purchase(ProPlan plan) async {
     try {
       await _ready();
+      // Google Play only replaces a subscription the purchase names; without
+      // this, weekly keeps billing next to the new monthly. iOS ignores it:
+      // the subscription group does the same job.
+      final replaces = plan.tier != tier ? _activeProductId : null;
       final result = await Purchases.purchase(
-        PurchaseParams.package(plan.package! as Package),
+        PurchaseParams.package(
+          plan.package! as Package,
+          productChangeInfo: replaces == null
+              ? null
+              : StoreProductChangeInfo(replaces),
+        ),
       );
       _apply(result.customerInfo);
       if (tier.isPaid) return BillingResult.done;
