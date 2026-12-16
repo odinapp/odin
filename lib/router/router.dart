@@ -28,7 +28,7 @@ class AppRouter extends RootStackRouter {
 /// download page with the link prefilled. Flutter's own deep linking hands
 /// over the whole URI, fragment included, so the secret arrives intact.
 DeepLink shareLinkDeepLink(PlatformDeepLink link) {
-  if (link.uri.path.startsWith('/d/')) {
+  if (link.uri.path.toLowerCase().startsWith('/d/')) {
     return DeepLink([
       const HomeRoute(),
       DownloadRoute(initialCode: link.uri.toString()),
