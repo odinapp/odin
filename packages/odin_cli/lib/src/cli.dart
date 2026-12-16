@@ -28,7 +28,7 @@ Future<int> runCli(
       return _invalidArgument(e.message, isJson: true, err: errSink);
     }
     errSink
-      ..writeln('Error: ${e.message}')
+      ..writeln('Error: ${safeText(e.message)}')
       ..writeln(_usage(parser));
     return 64;
   }
@@ -132,7 +132,7 @@ Future<int> runCli(
           );
         }
         errSink
-          ..writeln('Unknown command: ${command.name}')
+          ..writeln('Unknown command: ${safeText(command.name!)}')
           ..writeln(_usage(parser));
         return 64;
     }
@@ -209,7 +209,7 @@ int _invalidArgument(
       }),
     );
   } else {
-    err.writeln(message);
+    err.writeln(safeText(message));
   }
   return 64;
 }
@@ -227,7 +227,7 @@ int _fail(
       jsonEncode({'error': failure.reason.name, 'message': '$failure'}),
     );
   } else {
-    err.writeln('$what failed: $failure');
+    err.writeln('$what failed: ${safeText('$failure')}');
   }
   return 1;
 }
@@ -387,7 +387,7 @@ Future<int> _runUpload(
           );
         } else {
           out
-            ..writeln(link)
+            ..writeln(safeText(link))
             ..writeln(value.code.typed);
         }
         return 0;
@@ -450,7 +450,7 @@ Future<int> _runDownload(
             }),
           );
         } else {
-          out.writeln(value.path);
+          out.writeln(safeText(value.path));
         }
         return 0;
     }

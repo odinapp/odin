@@ -7,6 +7,14 @@ import 'package:path/path.dart' as p;
 
 import 'cli_storage.dart';
 
+final _terminalControls = RegExp(
+  r'[\x00-\x1f\x7f-\x9f\u202A-\u202E\u2066-\u2069]',
+);
+
+/// Replaces control and bidi-override characters in untrusted text (server
+/// errors, manifest names, zip entry names) so they can't drive the terminal.
+String safeText(String s) => s.replaceAll(_terminalControls, '\uFFFD');
+
 /// The first line of pasted text: a link or a typed code.
 String _normalizeClipboardToToken(String raw) =>
     raw.split(RegExp(r'[\r\n]+')).first.trim();
@@ -30,7 +38,7 @@ String _fileSummaryFromPaths(List<String> paths) {
 }
 
 String _pendingLineLabel(PendingUpload u) {
-  final summary = u.fileSummary ?? '';
+  final summary = safeText(u.fileSummary ?? '');
   final short = summary.length > 40
       ? '${summary.substring(0, 37)}...'
       : summary;
@@ -890,8 +898,8 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           final rows = <List<String>>[
             for (final file in success.files)
               <String>[
-                p.basename(file.path),
-                file.path,
+                safeText(p.basename(file.path)),
+                safeText(file.path),
                 formatBytes(file.size),
               ],
           ];
@@ -1302,7 +1310,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         if (notice != null && notice.isNotEmpty) {
           body.writeln();
           body.writeln(
-            const Style(foregroundRgb: RgbColor(166, 227, 161)).render(notice),
+            const Style(
+              foregroundRgb: RgbColor(166, 227, 161),
+            ).render(safeText(notice)),
           );
         }
       case TuiScreen.downloadToken:
@@ -1329,7 +1339,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         if (metadataTable != null) {
           body.writeln(metadataTable!.view().content);
         } else if (metadataError != null) {
-          body.writeln('  $metadataError');
+          body.writeln('  ${safeText(metadataError!)}');
         } else {
           body.writeln(const Style(isDim: true).render('  Loading...'));
         }
@@ -1366,7 +1376,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           ).render('Error'),
         );
         body.writeln();
-        body.writeln(errorMessage ?? 'Unknown error');
+        body.writeln(safeText(errorMessage ?? 'Unknown error'));
         body.writeln();
         body.writeln(const Style(isDim: true).render('enter · esc → menu'));
     }
