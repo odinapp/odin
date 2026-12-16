@@ -29,6 +29,10 @@ final class FakeWorker {
   final ranges = <String?>[];
 
   int failCompleteNotFoundCount = 0;
+
+  /// Next N part PUTs / completes answer 503 with `Retry-After: 2`.
+  int failPart503Count = 0;
+  int failComplete503Count = 0;
   int failDeleteNotFoundCount = 0;
   int failPayloadNotFoundCount = 0;
   bool ignoreRange = false;
@@ -278,6 +282,10 @@ final class FakeWorker {
         : token.ctSize - (token.partCount - 1) * partSize;
     final builder = BytesBuilder(copy: false);
     await req.forEach(builder.add);
+    if (failPart503Count > 0) {
+      failPart503Count--;
+      return _unavailable(req.response);
+    }
     if (req.contentLength != expected || builder.length != expected) {
       return _error(
         req.response,
@@ -310,6 +318,10 @@ final class FakeWorker {
     final parts = body['parts'];
     if (parts is! List || parts.isEmpty) {
       return _error(req.response, 400, 'invalid parts');
+    }
+    if (failComplete503Count > 0) {
+      failComplete503Count--;
+      return _unavailable(req.response);
     }
     if (failCompleteNotFoundCount > 0) {
       failCompleteNotFoundCount--;
@@ -422,6 +434,11 @@ final class FakeWorker {
       ..headers.contentType = ContentType.json
       ..write(jsonEncode(body))
       ..close();
+  }
+
+  void _unavailable(HttpResponse res) {
+    res.headers.set(HttpHeaders.retryAfterHeader, '2');
+    _error(res, 503, 'try again');
   }
 
   void _error(HttpResponse res, int status, String message) =>

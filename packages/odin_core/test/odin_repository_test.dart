@@ -281,14 +281,18 @@ void main() {
       job.manifest['zipped'] = true; // A hostile sender can claim anything.
       final up = ok(await repo.runUpload(job));
 
-      final save = outDir('save');
-      final r = await repo.download(up.code, save);
-      expect(err(r).reason, OdinFailureReason.corrupted, reason: evil);
-      expect(err(r).message, contains('Unsafe path'), reason: evil);
+      final save = outDir('save-${evil.hashCode}');
+      final r = ok(await repo.download(up.code, save));
+      // Decryption passed, so the archive is kept as a .zip, nothing unpacked.
+      expect(r.extractionFailed, isTrue, reason: evil);
+      expect(r.extracted, isFalse, reason: evil);
+      expect(p.basename(r.path), 'evil.zip', reason: evil);
       expect(File(p.join(tmp.path, 'evil.txt')).existsSync(), isFalse);
       expect(File(p.join(save, '..', 'evil.txt')).existsSync(), isFalse);
       expect(File(outside).existsSync(), isFalse);
-      expect(Directory(save).listSync(), isEmpty, reason: evil);
+      expect(Directory(save).listSync().map((e) => p.basename(e.path)), [
+        'evil.zip',
+      ], reason: evil);
     }
   });
 
@@ -1681,9 +1685,12 @@ void main() {
       expect(zip.length, lessThan(64 * 1024));
       final up = await uploadZip(zip);
       final save = outDir('bomb');
-      final r = await repo.download(up.code, save);
-      expect(err(r).reason, OdinFailureReason.corrupted);
-      expect(Directory(save).listSync(), isEmpty);
+      final r = ok(await repo.download(up.code, save));
+      expect(r.extractionFailed, isTrue);
+      expect(Directory(save).listSync().map((e) => p.basename(e.path)), [
+        's.zip',
+      ]);
+      expect(File(r.path).readAsBytesSync(), zip);
     });
 
     test(
@@ -2603,6 +2610,145 @@ void main() {
         expect(deletes, isEmpty);
       },
     );
+  });
+
+  group('followups', () {
+    test('a 503 on a part PUT is retryable and deletes nothing', () async {
+      final src = await writeFile('r.bin', bytes(2000));
+      final job = ok(await repo.prepareUpload([src.path]));
+      worker.failPart503Count = 1;
+      final f = err(await repo.runUpload(job));
+      expect(f.reason, OdinFailureReason.unknown);
+      expect(f.statusCode, 503);
+      expect(f.retryAfter, const Duration(seconds: 2));
+      expect(worker.log.where((l) => l.startsWith('DELETE')), isEmpty);
+      final up = ok(await repo.runUpload(job));
+      expect(up.code.id, job.id);
+    });
+
+    test('a 503 on complete is retryable and the job resumes', () async {
+      final src = await writeFile('c.bin', bytes(2000));
+      final job = ok(await repo.prepareUpload([src.path]));
+      worker.failComplete503Count = 1;
+      final f = err(await repo.runUpload(job));
+      expect(f.reason, OdinFailureReason.unknown);
+      expect(f.retryAfter, const Duration(seconds: 2));
+      expect(worker.log.where((l) => l.startsWith('DELETE')), isEmpty);
+      ok(await repo.runUpload(job));
+    });
+
+    Future<UploadResult> uploadZip(List<int> zip, String name) async {
+      final job = ok(
+        await repo.prepareUpload([(await writeFile(name, zip)).path]),
+      );
+      job.manifest['zipped'] = true;
+      return ok(await repo.runUpload(job));
+    }
+
+    List<int> zipOf(int n) {
+      final a = Archive();
+      for (var i = 0; i < n; i++) {
+        a.add(ArchiveFile.bytes('f$i', const <int>[]));
+      }
+      return ZipEncoder().encode(a, level: DeflateLevel.none);
+    }
+
+    test('checkZipEntryCount accepts the cap and refuses one more', () async {
+      final okZip = await writeFile('cap.zip', zipOf(maxShareEntries));
+      await checkZipEntryCount(okZip.path);
+      final big = await writeFile('big.zip', zipOf(maxShareEntries + 1));
+      await expectLater(
+        checkZipEntryCount(big.path),
+        throwsA(isA<ArchiveException>()),
+      );
+      final dest = outDir('big');
+      await expectLater(extractZip(big.path, dest), throwsA(anything));
+      expect(Directory(dest).existsSync(), isFalse);
+    });
+
+    test('a declared count that cannot fit the directory is refused', () async {
+      final z = Uint8List.fromList(zipOf(3));
+      // EOCD is the last 22 bytes; bump the declared total entries (offset 10).
+      final bd = ByteData.sublistView(z, z.length - 22);
+      bd.setUint16(10, 9000, Endian.little);
+      final f = await writeFile('lie.zip', z);
+      await expectLater(
+        checkZipEntryCount(f.path),
+        throwsA(isA<ArchiveException>()),
+      );
+    });
+
+    test('the ZIP64 entry count is read and capped', () async {
+      final body = BytesBuilder()..add(Uint8List(100));
+      final z64 = ByteData(56)
+        ..setUint32(0, 0x06064b50, Endian.little)
+        ..setUint64(4, 44, Endian.little)
+        ..setUint64(24, 2000000, Endian.little)
+        ..setUint64(32, 2000000, Endian.little)
+        ..setUint64(40, 100, Endian.little);
+      body.add(z64.buffer.asUint8List());
+      final loc = ByteData(20)
+        ..setUint32(0, 0x07064b50, Endian.little)
+        ..setUint64(8, 100, Endian.little)
+        ..setUint32(16, 1, Endian.little);
+      body.add(loc.buffer.asUint8List());
+      final eocd = ByteData(22)
+        ..setUint32(0, 0x06054b50, Endian.little)
+        ..setUint16(8, 0xFFFF, Endian.little)
+        ..setUint16(10, 0xFFFF, Endian.little)
+        ..setUint32(12, 0xFFFFFFFF, Endian.little)
+        ..setUint32(16, 0xFFFFFFFF, Endian.little);
+      body.add(eocd.buffer.asUint8List());
+      final f = await writeFile('z64.zip', body.takeBytes());
+      await expectLater(
+        checkZipEntryCount(f.path),
+        throwsA(
+          isA<ArchiveException>().having(
+            (e) => e.message,
+            'message',
+            contains('more than'),
+          ),
+        ),
+      );
+    });
+
+    test('too many entries keeps the decrypted zip', () async {
+      final zip = zipOf(maxShareEntries + 1);
+      final up = await uploadZip(zip, 'many.zip');
+      final save = outDir('many');
+      final r = ok(await repo.download(up.code, save));
+      expect(r.extractionFailed, isTrue);
+      expect(r.extracted, isFalse);
+      expect(Directory(save).listSync().map((e) => p.basename(e.path)), [
+        'many.zip',
+      ]);
+      expect(File(r.path).readAsBytesSync(), zip);
+    });
+
+    test('a kept archive gets a unique name on collision', () async {
+      final zip = zipOf(maxShareEntries + 1);
+      final up = await uploadZip(zip, 'dup.zip');
+      final save = outDir('dupsave');
+      final a = ok(await repo.download(up.code, save));
+      final b = ok(await repo.download(up.code, save));
+      expect(a.path, isNot(b.path));
+      expect(Directory(save).listSync(), hasLength(2));
+    });
+
+    test('integrity failure still saves nothing', () async {
+      final up = await upload([(await writeFile('i.bin', bytes(500))).path]);
+      final rec = worker.records[up.code.id]!;
+      rec.blob![rec.blob!.length - 1] ^= 1;
+      final save = outDir('tamper');
+      expect(
+        err(await repo.download(up.code, save)).reason,
+        OdinFailureReason.corrupted,
+      );
+      expect(
+        Directory(save).existsSync() ? Directory(save).listSync() : [],
+        isEmpty,
+      );
+    });
   });
 }
 

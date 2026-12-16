@@ -213,6 +213,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     this.downloadToken = '',
     this.lastCode,
     this.lastPath,
+    this.keptArchive = false,
     this.errorMessage,
     this.uploadFraction = 0,
     this.downloadFraction = 0,
@@ -283,6 +284,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   final String downloadToken;
   final ShareCode? lastCode;
   final String? lastPath;
+
+  /// The last download could not be unpacked, so the .zip was saved instead.
+  final bool keptArchive;
   final String? errorMessage;
   final double uploadFraction;
   final double downloadFraction;
@@ -325,6 +329,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     String? downloadToken,
     ShareCode? lastCode,
     String? lastPath,
+    bool? keptArchive,
     String? errorMessage,
     double? uploadFraction,
     double? downloadFraction,
@@ -364,6 +369,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       downloadToken: downloadToken ?? this.downloadToken,
       lastCode: lastCode ?? this.lastCode,
       lastPath: lastPath ?? this.lastPath,
+      keptArchive: keptArchive ?? this.keptArchive,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       uploadFraction: uploadFraction ?? this.uploadFraction,
       downloadFraction: downloadFraction ?? this.downloadFraction,
@@ -1009,6 +1015,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             copyWith(
               screen: TuiScreen.downloadDone,
               lastPath: success.path,
+              keptArchive: success.extractionFailed,
               clearError: true,
               cancelToken: CancelToken(),
             ),
@@ -1371,6 +1378,11 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       case TuiScreen.downloadDone:
         body.writeln(_sectionTitle('Download complete'));
         body.writeln();
+        if (keptArchive) {
+          body.writeln(
+            "Couldn't unpack the folder, so Odin saved the .zip instead.",
+          );
+        }
         body.writeln('Saved to: ${safeText(lastPath ?? '')}');
         body.writeln();
         body.writeln(const Style(isDim: true).render('enter · esc → menu'));

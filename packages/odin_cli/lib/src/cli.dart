@@ -454,10 +454,16 @@ Future<int> _runDownload(
               'name': value.info.name,
               'size': value.info.size,
               'extracted': value.extracted,
+              'extractionFailed': value.extractionFailed,
               'fileCount': value.info.fileCount,
             }),
           );
         } else {
+          if (value.extractionFailed) {
+            err.writeln(
+              "Couldn't unpack the folder, so Odin saved the .zip instead.",
+            );
+          }
           out.writeln(safeText(value.path));
         }
         return 0;

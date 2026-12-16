@@ -25,11 +25,16 @@ final class DownloadResult {
     required this.path,
     required this.extracted,
     required this.info,
+    this.extractionFailed = false,
   });
 
   /// The saved file, or the folder an archive was extracted into.
   final String path;
   final bool extracted;
+
+  /// The download decrypted, but the folder could not be unpacked, so [path]
+  /// is the decrypted `.zip` itself. [extracted] is false.
+  final bool extractionFailed;
   final FileInfo info;
 }
 
@@ -186,6 +191,10 @@ class OdinRepositoryImpl implements OdinRepository {
           fileSummary: src.summary,
           createdAt: DateTime.now(),
         ),
+      );
+    } on TooManyFilesException catch (e) {
+      return Failure(
+        OdinFailure(OdinFailureReason.tooManyFiles, message: '$e'),
       );
     } on Object catch (e) {
       return Failure(
@@ -1023,12 +1032,28 @@ class OdinRepositoryImpl implements OdinRepository {
       try {
         // Odin writes STORE zips, so nothing honest expands past the archive.
         await extractZip(partFile.path, outDir, maxBytes: info.size);
-      } on Object catch (e) {
-        await _deleteQuietly(partFile.path);
-        return Failure(
-          OdinFailure(
-            OdinFailureReason.corrupted,
-            message: 'Could not extract the archive: $e',
+      } on Object {
+        // Decryption passed, so the bytes are the sender's. Keep them as a
+        // .zip rather than lose the download; extractZip left nothing behind.
+        final keep = await _freePath(
+          p.join(saveDir, safeFileName(_withZipExt(name))),
+        );
+        if (!p.isWithin(saveRoot, p.normalize(p.absolute(keep)))) {
+          await _deleteQuietly(partFile.path);
+          return const Failure(
+            OdinFailure(
+              OdinFailureReason.corrupted,
+              message: 'Unsafe archive name in manifest.',
+            ),
+          );
+        }
+        await partFile.rename(keep);
+        return Success(
+          DownloadResult(
+            path: keep,
+            extracted: false,
+            extractionFailed: true,
+            info: info,
           ),
         );
       }
@@ -1251,6 +1276,67 @@ Future<String?> _readErrorBody(
   return utf8.decode(buf.takeBytes(), allowMalformed: true);
 }
 
+String _withZipExt(String name) =>
+    p.extension(name).toLowerCase() == '.zip' ? name : '$name.zip';
+
+/// Reads the End of Central Directory record (and the ZIP64 one, if present)
+/// and throws if the zip declares more than [maxShareEntries] entries, or more
+/// entries than its central directory can hold. Reads only the file's tail, so
+/// it costs the same for any entry count.
+Future<void> checkZipEntryCount(String zipPath) async {
+  final raf = await File(zipPath).open();
+  try {
+    final size = await raf.length();
+    final tailLen = min(size, 22 + 0xFFFF);
+    await raf.setPosition(size - tailLen);
+    final tail = await raf.read(tailLen);
+    final bd = ByteData.sublistView(tail);
+    var eocd = -1;
+    for (var i = tail.length - 22; i >= 0; i--) {
+      if (bd.getUint32(i, Endian.little) == 0x06054b50) {
+        eocd = i;
+        break;
+      }
+    }
+    if (eocd < 0) throw ArchiveException('Invalid or truncated zip archive');
+    var count = bd.getUint16(eocd + 10, Endian.little);
+    var cdSize = bd.getUint32(eocd + 12, Endian.little);
+    if (count == 0xFFFF || cdSize == 0xFFFFFFFF) {
+      final eocdAbs = size - tailLen + eocd;
+      if (eocdAbs < 20) throw ArchiveException('Invalid zip64 locator');
+      await raf.setPosition(eocdAbs - 20);
+      final loc = ByteData.sublistView(await raf.read(20));
+      if (loc.lengthInBytes != 20 ||
+          loc.getUint32(0, Endian.little) != 0x07064b50) {
+        throw ArchiveException('Invalid zip64 locator');
+      }
+      final off = loc.getUint64(8, Endian.little);
+      if (off < 0 || off > eocdAbs - 56) {
+        throw ArchiveException('Invalid zip64 locator');
+      }
+      await raf.setPosition(off);
+      final z = ByteData.sublistView(await raf.read(56));
+      if (z.lengthInBytes != 56 ||
+          z.getUint32(0, Endian.little) != 0x06064b50) {
+        throw ArchiveException('Invalid zip64 end of central directory');
+      }
+      count = z.getUint64(32, Endian.little);
+      cdSize = z.getUint64(40, Endian.little);
+    }
+    if (count < 0 || count > maxShareEntries) {
+      throw ArchiveException(
+        'The archive holds more than $maxShareEntries files',
+      );
+    }
+    // A central directory entry is at least 46 bytes.
+    if (cdSize < 0 || count * 46 > cdSize) {
+      throw ArchiveException('Invalid or truncated zip archive');
+    }
+  } finally {
+    await raf.close();
+  }
+}
+
 /// Extracts the zip at [zipPath] into [outDir], streaming from the file.
 /// Every entry is checked before anything is written: one that would land
 /// outside [outDir] (`..`, an absolute path) or is a symlink fails the whole
@@ -1267,6 +1353,7 @@ Future<void> extractZip(
     throw ArchiveException('The archive expands to more than $maxBytes bytes');
   }
   var written = 0;
+  await checkZipEntryCount(zipPath);
   final zipSize = await File(zipPath).length();
   final input = InputFileStream(zipPath);
   try {
