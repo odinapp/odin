@@ -1,9 +1,14 @@
 part of '../home_page.dart';
 
 class PrimaryButton extends StatelessWidget {
-  const PrimaryButton({super.key, required this.color});
+  const PrimaryButton({
+    super.key,
+    required this.color,
+    required this.onPressed,
+  });
 
   final OColor color;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
@@ -18,18 +23,7 @@ class PrimaryButton extends StatelessWidget {
         width: 276.toAutoScaledWidth,
         height: 96.toAutoScaledHeight,
         child: ElevatedButton(
-          onPressed: () async {
-            final pick = await pickFilesToSend(context);
-            if (pick == null || !context.mounted) return;
-            if (pick.errorMessage != null) {
-              showOdinHomeSnackBar(context, pick.errorMessage!);
-              return;
-            }
-            final files = pick.files;
-            if (files != null) {
-              locator<AppRouter>().push(UploadRoute(uploadFiles: files));
-            }
-          },
+          onPressed: onPressed,
           style:
               ElevatedButton.styleFrom(
                 backgroundColor: color.secondary,

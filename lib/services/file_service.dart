@@ -2,6 +2,8 @@ import 'dart:io';
 
 // import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:image_picker/image_picker.dart';
 // import 'package:odin/services/download_service.dart';
 // import 'package:odin/services/encryption_service.dart';
@@ -14,11 +16,11 @@ import 'package:odin/services/logger.dart';
 // import 'package:path/path.dart';
 // import 'package:path_provider/path_provider.dart';
 
-/// Result of [FileService.pickMultipleFiles].
+/// Result of a [FileService] pick or capture operation.
 ///
 /// [files] is set on success. Both [files] and [errorMessage] are null when the
-/// user dismissed the dialog. [errorMessage] is set when the picker could not
-/// run (e.g. Linux without zenity/kdialog/qarma).
+/// user dismissed the picker. [errorMessage] is set when the picker could not
+/// run or failed to load the selection.
 class FilePickResult {
   const FilePickResult({this.files, this.errorMessage});
 
@@ -41,7 +43,30 @@ Future<bool> _linuxFilePickerAvailable() async {
   return false;
 }
 
+String _mediaErrorMessage(String code) => switch (code) {
+  'photo_access_denied' =>
+    'Photo library access is turned off. Allow access for Odin in Settings.',
+  'photo_access_restricted' =>
+    'Photo library access is restricted on this device.',
+  'invalid_image' || 'flutter_image_picker_copy_video_error' =>
+    'Could not load the selected photo or video. Make sure it is downloaded on this device and try again.',
+  _ => 'Could not open the photo library. Try again, or restart the app.',
+};
+
+String _cameraErrorMessage(String code) => switch (code) {
+  'camera_access_denied' =>
+    'Could not open the camera. Check camera access for Odin in Settings.',
+  'camera_access_restricted' => 'Camera access is restricted on this device.',
+  'invalid_image' => 'Could not save the photo. Try again.',
+  _ => 'Could not open the camera. Try again.',
+};
+
 class FileService {
+  FileService({ImagePicker? imagePicker})
+    : _imagePicker = imagePicker ?? ImagePicker();
+
+  final ImagePicker _imagePicker;
+
   // final _shortenerService = locator<ShortenerService>();
   // final _githubService = locator<GithubService>();
   // final _zipService = locator<ZipService>();
@@ -54,7 +79,7 @@ class FileService {
   String zipfileName = '';
 
   Future<File?> pickSingleFile() async {
-    if (Platform.isLinux) {
+    if (!kIsWeb && Platform.isLinux) {
       final ok = await _linuxFilePickerAvailable();
       if (!ok) {
         logger.w(
@@ -83,26 +108,62 @@ class FileService {
     }
   }
 
-  /// Takes one photo with the camera (iOS Send menu).
-  Future<FilePickResult> takePhoto() async {
+  /// Picks one or more photos or videos from the photo library.
+  Future<FilePickResult> pickMedia() async {
     try {
-      final photo = await ImagePicker().pickImage(source: ImageSource.camera);
-      if (photo == null) return const FilePickResult();
-      return FilePickResult(files: [File(photo.path)]);
+      final picked = await _imagePicker.pickMultipleMedia(
+        requestFullMetadata: false,
+      );
+      final files = picked
+          .where((e) => e.path.isNotEmpty)
+          .map((e) => File(e.path))
+          .toList();
+      if (files.isEmpty) {
+        return const FilePickResult();
+      }
+      return FilePickResult(files: files);
+    } on PlatformException catch (e, st) {
+      if (e.code == 'multiple_request' || e.code == 'already_active') {
+        return const FilePickResult();
+      }
+      logger.e('$e', error: e, stackTrace: st);
+      return FilePickResult(errorMessage: _mediaErrorMessage(e.code));
     } catch (e, st) {
       logger.e('$e', error: e, stackTrace: st);
       return const FilePickResult(
         errorMessage:
-            'Could not open the camera. Check camera access for Odin in Settings.',
+            'Could not open the photo library. Try again, or restart the app.',
       );
     }
   }
 
-  /// [type] [FileType.media] opens the photo library on iOS.
-  Future<FilePickResult> pickMultipleFiles({
-    FileType type = FileType.any,
-  }) async {
-    if (Platform.isLinux) {
+  /// Takes one photo with the camera (iOS Send menu).
+  Future<FilePickResult> takePhoto() async {
+    try {
+      final photo = await _imagePicker.pickImage(
+        source: ImageSource.camera,
+        requestFullMetadata: false,
+      );
+      if (photo == null || photo.path.isEmpty) {
+        return const FilePickResult();
+      }
+      return FilePickResult(files: [File(photo.path)]);
+    } on PlatformException catch (e, st) {
+      if (e.code == 'multiple_request' || e.code == 'already_active') {
+        return const FilePickResult();
+      }
+      logger.e('$e', error: e, stackTrace: st);
+      return FilePickResult(errorMessage: _cameraErrorMessage(e.code));
+    } catch (e, st) {
+      logger.e('$e', error: e, stackTrace: st);
+      return const FilePickResult(
+        errorMessage: 'Could not open the camera. Try again.',
+      );
+    }
+  }
+
+  Future<FilePickResult> pickMultipleFiles() async {
+    if (!kIsWeb && Platform.isLinux) {
       final ok = await _linuxFilePickerAvailable();
       if (!ok) {
         logger.w(
@@ -118,7 +179,7 @@ class FileService {
     }
     try {
       final FilePickerResult? result = await FilePicker.platform.pickFiles(
-        type: type,
+        type: FileType.any,
         allowMultiple: true,
       );
       if (result == null) {
@@ -132,6 +193,15 @@ class FileService {
         return const FilePickResult();
       }
       return FilePickResult(files: files);
+    } on PlatformException catch (e, st) {
+      if (e.code == 'multiple_request') {
+        return const FilePickResult();
+      }
+      logger.e('$e', error: e, stackTrace: st);
+      return const FilePickResult(
+        errorMessage:
+            'Could not open the file picker. Try again, or restart the app.',
+      );
     } catch (e, st) {
       logger.e('$e', error: e, stackTrace: st);
       return const FilePickResult(

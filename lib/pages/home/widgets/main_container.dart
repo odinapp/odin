@@ -1,9 +1,10 @@
 part of '../home_page.dart';
 
 class MainContainer extends StatelessWidget {
-  const MainContainer({super.key, required this.color});
+  const MainContainer({super.key, required this.color, required this.onSend});
 
   final OColor color;
+  final VoidCallback onSend;
 
   @override
   Widget build(BuildContext context) {
@@ -29,7 +30,7 @@ class MainContainer extends StatelessWidget {
                       child: HeaderTitle(color: color),
                     ),
                   ),
-                  PrimaryButton(color: color),
+                  PrimaryButton(color: color, onPressed: onSend),
                 ],
               ),
             ),

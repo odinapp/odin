@@ -1,5 +1,4 @@
 import 'package:auto_route/auto_route.dart';
-import 'package:file_picker/file_picker.dart' show FileType;
 import 'package:flutter/cupertino.dart'
     show
         CupertinoActionSheet,
@@ -31,43 +30,62 @@ part 'widgets/header_title.dart';
 part 'widgets/divider.dart';
 part 'widgets/secondary_button.dart';
 
+bool _pickFilesInFlight = false;
+
 /// Opens the Send picker. On iOS, the document picker can't reach the photo
 /// library or the camera, so an action sheet offers them first. Returns null
 /// when the user cancels the sheet.
-Future<FilePickResult?> pickFilesToSend(BuildContext context) async {
-  final picker = locator<FileService>();
-  if (defaultTargetPlatform != TargetPlatform.iOS) {
-    return picker.pickMultipleFiles();
-  }
-  final source =
-      await showCupertinoModalPopup<Future<FilePickResult> Function()>(
-        context: context,
-        builder: (sheet) => CupertinoActionSheet(
-          actions: [
-            CupertinoActionSheetAction(
-              onPressed: () => Navigator.pop(
-                sheet,
-                () => picker.pickMultipleFiles(type: FileType.media),
+Future<FilePickResult?> pickFilesToSend(
+  BuildContext context, {
+  bool? isWeb,
+}) async {
+  if (_pickFilesInFlight) return null;
+  _pickFilesInFlight = true;
+  try {
+    final picker = locator<FileService>();
+    if ((isWeb ?? kIsWeb) || defaultTargetPlatform != TargetPlatform.iOS) {
+      return await picker.pickMultipleFiles();
+    }
+    var chosen = false;
+    void choose(
+      BuildContext sheet, [
+      Future<FilePickResult> Function()? action,
+    ]) {
+      if (chosen) return;
+      chosen = true;
+      Navigator.pop(sheet, action);
+    }
+
+    final source =
+        await showCupertinoModalPopup<Future<FilePickResult> Function()>(
+          context: context,
+          builder: (sheet) => CupertinoActionSheet(
+            actions: [
+              CupertinoActionSheetAction(
+                onPressed: () => choose(sheet, picker.pickMedia),
+                child: const Text('Photo Library'),
               ),
-              child: const Text('Photo Library'),
+              CupertinoActionSheetAction(
+                onPressed: () => choose(sheet, picker.takePhoto),
+                child: const Text('Take Photo'),
+              ),
+              CupertinoActionSheetAction(
+                onPressed: () => choose(sheet, picker.pickMultipleFiles),
+                child: const Text('Choose Files'),
+              ),
+            ],
+            cancelButton: CupertinoActionSheetAction(
+              isDefaultAction: true,
+              onPressed: () => choose(sheet),
+              child: const Text('Cancel'),
             ),
-            CupertinoActionSheetAction(
-              onPressed: () => Navigator.pop(sheet, picker.takePhoto),
-              child: const Text('Take Photo'),
-            ),
-            CupertinoActionSheetAction(
-              onPressed: () => Navigator.pop(sheet, picker.pickMultipleFiles),
-              child: const Text('Choose Files'),
-            ),
-          ],
-          cancelButton: CupertinoActionSheetAction(
-            isDefaultAction: true,
-            onPressed: () => Navigator.pop(sheet),
-            child: const Text('Cancel'),
           ),
-        ),
-      );
-  return source?.call();
+        );
+    if (source == null) return null;
+    return await source();
+  } finally {
+    _pickFilesInFlight = false;
+  }
 }
 
 void showOdinHomeSnackBar(BuildContext context, String message) {
@@ -96,8 +114,26 @@ void showOdinHomeSnackBar(BuildContext context, String message) {
 }
 
 @RoutePage()
-class HomePage extends StatelessWidget {
+class HomePage extends StatefulWidget {
   const HomePage({super.key});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  Future<void> _onSend() async {
+    final pick = await pickFilesToSend(context);
+    if (pick == null || !mounted) return;
+    if (pick.errorMessage != null) {
+      showOdinHomeSnackBar(context, pick.errorMessage!);
+      return;
+    }
+    final files = pick.files;
+    if (files != null && files.isNotEmpty) {
+      locator<AppRouter>().push(UploadRoute(uploadFiles: files));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -115,8 +151,8 @@ class HomePage extends StatelessWidget {
           ),
         ),
         child: isMobileLayout(context)
-            ? _MobileBody(color: color)
-            : const _Body(),
+            ? _MobileBody(color: color, onSend: _onSend)
+            : _Body(onSend: _onSend),
       ),
     );
   }
@@ -125,7 +161,9 @@ class HomePage extends StatelessWidget {
 // ── Desktop layout (unchanged) ──────────────────────────────────────────────
 
 class _Body extends StatelessWidget {
-  const _Body();
+  const _Body({required this.onSend});
+
+  final VoidCallback onSend;
 
   @override
   Widget build(BuildContext context) {
@@ -138,7 +176,7 @@ class _Body extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.center,
           mainAxisSize: MainAxisSize.min,
           children: [
-            MainContainer(color: color),
+            MainContainer(color: color, onSend: onSend),
             54.toVerticalSizedBox,
             const OrDivider(),
             SecondaryButton(color: color),
@@ -198,22 +236,10 @@ class _DesktopPolicyStrip extends StatelessWidget {
 // ── Mobile layout ────────────────────────────────────────────────────────────
 
 class _MobileBody extends StatelessWidget {
-  const _MobileBody({required this.color});
+  const _MobileBody({required this.color, required this.onSend});
 
   final OColor color;
-
-  Future<void> _onSend(BuildContext context) async {
-    final pick = await pickFilesToSend(context);
-    if (pick == null || !context.mounted) return;
-    if (pick.errorMessage != null) {
-      showOdinHomeSnackBar(context, pick.errorMessage!);
-      return;
-    }
-    final files = pick.files;
-    if (files != null) {
-      locator<AppRouter>().push(UploadRoute(uploadFiles: files));
-    }
-  }
+  final VoidCallback onSend;
 
   void _onReceive() {
     locator<AppRouter>().push(DownloadRoute());
@@ -278,10 +304,7 @@ class _MobileBody extends StatelessWidget {
                     ),
                   ),
                   const Spacer(flex: 2),
-                  _MobilePrimaryButton(
-                    color: color,
-                    onPressed: () => _onSend(context),
-                  ),
+                  _MobilePrimaryButton(color: color, onPressed: onSend),
                   const SizedBox(height: 12),
                   _MobileSecondaryButton(color: color, onPressed: _onReceive),
                   const SizedBox(height: 10),

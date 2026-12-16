@@ -4,8 +4,9 @@
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
 
-# Odin picks files and photos on iOS, never audio. file_picker builds through
-# SwiftPM, which ignores these flags; they only matter for a CocoaPods build.
+# Photo library and camera use image_picker on iOS; file_picker is document-only.
+# SwiftPM ignores these flags; they only apply to a CocoaPods build.
+Pod::PICKER_MEDIA = false
 Pod::PICKER_AUDIO = false
 
 project 'Runner', {
