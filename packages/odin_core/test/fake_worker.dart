@@ -27,6 +27,7 @@ final class FakeWorker {
   /// Like the worker's `MIN_APP_VERSION`.
   String? minAppVersion;
   final ranges = <String?>[];
+  final partBodies = <(int, Uint8List)>[];
 
   int failCompleteNotFoundCount = 0;
 
@@ -282,10 +283,6 @@ final class FakeWorker {
         : token.ctSize - (token.partCount - 1) * partSize;
     final builder = BytesBuilder(copy: false);
     await req.forEach(builder.add);
-    if (failPart503Count > 0) {
-      failPart503Count--;
-      return _unavailable(req.response);
-    }
     if (req.contentLength != expected || builder.length != expected) {
       return _error(
         req.response,
@@ -295,9 +292,17 @@ final class FakeWorker {
     }
     final rec = records[id];
     if (rec == null) {
-      return _error(req.response, 400, 'part upload failed');
+      return _error(req.response, 404, 'not found');
+    }
+    if (rec.expiresAt != null) {
+      return _error(req.response, 400, 'upload already complete');
     }
     final bytes = builder.takeBytes();
+    partBodies.add((n, bytes));
+    if (failPart503Count > 0) {
+      failPart503Count--;
+      return _unavailable(req.response);
+    }
     final etag =
         'etag-$n-${bytes.fold<int>(0, (a, b) => (a * 31 + b) & 0xffffff)}';
     rec.parts[n] = (bytes, etag);
@@ -319,10 +324,6 @@ final class FakeWorker {
     if (parts is! List || parts.isEmpty) {
       return _error(req.response, 400, 'invalid parts');
     }
-    if (failComplete503Count > 0) {
-      failComplete503Count--;
-      return _unavailable(req.response);
-    }
     if (failCompleteNotFoundCount > 0) {
       failCompleteNotFoundCount--;
       return _error(req.response, 404, 'not found');
@@ -336,6 +337,10 @@ final class FakeWorker {
         'id': id,
         'expiresAt': rec.expiresAt!.toIso8601String(),
       });
+    }
+    if (failComplete503Count > 0) {
+      failComplete503Count--;
+      return _unavailable(req.response);
     }
     final blob = BytesBuilder(copy: false);
     for (final p in parts.cast<Map<String, dynamic>>()) {

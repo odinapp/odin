@@ -462,7 +462,9 @@ class OdinRepositoryImpl implements OdinRepository {
             break;
           }
           if (r.statusCode != 200) {
-            if (r.statusCode == 401) job.skipNotFoundRetry = true;
+            if (r.statusCode == 401 || r.statusCode == 404) {
+              job.skipNotFoundRetry = true;
+            }
             failure ??= _httpFailure(r);
           } else if (await _sourceChanged(job)) {
             failure ??= const OdinFailure(
@@ -1279,61 +1281,83 @@ Future<String?> _readErrorBody(
 String _withZipExt(String name) =>
     p.extension(name).toLowerCase() == '.zip' ? name : '$name.zip';
 
-/// Reads the End of Central Directory record (and the ZIP64 one, if present)
-/// and throws if the zip declares more than [maxShareEntries] entries, or more
-/// entries than its central directory can hold. Reads only the file's tail, so
-/// it costs the same for any entry count.
+/// Throws unless the zip at [zipPath] holds at most [maxShareEntries] entries.
+///
+/// It finds the central directory the way `ZipDirectory.read` will and counts
+/// its headers without building them, so a forged count, a spoofed EOCD or a
+/// stray ZIP64 locator can't make the two disagree. Odin writes no archive
+/// comment, so the EOCD must be the file's last 22 bytes.
 Future<void> checkZipEntryCount(String zipPath) async {
-  final raf = await File(zipPath).open();
+  final raf = File(zipPath).openSync();
   try {
-    final size = await raf.length();
-    final tailLen = min(size, 22 + 0xFFFF);
-    await raf.setPosition(size - tailLen);
-    final tail = await raf.read(tailLen);
-    final bd = ByteData.sublistView(tail);
-    var eocd = -1;
-    for (var i = tail.length - 22; i >= 0; i--) {
-      if (bd.getUint32(i, Endian.little) == 0x06054b50) {
-        eocd = i;
-        break;
+    final size = raf.lengthSync();
+    ArchiveException bad() =>
+        ArchiveException('Invalid or truncated zip archive');
+    ArchiveException tooMany() =>
+        ArchiveException('The archive holds more than $maxShareEntries files');
+    ByteData at(int pos, int len) {
+      raf.setPositionSync(pos);
+      final b = raf.readSync(len);
+      if (b.length != len) throw bad();
+      return ByteData.sublistView(b);
+    }
+
+    if (size < 22) throw bad();
+    final eocdAbs = size - 22;
+    final eocd = at(eocdAbs, 22);
+    // ZipDirectory takes the last signature starting 8 or more bytes before
+    // the end, so ours must be the only one there.
+    for (var i = 0; i <= 14; i++) {
+      if ((eocd.getUint32(i, Endian.little) == 0x06054b50) != (i == 0)) {
+        throw bad();
       }
     }
-    if (eocd < 0) throw ArchiveException('Invalid or truncated zip archive');
-    var count = bd.getUint16(eocd + 10, Endian.little);
-    var cdSize = bd.getUint32(eocd + 12, Endian.little);
-    if (count == 0xFFFF || cdSize == 0xFFFFFFFF) {
-      final eocdAbs = size - tailLen + eocd;
-      if (eocdAbs < 20) throw ArchiveException('Invalid zip64 locator');
-      await raf.setPosition(eocdAbs - 20);
-      final loc = ByteData.sublistView(await raf.read(20));
-      if (loc.lengthInBytes != 20 ||
-          loc.getUint32(0, Endian.little) != 0x07064b50) {
-        throw ArchiveException('Invalid zip64 locator');
+    if (eocd.getUint16(20, Endian.little) != 0) throw bad();
+    var count = eocd.getUint16(10, Endian.little);
+    var cdSize = eocd.getUint32(12, Endian.little);
+    var cdOffset = eocd.getUint32(16, Endian.little);
+    // Like ZipDirectory, a locator before the EOCD wins, sentinels or not.
+    if (eocdAbs >= 20) {
+      final loc = at(eocdAbs - 20, 20);
+      if (loc.getUint32(0, Endian.little) == 0x07064b50) {
+        final off = loc.getUint64(8, Endian.little);
+        if (off < 0 || off > eocdAbs - 20 - 56) throw bad();
+        final z = at(off, 56);
+        if (z.getUint32(0, Endian.little) != 0x06064b50) throw bad();
+        // getUint64 is signed, so a value past 2^63 reads as negative.
+        count = z.getUint64(32, Endian.little);
+        cdSize = z.getUint64(40, Endian.little);
+        cdOffset = z.getUint64(48, Endian.little);
       }
-      final off = loc.getUint64(8, Endian.little);
-      if (off < 0 || off > eocdAbs - 56) {
-        throw ArchiveException('Invalid zip64 locator');
-      }
-      await raf.setPosition(off);
-      final z = ByteData.sublistView(await raf.read(56));
-      if (z.lengthInBytes != 56 ||
-          z.getUint32(0, Endian.little) != 0x06064b50) {
-        throw ArchiveException('Invalid zip64 end of central directory');
-      }
-      count = z.getUint64(32, Endian.little);
-      cdSize = z.getUint64(40, Endian.little);
     }
-    if (count < 0 || count > maxShareEntries) {
-      throw ArchiveException(
-        'The archive holds more than $maxShareEntries files',
-      );
+    if (count > maxShareEntries) throw tooMany();
+    if (count < 0 ||
+        cdOffset < 0 ||
+        cdSize < 0 ||
+        cdOffset > size ||
+        cdSize > size - cdOffset) {
+      throw bad();
     }
-    // A central directory entry is at least 46 bytes.
-    if (cdSize < 0 || count * 46 > cdSize) {
-      throw ArchiveException('Invalid or truncated zip archive');
+    // ZipDirectory reads headers until the directory ends or a signature
+    // doesn't match; the declared count doesn't stop it.
+    var n = 0;
+    for (var pos = cdOffset; pos < cdOffset + cdSize;) {
+      raf.setPositionSync(pos);
+      final h = raf.readSync(46);
+      if (h.length < 4) break;
+      final hd = ByteData.sublistView(h);
+      if (hd.getUint32(0, Endian.little) != 0x02014b50) break;
+      if (h.length < 46) throw bad();
+      if (++n > maxShareEntries) throw tooMany();
+      pos +=
+          46 +
+          hd.getUint16(28, Endian.little) +
+          hd.getUint16(30, Endian.little) +
+          hd.getUint16(32, Endian.little);
     }
+    if (n != count) throw bad();
   } finally {
-    await raf.close();
+    raf.closeSync();
   }
 }
 
