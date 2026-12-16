@@ -1,0 +1,33 @@
+# Local-only swarm config. No routes, no real ids: wrangler dev --local only.
+name = "odin-swarm-real"
+main = "../../odin-worker/src/index.ts"
+compatibility_date = "2025-03-24"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "../../odin-worker/public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[r2_buckets]]
+binding = "R2_BUCKET"
+bucket_name = "swarm-local"
+
+[[kv_namespaces]]
+binding = "KV_METADATA"
+id = "swarm-local"
+
+[[ratelimits]]
+name = "RL_INIT"
+namespace_id = "1001"
+simple = { limit = 5, period = 60 }
+
+[[ratelimits]]
+name = "RL_READ"
+namespace_id = "1002"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "RL_PART"
+namespace_id = "1003"
+simple = { limit = 1200, period = 60 }

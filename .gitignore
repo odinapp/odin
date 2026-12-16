@@ -74,3 +74,9 @@ macos/GoogleService-Info.plist
 !.env.example
 AuthKey.p8
 .impeccable/
+
+# Swarm harness local state
+tool/swarm/.dev.vars
+tool/swarm/.state/
+tool/swarm/out/
+tool/swarm/dart/.dart_tool/
