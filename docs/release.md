@@ -64,3 +64,22 @@ make release-selftest        # offline self-check of tool/release
 The upload, submit and publish commands are in the skill. Failure modes and fixes are in
 `.claude/skills/odin-release/references/troubleshooting.md`. To prove a change works before you release,
 use `/verify-odin` (`.claude/skills/verify-odin/SKILL.md`).
+
+## Abuse reports and takedowns
+
+Reports come from the app's "Report" button and the receive page's "Report this file" link. They are KV records (`report:<id>:...`) kept 90 days. There is no admin endpoint; use the scripts in `tool/admin/` from the repo root. They run `wrangler` against production. Add `--local` to test against `wrangler dev` storage.
+
+```bash
+tool/admin/reports.sh                          # newest first: time, id, reason, country, details, contact, link
+tool/admin/takedown.sh <id | link | code>      # dry run: shows the R2 key and what it would delete
+tool/admin/takedown.sh <id | link | code> --confirm
+```
+
+- Reports with a `link` include the key, so you can open the file in the app or browser to review it. Treat that output as private.
+- A takedown deletes the R2 object and then the KV record, so `GET /api/v3/files/<id>` returns 404 right away. Reports about it stay until they expire.
+- For an unfinished upload, wrangler cannot abort the multipart upload. Deleting the record is enough: the bucket's lifecycle rule clears the leftover parts after a day.
+- Set `REPORT_WEBHOOK_URL` (`npx wrangler secret put REPORT_WEBHOOK_URL`) to get a Discord or Slack ping with the id, reason and country for each report.
+
+### Raising the minimum app version
+
+Set `MIN_APP_VERSION = "2.0.2"` under `[vars]` in `odin-worker/wrangler.toml` and run `npx wrangler deploy`. Apps below it get 426 on upload and a full-screen "Update Odin" page. The app also checks the config at launch, so it blocks without waiting for an upload. Raise it only after the new version is live in both stores. Remove the line (and redeploy) to lift the floor. The CLI is never blocked.

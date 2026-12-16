@@ -12,13 +12,14 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 
 | Method | Path | Auth | Body / response |
 |--------|------|------|-----------------|
-| `POST` | `/api/v3/uploads` | `RL_INIT` + tier | `{ctSize, expiryDays, salt, manifest}` → `{id, ownerSecret, uploadToken, partSize, partCount}` |
+| `POST` | `/api/v3/uploads` | `RL_INIT` + tier | `{ctSize, expiryDays, salt, manifest}` → `{id, ownerSecret, uploadToken, partSize, partCount}`. 426 `{error: "update_required", minAppVersion}` when `X-App-Version` is below `MIN_APP_VERSION` |
+| `POST` | `/api/v3/reports` | `RL_INIT` | `{id, reason, details?, contact?, link?}` (at most 8 KB) → 202 `{ok: true}`. 400 bad input, 404 unknown or expired file |
 | `PUT` | `/api/v3/uploads/:id/parts/:n` | `Bearer <uploadToken>` | Raw part bytes with an exact `Content-Length` → `{n, etag}` |
 | `POST` | `/api/v3/uploads/:id/complete` | `Bearer <uploadToken>` | `{parts: [{n, etag}]}` → `{id, expiresAt}` |
 | `DELETE` | `/api/v3/uploads/:id` | `RL_READ` + `Bearer <ownerSecret>` | Aborts an upload or deletes a file → 204 |
 | `GET` | `/api/v3/files/:id` | `RL_READ` | `{v: 3, salt, manifest, ctSize, expiresAt}` |
 | `GET` | `/api/v3/files/:id/payload` | `RL_READ` | Ciphertext. One `Range` → 206 with `Content-Range`. `Cache-Control: no-store` |
-| `GET` | `/api/v3/config` | none | `{tiers, chunkSize, partSize}` |
+| `GET` | `/api/v3/config` | none | `{tiers, chunkSize, partSize, minAppVersion}` (`minAppVersion` is `null` when unset) |
 | `GET` | `/d/:id` | none | The receive page (`public/receive.html`). 404 unless `:id` is 8 letters or digits |
 | `GET`, `HEAD` | `/privacy` | none | The privacy policy (`public/privacy.html`), with the same headers as the receive page |
 | `GET` | `/receive.js`, `/receive.css`, `/odin-v3.js` | none | The page's script, style and decrypter. Nothing else in `public/` is served |
@@ -45,6 +46,12 @@ The page is sent with `Content-Security-Policy: default-src 'none'; script-src '
 `ANDROID_CERT_SHA256` is a comma-separated list of 32-byte SHA-256 cert fingerprints (`AA:BB:...`, 64-char hex, or with an optional `SHA256:` prefix): the upload key and the Play App Signing key. Entries are normalized to uppercase colon-separated pairs, deduplicated, and invalid entries are dropped; `/.well-known/assetlinks.json` returns 404 when no valid fingerprints remain. Set it under `[vars]` in `wrangler.toml`, or in `.dev.vars` for `wrangler dev`.
 
 Tiers are in `src/lib/tier.ts`. Every upload is `free` (100 MiB, 1 day) until paid tiers exist.
+
+## Reports and forced update
+
+- **Reports.** `reason` is `illegal`, `csam`, `malware`, `copyright`, `harassment` or `other`. `details` is at most 1000 characters, `contact` 200, `link` 300. `link` is the full share link or code with its key, sent only when the reporter opts in so the owner can open the file. Each report is stored in KV as `report:<id>:<ms>-<random>` with a 90-day expiry: `{id, reason, details, contact, link, at, country}`. The IP is never stored. List them with `tool/admin/reports.sh` and remove a file with `tool/admin/takedown.sh` (dry run by default; see `docs/release.md`).
+- **`REPORT_WEBHOOK_URL`** (optional): a Discord or Slack incoming-webhook URL. Each report posts `{"content": ..., "text": ...}` with the file id, reason and country only (never `link`, `contact` or `details`). Failures are ignored. Treat the URL as a secret: `npx wrangler secret put REPORT_WEBHOOK_URL`.
+- **`MIN_APP_VERSION`** (optional, semver such as `2.0.1`, set under `[vars]`): apps whose `X-App-Version` (`2.0.1` or `2.0.1+9`) is lower get 426 on `POST /api/v3/uploads` and show an "Update Odin" page. A missing or unparseable header, such as the CLI's `odin-cli/...`, is never blocked. Unset means no minimum. The comparison is `src/lib/version.ts`.
 
 ## Expiry
 
