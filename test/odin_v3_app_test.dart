@@ -2503,6 +2503,92 @@ void main() {
       },
     );
 
+    test(
+      'sweepOldFiles prunes nested and emptied old folders on a real clock without following symlinks',
+      () async {
+        final dir = tempDir('odin_sweep_real_clock_');
+        final externalOld = tempDir('odin_sweep_external_');
+        final nestedParent = Directory('${dir.path}/a');
+        final nestedChild = Directory('${dir.path}/a/b')
+          ..createSync(recursive: true);
+        final emptiedDir = Directory('${dir.path}/d')..createSync();
+        final oldFile = File('${emptiedDir.path}/old.bin')..createSync();
+        final freshDir = Directory('${dir.path}/fresh')..createSync();
+        final ancientInFresh = File('${freshDir.path}/ancient.bin')
+          ..createSync()
+          ..setLastModifiedSync(DateTime(2020));
+        final linkOut = Link('${dir.path}/link_out')
+          ..createSync(externalOld.path);
+        final holder = Directory('${dir.path}/holder')..createSync();
+        final dangling = Link('${holder.path}/dangling')
+          ..createSync('${dir.path}/does_not_exist');
+
+        final touch = Process.runSync('touch', [
+          '-t',
+          '202001010000',
+          nestedChild.path,
+          nestedParent.path,
+          oldFile.path,
+          emptiedDir.path,
+          externalOld.path,
+          holder.path,
+        ]);
+        expect(touch.exitCode, 0, reason: '${touch.stderr}');
+
+        expect(await sweepOldFiles(dir), 2);
+        expect(nestedChild.existsSync(), isFalse);
+        expect(
+          nestedParent.existsSync(),
+          isFalse,
+          reason: 'deleting child dir must not hide old parent mtime',
+        );
+        expect(oldFile.existsSync(), isFalse);
+        expect(
+          emptiedDir.existsSync(),
+          isFalse,
+          reason: 'deleting old file must not hide old parent mtime',
+        );
+        expect(ancientInFresh.existsSync(), isFalse);
+        expect(
+          freshDir.existsSync(),
+          isTrue,
+          reason: 'fresh folder stays even after its old file is swept',
+        );
+        expect(externalOld.existsSync(), isTrue, reason: 'never follow links');
+        expect(linkOut.existsSync(), isTrue);
+        expect(holder.existsSync(), isTrue, reason: 'broken symlink stays');
+        expect(
+          FileSystemEntity.typeSync(dangling.path, followLinks: false),
+          FileSystemEntityType.link,
+        );
+        expect(dir.existsSync(), isTrue, reason: 'the root stays');
+
+        // A symlinked root keeps both the link and target while pruning inside.
+        final realRoot = tempDir('odin_sweep_real_root_');
+        final oldSub = Directory('${realRoot.path}/old_sub')..createSync();
+        final touchSub = Process.runSync('touch', [
+          '-t',
+          '202001010000',
+          oldSub.path,
+        ]);
+        expect(touchSub.exitCode, 0, reason: '${touchSub.stderr}');
+        final linkParent = tempDir('odin_sweep_link_parent_');
+        final linkRoot = Link('${linkParent.path}/root_link')
+          ..createSync(realRoot.path);
+
+        await sweepOldFiles(Directory(linkRoot.path));
+        expect(oldSub.existsSync(), isFalse);
+        expect(realRoot.existsSync(), isTrue);
+        expect(
+          FileSystemEntity.typeSync(linkRoot.path, followLinks: false),
+          FileSystemEntityType.link,
+        );
+      },
+      skip: Platform.isWindows
+          ? 'uses POSIX touch -t for directory mtime'
+          : null,
+    );
+
     test('isCachedCopy only matches files inside a copy root', () {
       const roots = ['/data/cache/file_picker', '/data/cache/shared'];
       const direct = ['/var/mobile/app/tmp'];

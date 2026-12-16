@@ -21,7 +21,8 @@ Future<int> sweepOldFiles(
 }) async {
   final cutoff = (now ?? DateTime.now()).subtract(maxAge);
   var deleted = 0;
-  final subdirs = <Directory>[];
+  final oldSubdirs = <Directory>[];
+  final touchedParents = <String>{};
   try {
     if (!await dir.exists()) return 0;
     await for (final entity in dir.list(
@@ -30,26 +31,44 @@ Future<int> sweepOldFiles(
     )) {
       // Only recursive sweeps own their subfolders; the shared folders swept
       // flat (Downloads, temp) hold the user's and the system's own folders.
-      if (recursive && entity is Directory) subdirs.add(entity);
+      if (recursive && entity is Directory) {
+        final stat = await entity.stat();
+        if (stat.type == FileSystemEntityType.directory &&
+            stat.modified.isBefore(cutoff)) {
+          oldSubdirs.add(entity);
+        }
+      }
       if (entity is! File || (where != null && !where(entity))) continue;
       try {
         if ((await entity.lastModified()).isBefore(cutoff)) {
           await entity.delete();
           deleted++;
+          if (recursive) touchedParents.add(p.normalize(entity.parent.path));
         }
       } on FileSystemException {
         // Gone or locked; the next sweep tries again.
       }
     }
-    // Deepest first, so a parent is empty once its children are gone. The
-    // age check keeps a folder a picker just created. Deleting a file
-    // updates its folder's time, so that folder goes on a later sweep.
-    subdirs.sort((a, b) => b.path.length.compareTo(a.path.length));
-    for (final sub in subdirs) {
+    // Deepest first, so a parent is empty once its children are gone.
+    // Deleting a child updates its parent's mtime, so only untouched folders
+    // are re-checked for age before deleting.
+    oldSubdirs.sort((a, b) => b.path.length.compareTo(a.path.length));
+    for (final sub in oldSubdirs) {
       try {
-        if ((await sub.stat()).modified.isBefore(cutoff) &&
-            await sub.list().isEmpty) {
+        if (await FileSystemEntity.type(sub.path, followLinks: false) !=
+            FileSystemEntityType.directory) {
+          continue;
+        }
+        if (!touchedParents.contains(p.normalize(sub.path))) {
+          final stat = await sub.stat();
+          if (stat.type != FileSystemEntityType.directory ||
+              !stat.modified.isBefore(cutoff)) {
+            continue;
+          }
+        }
+        if (await sub.list(followLinks: false).isEmpty) {
           await sub.delete();
+          touchedParents.add(p.normalize(sub.parent.path));
         }
       } on FileSystemException {
         // Not empty yet or locked; the next sweep tries again.

@@ -136,6 +136,21 @@ void main() {
       expect(Directory(outDir()).listSync().map((e) => p.basename(e.path)), [
         'Odin files',
       ], reason: 'no .odin-part left behind');
+
+      // Repeated downloads collide cleanly with the space in "Odin files".
+      final again = ok(await repo.download(up.code, outDir()));
+      expect(again.extracted, isTrue);
+      expect(p.basename(again.path), 'Odin files (1)');
+
+      final zip1 = ok(
+        await repo.download(up.code, outDir(), autoExtract: false),
+      );
+      final zip2 = ok(
+        await repo.download(up.code, outDir(), autoExtract: false),
+      );
+      expect(zip1.extracted, isFalse);
+      expect(p.basename(zip1.path), 'Odin files.zip');
+      expect(p.basename(zip2.path), 'Odin files (1).zip');
     });
   });
 
