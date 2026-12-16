@@ -1,12 +1,11 @@
 # Uncomment this line to define a global platform for your project
-# platform :ios, '13.0'
+# platform :ios, '15.0'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
 
-# Odin only uses file/document picking on iOS. Disable the file_picker
-# media/audio picker code paths so the app binary doesn't reference
-# Photos / media-library APIs that would force unrelated privacy strings.
+# Photo library and camera use image_picker on iOS; file_picker is document-only.
+# SwiftPM ignores these flags; they only apply to a CocoaPods build.
 Pod::PICKER_MEDIA = false
 Pod::PICKER_AUDIO = false
 
