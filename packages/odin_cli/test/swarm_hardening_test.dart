@@ -386,6 +386,7 @@ void main() {
         File? capturedZip;
         Directory? capturedDir;
         var existedDuringInit = false;
+        var serverId = 'K7QM3XPA';
         var initCalls = 0;
         var putCalls = 0;
         var deleteCalls = 0;
@@ -408,6 +409,7 @@ void main() {
                   jsonDecode(await utf8.decodeStream(req))
                       as Map<String, dynamic>;
               final ctSize = body['ctSize'] as int;
+              serverId = body['id'] as String? ?? serverId;
 
               for (final entity in Directory.systemTemp.listSync()) {
                 if (entity is! Directory) continue;
@@ -440,7 +442,7 @@ void main() {
                 ..headers.contentType = ContentType.json
                 ..write(
                   jsonEncode(<String, Object>{
-                    'id': 'K7QM3XPA',
+                    'id': serverId,
                     'ownerSecret': 'OWNERSECRET1234567890ABCDEFGHJKL',
                     'uploadToken': 'UPLOADTOKEN1234567890ABCDEFGHJKL',
                     'partSize': partSize,
@@ -451,7 +453,7 @@ void main() {
               return;
             }
 
-            if (path.startsWith('/api/v3/uploads/K7QM3XPA/parts/') &&
+            if (path.startsWith('/api/v3/uploads/$serverId/parts/') &&
                 req.method == 'PUT') {
               putCalls++;
               await req.drain<void>();
@@ -465,7 +467,7 @@ void main() {
               return;
             }
 
-            if (path == '/api/v3/uploads/K7QM3XPA' && req.method == 'DELETE') {
+            if (path == '/api/v3/uploads/$serverId' && req.method == 'DELETE') {
               deleteCalls++;
               await req.drain<void>();
               res
