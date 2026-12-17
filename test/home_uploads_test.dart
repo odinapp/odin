@@ -14,6 +14,7 @@ import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const _mib = 1024 * 1024;
 
@@ -121,6 +122,7 @@ void main() {
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
+    SharedPreferences.setMockInitialValues({});
     router = _Router();
     notifier = OdinNotifier();
     locator.registerSingleton<EnvironmentService>(
@@ -176,7 +178,9 @@ void main() {
     // Tapping a finished row reopens the link, QR and the full code.
     await tester.tap(find.text('Holiday.\u2060zip'));
     await tester.pumpAndSettle();
-    expect(find.text('LINK'), findsOneWidget);
+    expect(find.text('Share link'), findsOneWidget);
+    expect(find.text('Copy link'), findsOneWidget);
+    expect(find.bySemanticsLabel('QR code of the share link'), findsOneWidget);
     expect(find.text(done.code!.typed), findsOneWidget);
   });
 

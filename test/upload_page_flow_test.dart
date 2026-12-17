@@ -344,7 +344,8 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
 
       expect(find.text('Uploading…'), findsNothing);
-      await tester.tapAt(const Offset(20, 20)); // The paywall's barrier.
+      // The sheet fills a phone screen, so decline with its Close button.
+      await tester.tap(find.byTooltip('Close'));
       await tester.pump(const Duration(seconds: 1));
       await tester.pump(const Duration(seconds: 1));
 

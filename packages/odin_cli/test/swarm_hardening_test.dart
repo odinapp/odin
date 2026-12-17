@@ -226,13 +226,7 @@ void main() {
       err: err,
     );
     expect(code, 66);
-    expect(
-      err.toString(),
-      contains(
-        'Odin can send up to 10,000 files at once. Zip the folder first, '
-        'then send the zip.',
-      ),
-    );
+    expect(err.toString(), contains(tooManyFilesMessage));
   });
 
   test('downloadDone says when the .zip was kept', () {
@@ -511,7 +505,8 @@ void main() {
         expect(exit, 1);
         expect(err.toString(), contains('part failed'));
         expect(initCalls, 1);
-        expect(putCalls, 1);
+        // A 5xx part is retried (5 tries in all) before the upload gives up.
+        expect(putCalls, 5);
         expect(deleteCalls, 1);
         expect(existedDuringInit, isTrue);
         expect(capturedZip, isNotNull);
