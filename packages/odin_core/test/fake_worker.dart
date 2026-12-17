@@ -37,6 +37,14 @@ final class FakeWorker {
   /// Next N part PUTs / completes answer 503 with `Retry-After: 2`.
   int failPart503Count = 0;
   int failComplete503Count = 0;
+
+  /// Next N part PUTs lose their connection before any response.
+  int dropPartCount = 0;
+
+  /// Next N payload GETs end cleanly (chunked, no error) after
+  /// [truncatePayloadAt] bytes, as a proxy that cuts a stream short would.
+  int truncatePayloadCount = 0;
+  int truncatePayloadAt = 0;
   int failDeleteNotFoundCount = 0;
   int failPayloadNotFoundCount = 0;
   bool ignoreRange = false;
@@ -133,16 +141,22 @@ final class FakeWorker {
         return await _init(req);
       }
       m = RegExp(
-        r'^/api/v3/uploads/([0-9A-Z]{8})/parts/(\d+)$',
+        r'^/api/v3/uploads/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)/parts/(\d+)$',
       ).firstMatch(path);
       if (m != null && req.method == 'PUT') {
         return await _part(req, m[1]!, int.parse(m[2]!));
       }
-      m = RegExp(r'^/api/v3/uploads/([0-9A-Z]{8})/complete$').firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/uploads/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)/complete$',
+      ).firstMatch(path);
       if (m != null && req.method == 'POST') return await _complete(req, m[1]!);
-      m = RegExp(r'^/api/v3/uploads/([0-9A-Z]{8})$').firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/uploads/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$',
+      ).firstMatch(path);
       if (m != null && req.method == 'DELETE') return _delete(req, m[1]!);
-      m = RegExp(r'^/api/v3/files/([0-9A-Z]{8})$').firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/files/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$',
+      ).firstMatch(path);
       if (m != null && req.method == 'GET') {
         if (infoOverrides.containsKey(m[1]!)) {
           return _json(res, 200, infoOverrides[m[1]!]!);
@@ -157,7 +171,9 @@ final class FakeWorker {
           'expiresAt': rec.expiresAt!.toIso8601String(),
         });
       }
-      m = RegExp(r'^/api/v3/files/([0-9A-Z]{8})/payload$').firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/files/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)/payload$',
+      ).firstMatch(path);
       if (m != null && req.method == 'GET') return await _payload(req, m[1]!);
       return _error(res, 404, 'not found');
     } on Object catch (e) {
@@ -207,7 +223,7 @@ final class FakeWorker {
     if (body == null) return;
     final id = body['id'];
     const reasons = ReportReason.values;
-    if (id is! String || !RegExp(r'^[0-9A-Z]{8}$').hasMatch(id)) {
+    if (id is! String || !RegExp(r'^[0-9A-Z]{8}([0-9A-Z]{8})?$').hasMatch(id)) {
       return _error(req.response, 400, 'invalid id');
     }
     if (!reasons.any((r) => r.name == body['reason'])) {
@@ -242,7 +258,15 @@ final class FakeWorker {
     if (body['expiryDays'] != 1) {
       return _error(req.response, 400, 'expiryDays not allowed for tier');
     }
-    final id = _token(8);
+    final asked = body['id'];
+    if (asked != null &&
+        (asked is! String || !RegExp(r'^[0-9A-Z]{16}$').hasMatch(asked))) {
+      return _error(req.response, 400, 'invalid id');
+    }
+    if (asked != null && records.containsKey(asked)) {
+      return _error(req.response, 409, 'id taken');
+    }
+    final id = asked as String? ?? _token(8);
     final partCount = partCountFor(ctSize);
     final uploadToken = _token(40);
     final rec = records[id] = _Record(
@@ -275,6 +299,11 @@ final class FakeWorker {
         _bearer(req) != token.uploadToken) {
       await req.drain<void>();
       return _error(req.response, 401, 'invalid upload token');
+    }
+    if (dropPartCount > 0) {
+      dropPartCount--;
+      (await req.response.detachSocket(writeHeaders: false)).destroy();
+      return;
     }
     if (n < 1 || n > token.partCount) {
       await req.drain<void>();
@@ -420,12 +449,18 @@ final class FakeWorker {
         );
       }
     }
-    res.contentLength = blob.length - start;
+    var stop = blob.length;
+    if (truncatePayloadCount > 0) {
+      truncatePayloadCount--;
+      stop = min(start + truncatePayloadAt, blob.length);
+    } else {
+      res.contentLength = blob.length - start;
+    }
     lastPayloadAborted = false;
     lastPayloadBytesSent = 0;
     try {
-      for (var at = start; at < blob.length; at += 256 * 1024) {
-        final end = min(at + 256 * 1024, blob.length);
+      for (var at = start; at < stop; at += 256 * 1024) {
+        final end = min(at + 256 * 1024, stop);
         res.add(Uint8List.sublistView(blob, at, end));
         await res.flush();
         lastPayloadBytesSent += end - at;

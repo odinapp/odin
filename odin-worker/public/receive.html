@@ -5,22 +5,31 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#151515">
   <title>Receive files · Odin</title>
+  <!-- Fixed text only: the server never sees the secret, and link previews must not show a file name. -->
+  <meta name="description" content="Someone sent you files with Odin. They are private and end-to-end encrypted. Open the link to download them.">
+  <meta property="og:site_name" content="Odin">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Someone sent you files with Odin">
+  <meta property="og:description" content="Private and end-to-end encrypted. Open the link to download them.">
+  <meta name="twitter:card" content="summary">
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/receive.css">
+  <script src="/argon2.js"></script>
   <script type="module" src="/receive.js"></script>
 </head>
 <body>
   <main>
     <p class="brand">Odin</p>
     <h1>Receive files</h1>
-    <p class="lede">Your files are decrypted in this browser. The key in your link never reaches our server.</p>
+    <p class="lede">Someone sent you files. They are encrypted, and only this browser can unlock them. The key in your link never reaches our server.</p>
 
     <form id="code-form" hidden>
-      <label for="code">Link or code</label>
+      <label for="code">Paste the link or type the 5 words</label>
       <div class="row">
-        <input id="code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
-               placeholder="K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV" aria-describedby="status">
+        <input id="code" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
+               enterkeyhint="go" placeholder="tiger taco squad bunch latch" aria-describedby="status">
         <button type="submit" class="primary">Open</button>
       </div>
     </form>
@@ -30,7 +39,21 @@
       <p id="meta" class="muted"></p>
       <ul id="files"></ul>
       <p id="expiry" class="muted"></p>
-      <button id="download" type="button" class="primary">Download</button>
+      <p id="note" class="note" hidden></p>
+      <button id="download" type="button" class="primary wide">Download</button>
+      <div id="progress-row" hidden>
+        <progress id="progress" max="1" value="0" aria-label="Download progress"></progress>
+        <div class="row between">
+          <span id="progress-text" class="muted"></span>
+          <button id="cancel" type="button" class="link">Cancel</button>
+        </div>
+      </div>
+      <div id="apps" class="apps">
+        <a id="open-app" class="button" href="#" target="_blank" rel="noopener" hidden>Open in the Odin app</a>
+        <a id="get-app" class="button" href="#" target="_blank" rel="noopener" hidden>Get the Odin app</a>
+        <button id="copy-link" type="button" class="button">Copy link</button>
+      </div>
+      <input id="link-out" type="text" readonly aria-label="Link to these files" hidden>
       <button id="report-open" type="button" class="link report-link" aria-expanded="false" aria-controls="report-form">Report this file</button>
       <form id="report-form" hidden>
         <h3>Report this file</h3>
@@ -48,23 +71,18 @@
         <textarea id="report-details" maxlength="1000" rows="3"></textarea>
         <label for="report-contact">Your email (optional)</label>
         <input id="report-contact" type="email" maxlength="200" autocomplete="email" class="plain">
-        <label class="check"><input id="report-key" type="checkbox" checked> Include the key so Odin can review the file</label>
+        <label class="check"><input id="report-key" type="checkbox" checked aria-describedby="report-key-help"> Include the link</label>
+        <p id="report-key-help" class="muted help">Lets Odin open the file to check it. Without it we can't see what's inside.</p>
         <div class="row">
           <button id="report-send" type="submit" class="primary">Send report</button>
           <button id="report-cancel" type="button" class="link">Cancel</button>
         </div>
         <p id="report-status" role="status" aria-live="polite"></p>
       </form>
-      <div id="progress-row" hidden>
-        <progress id="progress" max="1" value="0" aria-label="Download progress"></progress>
-        <div class="row between">
-          <span id="progress-text" class="muted"></span>
-          <button id="cancel" type="button" class="link">Cancel</button>
-        </div>
-      </div>
     </section>
 
     <p id="status" role="status" aria-live="polite"></p>
+    <button id="retry" type="button" class="primary" hidden>Try again</button>
     <noscript><p class="error">This page needs JavaScript to decrypt your files. You can also use the Odin app.</p></noscript>
   </main>
 </body>

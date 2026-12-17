@@ -7,6 +7,8 @@ class FailedBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final notifier = Provider.of<OdinNotifier>(context);
+    final failure = notifier.uploadFailure;
     return ClipRRect(
       borderRadius: BorderRadius.circular(20.toAutoScaledWidth),
       child: Container(
@@ -16,97 +18,207 @@ class FailedBody extends StatelessWidget {
           color: color.cardOnBackground,
           borderRadius: BorderRadius.circular(20.toAutoScaledWidth),
         ),
-        child: _FailureContent(color: color),
+        child: _ScrollFill(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Spacer(),
+              Image.asset(
+                oImage.faliure,
+                width: 160.toAutoScaledWidth,
+                height: 160.toAutoScaledHeight,
+                excludeFromSemantics: true,
+              ),
+              const SizedBox(height: 16),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  uploadFailureTitle(failure),
+                  textAlign: TextAlign.center,
+                  style: color.textStyle(
+                    color: color.secondary,
+                    fontSize: 36.toAutoScaledFont,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+              ),
+              _InfoText(
+                color: color,
+                text: uploadFailureMessage(
+                  failure,
+                  percent: notifier.progressPercentage,
+                  bytes: notifier.selectedFilesSize,
+                ),
+                center: true,
+              ),
+              const Spacer(),
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: _FailureActions(color: color),
+                ),
+              ),
+              const Spacer(),
+            ],
+          ),
+        ),
       ),
     );
   }
 }
 
-class _FailureContent extends StatelessWidget {
-  const _FailureContent({required this.color});
+/// Try again (or See Odin Pro) and Back to home, for the failure screens.
+class _FailureActions extends StatelessWidget {
+  const _FailureActions({required this.color});
 
   final OColor color;
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const Spacer(),
-        Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: EdgeInsets.symmetric(vertical: 34.0.toAutoScaledHeight),
-              child: Image.asset(
-                oImage.faliure,
-                width: 264.toAutoScaledWidth,
-                height: 264.toAutoScaledHeight,
+    final notifier = Provider.of<OdinNotifier>(context);
+    final failure = notifier.uploadFailure;
+    final canRetry = uploadCanRetry(failure);
+    final offerPro =
+        failure?.reason == core.OdinFailureReason.tooLarge && _canBuyPro();
+    final primary = canRetry || offerPro;
+
+    Widget button(String label, VoidCallback onPressed, {bool main = false}) =>
+        SizedBox(
+          width: double.infinity,
+          height: 52,
+          child: ElevatedButton(
+            onPressed: onPressed,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: main ? color.primary : color.cardOnBackground,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
               ),
+              elevation: 0,
             ),
-            _InfoText(
-              color: color,
-              text: uploadFailureMessage(
-                Provider.of<OdinNotifier>(context).uploadFailure,
-              ),
-              center: true,
-            ),
-          ],
-        ),
-        const Spacer(),
-        Center(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              minWidth: 354.toAutoScaledWidth,
-              minHeight: 96.toAutoScaledHeight,
-              maxWidth: 960.toAutoScaledWidth,
-            ),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: const Color(0xFF242424),
-                borderRadius: BorderRadius.circular(20.toAutoScaledWidth),
-              ),
-              child: TextButton(
-                onPressed: () => locator<AppRouter>().pop(),
-                style: ButtonStyle(
-                  overlayColor: WidgetStateProperty.all(Colors.transparent),
-                  padding: WidgetStateProperty.all(
-                    EdgeInsets.symmetric(horizontal: 32.toAutoScaledWidth),
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    SvgPicture.asset(
-                      oImage.arrowLeft,
-                      width: 16.toAutoScaledWidth,
-                      height: 16.toAutoScaledHeight,
-                    ),
-                    16.toAutoScaledWidth.toHorizontalSizedBox,
-                    Flexible(
-                      child: Text(
-                        'Back to home',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: color.textStyle(
-                          color: color.secondaryOnBackground,
-                          fontSize: 28.toAutoScaledFont,
-                          fontWeight: FontWeight.w800,
-                          height: 34.toAutoScaledFont / 28.toAutoScaledFont,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+            child: Text(
+              label,
+              style: GoogleFonts.inter(
+                color: main ? Colors.white : color.secondary,
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
               ),
             ),
           ),
-        ),
-        const Spacer(),
+        );
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (canRetry) ...[
+          button('Try again', () {
+            // A second tap before the screen changes must not start twice.
+            if (notifier.apiStatus != ApiStatus.failed) return;
+            unawaited(notifier.retryUpload());
+          }, main: true),
+          const SizedBox(height: 12),
+        ],
+        if (offerPro) ...[
+          button('See Odin Pro', () async {
+            final bought = await showPaywall(
+              context,
+              neededBytes: notifier.selectedFilesSize,
+            );
+            if (bought && notifier.apiStatus == ApiStatus.failed) {
+              unawaited(notifier.retryUpload());
+            }
+          }, main: true),
+          const SizedBox(height: 12),
+        ],
+        button('Back to home', () => _leave(context), main: !primary),
       ],
     );
   }
+}
+
+bool _canBuyPro() =>
+    locator.isRegistered<BillingService>() &&
+    locator<BillingService>().isAvailable &&
+    !locator<BillingService>().tier.isPaid;
+
+SharingTier _uploadTier() => locator.isRegistered<BillingService>()
+    ? locator<BillingService>().tier
+    : SharingPolicy.free;
+
+/// Failures that sending the same files again cannot fix.
+bool uploadCanRetry(core.OdinFailure? failure) => switch (failure?.reason) {
+  core.OdinFailureReason.notFound ||
+  core.OdinFailureReason.sourceChanged ||
+  core.OdinFailureReason.sourceMissing ||
+  core.OdinFailureReason.tooLarge ||
+  core.OdinFailureReason.invalidRequest ||
+  core.OdinFailureReason.tooManyFiles ||
+  core.OdinFailureReason.corrupted ||
+  core.OdinFailureReason.updateRequired ||
+  core.OdinFailureReason.wrongCode => false,
+  _ => true,
+};
+
+String uploadFailureTitle(core.OdinFailure? failure) {
+  if (failure?.reason == core.OdinFailureReason.tooLarge) {
+    return _uploadTier().isPaid ? 'Too big' : 'Too big for free';
+  }
+  return uploadCanRetry(failure) ? 'Upload stopped' : 'Upload failed';
+}
+
+final _fileGone = RegExp(
+  r'no such file|not found|PathNotFound|errno = 2\b',
+  caseSensitive: false,
+);
+final _diskFull = RegExp(
+  r'no space left|ENOSPC|errno = 28\b|disk full',
+  caseSensitive: false,
+);
+
+/// Plain-language reason an upload stopped. [percent] is how far it got,
+/// [bytes] the size of the files.
+String uploadFailureMessage(
+  core.OdinFailure? failure, {
+  int percent = 0,
+  int bytes = 0,
+}) {
+  final saved = percent > 0 ? ' Your upload is saved at $percent%.' : '';
+  final detail = failure?.message ?? '';
+  return switch (failure?.reason) {
+    core.OdinFailureReason.cancelled =>
+      'Upload paused. You can resume it from Your uploads.',
+    core.OdinFailureReason.tooLarge =>
+      _uploadTier().isPaid || bytes <= 0
+          ? 'That is over the ${_uploadTier().maxLabel} limit. Choose fewer '
+                'files.'
+          : 'That is ${formatBytes(bytes, 0)}. Free sends up to '
+                '${SharingPolicy.free.maxLabel}. Choose fewer files or get '
+                'Pro.',
+    core.OdinFailureReason.billingUnavailable =>
+      "Couldn't check your Odin Pro subscription. Try again in a moment.",
+    core.OdinFailureReason.rateLimited =>
+      'Too many uploads from this network. Wait a minute and try again.',
+    core.OdinFailureReason.sourceChanged =>
+      'A file changed during the upload. Send it again.',
+    core.OdinFailureReason.tooManyFiles => core.tooManyFilesMessage,
+    core.OdinFailureReason.notFound =>
+      'This upload expired. Send the files again.',
+    core.OdinFailureReason.sourceMissing =>
+      'The original file is gone. Pick it again.',
+    core.OdinFailureReason.diskFull =>
+      'Your device is out of space. Free up some room, then try again.$saved',
+    core.OdinFailureReason.invalidRequest =>
+      detail == core.emptyFolderMessage
+          ? detail
+          : _fileGone.hasMatch(detail)
+          ? 'The original file is gone. Pick it again.'
+          : 'Could not read the selected files.',
+    _ when _diskFull.hasMatch(detail) =>
+      'Your device is out of space. Free up some room, then try again.$saved',
+    _ when (failure?.statusCode ?? 0) >= 500 =>
+      'Odin is having trouble right now. Try again in a minute.$saved',
+    _ =>
+      percent > 0
+          ? 'Lost connection.$saved'
+          : 'Lost connection. Check your network and try again.',
+  };
 }

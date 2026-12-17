@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/pages/download/view.dart';
@@ -16,8 +17,7 @@ void main() {
       uploadFailureMessage(
         const core.OdinFailure(core.OdinFailureReason.tooManyFiles),
       ),
-      'Odin can send up to 10,000 files at once. Zip the folder first, then '
-      'send the zip.',
+      core.tooManyFilesMessage,
     );
   });
 
@@ -44,13 +44,29 @@ void main() {
     );
 
     const link = 'https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV';
-    expect(find.text(link), findsOneWidget);
+    expect(find.text('Share link'), findsOneWidget);
     expect(find.text('K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV'), findsOneWidget);
     expect(find.byType(QrImageView), findsOneWidget);
     expect(
-      find.textContaining('Anyone with the link or code can open'),
+      find.textContaining('Only people you send this to can open it'),
       findsOneWidget,
     );
+
+    // The link itself is behind Copy link (and Share link and the QR code).
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String?;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.tap(find.text('Copy link'));
+    await tester.pump();
+    expect(copied, link);
   });
 
   group('download input', () {
@@ -95,7 +111,7 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.text('A code has 28 letters and numbers.'), findsOneWidget);
+      expect(find.text('That code is not complete.'), findsOneWidget);
       expect(notifier.miniApiStatus, ApiStatus.failed);
     });
   });

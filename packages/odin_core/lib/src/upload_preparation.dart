@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:archive/archive_io.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:path/path.dart' as p;
 
 /// Prefix for per-upload private temp directories created by [prepareSource].
@@ -13,8 +14,7 @@ const maxShareEntries = 10000;
 
 /// Shown to the user when a selection holds more than [maxShareEntries] files.
 const tooManyFilesMessage =
-    'Odin can send up to 10,000 files at once. Zip the folder first, then send '
-    'the zip.';
+    'That is more than 10,000 files. Send them in smaller groups.';
 
 /// The selection holds more than [maxShareEntries] files.
 class TooManyFilesException implements Exception {
@@ -22,6 +22,18 @@ class TooManyFilesException implements Exception {
 
   @override
   String toString() => tooManyFilesMessage;
+}
+
+/// Shown to the user when every picked folder holds no files.
+const emptyFolderMessage =
+    'That folder is empty. Choose a folder with files in it.';
+
+/// Every input is a folder with no files in it.
+class EmptyFolderException implements Exception {
+  const EmptyFolderException();
+
+  @override
+  String toString() => emptyFolderMessage;
 }
 
 /// The file to encrypt, and the v3 manifest that describes it.
@@ -37,15 +49,25 @@ typedef PreparedSource = ({
 /// A single file is used in place. Several inputs, or any folder, are zipped
 /// with STORE (no compression) into [tempDirectory]: the content is streamed,
 /// never buffered whole.
+///
+/// [cancelToken] is checked between files; a cancel throws its error and
+/// removes the partial zip. ponytail: one huge file inside a folder is zipped
+/// to the end before the cancel lands.
 Future<PreparedSource> prepareSource(
   List<String> inputPaths, {
   Directory? tempDirectory,
+  CancelToken? cancelToken,
 }) async {
   if (inputPaths.isEmpty) {
     throw ArgumentError.value(inputPaths, 'inputPaths', 'Must not be empty.');
   }
+  void checkCancel() {
+    if (cancelToken?.cancelError case final e?) throw e;
+  }
+
   final entries = <(File, String)>[];
   void checkCount() {
+    checkCancel();
     if (entries.length > maxShareEntries) throw const TooManyFilesException();
   }
 
@@ -82,6 +104,7 @@ Future<PreparedSource> prepareSource(
         throw FileSystemException('Unsupported input path type', path);
     }
   }
+  if (entries.isEmpty) throw const EmptyFolderException();
 
   final files = <Map<String, Object?>>[];
   FileStat? singleStat;
@@ -131,6 +154,7 @@ Future<PreparedSource> prepareSource(
     output = OutputFileStream(zipPath);
     final encoder = ZipFileEncoder()..createWithStream(output);
     for (final (file, name) in entries) {
+      checkCancel();
       final input = InputFileStream(file.path);
       try {
         encoder.addArchiveFile(

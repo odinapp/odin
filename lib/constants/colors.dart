@@ -41,12 +41,15 @@ class OColor {
   // Dark Theme Colors
   static const Color _dPrimary = Color(0xFF7D5DEC);
   static const Color _dPrimaryContainer = Color(0xFF6148B9);
+
+  /// Lighter purple for small text on dark surfaces (4.5:1 or better).
+  static const Color _dPrimaryText = Color(0xFFA58CF7);
   static const Color _dSecondary = Color(0xfffafafa);
   static const Color _dSecondaryContainer = Color(0xfff2f2f2);
   static const Color _dBackground = Color(0xFF151515);
   static const Color _dBackgroundContainer = Color(0xFF111111);
   static const Color _dError = Color(0xffcf6679);
-  static const Color _dSecondaryOnBackground = Color(0xFF838383);
+  static const Color _dSecondaryOnBackground = Color(0xFFA3A3A3);
   static const Color _dSecondaryContainerOnBackground = Color(0xFF181818);
   static const Color _dCardOnBackground = Color(0xFF1E1E1E);
 
@@ -63,6 +66,7 @@ class OColor {
 
   Color get dPrimary => _dPrimary;
   Color get dPrimaryContainer => _dPrimaryContainer;
+  Color get dPrimaryText => _dPrimaryText;
   Color get dSecondary => _dSecondary;
   Color get dSecondaryContainer => _dSecondaryContainer;
   Color get dBackground => _dBackground;
@@ -80,6 +84,16 @@ class OColor {
     return Theme.of(_context!).brightness == Brightness.light
         ? lPrimary
         : dPrimary;
+  }
+
+  /// Purple that is safe for small text on [background] and [cardOnBackground].
+  Color get primaryText {
+    if (_context == null) {
+      return dPrimaryText;
+    }
+    return Theme.of(_context!).brightness == Brightness.light
+        ? lPrimary
+        : dPrimaryText;
   }
 
   Color get primaryContainer {

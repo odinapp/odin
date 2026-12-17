@@ -94,7 +94,7 @@ describe('parseShareCode', () => {
   for (const c of vectors.parse) {
     it(c.input, () => {
       if ('error' in c) expect(() => parseShareCode(c.input)).toThrow(Error);
-      else expect(parseShareCode(c.input)).toEqual({ id: c.id, secret: c.secret });
+      else expect(parseShareCode(c.input)).toEqual({ id: c.secret.includes('-') ? null : c.id, secret: c.secret });
     });
   }
 });

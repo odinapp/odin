@@ -1,0 +1,199 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/pages/pro/paywall_sheet.dart';
+import 'package:odin/services/billing_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _mib = 1024 * 1024;
+
+const _weekly = ProPlan(
+  tier: SharingPolicy.week,
+  priceString: r'$1.99',
+  price: 1.99,
+);
+const _monthly = ProPlan(
+  tier: SharingPolicy.month,
+  priceString: r'$4.99',
+  price: 4.99,
+);
+
+class _Billing extends BillingService {
+  _Billing({SharingTier initial = SharingPolicy.free}) {
+    tier = initial;
+  }
+
+  bool offeringsFail = false;
+  Completer<BillingResult>? purchaseGate;
+
+  @override
+  bool get isAvailable => true;
+
+  @override
+  String? get appUserId => r'$RCAnonymousID:abc';
+
+  @override
+  String? get managementUrl => null;
+
+  @override
+  Future<void> configure() => loadPreferences();
+
+  @override
+  Future<List<ProPlan>> offerings() async {
+    if (offeringsFail) throw StateError('offline');
+    return const [_weekly, _monthly];
+  }
+
+  @override
+  Future<BillingResult> purchase(ProPlan plan) =>
+      purchaseGate?.future ?? Future.value(BillingResult.cancelled);
+
+  @override
+  Future<BillingResult> restore() async => BillingResult.cancelled;
+}
+
+/// Opens the paywall from a button and records what it returned.
+Future<List<bool>> _open(
+  WidgetTester tester,
+  _Billing billing, {
+  int? neededBytes,
+}) async {
+  tester.view.physicalSize = const Size(1170, 2532);
+  tester.view.devicePixelRatio = 3;
+  addTearDown(tester.view.reset);
+  final results = <bool>[];
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: ThemeData.dark(),
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: TextButton(
+            onPressed: () async => results.add(
+              await showPaywall(
+                context,
+                billing: billing,
+                neededBytes: neededBytes,
+              ),
+            ),
+            child: const Text('open'),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('open'));
+  await tester.pumpAndSettle();
+  return results;
+}
+
+void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('neededBytes explains why Pro is needed', (tester) async {
+    await _open(tester, _Billing(), neededBytes: 312 * _mib);
+    expect(
+      find.text(
+        'Your files are 312 MB. Free sends up to 100 MB. Odin Pro sends up '
+        'to 5 GB.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text(r'Subscribe · $4.99 per month'), findsOneWidget);
+    expect(find.byTooltip('Close'), findsOneWidget);
+    expect(find.text('Restore purchases'), findsOneWidget);
+    expect(find.text('Need help? Contact support'), findsOneWidget);
+    expect(
+      find.textContaining("Links you've already sent keep working"),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('without neededBytes the top line is plain', (tester) async {
+    await _open(tester, _Billing());
+    expect(find.textContaining('Your files are'), findsNothing);
+    expect(
+      find.text('Send bigger files and keep links longer.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('offline: say so, keep Restore and legal, and let the upload '
+      'go on', (tester) async {
+    final results = await _open(
+      tester,
+      _Billing()..offeringsFail = true,
+      neededBytes: 312 * _mib,
+    );
+    expect(
+      find.text("Couldn't load plans. Check your connection."),
+      findsOneWidget,
+    );
+    expect(find.text('Try again'), findsOneWidget);
+    expect(find.text('Restore purchases'), findsOneWidget);
+    expect(find.text('Privacy'), findsOneWidget);
+
+    await tester.tap(find.text('Send anyway'));
+    await tester.pumpAndSettle();
+    expect(results, [true]);
+  });
+
+  testWidgets('offline without a size has no Send anyway', (tester) async {
+    await _open(tester, _Billing()..offeringsFail = true);
+    expect(find.text('Send anyway'), findsNothing);
+  });
+
+  testWidgets('closing returns false for a free user', (tester) async {
+    final results = await _open(tester, _Billing(), neededBytes: 312 * _mib);
+    await tester.tap(find.byTooltip('Close'));
+    await tester.pumpAndSettle();
+    expect(results, [false]);
+  });
+
+  testWidgets('a weekly user sees Your plan and Switch to monthly', (
+    tester,
+  ) async {
+    await _open(tester, _Billing(initial: SharingPolicy.week));
+    expect(find.text('Your plan'), findsOneWidget);
+    expect(find.text(r'Switch to monthly · $4.99 per month'), findsOneWidget);
+  });
+
+  testWidgets('the sheet cannot be closed while a purchase is running', (
+    tester,
+  ) async {
+    final billing = _Billing()..purchaseGate = Completer<BillingResult>();
+    await _open(tester, billing);
+
+    await tester.tap(find.textContaining('Subscribe'));
+    await tester.pump();
+    expect(find.byTooltip('Close'), findsOneWidget);
+    expect(
+      tester.widget<IconButton>(find.byType(IconButton)).onPressed,
+      isNull,
+    );
+    await tester.binding.handlePopRoute(); // System Back.
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(PaywallSheet), findsOneWidget);
+
+    billing.purchaseGate!.complete(BillingResult.cancelled);
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(PaywallSheet), findsNothing);
+  });
+
+  test('a Pro user defaults to 24 hours until they pick longer', () async {
+    final billing = _Billing(initial: SharingPolicy.month);
+    await billing.configure();
+    expect(billing.defaultExpiryDays, 1);
+    await billing.setDefaultExpiryDays(7);
+    expect(billing.defaultExpiryDays, 7);
+  });
+
+  test('the support link carries the app user id', () {
+    final uri = supportUri(r'$RCAnonymousID:abc');
+    expect(uri.scheme, 'mailto');
+    expect(uri.queryParameters['body'], contains(r'$RCAnonymousID:abc'));
+  });
+}

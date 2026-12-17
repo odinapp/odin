@@ -6,7 +6,7 @@ Widget mobileClampedTextScale(BuildContext context, {required Widget child}) {
   final mq = MediaQuery.of(context);
   final clamped = mq.textScaler.clamp(
     minScaleFactor: 0.85,
-    maxScaleFactor: 1.45,
+    maxScaleFactor: 2.0,
   );
   return MediaQuery(
     data: mq.copyWith(textScaler: clamped),
@@ -15,12 +15,12 @@ Widget mobileClampedTextScale(BuildContext context, {required Widget child}) {
 }
 
 /// Desktop home: allow slightly larger text than mobile while avoiding layout
-/// blowouts in fixed-scale cards (still respects accessibility up to ~1.55×).
+/// blowouts in fixed-scale cards (still respects accessibility up to 1.75×).
 Widget desktopClampedTextScale(BuildContext context, {required Widget child}) {
   final mq = MediaQuery.of(context);
   final clamped = mq.textScaler.clamp(
     minScaleFactor: 0.88,
-    maxScaleFactor: 1.55,
+    maxScaleFactor: 1.75,
   );
   return MediaQuery(
     data: mq.copyWith(textScaler: clamped),

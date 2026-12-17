@@ -4,49 +4,107 @@ import 'package:test/test.dart';
 void main() {
   final code = ShareCode('K7QM3XPA', '7XK2QF9MPR4TW8ZDH3NV');
 
-  test('newSecret makes 20 valid symbols that differ each call', () {
-    final a = ShareCode.newSecret();
-    expect(ShareCode('K7QM3XPA', a).secret, a);
-    expect(a, hasLength(20));
-    expect(ShareCode.newSecret(), isNot(a));
+  test('newWords makes 5 list words that differ each call', () {
+    final a = ShareCode.newWords();
+    expect(a.split('-'), hasLength(5));
+    expect(a.split('-').every(shareWords.contains), isTrue);
+    expect(ShareCode.newWords(), isNot(a));
   });
 
-  test('typed form round-trips', () {
+  group('words codes', () {
+    const words = 'acid-acorn-acre-acts-afar';
+    late ShareCode wcode;
+    setUpAll(() async => wcode = await ShareCode.parse(words));
+
+    test('id is 16 symbols derived from the words alone', () async {
+      expect(wcode.id, hasLength(16));
+      expect(wcode.isWords, isTrue);
+      expect(await ShareCode.wordsIdFor(words), wcode.id);
+      expect(
+        await ShareCode.wordsIdFor('acid-acorn-acre-acts-agent'),
+        isNot(wcode.id),
+      );
+    });
+
+    test('typed and link forms round-trip', () async {
+      expect(wcode.typed, 'acid acorn acre acts afar');
+      final link = wcode.link(Uri.parse('https://odin.prismwalls.com/'));
+      expect(link.toString(), 'https://odin.prismwalls.com/d/#$words');
+      expect(await ShareCode.parse(link.toString()), wcode);
+      expect(await ShareCode.parse(wcode.typed), wcode);
+      expect(ShareCode.restore(wcode.id, wcode.typed), wcode);
+    });
+
+    test('check reads without the slow step and explains mistakes', () {
+      expect(ShareCode.check('ACID acorn, acre. acts afar').secret, words);
+      expect(ShareCode.check('acid acorrn acre acts afra').secret, words);
+      expect(ShareCode.check('acid acorn acre acts afar').id, isNull);
+      String message(String input) {
+        try {
+          ShareCode.check(input);
+          return '';
+        } on FormatException catch (e) {
+          return e.message;
+        }
+      }
+
+      expect(message('acid acorn acre acts'), contains('This has 4'));
+      expect(message('acid acorn acre acts qqqqq'), contains('"qqqqq"'));
+      expect(message(''), contains('5 words'));
+      expect(message('acid acron acre acts afar'), contains('acorn or apron'));
+    });
+
+    test('a pasted chat message keeps only the link', () async {
+      expect(
+        await ShareCode.parse(
+          'here: https://odin.prismwalls.com/d/#$words thanks!',
+        ),
+        wcode,
+      );
+    });
+  });
+
+  test('typed form round-trips', () async {
     expect(code.typed, 'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV');
-    expect(ShareCode.parse(code.typed), code);
+    expect(await ShareCode.parse(code.typed), code);
   });
 
-  test('link form round-trips', () {
+  test('link form round-trips', () async {
     final link = code.link(Uri.parse('https://odin.prismwalls.com/'));
     expect(
       link.toString(),
       'https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV',
     );
-    expect(ShareCode.parse(link.toString()), code);
+    expect(await ShareCode.parse(link.toString()), code);
   });
 
-  test('typing slips are forgiven', () {
-    expect(ShareCode.parse(' k7qm3xpa 7xk2 qf9m pr4t w8zd h3nv '), code);
+  test('typing slips are forgiven', () async {
+    expect(await ShareCode.parse(' k7qm3xpa 7xk2 qf9m pr4t w8zd h3nv '), code);
     expect(
-      ShareCode.parse('K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV'.replaceAll('1', 'l')),
+      await ShareCode.parse(
+        'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV'.replaceAll('1', 'l'),
+      ),
       code,
     );
     expect(
-      ShareCode.parse('0000000O-IIIILLLL1111000O0000').typed,
+      (await ShareCode.parse('0000000O-IIIILLLL1111000O0000')).typed,
       '00000000-1111-1111-1111-0000-0000',
     );
   });
 
-  test('non-ASCII letters are dropped, never uppercased into symbols', () {
-    expect(ShareCode.parse('ß${code.typed}ıſ'), code);
-    for (final bad in [
-      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3Nı',
-      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3Nſ',
-      'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3ß',
-    ]) {
-      expect(() => ShareCode.parse(bad), throwsFormatException, reason: bad);
-    }
-  });
+  test(
+    'non-ASCII letters are dropped, never uppercased into symbols',
+    () async {
+      expect(await ShareCode.parse('ß${code.typed}ıſ'), code);
+      for (final bad in [
+        'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3Nı',
+        'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3Nſ',
+        'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3ß',
+      ]) {
+        expect(() => ShareCode.check(bad), throwsFormatException, reason: bad);
+      }
+    },
+  );
 
   test('invalid input is rejected', () {
     for (final bad in [
@@ -57,7 +115,7 @@ void main() {
       'https://odin.prismwalls.com/d/K7QM3XPA',
       'https://odin.prismwalls.com/d/K7QM3XP#7XK2QF9MPR4TW8ZDH3NV',
     ]) {
-      expect(() => ShareCode.parse(bad), throwsFormatException, reason: bad);
+      expect(() => ShareCode.check(bad), throwsFormatException, reason: bad);
     }
     expect(() => ShareCode('k7qm3xpa', code.secret), throwsFormatException);
   });

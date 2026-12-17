@@ -11,7 +11,7 @@ class SecondaryButton extends StatelessWidget {
       padding: EdgeInsets.fromLTRB(0, 52.toAutoScaledHeight, 0, 0),
       child: SizedBox(
         width: 300.toAutoScaledWidth,
-        height: 96.toAutoScaledHeight,
+        height: 112.toAutoScaledHeight,
         child: ElevatedButton(
           onPressed: () {
             locator<AppRouter>().push(DownloadRoute());
@@ -45,16 +45,32 @@ class SecondaryButton extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Flexible(
-                child: Text(
-                  'Receive files',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: color.textStyle(
-                    color: color.secondaryOnBackground,
-                    fontSize: 28.toAutoScaledFont,
-                    fontWeight: FontWeight.w800,
-                    height: 1.15,
-                  ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Receive files',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: color.textStyle(
+                        color: color.secondaryOnBackground,
+                        fontSize: 28.toAutoScaledFont,
+                        fontWeight: FontWeight.w800,
+                        height: 1.15,
+                      ),
+                    ),
+                    Text(
+                      'I have a link or 5 words',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: color.textStyle(
+                        color: color.secondaryOnBackground,
+                        fontSize: 15.toAutoScaledFont,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
                 ),
               ),
               SizedBox(width: 8.toAutoScaledWidth),

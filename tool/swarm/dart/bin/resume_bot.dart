@@ -113,7 +113,7 @@ Map<String, Object?> _resultJson(
 
 Future<void> childDown(List<String> a) async {
   final repo = newRepo();
-  final res = await repo.download(ShareCode.parse(a[0]), a[1]);
+  final res = await repo.download(await ShareCode.parse(a[0]), a[1]);
   stdout.writeln(
     jsonEncode(switch (res) {
       Success(:final value) => {'ok': true, 'path': value.path},
@@ -326,7 +326,7 @@ Future<String?> downloadHash(
 ) async {
   final out = Directory(p.join(dir.path, 'dl${rng.nextInt(1 << 30)}'))
     ..createSync();
-  final r = await repo.download(ShareCode.parse(code), out.path);
+  final r = await repo.download(await ShareCode.parse(code), out.path);
   if (r is! Success<DownloadResult, OdinFailure>) return null;
   return sha(r.value.path);
 }
@@ -401,7 +401,7 @@ Future<void> downResume(Directory dir, int rep) async {
     stdout.writeln(
       '  $tag killed at ${(killedSize / mib).toStringAsFixed(1)} MiB of $fileSize',
     );
-    final r = await repo.download(ShareCode.parse(code), out!.path);
+    final r = await repo.download(await ShareCode.parse(code), out!.path);
     if (r is! Success<DownloadResult, OdinFailure>)
       return check('$tag resume completes', false, '$r');
     check('$tag bytes match', await sha(r.value.path) == want, r.value.path);

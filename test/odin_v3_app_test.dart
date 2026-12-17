@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -203,6 +204,7 @@ class _FakeOdinRepository implements core.OdinRepository {
   @override
   Future<core.Result<core.UploadJob, core.OdinFailure>> prepareUpload(
     List<String> inputPaths, {
+    CancelToken? cancelToken,
     int expiryDays = 1,
     Directory? tempDirectory,
   }) async {
@@ -437,6 +439,57 @@ void main() {
         expect(fetchedCodes, [core.ShareCode(_id1, _secret1)]);
       },
     );
+
+    for (final link in [
+      _sampleLink,
+      'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
+      _sampleLink.replaceFirst('/d/', '/D/'),
+      'https://odin.prismwalls.com/D/#acid-acorn-acre-acts-afar',
+    ]) {
+      testWidgets(
+        'a link that arrives while the app is running opens DownloadPage: $link',
+        (tester) async {
+          tester.view.physicalSize = const Size(1200, 2400);
+          tester.view.devicePixelRatio = 3;
+          addTearDown(tester.view.reset);
+
+          final (router, notifier, fetchedCodes) = await setUpRouter();
+          addTearDown(() {
+            router.dispose();
+            notifier.dispose();
+          });
+
+          await tester.pumpWidget(
+            ChangeNotifierProvider<OdinNotifier>.value(
+              value: notifier,
+              child: MaterialApp.router(
+                theme: ThemeData.dark(),
+                routerConfig: router.config(deepLinkBuilder: shareLinkDeepLink),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(HomePage), findsOneWidget);
+
+          // What Android sends on onNewIntent for an App Link (warm start).
+          await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+            SystemChannels.navigation.name,
+            SystemChannels.navigation.codec.encodeMethodCall(
+              MethodCall('pushRouteInformation', {
+                'location': link,
+                'state': null,
+              }),
+            ),
+            (_) {},
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.byType(DownloadPage), findsOneWidget);
+          final page = tester.widget<DownloadPage>(find.byType(DownloadPage));
+          expect(page.initialCode, link);
+        },
+      );
+    }
 
     testWidgets('upper-case /D/ App Link opens DownloadPage', (tester) async {
       tester.view.physicalSize = const Size(1200, 2400);
@@ -808,7 +861,6 @@ void main() {
       for (final call in host.calls) {
         expect(call, isNot(contains(_id1)));
         expect(call, isNot(contains(_secret1)));
-        expect(call, isNot(contains('note.txt')));
       }
     }
 
@@ -841,9 +893,9 @@ void main() {
       await notifier.upload([tempFile()]);
       expect(notifier.apiStatus, ApiStatus.success);
       expect(host.calls, [
-        'start:Uploading 0%:up',
-        'update:Uploading 42%:up',
-        'update:Uploading 100%:up',
+        'start:Sending note.txt · 0%:up',
+        'update:Sending note.txt · 42%:up',
+        'update:Sending note.txt · 100%:up',
         'stop',
       ]);
       expectNoSecrets();
@@ -873,7 +925,7 @@ void main() {
       notifier.cancelCurrentRequest();
       await upload;
       expect(notifier.transfers.activeCount, 0);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending note.txt · 0%:up', 'stop']);
     });
 
     test('a failed or throwing upload stops the service', () async {
@@ -888,7 +940,7 @@ void main() {
       addTearDown(failing.dispose);
       await failing.upload([tempFile()]);
       expect(failing.apiStatus, ApiStatus.failed);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending note.txt · 0%:up', 'stop']);
 
       host.calls.clear();
       final throwing = OdinNotifier(
@@ -900,7 +952,7 @@ void main() {
       addTearDown(throwing.dispose);
       await throwing.upload([tempFile()]);
       expect(throwing.apiStatus, ApiStatus.failed);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending note.txt · 0%:up', 'stop']);
     });
 
     test('resumed uploads keep it running until the last ends', () async {
@@ -934,7 +986,13 @@ void main() {
 
       gates[_id2]!.complete();
       await Future.wait(runs);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      // One upload names its file; two together do not.
+      expect(host.calls, [
+        'start:Sending sample.txt · 0%:up',
+        'update:Sending · 0%:up',
+        'update:Sending sample.txt · 0%:up',
+        'stop',
+      ]);
     });
 
     test('resumePendingUploads keeps the service up across uploads', () async {
@@ -959,7 +1017,7 @@ void main() {
 
       await notifier.resumePendingUploads();
       expect(ran, [_id1, _id2]);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending · 0%:up', 'stop']);
       expect(notifier.transfers.activeCount, 0);
     });
 
@@ -1084,12 +1142,11 @@ void main() {
       expect(notifier.downloadFailure, isNotNull);
 
       const once = [
-        'start:Downloading 0%:down',
-        'update:Downloading 10%:down',
+        'start:Receiving photo.jpg · 0%:down',
+        'update:Receiving photo.jpg · 10%:down',
         'stop',
       ];
       expect(host.calls, [...once, ...once]);
-      expect(host.calls.join(), isNot(contains('photo.jpg')));
       expectNoSecrets();
     });
 
@@ -1547,9 +1604,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Upload failed'), findsOneWidget);
+      // An unknown failure can be retried, so it reads "stopped".
+      expect(find.text('Upload stopped'), findsOneWidget);
       expect(find.text('Back to home'), findsOneWidget);
-      expect(find.text('Try again'), findsNothing);
+      expect(find.text('Try again'), findsOneWidget);
     });
 
     testWidgets(
@@ -1609,6 +1667,7 @@ void main() {
         expect(labelRect.left, greaterThanOrEqualTo(cardRect.left));
         expect(labelRect.right, lessThanOrEqualTo(cardRect.right));
       },
+      variant: TargetPlatformVariant.only(TargetPlatform.macOS),
     );
 
     testWidgets(
@@ -1743,8 +1802,8 @@ void main() {
         // Frame 1 (before post-frame callback rebuilds): must show loading,
         // NOT the previous upload's ShareDetails.
         expect(find.byType(ShareDetails), findsNothing);
-        expect(find.text('Files uploaded!'), findsNothing);
-        expect(find.text('Uploading...'), findsOneWidget);
+        expect(find.text('Your link is ready'), findsNothing);
+        expect(find.text('Getting your files ready…'), findsOneWidget);
 
         // Pump microtasks so the new upload starts, then complete it.
         await tester.pump();
@@ -1753,10 +1812,8 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.byType(ShareDetails), findsOneWidget);
-        expect(
-          find.text('https://odin.prismwalls.com/d/$_id2#$_secret2'),
-          findsOneWidget,
-        );
+        expect(find.text(core.ShareCode(_id2, _secret2).typed), findsOneWidget);
+        expect(find.text(core.ShareCode(_id1, _secret1).typed), findsNothing);
       },
     );
 
@@ -1816,8 +1873,9 @@ void main() {
         final dlFuture = notifier.download();
         await tester.pump();
 
-        final field = tester.widget<TextField>(find.byType(TextField));
-        expect(field.enabled, isFalse);
+        // A link that opened by itself keeps its raw URL out of sight.
+        expect(find.byType(TextField), findsNothing);
+        expect(find.text('Cancel'), findsOneWidget);
 
         notifier.cancelCurrentRequest();
         dlGate.complete();
@@ -1975,11 +2033,13 @@ void main() {
             onPrepareUpload: (paths, _) async => core.Success(
               _makeJob(id: null, sourcePath: paths.first, sourceSize: 5),
             ),
-            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+            onRunUpload: (job, onProgress, cancelToken, onJobUpdate) async {
               job
                 ..id = _id1
                 ..ownerSecret = 'owner-1';
               await onJobUpdate?.call(job);
+              // Core reports the starting point before the first part.
+              onProgress?.call(0, job.ctSize);
               if (!started.isCompleted) started.complete();
               cancelToken!.whenCancel.then((_) {
                 cancelled = true;
@@ -2045,7 +2105,7 @@ void main() {
         finishUpload.complete();
         await tester.pumpAndSettle();
         expect(notifier.hasForegroundTransfer, isFalse);
-        expect(find.text('Files uploaded!'), findsOneWidget);
+        expect(find.text('Your link is ready'), findsOneWidget);
 
         final claimedAfter = await sendPredictiveBack(tester, commit: true);
         await tester.pumpAndSettle();
@@ -2058,7 +2118,7 @@ void main() {
     );
 
     testWidgets(
-      'UploadPage: in-app Back arrow and Cancel cancel the upload and pop on Android',
+      'UploadPage: in-app Back keeps sending and Cancel asks, then cancels, on Android',
       (tester) async {
         tester.view.physicalSize = const Size(1200, 2400);
         tester.view.devicePixelRatio = 3;
@@ -2080,11 +2140,12 @@ void main() {
             onPrepareUpload: (paths, _) async => core.Success(
               _makeJob(id: null, sourcePath: paths.first, sourceSize: 5),
             ),
-            onRunUpload: (job, _, cancelToken, onJobUpdate) async {
+            onRunUpload: (job, onProgress, cancelToken, onJobUpdate) async {
               job
                 ..id = _id1
                 ..ownerSecret = 'owner-1';
               await onJobUpdate?.call(job);
+              onProgress?.call(0, job.ctSize);
               if (!started.isCompleted) started.complete();
               await cancelToken!.whenCancel;
               cancelCount++;
@@ -2117,9 +2178,34 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // In-app Back arrow cancels and pops.
+        // Cancel asks first; Keep sending stays, Cancel upload cancels and pops.
         started = Completer<void>();
         router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/a.txt', 5)]));
+        await tester.pumpAndSettle();
+        await started.future;
+        await tester.pump();
+
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(find.text('Cancel this upload?'), findsOneWidget);
+        await tester.tap(find.text('Keep sending'));
+        await tester.pumpAndSettle();
+        expect(find.byType(UploadPage), findsOneWidget);
+        expect(cancelCount, 0);
+
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Cancel upload'));
+        await tester.pumpAndSettle();
+        expect(find.byType(UploadPage), findsNothing);
+        expect(find.byType(HomePage), findsOneWidget);
+        expect(cancelCount, 1);
+        expect(notifier.transfers.activeCount, 0);
+        expect(systemPops, isEmpty);
+
+        // The in-app Back arrow pops but the upload keeps going.
+        started = Completer<void>();
+        router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/b.txt', 5)]));
         await tester.pumpAndSettle();
         await started.future;
         await tester.pump();
@@ -2128,21 +2214,12 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(UploadPage), findsNothing);
         expect(find.byType(HomePage), findsOneWidget);
+        expect(
+          find.text('Still sending. Find it under Your uploads.'),
+          findsOneWidget,
+        );
         expect(cancelCount, 1);
-        expect(systemPops, isEmpty);
-
-        // Cancel button cancels and pops.
-        started = Completer<void>();
-        router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/b.txt', 5)]));
-        await tester.pumpAndSettle();
-        await started.future;
-        await tester.pump();
-
-        await tester.tap(find.text('Cancel'));
-        await tester.pumpAndSettle();
-        expect(find.byType(UploadPage), findsNothing);
-        expect(find.byType(HomePage), findsOneWidget);
-        expect(cancelCount, 2);
+        expect(notifier.transfers.activeCount, 1);
         expect(systemPops, isEmpty);
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -2292,7 +2369,7 @@ void main() {
         // Active download on DownloadPage: predictive back backgrounds instead of popping.
         router.push(DownloadRoute(initialCode: _sampleLink));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Download files'));
+        await tester.tap(find.text('Download'));
         await tester.pump();
         await dlStarted.future;
         await tester.pump();
@@ -2307,6 +2384,10 @@ void main() {
 
         // In-app Back arrow while downloading cancels and pops.
         await tester.tap(find.byTooltip('Back'));
+        // The progress bar animates forever, so settle by hand.
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Stop downloading?'), findsOneWidget);
+        await tester.tap(find.text('Stop'));
         await tester.pumpAndSettle();
         expect(cancelled, isTrue);
         expect(systemPops, ['background']);
@@ -2319,7 +2400,7 @@ void main() {
         cancelled = false;
         router.push(DownloadRoute(initialCode: _sampleLink));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Download files'));
+        await tester.tap(find.text('Download'));
         await tester.pump();
         await dlStarted.future;
         dlFinish.complete();
@@ -2363,7 +2444,8 @@ void main() {
         var resumeCancelled = false;
         final notifier = OdinNotifier(
           repositoryFactory: (_) => _FakeOdinRepository(
-            onRunUpload: (job, _, cancelToken, _) async {
+            onRunUpload: (job, onProgress, cancelToken, _) async {
+              onProgress?.call(0, job.ctSize);
               if (!resumeStarted.isCompleted) resumeStarted.complete();
               cancelToken!.whenCancel.then((_) {
                 resumeCancelled = true;

@@ -40,16 +40,22 @@ final class DownloadResult {
 
 abstract class OdinRepository {
   /// Zips (STORE) several inputs or a folder into a temp file, and makes a
-  /// fresh secret and salt. Nothing is sent yet.
+  /// fresh secret and salt. Nothing is sent yet. [cancelToken] stops the
+  /// zipping between files.
   Future<Result<UploadJob, OdinFailure>> prepareUpload(
     List<String> inputPaths, {
     int expiryDays = 1,
     Directory? tempDirectory,
+    CancelToken? cancelToken,
   });
 
   /// Starts or resumes [job]. [onJobUpdate] runs after init and after each
   /// part, one call at a time; persist the job there. On `cancelled` or a
   /// network error the job stays resumable; call this again with it.
+  ///
+  /// Each part is tried up to 5 times with exponential backoff, honoring
+  /// `Retry-After` on 429 and 503. A 429 or 503 with `Retry-After` on init is
+  /// retried once after that wait.
   ///
   /// [customerId] is the RevenueCat app user id of a subscriber. It goes in
   /// `X-Odin-Customer` on init only, so the server can check the plan. Leave
@@ -73,8 +79,10 @@ abstract class OdinRepository {
     CancelToken? cancelToken,
   });
 
-  /// Saves into [saveDir]. A call after a cancel or a dropped connection
-  /// resumes from the `.odin-part` file it left.
+  /// Saves into [saveDir]. A dropped or cut-short stream resumes by itself
+  /// from the last verified chunk a few times. A call after a cancel or a
+  /// failure resumes from the `.odin-part` file it left; only a chunk that
+  /// fails authentication deletes it.
   Future<Result<DownloadResult, OdinFailure>> download(
     ShareCode code,
     String saveDir, {
@@ -123,8 +131,10 @@ class OdinRepositoryImpl implements OdinRepository {
     Duration completeRetryWindow = _defaultCompleteRetryWindow,
     Duration completeRetryInitialWait = const Duration(seconds: 1),
     Duration stallTimeout = const Duration(seconds: 60),
+    Future<void> Function(Duration delay)? sleep,
   }) : _config = config,
        _stallTimeout = stallTimeout,
+       _sleep = sleep ?? Future<void>.delayed,
        _ownsDio = dio == null,
        _completeRetryWindow = completeRetryWindow,
        _completeRetryInitialWait = completeRetryInitialWait,
@@ -149,10 +159,19 @@ class OdinRepositoryImpl implements OdinRepository {
   /// How long a transfer may go without progress before it fails (and can be
   /// resumed). Without it a half-open connection hangs forever.
   final Duration _stallTimeout;
+
+  /// Waits between retries. Tests pass a fake so nothing really sleeps.
+  final Future<void> Function(Duration delay) _sleep;
   final Dio _dio;
   HttpClient? _httpClient;
 
   static const _parallelParts = 3;
+  static const _partAttempts = 5;
+  static const _downloadAttempts = 4;
+
+  /// A longer `Retry-After` is not waited out; the failure is returned.
+  static const _maxRetryWait = Duration(seconds: 60);
+  static final _jitter = Random();
 
   /// Lower bound used to budget OS socket-buffer drain time on slow uplinks
   /// after the request stream has handed off its last byte.
@@ -177,9 +196,14 @@ class OdinRepositoryImpl implements OdinRepository {
     List<String> inputPaths, {
     int expiryDays = 1,
     Directory? tempDirectory,
+    CancelToken? cancelToken,
   }) async {
     try {
-      final src = await prepareSource(inputPaths, tempDirectory: tempDirectory);
+      final src = await prepareSource(
+        inputPaths,
+        tempDirectory: tempDirectory,
+        cancelToken: cancelToken,
+      );
       final ctSize = ctLen(src.size);
       return Success(
         UploadJob(
@@ -187,7 +211,7 @@ class OdinRepositoryImpl implements OdinRepository {
           isTempZip: src.isTempZip,
           sourceSize: src.size,
           sourceMtimeMs: src.mtimeMs,
-          secret: ShareCode.newSecret(),
+          secret: ShareCode.newWords(),
           salt: _randomBytes(16),
           expiryDays: expiryDays,
           ctSize: ctSize,
@@ -202,6 +226,14 @@ class OdinRepositoryImpl implements OdinRepository {
         OdinFailure(OdinFailureReason.tooManyFiles, message: '$e'),
       );
     } on Object catch (e) {
+      final f = _failureFrom(e, cancelToken);
+      if (f.reason == OdinFailureReason.cancelled ||
+          f.reason == OdinFailureReason.diskFull) {
+        return Failure(f);
+      }
+      if (e is FileSystemException && e.message == 'Input path not found') {
+        return const Failure(_sourceMissing);
+      }
       return Failure(
         OdinFailure(OdinFailureReason.invalidRequest, message: '$e'),
       );
@@ -230,24 +262,33 @@ class OdinRepositoryImpl implements OdinRepository {
       if (needsParts) {
         // Never re-encrypt changed bytes under the old secret: the nonces would
         // repeat with different plaintext.
-        if (await _sourceChanged(job)) {
-          return await _abortChanged(job, cancelToken);
+        if (await _sourceProblem(job) case final problem?) {
+          return await _abortSource(job, problem, cancelToken);
         }
 
         final keys = await V3Keys.derive(job.secret, job.salt);
 
         if (job.id == null) {
-          // Use `<dynamic>` so Dio preserves `ResponseType.plain` instead of
-          // forcing `ResponseType.json` (which Dio does for any non-dynamic,
-          // non-String type argument).
-          final r = await _dio.post<dynamic>(
+          final wordsId = ShareCode.isWordsSecret(job.secret)
+              ? await ShareCode.wordsIdFor(job.secret)
+              : null;
+          final sealed = _b64(await sealManifest(keys, job.manifest));
+          Future<Response<dynamic>> init() => _dio.post<dynamic>(
             OdinEndPoint.uploads,
             data: {
+              // A words code's id comes from the words, so the receiver can
+              // find the file from them alone. ponytail: a taken id (odds
+              // about 1 in 10^9 per upload at a million live files) fails
+              // this job; the user sends again and gets new words.
+              'id': ?wordsId,
               'ctSize': job.ctSize,
               'expiryDays': job.expiryDays,
               'salt': _b64(job.salt),
-              'manifest': _b64(await sealManifest(keys, job.manifest)),
+              'manifest': sealed,
             },
+            // Use `<dynamic>` so Dio preserves `ResponseType.plain` instead of
+            // forcing `ResponseType.json` (which Dio does for any non-dynamic,
+            // non-String type argument).
             options: Options(
               contentType: Headers.jsonContentType,
               responseType: ResponseType.plain,
@@ -257,6 +298,17 @@ class OdinRepositoryImpl implements OdinRepository {
             ),
             cancelToken: cancelToken,
           );
+          var r = await init();
+          if (r.statusCode == 429 || r.statusCode == 503) {
+            // Busy or rate limited: wait as told, once, before giving up.
+            final wait = _httpFailure(r).retryAfter;
+            if (wait != null && wait <= _maxRetryWait) {
+              if (!await _pause(wait, cancelToken)) {
+                return const Failure(_cancelled);
+              }
+              r = await init();
+            }
+          }
           if (r.statusCode != 200) return Failure(_httpFailure(r));
           final body = _map(r);
           if (body['partSize'] != partSize ||
@@ -304,6 +356,7 @@ class OdinRepositoryImpl implements OdinRepository {
           } on Object {
             throw const _BadResponse();
           }
+          if (wordsId != null && id != wordsId) throw const _BadResponse();
           job
             ..id = id
             ..ownerSecret = ownerSecret
@@ -322,16 +375,19 @@ class OdinRepositoryImpl implements OdinRepository {
           jobChanged: jobChanged,
         );
         if (failure != null) {
-          if (failure.reason == OdinFailureReason.sourceChanged ||
-              (failure.reason != OdinFailureReason.cancelled &&
-                  await _sourceChanged(job))) {
-            return await _abortChanged(job, cancelToken);
+          final problem = _isSourceFailure(failure)
+              ? failure
+              : failure.reason == OdinFailureReason.cancelled
+              ? null
+              : await _sourceProblem(job);
+          if (problem != null) {
+            return await _abortSource(job, problem, cancelToken);
           }
           return Failure(failure);
         }
 
-        if (await _sourceChanged(job)) {
-          return await _abortChanged(job, cancelToken);
+        if (await _sourceProblem(job) case final problem?) {
+          return await _abortSource(job, problem, cancelToken);
         }
       } else {
         onProgress?.call(job.ctSize, job.ctSize);
@@ -386,128 +442,119 @@ class OdinRepositoryImpl implements OdinRepository {
     });
     OdinFailure? failure;
 
+    /// One try at part [n]: null once its etag is saved.
+    Future<OdinFailure?> putPart(int n) async {
+      if (await _sourceProblem(job) case final problem?) return problem;
+      final len = _partLength(job, n);
+      final partCancel = CancelToken();
+      void cancelPart([Object? reason]) {
+        if (!partCancel.isCancelled) partCancel.cancel(reason);
+      }
+
+      if (inner.isCancelled) {
+        cancelPart(inner.cancelError?.error);
+      } else {
+        inner.whenCancel.then((e) => cancelPart(e.error));
+      }
+
+      var stalled = false;
+      var partDone = false;
+      Timer? stallTimer;
+      void armStallTimer() {
+        stallTimer?.cancel();
+        if (partDone || partCancel.isCancelled) return;
+        stallTimer = Timer(_stallTimeout, () {
+          stalled = true;
+          cancelPart('upload stalled');
+        });
+      }
+
+      armStallTimer();
+      try {
+        final r = await _dio.put<dynamic>(
+          OdinEndPoint.part(job.id!, n),
+          data: _sliceStream(
+            encryptPart(keys, File(job.sourcePath), job.sourceSize, n),
+          ),
+          options: Options(
+            contentType: 'application/octet-stream',
+            responseType: ResponseType.plain,
+            receiveTimeout: Duration(
+              milliseconds: max(
+                _stallTimeout.inMilliseconds,
+                min(len, 4 * 1024 * 1024) * 1000 ~/ _minDrainBytesPerSecond,
+              ),
+            ),
+            headers: {
+              Headers.contentLengthHeader: '$len',
+              'Authorization': 'Bearer ${job.uploadToken}',
+            },
+          ),
+          cancelToken: partCancel,
+          onSendProgress: (sent, _) {
+            if ((cancelToken?.isCancelled ?? false) || partCancel.isCancelled) {
+              return;
+            }
+            if (sent >= len) {
+              stallTimer?.cancel();
+              stallTimer = null;
+            } else {
+              armStallTimer();
+            }
+            inFlight[n] = sent;
+            report();
+          },
+        );
+        if (cancelToken?.isCancelled ?? false) return _cancelled;
+        if (r.statusCode != 200) {
+          if (r.statusCode == 401 || r.statusCode == 404) {
+            job.skipNotFoundRetry = true;
+          }
+          return _httpFailure(r);
+        }
+        if (await _sourceProblem(job) case final problem?) return problem;
+        if (cancelToken?.isCancelled ?? false) return _cancelled;
+        final etag = _map(r)['etag'];
+        if (etag is! String || etag.isEmpty) throw const _BadResponse();
+        job.etags[n] = etag;
+        doneBytes += len;
+        return null;
+      } on Object catch (e) {
+        if (stalled && !(cancelToken?.isCancelled ?? false)) {
+          return const OdinFailure(
+            OdinFailureReason.unknown,
+            message: 'The upload timed out.',
+          );
+        }
+        return _failureFrom(e, cancelToken);
+      } finally {
+        partDone = true;
+        stallTimer?.cancel();
+        inFlight.remove(n);
+        if (!(cancelToken?.isCancelled ?? false)) report();
+      }
+    }
+
     Future<void> worker() async {
       while (queue.isNotEmpty &&
           failure == null &&
           !(cancelToken?.isCancelled ?? false)) {
         final n = queue.removeAt(0);
-        if (await _sourceChanged(job)) {
-          failure ??= const OdinFailure(
-            OdinFailureReason.sourceChanged,
-            message: 'The file changed during the upload. Start it again.',
-          );
-          if (!inner.isCancelled) inner.cancel();
-          break;
-        }
-        final len = _partLength(job, n);
-        final partCancel = CancelToken();
-        void cancelPart([Object? reason]) {
-          if (!partCancel.isCancelled) partCancel.cancel(reason);
-        }
-
-        if (inner.isCancelled) {
-          cancelPart(inner.cancelError?.error);
-        } else {
-          inner.whenCancel.then((e) => cancelPart(e.error));
-        }
-
-        var stalled = false;
-        var partDone = false;
-        Timer? stallTimer;
-        void armStallTimer() {
-          stallTimer?.cancel();
-          if (partDone || partCancel.isCancelled) return;
-          stallTimer = Timer(_stallTimeout, () {
-            stalled = true;
-            cancelPart('upload stalled');
-          });
-        }
-
-        armStallTimer();
-        try {
-          final r = await _dio.put<dynamic>(
-            OdinEndPoint.part(job.id!, n),
-            data: _sliceStream(
-              encryptPart(keys, File(job.sourcePath), job.sourceSize, n),
-            ),
-            options: Options(
-              contentType: 'application/octet-stream',
-              responseType: ResponseType.plain,
-              receiveTimeout: Duration(
-                milliseconds: max(
-                  _stallTimeout.inMilliseconds,
-                  min(len, 4 * 1024 * 1024) * 1000 ~/ _minDrainBytesPerSecond,
-                ),
-              ),
-              headers: {
-                Headers.contentLengthHeader: '$len',
-                'Authorization': 'Bearer ${job.uploadToken}',
-              },
-            ),
-            cancelToken: partCancel,
-            onSendProgress: (sent, _) {
-              if ((cancelToken?.isCancelled ?? false) ||
-                  partCancel.isCancelled) {
-                return;
-              }
-              if (sent >= len) {
-                stallTimer?.cancel();
-                stallTimer = null;
-              } else {
-                armStallTimer();
-              }
-              inFlight[n] = sent;
-              report();
-            },
-          );
-          inFlight.remove(n);
-          if (cancelToken?.isCancelled ?? false) {
-            failure ??= const OdinFailure(
-              OdinFailureReason.cancelled,
-              message: 'Cancelled',
-            );
+        // A dropped connection or a busy server costs this part a retry, not
+        // the whole upload.
+        for (var attempt = 1; ; attempt++) {
+          final f = await putPart(n);
+          if (f == null) {
+            await jobChanged();
             break;
           }
-          if (r.statusCode != 200) {
-            if (r.statusCode == 401 || r.statusCode == 404) {
-              job.skipNotFoundRetry = true;
-            }
-            failure ??= _httpFailure(r);
-          } else if (await _sourceChanged(job)) {
-            failure ??= const OdinFailure(
-              OdinFailureReason.sourceChanged,
-              message: 'The file changed during the upload. Start it again.',
-            );
-          } else {
-            if (cancelToken?.isCancelled ?? false) {
-              failure ??= const OdinFailure(
-                OdinFailureReason.cancelled,
-                message: 'Cancelled',
-              );
-              break;
-            }
-            final etag = _map(r)['etag'];
-            if (etag is! String || etag.isEmpty) {
-              throw const _BadResponse();
-            }
-            job.etags[n] = etag;
-            doneBytes += len;
-            report();
-            await jobChanged();
+          if (inner.isCancelled ||
+              attempt >= _partAttempts ||
+              !_retryable(f) ||
+              !await _backoff(attempt, f.retryAfter, inner)) {
+            failure ??= (cancelToken?.isCancelled ?? false) ? _cancelled : f;
+            break;
           }
-        } on Object catch (e) {
-          inFlight.remove(n);
-          if (stalled && !(cancelToken?.isCancelled ?? false)) {
-            failure ??= const OdinFailure(
-              OdinFailureReason.unknown,
-              message: 'The upload timed out.',
-            );
-          } else {
-            failure ??= _failureFrom(e, cancelToken);
-          }
-        } finally {
-          partDone = true;
-          stallTimer?.cancel();
         }
         if (failure != null && !inner.isCancelled) inner.cancel();
       }
@@ -612,24 +659,57 @@ class OdinRepositoryImpl implements OdinRepository {
     return result;
   }
 
-  Future<Result<UploadResult, OdinFailure>> _abortChanged(
+  Future<Result<UploadResult, OdinFailure>> _abortSource(
     UploadJob job,
+    OdinFailure problem,
     CancelToken? cancelToken,
   ) async {
     await abortUpload(job, cancelToken: cancelToken);
-    return const Failure(
-      OdinFailure(
-        OdinFailureReason.sourceChanged,
-        message: 'The file changed during the upload. Start it again.',
-      ),
-    );
+    return Failure(problem);
   }
 
-  Future<bool> _sourceChanged(UploadJob job) async {
+  /// [_sourceMissing] or [_sourceChanged] when the bytes to send are not the
+  /// ones the job was made from; null when they are.
+  Future<OdinFailure?> _sourceProblem(UploadJob job) async {
     final stat = await File(job.sourcePath).stat();
-    return stat.type != FileSystemEntityType.file ||
+    if (stat.type == FileSystemEntityType.notFound) return _sourceMissing;
+    if (stat.type != FileSystemEntityType.file ||
         stat.size != job.sourceSize ||
-        stat.modified.millisecondsSinceEpoch != job.sourceMtimeMs;
+        stat.modified.millisecondsSinceEpoch != job.sourceMtimeMs) {
+      return _sourceChanged;
+    }
+    return null;
+  }
+
+  /// Sleeps [delay] through [_sleep]. False if [cancelToken] fires first.
+  Future<bool> _pause(Duration delay, CancelToken? cancelToken) async {
+    if (cancelToken?.isCancelled ?? false) return false;
+    if (cancelToken == null) {
+      await _sleep(delay);
+      return true;
+    }
+    return Future.any([
+      _sleep(delay).then((_) => !cancelToken.isCancelled),
+      cancelToken.whenCancel.then((_) => false),
+    ]);
+  }
+
+  /// Waits before retry number [attempt] (1-based): 1 s, 2 s, 4 s ... up to
+  /// 16 s, minus up to half at random so clients don't retry in step, and
+  /// never less than [retryAfter]. False when [retryAfter] is too long to
+  /// wait out or [cancelToken] fires.
+  Future<bool> _backoff(
+    int attempt,
+    Duration? retryAfter,
+    CancelToken? cancelToken,
+  ) {
+    if (retryAfter != null && retryAfter > _maxRetryWait) {
+      return Future.value(false);
+    }
+    final base = 1000 << min(attempt - 1, 4);
+    var wait = Duration(milliseconds: base - _jitter.nextInt(base ~/ 2 + 1));
+    if (retryAfter != null && retryAfter > wait) wait = retryAfter;
+    return _pause(wait, cancelToken);
   }
 
   @override
@@ -842,7 +922,6 @@ class OdinRepositoryImpl implements OdinRepository {
     CancelToken? cancelToken,
     bool autoExtract = true,
   }) async {
-    RandomAccessFile? out;
     File? partFile;
     try {
       final V3Keys keys;
@@ -881,130 +960,26 @@ class OdinRepositoryImpl implements OdinRepository {
           ),
         );
       }
-      final have = partType == FileSystemEntityType.file
-          ? await partFile.length()
-          : 0;
-      final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
-      var startChunk = min(have ~/ chunkPt, chunks - 1);
-
-      final deadline = DateTime.now().add(_completeRetryWindow);
-      var wait = _completeRetryInitialWait;
-      var retriedFull = false;
-      late _PayloadStream payload;
-      while (true) {
-        if (cancelToken?.isCancelled ?? false) {
-          return const Failure(
-            OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
-          );
-        }
-        final resp = await _openPayloadStream(
-          code.id,
-          rangeStart: startChunk > 0 ? startChunk * chunkCt : null,
-          cancelToken: cancelToken,
-        );
-        if (resp.statusCode == 200) {
-          startChunk = 0; // The server returned the full payload.
-          payload = resp;
-          break;
-        }
-        if (resp.statusCode == 206 && startChunk > 0) {
-          final expected =
-              'bytes ${startChunk * chunkCt}-${info.ctSize - 1}/${info.ctSize}';
-          if (resp.contentRange?.trim() == expected) {
-            payload = resp;
-            break;
-          }
-          await _discardPayload(resp);
-          if (!retriedFull) {
-            retriedFull = true;
-            startChunk = 0;
-            continue;
-          }
-          return const Failure(
-            OdinFailure(
-              OdinFailureReason.corrupted,
-              message: 'The server returned an invalid Content-Range.',
-            ),
-          );
-        }
-        if (resp.statusCode == 416 && startChunk > 0 && !retriedFull) {
-          await _discardPayload(resp);
-          retriedFull = true;
-          startChunk = 0;
-          continue;
-        }
-        if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
-          await _discardPayload(resp);
-          final remaining = deadline.difference(DateTime.now());
-          final sleep = wait < remaining ? wait : remaining;
-          if (sleep > Duration.zero &&
-              !await _delayOrCancel(sleep, cancelToken)) {
-            return const Failure(
-              OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
-            );
-          }
-          wait = Duration(
-            microseconds: min(
-              wait.inMicroseconds * 2,
-              const Duration(seconds: 10).inMicroseconds,
-            ),
-          );
-          continue;
-        }
-        final errBody = await _readErrorBody(resp, timeout: _stallTimeout);
-        return Failure(
-          _statusFailure(
-            resp.statusCode,
-            body: errBody,
-            retryAfterHeader: resp.retryAfterHeader,
-          ),
-        );
-      }
-
-      var streamDone = false;
-      try {
-        out = await partFile.open(mode: FileMode.append);
-        await out.truncate(startChunk * chunkPt);
-        await out.setPosition(startChunk * chunkPt);
-
-        var received = startChunk * chunkCt;
-        final body = payload.stream.timeout(_stallTimeout).map((b) {
-          if (cancelToken?.cancelError case final e?) throw e;
-          received += b.length;
-          onProgress?.call(received, info.ctSize);
-          return b;
-        });
+      for (var attempt = 1; ; attempt++) {
+        OdinFailure? f;
         try {
-          await for (final plain in decryptPayload(
+          f = await _receive(
+            code.id,
             keys,
-            body,
-            ctSize: info.ctSize,
-            plainSize: info.size,
-            startChunk: startChunk,
-          )) {
-            await out.writeFrom(plain);
-          }
-          streamDone = true;
-        } on V3AuthException catch (e) {
-          payload.abort();
-          try {
-            await out.close();
-          } finally {
-            out = null;
-            await _deleteQuietly(partFile.path);
-          }
-          return Failure(
-            OdinFailure(OdinFailureReason.corrupted, message: e.message),
+            info,
+            partFile,
+            onProgress: onProgress,
+            cancelToken: cancelToken,
           );
+        } on Object catch (e) {
+          f = _failureFrom(e, cancelToken);
         }
-        await out.flush();
-        await out.close();
-        out = null;
-      } finally {
-        if (streamDone) {
-          payload.onDone();
-        } else {
-          payload.abort();
+        if (f == null) break;
+        // A dropped or cut-short stream resumes from the last verified chunk.
+        if (attempt >= _downloadAttempts ||
+            !_retryable(f) ||
+            !await _backoff(attempt, f.retryAfter, cancelToken)) {
+          return Failure((cancelToken?.isCancelled ?? false) ? _cancelled : f);
         }
       }
 
@@ -1071,8 +1046,154 @@ class OdinRepositoryImpl implements OdinRepository {
     } on Object catch (e) {
       // The .odin-part file stays: the next call resumes from it.
       return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  /// One pass at the payload: resumes [partFile] from its last whole chunk
+  /// and appends verified plaintext. Null once every chunk is written. A
+  /// chunk that fails authentication deletes [partFile]; any other failure
+  /// keeps it for the next pass.
+  Future<OdinFailure?> _receive(
+    String id,
+    V3Keys keys,
+    FileInfo info,
+    File partFile, {
+    required OdinProgress? onProgress,
+    required CancelToken? cancelToken,
+  }) async {
+    final have = await partFile.exists() ? await partFile.length() : 0;
+    final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
+    var startChunk = min(have ~/ chunkPt, chunks - 1);
+
+    final deadline = DateTime.now().add(_completeRetryWindow);
+    var wait = _completeRetryInitialWait;
+    var retriedFull = false;
+    late _PayloadStream payload;
+    while (true) {
+      if (cancelToken?.isCancelled ?? false) return _cancelled;
+      final resp = await _openPayloadStream(
+        id,
+        rangeStart: startChunk > 0 ? startChunk * chunkCt : null,
+        cancelToken: cancelToken,
+      );
+      if (resp.statusCode == 200) {
+        startChunk = 0; // The server returned the full payload.
+        payload = resp;
+        break;
+      }
+      if (resp.statusCode == 206 && startChunk > 0) {
+        final expected =
+            'bytes ${startChunk * chunkCt}-${info.ctSize - 1}/${info.ctSize}';
+        if (resp.contentRange?.trim() == expected) {
+          payload = resp;
+          break;
+        }
+        await _discardPayload(resp);
+        if (!retriedFull) {
+          retriedFull = true;
+          startChunk = 0;
+          continue;
+        }
+        return const OdinFailure(
+          OdinFailureReason.corrupted,
+          message: 'The server returned an invalid Content-Range.',
+        );
+      }
+      if (resp.statusCode == 416 && startChunk > 0 && !retriedFull) {
+        await _discardPayload(resp);
+        retriedFull = true;
+        startChunk = 0;
+        continue;
+      }
+      if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
+        await _discardPayload(resp);
+        final remaining = deadline.difference(DateTime.now());
+        final sleep = wait < remaining ? wait : remaining;
+        if (sleep > Duration.zero &&
+            !await _delayOrCancel(sleep, cancelToken)) {
+          return _cancelled;
+        }
+        wait = Duration(
+          microseconds: min(
+            wait.inMicroseconds * 2,
+            const Duration(seconds: 10).inMicroseconds,
+          ),
+        );
+        continue;
+      }
+      final errBody = await _readErrorBody(resp, timeout: _stallTimeout);
+      return _statusFailure(
+        resp.statusCode,
+        body: errBody,
+        retryAfterHeader: resp.retryAfterHeader,
+      );
+    }
+
+    var streamDone = false;
+    RandomAccessFile? out;
+    try {
+      out = await partFile.open(mode: FileMode.append);
+      await out.truncate(startChunk * chunkPt);
+      await out.setPosition(startChunk * chunkPt);
+
+      var received = startChunk * chunkCt;
+      var bodyEnded = false;
+      final body = payload.stream
+          .timeout(_stallTimeout)
+          .map((b) {
+            if (cancelToken?.cancelError case final e?) throw e;
+            received += b.length;
+            onProgress?.call(received, info.ctSize);
+            return b;
+          })
+          .transform(
+            StreamTransformer<List<int>, List<int>>.fromHandlers(
+              handleDone: (sink) {
+                bodyEnded = true;
+                sink.close();
+              },
+            ),
+          );
+      try {
+        await for (final plain in decryptPayload(
+          keys,
+          body,
+          ctSize: info.ctSize,
+          plainSize: info.size,
+          startChunk: startChunk,
+        )) {
+          await out.writeFrom(plain);
+        }
+        streamDone = true;
+      } on V3AuthException catch (e) {
+        // A body that closed cleanly but short is a dropped connection, not
+        // tampering: every chunk already written passed its tag.
+        if (bodyEnded && received < info.ctSize) {
+          return const OdinFailure(
+            OdinFailureReason.unknown,
+            message: 'The download was cut off.',
+          );
+        }
+        payload.abort();
+        try {
+          await out.close();
+        } finally {
+          out = null;
+          await _deleteQuietly(partFile.path);
+        }
+        return OdinFailure(OdinFailureReason.corrupted, message: e.message);
+      }
+      await out.flush();
+      await out.close();
+      out = null;
+      return null;
     } finally {
       await out?.close().catchError((_) {});
+      if (streamDone) {
+        payload.onDone();
+      } else {
+        payload.abort();
+      }
     }
   }
 
@@ -1939,10 +2060,56 @@ String _sanitizeMessage(String message) {
   return message;
 }
 
+const _cancelled = OdinFailure(
+  OdinFailureReason.cancelled,
+  message: 'Cancelled',
+);
+
+const _sourceChanged = OdinFailure(
+  OdinFailureReason.sourceChanged,
+  message: 'The file changed during the upload. Start it again.',
+);
+
+const _sourceMissing = OdinFailure(
+  OdinFailureReason.sourceMissing,
+  message: 'The file is no longer on this device. Choose it again.',
+);
+
+bool _isSourceFailure(OdinFailure f) =>
+    f.reason == OdinFailureReason.sourceChanged ||
+    f.reason == OdinFailureReason.sourceMissing;
+
+/// A dropped connection, a stall, an odd reply, or a busy server: worth
+/// another try. A request the server refused, a cancel, or a full disk is not.
+bool _retryable(OdinFailure f) => switch (f.statusCode) {
+  null => f.reason == OdinFailureReason.unknown,
+  408 ||
+  429 ||
+  500 ||
+  502 ||
+  503 ||
+  504 => f.reason != OdinFailureReason.billingUnavailable,
+  _ => false,
+};
+
+/// True for "no space left on device": ENOSPC (28) on POSIX, or
+/// ERROR_HANDLE_DISK_FULL (39) / ERROR_DISK_FULL (112) on Windows.
+bool isDiskFullError(Object e) {
+  if (e is! FileSystemException) return false;
+  final code = e.osError?.errorCode;
+  return Platform.isWindows ? (code == 39 || code == 112) : code == 28;
+}
+
 OdinFailure _failureFrom(Object e, CancelToken? cancelToken) {
   if ((e is DioException && e.type == DioExceptionType.cancel) ||
       (cancelToken?.isCancelled ?? false)) {
-    return const OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled');
+    return _cancelled;
+  }
+  if (isDiskFullError(e)) {
+    return const OdinFailure(
+      OdinFailureReason.diskFull,
+      message: 'This device is out of space. Free some up and try again.',
+    );
   }
   if (e is _BadResponse || e is TimeoutException) {
     return OdinFailure(OdinFailureReason.unknown, message: '$e');

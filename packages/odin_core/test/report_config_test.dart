@@ -10,6 +10,8 @@ void main() {
   late FakeWorker worker;
   late OdinRepository repo;
   Directory? tmp;
+  final sleeps = <Duration>[];
+  void Function()? onSleep;
 
   OdinRepository repoFor(String version) => OdinRepositoryImpl(
     config: OdinClientConfig(
@@ -20,9 +22,15 @@ void main() {
       ),
       appVersion: version,
     ),
+    sleep: (d) async {
+      sleeps.add(d);
+      onSleep?.call();
+    },
   );
 
   setUp(() async {
+    sleeps.clear();
+    onSleep = null;
     worker = await FakeWorker.start();
     repo = repoFor('2.0.1');
   });
@@ -200,18 +208,43 @@ void main() {
       },
     );
 
+    void billingDown() => worker
+      ..forceNextStatus = 503
+      ..forceNextError = 'billing_unavailable'
+      ..forceNextHeaders = {'Retry-After': '30'};
+
     test('503 billing_unavailable is a retryable billingUnavailable', () async {
       final j = await job();
-      worker
-        ..forceNextStatus = 503
-        ..forceNextError = 'billing_unavailable'
-        ..forceNextHeaders = {'Retry-After': '30'};
+      billingDown();
+      onSleep = billingDown; // Still down on the automatic retry.
       final f = fail_(await repo.runUpload(j, customerId: 'cust'));
       expect(f.reason, OdinFailureReason.billingUnavailable);
       expect(f.retryAfter, const Duration(seconds: 30));
+      expect(sleeps, [const Duration(seconds: 30)]);
       expect(j.id, isNull);
+      onSleep = null;
       // The same job goes through once billing is back.
       expect((await repo.runUpload(j, customerId: 'cust')).isSuccess(), isTrue);
+    });
+
+    test('init retries once after Retry-After on 429 and 503', () async {
+      for (final status in [429, 503]) {
+        sleeps.clear();
+        worker
+          ..forceNextStatus = status
+          ..forceNextHeaders = {'Retry-After': '7'};
+        expect((await repo.runUpload(await job())).isSuccess(), isTrue);
+        expect(sleeps, [const Duration(seconds: 7)], reason: 'HTTP $status');
+      }
+      // Too long to wait out: the failure comes back at once.
+      sleeps.clear();
+      worker
+        ..forceNextStatus = 429
+        ..forceNextHeaders = {'Retry-After': '600'};
+      final f = fail_(await repo.runUpload(await job()));
+      expect(f.reason, OdinFailureReason.rateLimited);
+      expect(f.retryAfter, const Duration(seconds: 600));
+      expect(sleeps, isEmpty);
     });
 
     test('any other 503 stays unknown', () async {

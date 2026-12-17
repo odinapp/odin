@@ -35,17 +35,38 @@ Future<bool> openUpdateStore() async {
   return false;
 }
 
-/// Full-screen, no way past it. Shown over the whole app (see `MyApp`).
+/// Shown over the send screen only (see `MyApp`), so receiving still works.
+/// [onDismiss] leaves the send screen.
 class UpdateRequiredPage extends StatelessWidget {
-  const UpdateRequiredPage({super.key, this.onUpdate = openUpdateStore});
+  const UpdateRequiredPage({
+    super.key,
+    this.onUpdate = openUpdateStore,
+    this.onDismiss,
+  });
 
   final Future<bool> Function() onUpdate;
+  final VoidCallback? onDismiss;
+
+  Future<void> _update(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    if (await onUpdate()) return;
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text(
+          "Couldn't open the store. Search for Odin in your app store.",
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final color = OColor.withContext(context);
-    return PopScope(
+    return PopScope<dynamic>(
       canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) onDismiss?.call();
+      },
       child: Scaffold(
         backgroundColor: color.background,
         body: SafeArea(
@@ -76,7 +97,7 @@ class UpdateRequiredPage extends StatelessWidget {
                       const SizedBox(height: 12),
                       Text(
                         'This version of Odin is too old to send files. '
-                        'Update to carry on.',
+                        'Update to send. You can still receive files.',
                         textAlign: TextAlign.center,
                         style: GoogleFonts.inter(
                           color: color.secondaryOnBackground,
@@ -89,7 +110,7 @@ class UpdateRequiredPage extends StatelessWidget {
                         width: double.infinity,
                         height: 52,
                         child: ElevatedButton(
-                          onPressed: onUpdate,
+                          onPressed: () => _update(context),
                           style: ElevatedButton.styleFrom(
                             backgroundColor: color.primary,
                             foregroundColor: Colors.white,
@@ -107,6 +128,24 @@ class UpdateRequiredPage extends StatelessWidget {
                           ),
                         ),
                       ),
+                      if (onDismiss != null) ...[
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 48,
+                          child: TextButton(
+                            onPressed: onDismiss,
+                            child: Text(
+                              'Not now',
+                              style: GoogleFonts.inter(
+                                color: color.secondaryOnBackground,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),

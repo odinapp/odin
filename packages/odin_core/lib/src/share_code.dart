@@ -1,30 +1,54 @@
+import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:cryptography/dart.dart';
+
+import 'words.dart';
 
 const _alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 final _id = RegExp('^[$_alphabet]{8}\$');
+final _wordsId = RegExp('^[$_alphabet]{16}\$');
 final _secret = RegExp('^[$_alphabet]{20}\$');
 
+/// Words in a share code: 5 from 1296 is 51.7 bits, stretched by Argon2id.
+const shareWordCount = 5;
+final _wordIndex = {for (final w in shareWords) w: true};
+
+/// A share: the server id plus the secret the server never sees.
+///
+/// Two shapes. Words codes (current): [secret] is 5 words joined by `-`, and
+/// [id] (16 symbols) is derived from them, so the words alone find the file.
+/// v3 codes (older apps, still readable): an 8-symbol server id and a
+/// 20-symbol random secret.
 final class ShareCode {
   ShareCode(this.id, this.secret) {
-    if (!_id.hasMatch(id)) {
-      throw const FormatException('That code is not valid.');
-    }
-    if (!_secret.hasMatch(secret)) {
-      throw const FormatException('That code is not valid.');
-    }
+    final ok = isWordsSecret(secret)
+        ? _wordsId.hasMatch(id) && _isCanonicalWords(secret)
+        : _id.hasMatch(id) && _secret.hasMatch(secret);
+    if (!ok) throw const FormatException('That code is not valid.');
   }
 
   final String id;
   final String secret;
 
-  static String newSecret() {
+  bool get isWords => isWordsSecret(secret);
+
+  static bool isWordsSecret(String secret) => secret.contains('-');
+
+  static String newWords() {
     final random = Random.secure();
-    return String.fromCharCodes(
-      List.generate(20, (_) => _alphabet.codeUnitAt(random.nextInt(256) & 31)),
-    );
+    return List.generate(
+      shareWordCount,
+      (_) => shareWords[random.nextInt(shareWords.length)],
+    ).join('-');
   }
 
-  static ShareCode parse(String input) {
+  /// Reads a link or typed code without the slow key step, so it can run on
+  /// every keystroke. Throws [FormatException] with text to show the user.
+  /// A words code has no [id] yet: [parse] derives it.
+  static ({String? id, String secret}) check(String input) {
     final marker = RegExp('/d/', caseSensitive: false).firstMatch(input);
     if (marker != null) {
       final rest = input.substring(marker.end).trim();
@@ -33,13 +57,55 @@ final class ShareCode {
         throw const FormatException('That link is missing its secret.');
       }
       final id = rest.substring(0, hash).split(RegExp('[/?]')).first;
-      return _fromSymbols(_normalize(id), _normalize(rest.substring(hash + 1)));
+      // A link pasted from a chat often has more text after it.
+      final fragment = rest.substring(hash + 1).split(RegExp(r'\s')).first;
+      if (id.isEmpty) return (id: null, secret: _words(fragment));
+      final v3 = _fromSymbols(_normalize(id), _normalize(fragment));
+      return (id: v3.id, secret: v3.secret);
+    }
+    // v3 codes almost always have a digit (all-letter odds: 1 in 35,000);
+    // words never do.
+    if (!input.contains(RegExp('[0-9]'))) {
+      try {
+        return (id: null, secret: _words(input));
+      } on FormatException {
+        // The rare all-letter v3 code: 28 symbols and no U. Five words with
+        // a slip each can also be 28 letters, so words get the first try.
+        final letters = input.replaceAll(RegExp('[^A-Za-z]'), '');
+        if (letters.length != 28 || letters.contains(RegExp('[Uu]'))) rethrow;
+      }
     }
     final symbols = _normalize(input);
     if (symbols.length != 28) {
-      throw const FormatException('A code has 28 letters and numbers.');
+      throw const FormatException('That code is not complete.');
     }
-    return _fromSymbols(symbols.substring(0, 8), symbols.substring(8));
+    final v3 = _fromSymbols(symbols.substring(0, 8), symbols.substring(8));
+    return (id: v3.id, secret: v3.secret);
+  }
+
+  /// [check], then the slow key step for a words code (about a second on a
+  /// phone, run off the calling isolate).
+  static Future<ShareCode> parse(String input) async {
+    final c = check(input);
+    return ShareCode(c.id ?? await wordsIdFor(c.secret), c.secret);
+  }
+
+  /// A saved code whose id is already known (no slow step).
+  static ShareCode restore(String id, String typed) {
+    final c = check(typed);
+    return ShareCode(c.id ?? id, c.secret);
+  }
+
+  /// The server id for a words code: 80 bits of HKDF(root), 16 symbols.
+  static Future<String> wordsIdFor(String words) async {
+    final out = await Hkdf(hmac: Hmac.sha256(), outputLength: 10).deriveKey(
+      secretKey: SecretKey(await wordsRoot(words)),
+      // RFC 5869: no salt means HashLen zero bytes. Spelled out, because
+      // Android's native HMAC (cryptography_flutter) rejects an empty key.
+      nonce: List<int>.filled(32, 0),
+      info: utf8.encode('odin/words/id'),
+    );
+    return _base32(await out.extractBytes());
   }
 
   static ShareCode _fromSymbols(String id, String secret) {
@@ -63,12 +129,16 @@ final class ShareCode {
     return out;
   }
 
+  /// Text to read out or type: words with spaces, or the v3 groups.
   String get typed {
+    if (isWords) return secret.replaceAll('-', ' ');
     final groups = [for (var i = 0; i < 20; i += 4) secret.substring(i, i + 4)];
     return '$id-${groups.join('-')}';
   }
 
-  Uri link(Uri base) => base.replace(path: '/d/$id', fragment: secret);
+  Uri link(Uri base) => isWords
+      ? base.replace(path: '/d/', fragment: secret)
+      : base.replace(path: '/d/$id', fragment: secret);
 
   @override
   bool operator ==(Object other) =>
@@ -79,4 +149,109 @@ final class ShareCode {
 
   @override
   String toString() => 'ShareCode($id)';
+}
+
+bool _isCanonicalWords(String s) {
+  final words = s.split('-');
+  return words.length == shareWordCount && words.every(_wordIndex.containsKey);
+}
+
+/// Typed or pasted words to the canonical `a-b-c-d-e`. Case, punctuation and
+/// one wrong, missing or extra letter per word are forgiven when only one
+/// word fits.
+String _words(String input) {
+  // Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not
+  // in JavaScript, so only ASCII letters may count.
+  final tokens = input
+      .split(RegExp('[^A-Za-z]+'))
+      .where((t) => t.isNotEmpty)
+      .map((t) => t.toLowerCase())
+      .toList();
+  if (tokens.isEmpty) {
+    throw const FormatException('Type the 5 words, or paste the link.');
+  }
+  if (tokens.length != shareWordCount) {
+    throw FormatException(
+      'A code is $shareWordCount words. This has ${tokens.length}.',
+    );
+  }
+  return tokens.map(_word).join('-');
+}
+
+String _word(String token) {
+  if (_wordIndex.containsKey(token)) return token;
+  final near = shareWords.where((w) => _oneEditApart(w, token)).toList();
+  if (near.length == 1) return near.single;
+  if (near.isEmpty) {
+    throw FormatException('"$token" is not one of the code words.');
+  }
+  throw FormatException('"$token": did you mean ${near.take(3).join(' or ')}?');
+}
+
+bool _oneEditApart(String a, String b) {
+  if ((a.length - b.length).abs() > 1) return false;
+  var i = 0;
+  while (i < a.length && i < b.length && a[i] == b[i]) {
+    i++;
+  }
+  if (a.length == b.length) {
+    // One substitution, or two neighbours swapped.
+    return a.substring(i + 1) == b.substring(i + 1) ||
+        (i + 1 < a.length &&
+            a[i] == b[i + 1] &&
+            a[i + 1] == b[i] &&
+            a.substring(i + 2) == b.substring(i + 2));
+  }
+  return a.length > b.length
+      ? a.substring(i + 1) == b.substring(i)
+      : a.substring(i) == b.substring(i + 1);
+}
+
+// ---- Words -> keys -------------------------------------------------------
+
+/// Argon2id cost. Changing any of these changes every words code's id and keys.
+const _argonMemoryKiB = 64 * 1024;
+const _argonIterations = 3;
+final _argonSalt = utf8.encode('odin-share-words');
+
+final _roots = <String, Future<List<int>>>{};
+
+/// The 32-byte root every words code's id and file keys come from. Memoized:
+/// the uploader and a resumed download need it more than once.
+Future<List<int>> wordsRoot(String words) {
+  final cached = _roots.remove(words);
+  final root =
+      cached ??
+      Isolate.run(() => _argon2(words)).catchError((Object e) {
+        _roots.remove(words);
+        throw e;
+      });
+  _roots[words] = root;
+  if (_roots.length > 16) _roots.remove(_roots.keys.first);
+  return root;
+}
+
+Future<List<int>> _argon2(String words) async {
+  final key = await DartArgon2id(
+    memory: _argonMemoryKiB,
+    iterations: _argonIterations,
+    parallelism: 1,
+    hashLength: 32,
+  ).deriveKey(secretKey: SecretKey(utf8.encode(words)), nonce: _argonSalt);
+  return key.extractBytes();
+}
+
+String _base32(List<int> bytes) {
+  final out = StringBuffer();
+  var acc = 0, bits = 0;
+  for (final b in bytes) {
+    acc = (acc << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out.write(_alphabet[(acc >> bits) & 31]);
+    }
+    acc &= (1 << bits) - 1;
+  }
+  return out.toString();
 }

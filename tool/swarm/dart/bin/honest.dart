@@ -266,7 +266,7 @@ Future<void> main(List<String> argv) async {
           );
           return;
         }
-        final code = ShareCode.parse(
+        final code = await ShareCode.parse(
           job.idx.isEven
               ? value.code.typed
               : 'http://127.0.0.1/d/${value.code.id}#${value.code.secret}',

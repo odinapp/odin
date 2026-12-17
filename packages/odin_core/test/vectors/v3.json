@@ -101,6 +101,75 @@
     {
       "input": "K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NU",
       "error": true
+    },
+    {
+      "input": "acid acorn acre acts afar",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": " Acid, ACORN. acre  acts-afar ",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "acid acorrn acre acts afra",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar see you there",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "acid acorn acre acts",
+      "error": true
+    },
+    {
+      "input": "acid acorn acre acts afar acid",
+      "error": true
+    },
+    {
+      "input": "acid acorn acre acts qqqqq",
+      "error": true
+    },
+    {
+      "input": "https://odin.prismwalls.com/d/#",
+      "error": true
+    },
+    {
+      "input": "ABCDEFGH-JKMN-PQRS-TVWX-YZAB-CDEF",
+      "id": "ABCDEFGH",
+      "secret": "JKMNPQRSTVWXYZABCDEF"
+    },
+    {
+      "input": "abcdefghjkmnpqrstvwxyzabcdef",
+      "id": "ABCDEFGH",
+      "secret": "JKMNPQRSTVWXYZABCDEF"
+    },
+    {
+      "input": "acorrn agentt agille alarm alias",
+      "id": "44DQJ785HHTXHX74",
+      "secret": "acorn-agent-agile-alarm-alias"
+    },
+    {
+      "input": "acİd acorn acre acts afar",
+      "error": true
     }
-  ]
+  ],
+  "words": {
+    "listSha256": "bc2562d631ea8f22350ab16d53330d68c0726d660d707baa4e18a07522f58a9e",
+    "count": 1296,
+    "secret": "acid-acorn-acre-acts-afar",
+    "root": "37d43711bc0e4f6bc44a33dfbb99088cbc4c694437f74723854f8eb241835e6d",
+    "id": "X15TE2ZAVB6C688G",
+    "manifestKey": "17c0399016ac0ab6d2f572d25edd0ce9f99a110b3a2559b2816443a88dddfc64",
+    "payloadKey": "683fa782e56de7c6fac86975530341ec0141f6ca59a73a404b790e41a014d13b"
+  }
 }

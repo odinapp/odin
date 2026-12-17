@@ -10,6 +10,8 @@ import 'package:path/path.dart' as p;
 import 'cli_storage.dart';
 import 'tui.dart';
 
+const cliVersion = '0.1.0';
+
 Future<int> runCli(
   List<String> arguments, {
   OdinStorage? storage,
@@ -20,6 +22,15 @@ Future<int> runCli(
   final outSink = out ?? stdout;
   final errSink = err ?? stderr;
   final parser = _buildParser();
+  if (arguments.isNotEmpty && arguments.first == 'help') {
+    final topic = arguments.length > 1 ? arguments[1] : null;
+    outSink.writeln(
+      parser.commands.containsKey(topic)
+          ? _commandUsage(parser, topic!)
+          : _usage(parser),
+    );
+    return 0;
+  }
   ArgResults root;
   try {
     root = parser.parse(arguments);
@@ -34,8 +45,29 @@ Future<int> runCli(
   }
 
   final command = root.command;
-  if ((root['help'] as bool) ||
-      (command != null && (command['help'] as bool))) {
+  if (root['version'] as bool) {
+    outSink.writeln('odin $cliVersion');
+    return 0;
+  }
+  if (command != null && (command['help'] as bool)) {
+    outSink.writeln(_commandUsage(parser, command.name!));
+    return 0;
+  }
+  if (command == null && root.rest.isNotEmpty) {
+    final word = root.rest.first;
+    if (arguments.contains('--json')) {
+      return _invalidArgument(
+        'Unknown command: $word',
+        isJson: true,
+        err: errSink,
+      );
+    }
+    errSink
+      ..writeln('Unknown command: ${safeText(word)}')
+      ..writeln(_usage(parser));
+    return 64;
+  }
+  if (root['help'] as bool) {
     outSink.writeln(_usage(parser));
     return 0;
   }
@@ -43,7 +75,6 @@ Future<int> runCli(
   final noTui = root['no-tui'] as bool;
   final isJson =
       (root['json'] as bool) || (command != null && (command['json'] as bool));
-  final verbose = root['verbose'] as bool;
   final noColor =
       root['no-color'] as bool || Platform.environment.containsKey('NO_COLOR');
 
@@ -71,7 +102,10 @@ Future<int> runCli(
   }
 
   final repo = OdinRepositoryImpl(
-    config: OdinClientConfig(environment: env, appVersion: 'odin-cli/0.1.0'),
+    config: OdinClientConfig(
+      environment: env,
+      appVersion: 'odin-cli/$cliVersion',
+    ),
   );
   try {
     if (!shouldRunHeadless) {
@@ -80,7 +114,6 @@ Future<int> runCli(
         linkBase: linkBase,
         isJson: isJson,
         noColor: noColor,
-        verbose: verbose,
         storage: storage,
       );
     }
@@ -111,6 +144,7 @@ Future<int> runCli(
           out: outSink,
           err: errSink,
           hasTerminalErr: hasTerminalErr,
+          hasTerminalOut: out == null && stdout.hasTerminal,
           cancelToken: cancelToken,
         );
       case 'download':
@@ -124,17 +158,11 @@ Future<int> runCli(
           cancelToken: cancelToken,
         );
       default:
-        if (isJson) {
-          return _invalidArgument(
-            'Unknown command: ${command.name}',
-            isJson: true,
-            err: errSink,
-          );
-        }
-        errSink
-          ..writeln('Unknown command: ${safeText(command.name ?? '')}')
-          ..writeln(_usage(parser));
-        return 64;
+        return _invalidArgument(
+          'Unknown command: ${command.name}',
+          isJson: isJson,
+          err: errSink,
+        );
     }
   } finally {
     repo.close();
@@ -156,7 +184,7 @@ ArgParser _buildParser() {
       help:
           'Optional .env path (merged first; process env and --api-* override)',
     )
-    ..addFlag('verbose', abbr: 'v', negatable: false, help: 'Verbose output')
+    ..addFlag('version', negatable: false, help: 'Print the version')
     ..addFlag('json', negatable: false, help: 'JSON output for scripting')
     ..addFlag('no-color', negatable: false, help: 'Disable ANSI colors');
 
@@ -182,10 +210,15 @@ Odin CLI
 Usage:
   odin [global options]                # Start TUI (if terminal supports it)
   odin upload <paths...> [--expiry-days 1] [--json]
-  odin download <link-or-code> [-o dir] [--json]
+  odin download <link-or-words> [-o dir] [--json]
+  odin help [command]
+  odin --version
 
 Files are encrypted on this device. The server never sees the secret, which
-is in the link after '#' and in the last 20 characters of the code.
+is in the link after '#' and in the 5 words.
+
+Exit codes: 0 done, 1 other failure, 2 no network, 3 not found or expired,
+4 too large, 64 bad command or input, 130 stopped (Ctrl+C).
 
 Configuration (optional): API_URL (default ${OdinEnvironment.defaultApiUrl})
 and API_VERSION (default ${OdinEnvironment.defaultApiVersion}), from the shell
@@ -194,6 +227,14 @@ or --env-file (shell overrides file).
 Global options:
 ${parser.usage}
 ''';
+}
+
+String _commandUsage(ArgParser parser, String name) {
+  final sub = parser.commands[name]!;
+  final line = name == 'upload'
+      ? 'odin upload <paths...> [--expiry-days N] [--json]'
+      : 'odin download <link-or-words> [-o dir] [--json]';
+  return 'Usage:\n  $line\n\nOptions:\n${sub.usage}\n';
 }
 
 int _invalidArgument(
@@ -220,38 +261,84 @@ int _fail(
   bool isJson, {
   required StringSink err,
   CliProgress? progress,
+  int fallback = 1,
 }) {
   progress?.ensureNewline();
+  final message = failureMessage(failure);
   if (isJson) {
-    err.writeln(
-      jsonEncode({'error': failure.reason.name, 'message': '$failure'}),
-    );
+    err.writeln(jsonEncode({'error': failure.reason.name, 'message': message}));
+  } else if (failure.reason == OdinFailureReason.cancelled) {
+    err.writeln(message);
   } else {
-    err.writeln('$what failed: ${safeText('$failure')}');
+    err.writeln('$what failed: $message');
   }
-  return 1;
+  return failureExitCode(failure, fallback: fallback);
 }
 
+/// One progress line: terminal mode rewrites it in place with speed and time
+/// left; otherwise (stderr is a file or pipe) it prints a plain line every
+/// [plainEvery].
 final class CliProgress {
-  CliProgress(this._label, this._err);
+  CliProgress(
+    this._label,
+    this._err, {
+    this.tty = true,
+    this.plainEvery = const Duration(seconds: 10),
+    TransferRate? rate,
+    DateTime Function()? clock,
+  }) : _rate = rate ?? TransferRate(clock: clock),
+       _clock = clock ?? DateTime.now {
+    _lastPlain = _clock();
+  }
 
   final String _label;
   final StringSink _err;
+  final bool tty;
+  final Duration plainEvery;
+  final TransferRate _rate;
+  final DateTime Function() _clock;
+  late DateTime _lastPlain;
+  DateTime _lastDraw = DateTime.fromMillisecondsSinceEpoch(0);
   int _last = -1;
+  int _lineLen = 0;
   bool _wrote = false;
   bool _ended = false;
 
-  bool get isMidLine => _wrote && !_ended;
+  bool get isMidLine => tty && _wrote && !_ended;
+
+  static String line(String label, int done, int total, String? rate) {
+    final pct = (total <= 0 ? 100 : done * 100 ~/ total).clamp(0, 100);
+    final tail = rate == null ? '' : ' · $rate';
+    return '$label ${formatBytes(done)} / ${formatBytes(total)} $pct%$tail';
+  }
 
   void update(int done, int total) {
     if (_ended) return;
-    final rawPct = total <= 0 ? 100 : done * 100 ~/ total;
-    final pct = rawPct.clamp(0, 100);
-    if (pct == _last) return;
+    _rate.add(done);
+    final pct = (total <= 0 ? 100 : done * 100 ~/ total).clamp(0, 100);
+    final finished = done >= total || pct == 100;
+    final text = line(_label, done, total, _rate.describe(total));
+    if (!tty) {
+      final now = _clock();
+      if (now.difference(_lastPlain) >= plainEvery) {
+        _lastPlain = now;
+        _err.writeln(text);
+      }
+      if (finished) _ended = true;
+      return;
+    }
+    // Redraw when the percent moves, or once a second so the speed stays fresh.
+    final now = _clock();
+    final stale = now.difference(_lastDraw) >= const Duration(seconds: 1);
+    if (pct == _last && !stale && !finished) return;
     _last = pct;
+    _lastDraw = now;
     _wrote = true;
-    _err.write('\r$_label ${formatBytes(done)} / ${formatBytes(total)} $pct%');
-    if (done >= total || pct == 100) {
+    // Pad so a shorter line leaves nothing of the longer one behind.
+    final pad = _lineLen > text.length ? ' ' * (_lineLen - text.length) : '';
+    _lineLen = text.length;
+    _err.write('\r$text$pad');
+    if (finished) {
       _ended = true;
       _err.writeln();
     }
@@ -271,8 +358,8 @@ CliProgress? _progress(
   required StringSink err,
   required bool hasTerminalErr,
 }) {
-  if (isJson || !hasTerminalErr) return null;
-  return CliProgress(label, err);
+  if (isJson) return null;
+  return CliProgress(label, err, tty: hasTerminalErr);
 }
 
 StreamSubscription<ProcessSignal>? _watchSigint(
@@ -300,6 +387,7 @@ Future<int> _runUpload(
   required StringSink out,
   required StringSink err,
   required bool hasTerminalErr,
+  bool hasTerminalOut = false,
   CancelToken? cancelToken,
 }) async {
   final paths = command.rest.map(p.normalize).toList(growable: false);
@@ -329,12 +417,22 @@ Future<int> _runUpload(
     hasTerminalErr: hasTerminalErr,
   );
   try {
+    if (!isJson &&
+        (paths.length > 1 || paths.any(FileSystemEntity.isDirectorySync))) {
+      err.writeln('Preparing (zipping)…');
+    }
     final prepared = await repo.prepareUpload(paths, expiryDays: expiryDays);
     final UploadJob job;
     switch (prepared) {
       case Failure(:final value):
-        _fail('Upload', value, isJson, err: err, progress: progress);
-        return 66;
+        return _fail(
+          'Upload',
+          value,
+          isJson,
+          err: err,
+          progress: progress,
+          fallback: 66,
+        );
       case Success(:final value):
         job = value;
     }
@@ -393,6 +491,13 @@ Future<int> _runUpload(
               'expiresAt': value.expiresAt.toIso8601String(),
             }),
           );
+        } else if (hasTerminalOut) {
+          out
+            ..writeln('Link:    ${safeText(link)}')
+            ..writeln(
+              '${value.code.isWords ? 'Words:' : 'Code: '}   ${value.code.typed}',
+            )
+            ..writeln('Expires: ${formatExpiry(value.expiresAt)}');
         } else {
           out
             ..writeln(safeText(link))
@@ -416,14 +521,14 @@ Future<int> _runDownload(
 }) async {
   if (command.rest.isEmpty) {
     return _invalidArgument(
-      'Usage: odin download <link-or-code> [-o dir]',
+      'Usage: odin download <link-or-words> [-o dir]',
       isJson: isJson,
       err: err,
     );
   }
   final ShareCode code;
   try {
-    code = ShareCode.parse(command.rest.join(' '));
+    code = await ShareCode.parse(command.rest.join(' '));
   } on FormatException catch (e) {
     return _invalidArgument(e.message, isJson: isJson, err: err);
   }
@@ -445,7 +550,17 @@ Future<int> _runDownload(
     );
     switch (result) {
       case Failure(:final value):
-        return _fail('Download', value, isJson, err: err, progress: progress);
+        final code = _fail(
+          'Download',
+          value,
+          isJson,
+          err: err,
+          progress: progress,
+        );
+        if (!isJson && failureIsResumable(value)) {
+          err.writeln('Run the same command to resume.');
+        }
+        return code;
       case Success(:final value):
         if (isJson) {
           out.writeln(

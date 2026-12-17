@@ -15,6 +15,63 @@ final _terminalControls = RegExp(
 /// errors, manifest names, zip entry names) so they can't drive the terminal.
 String safeText(String s) => s.replaceAll(_terminalControls, '\uFFFD');
 
+/// Short plain text for a failure. Falls back to the server's own message.
+String failureMessage(OdinFailure f) => switch (f.reason) {
+  OdinFailureReason.notFound => "That link doesn't exist or has expired.",
+  OdinFailureReason.wrongCode =>
+    "Those words don't open this file. Check them and try again.",
+  OdinFailureReason.tooLarge =>
+    "That's over the size limit for your plan. A Pro plan raises it.",
+  OdinFailureReason.updateRequired =>
+    'This version of Odin is too old. Update it and try again.',
+  OdinFailureReason.rateLimited =>
+    'Too many tries. Wait a minute and try again.',
+  OdinFailureReason.billingUnavailable =>
+    "Couldn't check your plan. Try again in a moment.",
+  OdinFailureReason.sourceChanged =>
+    'A file changed while it was sending. Send it again.',
+  OdinFailureReason.corrupted =>
+    "The file didn't arrive intact. Try again, or ask for a new link.",
+  OdinFailureReason.cancelled => 'Stopped.',
+  // odin_core has no network reason yet: no status code means no reply.
+  OdinFailureReason.unknown when f.statusCode == null =>
+    "Couldn't reach Odin (${safeText('$f')}). Check your connection and try again.",
+  _ => safeText('$f'),
+};
+
+/// Exit codes: 2 network, 3 not found or expired, 4 too large, 130 stopped.
+/// Anything else is [fallback].
+int failureExitCode(OdinFailure f, {int fallback = 1}) => switch (f.reason) {
+  OdinFailureReason.cancelled => 130,
+  OdinFailureReason.notFound => 3,
+  OdinFailureReason.tooLarge => 4,
+  OdinFailureReason.unknown when f.statusCode == null => 2,
+  _ => fallback,
+};
+
+/// True when a download that failed this way can pick up from its `.odin-part`.
+bool failureIsResumable(OdinFailure f) =>
+    failureExitCode(f) == 130 || failureExitCode(f) == 2;
+
+/// "in 23 h (2026-12-18 14:30)", in local time.
+String formatExpiry(DateTime at, {DateTime? now}) {
+  final d = at.difference(now ?? DateTime.now());
+  final span = d.inMinutes < 60
+      ? '${d.inMinutes.clamp(0, 59)} min'
+      : d.inHours < 48
+      ? '${d.inHours} h'
+      : '${d.inDays} days';
+  String two(int n) => n.toString().padLeft(2, '0');
+  final t = at.toLocal();
+  return 'in $span (${t.year}-${two(t.month)}-${two(t.day)} '
+      '${two(t.hour)}:${two(t.minute)})';
+}
+
+/// How long a link can last, in days. The server decides which your plan allows.
+const expiryChoices = <int>[1, 7, 30];
+
+String _daysText(int days) => days == 1 ? '1 day' : '$days days';
+
 /// The first line of pasted text: a link or a typed code.
 String _normalizeClipboardToToken(String raw) =>
     safeText(raw.split(RegExp(r'[\r\n]+')).first.trim());
@@ -212,6 +269,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     this.selectedInputs = const <String>[],
     this.downloadToken = '',
     this.lastCode,
+    this.lastExpiresAt,
+    this.expiryDays = 1,
+    this.tokenError,
     this.lastPath,
     this.keptArchive = false,
     this.errorMessage,
@@ -283,6 +343,13 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   final List<String> selectedInputs;
   final String downloadToken;
   final ShareCode? lastCode;
+  final DateTime? lastExpiresAt;
+
+  /// Days the next upload's link lasts (`e` on the confirm screen).
+  final int expiryDays;
+
+  /// Shown under the code field; the typed text stays.
+  final String? tokenError;
   final String? lastPath;
 
   /// The last download could not be unpacked, so the .zip was saved instead.
@@ -328,6 +395,10 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     List<String>? selectedInputs,
     String? downloadToken,
     ShareCode? lastCode,
+    DateTime? lastExpiresAt,
+    int? expiryDays,
+    String? tokenError,
+    bool clearTokenError = false,
     String? lastPath,
     bool? keptArchive,
     String? errorMessage,
@@ -368,6 +439,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
       selectedInputs: selectedInputs ?? this.selectedInputs,
       downloadToken: downloadToken ?? this.downloadToken,
       lastCode: lastCode ?? this.lastCode,
+      lastExpiresAt: lastExpiresAt ?? this.lastExpiresAt,
+      expiryDays: expiryDays ?? this.expiryDays,
+      tokenError: clearTokenError ? null : (tokenError ?? this.tokenError),
       lastPath: lastPath ?? this.lastPath,
       keptArchive: keptArchive ?? this.keptArchive,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
@@ -480,6 +554,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
     switch (screen) {
       case TuiScreen.menu:
+        if (msg is KeyMsg && statusBanner != null) {
+          return copyWith(clearStatusBanner: true)._updateMenu(msg);
+        }
         return _updateMenu(msg);
       case TuiScreen.uploadPick:
         return _updateUploadPick(msg);
@@ -540,13 +617,14 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           copyWith(
             screen: TuiScreen.downloadToken,
             tokenInput: TextInputModel(
-              label: 'Link or code:',
-              placeholder: 'Paste a link or type a code, then press enter',
+              label: 'Link or words:',
+              placeholder: 'Paste a link or type the 5 words, then press Enter',
               value: '',
               cursorPos: 0,
             ),
             clearMetadata: true,
             clearError: true,
+            clearTokenError: true,
           ),
           null,
         );
@@ -750,6 +828,12 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   (Model, Cmd?) _updateUploadConfirm(Msg msg) {
     if (msg is! KeyMsg) return (this, null);
     if (msg.key == 'esc') return (copyWith(screen: TuiScreen.uploadPick), null);
+    if (msg.key == 'e') {
+      final next =
+          expiryChoices[(expiryChoices.indexOf(expiryDays) + 1) %
+              expiryChoices.length];
+      return (copyWith(expiryDays: next), null);
+    }
     if (msg.key == 'enter') {
       final nextOpId = opId + 1;
       final token = CancelToken();
@@ -801,6 +885,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
             copyWith(
               screen: TuiScreen.uploadDone,
               lastCode: success.code,
+              lastExpiresAt: success.expiresAt,
               clearError: true,
               cancelToken: CancelToken(),
             ),
@@ -811,7 +896,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           return (
             copyWith(
               screen: TuiScreen.error,
-              errorMessage: 'Upload failed: $failure',
+              errorMessage: 'Upload failed: ${failureMessage(failure)}',
               cancelToken: CancelToken(),
             ),
             null,
@@ -861,14 +946,10 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     }
     if (msg is KeyMsg && msg.key == 'enter') {
       final token = input.value.trim();
-      final ShareCode code;
       try {
-        code = ShareCode.parse(token);
+        ShareCode.check(token);
       } on FormatException catch (e) {
-        return (
-          copyWith(screen: TuiScreen.error, errorMessage: e.message),
-          null,
-        );
+        return (copyWith(tokenError: e.message), null);
       }
       final picker = FilePickerModel(
         currentDir: Directory.current.path,
@@ -876,7 +957,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         height: 10,
       );
       final nextOpId = opId + 1;
-      _startFetchMetadata(code, nextOpId);
+      _startFetchMetadata(token, nextOpId);
       return (
         copyWith(
           screen: TuiScreen.downloadPickDir,
@@ -884,13 +965,20 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           filePicker: picker,
           opId: nextOpId,
           clearMetadata: true,
+          clearTokenError: true,
         ),
         picker.init(),
       );
     }
 
     final (updatedInput, cmd) = input.update(msg);
-    return (copyWith(tokenInput: updatedInput as TextInputModel), cmd);
+    return (
+      copyWith(
+        tokenInput: updatedInput as TextInputModel,
+        clearTokenError: true,
+      ),
+      cmd,
+    );
   }
 
   (Model, Cmd?) _updateDownloadPickDir(Msg msg) {
@@ -993,7 +1081,12 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     if (msg is KeyMsg && msg.key == 'esc') {
       cancelToken?.cancel('Cancelled by user');
       return (
-        _withMainMenu().copyWith(cancelToken: CancelToken(), opId: opId + 1),
+        _withMainMenu().copyWith(
+          cancelToken: CancelToken(),
+          opId: opId + 1,
+          statusBanner:
+              'Download stopped. Pick the same link and folder to resume.',
+        ),
         null,
       );
     }
@@ -1026,7 +1119,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           return (
             copyWith(
               screen: TuiScreen.error,
-              errorMessage: 'Download failed: $failure',
+              errorMessage: 'Download failed: ${failureMessage(failure)}',
               cancelToken: CancelToken(),
             ),
             null,
@@ -1071,7 +1164,10 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   void _startUpload(CancelToken token, int opId) {
     Future<void>(() async {
-      final job = await repo.prepareUpload(selectedInputs);
+      final job = await repo.prepareUpload(
+        selectedInputs,
+        expiryDays: expiryDays,
+      );
       final Result<UploadResult, OdinFailure> result;
       switch (job) {
         case Failure(:final value):
@@ -1111,8 +1207,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     });
   }
 
-  void _startFetchMetadata(ShareCode code, int opId) {
+  void _startFetchMetadata(String token, int opId) {
     Future<void>(() async {
+      final code = await ShareCode.parse(token);
       send(_MetadataCompletedMsg(opId, await repo.fetchInfo(code)));
     });
   }
@@ -1137,7 +1234,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   void _startDownload(String dir, CancelToken token, int opId) {
     Future<void>(() async {
       final result = await repo.download(
-        ShareCode.parse(downloadToken),
+        await ShareCode.parse(downloadToken),
         dir,
         cancelToken: token,
         onProgress: (received, total) =>
@@ -1181,7 +1278,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           isDim: true,
         ).render('Encrypted share · pick an action');
         final listBlock = menu.view().content;
-        final navHint = const Style(isDim: true).render('↑/↓ j/k · enter');
+        final navHint = const Style(
+          isDim: true,
+        ).render('Arrow keys to move · Enter to choose');
         body.writeln(
           joinHorizontal(0.0, <String>[
             joinVertical(0.0, <String>[tagline, '', listBlock]),
@@ -1192,15 +1291,24 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           body.writeln();
           body.writeln(
             const Style(isDim: true).render(
-              'Select "Pending uploads" to scroll, copy link (c), or delete on server (d).',
+              'Open "Pending uploads" to copy a link (C) or delete it from the server (D).',
             ),
+          );
+        }
+        final menuBanner = statusBanner;
+        if (menuBanner != null) {
+          body.writeln();
+          body.writeln(
+            const Style(
+              foregroundRgb: RgbColor(249, 226, 175),
+            ).render(safeText(menuBanner)),
           );
         }
       case TuiScreen.uploadPick:
         body.writeln(_sectionTitle('Upload'));
         body.writeln(
           const Style(isDim: true).render(
-            'Pick files or folders · enter add file · s add cwd · d continue',
+            'Pick files or folders. Enter adds a file, S adds this folder, D when you are done.',
           ),
         );
         body.writeln();
@@ -1232,9 +1340,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         }
         body.writeln();
         body.writeln(
-          const Style(
-            isDim: true,
-          ).render('enter open · s dir · d done · c clear · esc back'),
+          const Style(isDim: true).render(
+            'Enter to open · S to add this folder · D when done · C to clear · Esc to go back',
+          ),
         );
       case TuiScreen.uploadConfirm:
         final hasDirectory = selectedInputs.any(
@@ -1258,9 +1366,15 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         } else {
           body.writeln('Size: ${formatBytes(totalBytes)}');
         }
+        body.writeln('Link lasts: ${_daysText(expiryDays)}');
         body.writeln();
         body.writeln(
-          const Style(isDim: true).render('enter upload · esc back'),
+          const Style(isDim: true).render(
+            'Enter to send · E to change how long the link lasts · Esc to go back',
+          ),
+        );
+        body.writeln(
+          const Style(isDim: true).render('Links over 1 day need a Pro plan.'),
         );
       case TuiScreen.uploadRunning:
         body.writeln(_sectionTitle('Uploading'));
@@ -1276,7 +1390,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           ),
         );
         body.writeln();
-        body.writeln(const Style(isDim: true).render('esc cancel'));
+        body.writeln(const Style(isDim: true).render('Esc to cancel'));
       case TuiScreen.uploadDone:
         body.writeln(_sectionTitle('Upload complete'));
         body.writeln();
@@ -1293,8 +1407,14 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         ]);
         body.writeln(tokenLine);
         body.writeln(
-          '${const Style(isBold: true).render('Code  ')}${lastCode?.typed ?? ''}',
+          '${const Style(isBold: true).render(lastCode?.isWords ?? true ? 'Words ' : 'Code  ')}${lastCode?.typed ?? ''}',
         );
+        final expires = lastExpiresAt;
+        if (expires != null) {
+          body.writeln(
+            '${const Style(isBold: true).render('Expires')} ${formatExpiry(expires)}',
+          );
+        }
         final banner = statusBanner;
         if (banner != null) {
           body.writeln();
@@ -1306,13 +1426,15 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         }
         body.writeln();
         body.writeln(
-          const Style(isDim: true).render('c copy · enter menu · esc menu'),
+          const Style(
+            isDim: true,
+          ).render('C to copy the link · Enter for the menu'),
         );
       case TuiScreen.pendingPick:
         body.writeln(_sectionTitle('Pending uploads'));
         body.writeln(
           const Style(isDim: true).render(
-            '↑/↓ j/k move · c copy link · d delete on server · esc back',
+            'Arrow keys to move · C to copy the link · D to delete from the server · Esc to go back',
           ),
         );
         body.writeln();
@@ -1332,15 +1454,26 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         body.writeln(_sectionTitle('Download'));
         body.writeln(
           const Style(isDim: true).render(
-            'Paste a link or type the 28-character code · → at end reads clipboard',
+            'Paste a link or type the 5 words. Right arrow at the end pastes from the clipboard.',
           ),
         );
         body.writeln();
         body.write(tokenInput?.view().content ?? '');
+        final tokenErr = tokenError;
+        if (tokenErr != null) {
+          body.writeln();
+          body.writeln(
+            const Style(
+              foregroundRgb: RgbColor(243, 139, 168),
+            ).render(safeText(tokenErr)),
+          );
+        }
         body.writeln();
         body.writeln();
         body.writeln(
-          const Style(isDim: true).render('enter continue · esc menu'),
+          const Style(
+            isDim: true,
+          ).render('Enter to continue · Esc for the menu'),
         );
       case TuiScreen.downloadPickDir:
         body.writeln(_sectionTitle('Save to folder'));
@@ -1358,7 +1491,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         }
         body.writeln();
         body.writeln(
-          const Style(isDim: true).render('s here · enter on file · esc back'),
+          const Style(isDim: true).render(
+            'S to save here · Enter on a file saves beside it · Esc to go back',
+          ),
         );
       case TuiScreen.downloadRunning:
         body.writeln(_sectionTitle('Downloading'));
@@ -1374,7 +1509,11 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
           ),
         );
         body.writeln();
-        body.writeln(const Style(isDim: true).render('esc cancel'));
+        body.writeln(
+          const Style(
+            isDim: true,
+          ).render('Esc to stop. Pick the same link and folder to resume.'),
+        );
       case TuiScreen.downloadDone:
         body.writeln(_sectionTitle('Download complete'));
         body.writeln();
@@ -1385,7 +1524,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         }
         body.writeln('Saved to: ${safeText(lastPath ?? '')}');
         body.writeln();
-        body.writeln(const Style(isDim: true).render('enter · esc → menu'));
+        body.writeln(const Style(isDim: true).render('Enter for the menu'));
       case TuiScreen.error:
         body.writeln(
           const Style(
@@ -1396,7 +1535,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         body.writeln();
         body.writeln(safeText(errorMessage ?? 'Unknown error'));
         body.writeln();
-        body.writeln(const Style(isDim: true).render('enter · esc → menu'));
+        body.writeln(const Style(isDim: true).render('Enter for the menu'));
     }
 
     final footer = showHelp
@@ -1420,7 +1559,6 @@ Future<int> runTui({
   required Uri linkBase,
   required bool isJson,
   required bool noColor,
-  required bool verbose,
   OdinStorage? storage,
 }) async {
   final options = <ProgramOption>[

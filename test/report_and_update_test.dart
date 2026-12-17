@@ -11,6 +11,7 @@ import 'package:odin/pages/download/view.dart';
 import 'package:odin/pages/download/widgets/report_sheet.dart';
 import 'package:odin/pages/home/home_page.dart';
 import 'package:odin/pages/update/update_required_page.dart';
+import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/environment_service.dart';
@@ -84,6 +85,7 @@ class _Repo extends Fake implements core.OdinRepository {
   @override
   Future<core.Result<core.UploadJob, core.OdinFailure>> prepareUpload(
     List<String> inputPaths, {
+    CancelToken? cancelToken,
     int expiryDays = 1,
     Directory? tempDirectory,
   }) async {
@@ -161,6 +163,12 @@ Future<OdinNotifier> _setup(
   return notifier;
 }
 
+Future<void> settle(WidgetTester tester) async {
+  for (var i = 0; i < 3; i++) {
+    await tester.pump(const Duration(milliseconds: 400));
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -191,15 +199,15 @@ void main() {
         );
         await tester.pumpAndSettle();
         // Nothing to report until a valid link is open.
-        expect(find.text('Report'), findsNothing);
+        expect(find.text('Report this file'), findsNothing);
 
         await tester.enterText(find.byType(TextField), _link);
         await tester.pump(const Duration(milliseconds: 500));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Report'));
+        await tester.tap(find.text('Report this file'));
         await tester.pumpAndSettle();
 
-        expect(find.text('Report this file'), findsOneWidget);
+        expect(find.text('Tell us what is wrong'), findsOneWidget);
         for (final label in [
           'Illegal content',
           'Child sexual abuse material',
@@ -207,7 +215,7 @@ void main() {
           'Copyright infringement',
           'Harassment',
           'Something else',
-          'Include the key so Odin can review the file',
+          'Include the link',
         ]) {
           expect(find.text(label), findsOneWidget, reason: label);
         }
@@ -393,13 +401,17 @@ void main() {
     });
 
     testWidgets(
-      'MyApp covers open dialogs and ignores back when update is required',
+      'MyApp gates only the send screen, over its dialogs, and Not now goes '
+      'home',
       (tester) async {
         tester.view.physicalSize = const Size(1170, 2400);
         tester.view.devicePixelRatio = 3;
         addTearDown(tester.view.reset);
         final notifier = await _setup(_Repo(), registerTheme: true);
         addTearDown(notifier.dispose);
+        final dir = Directory.systemTemp.createTempSync('odin_gate_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final file = File('${dir.path}/a.txt')..writeAsStringSync('hello');
 
         await tester.pumpWidget(
           MultiProvider(
@@ -412,32 +424,98 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(HomePage), findsOneWidget);
 
-        final homeContext = tester.element(find.byType(HomePage));
+        // Home (and receiving) stays usable when the app is too old.
+        notifier.requireUpdate();
+        await tester.pumpAndSettle();
+        expect(find.byType(UpdateRequiredPage), findsNothing);
+        expect(find.byType(HomePage).hitTestable(), findsOneWidget);
+
+        // The send screen is covered, dialogs on it included.
+        unawaited(locator<AppRouter>().push(UploadRoute(uploadFiles: [file])));
+        // The send screen's progress bar never settles: pump by time.
+        await settle(tester);
+        expect(find.byType(UpdateRequiredPage), findsOneWidget);
+        expect(find.text('Update Odin'), findsOneWidget);
         unawaited(
           showDialog<void>(
-            context: homeContext,
+            context: tester.element(find.byType(UploadPage)),
             builder: (_) => const AlertDialog(title: Text('Open dialog')),
           ),
         );
-        await tester.pumpAndSettle();
-        expect(find.text('Open dialog'), findsOneWidget);
-
-        notifier.requireUpdate();
-        await tester.pumpAndSettle();
-
+        await settle(tester);
+        expect(find.text('Open dialog').hitTestable(), findsNothing);
         expect(find.byType(UpdateRequiredPage), findsOneWidget);
-        expect(find.text('Update Odin'), findsOneWidget);
-        expect(find.text('Open dialog'), findsNothing);
-        expect(find.byType(HomePage), findsNothing);
 
-        await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
-
-        expect(find.byType(UpdateRequiredPage), findsOneWidget);
+        // Not now leaves the send screen in one tap.
+        await tester.tap(find.text('Not now'));
+        await settle(tester);
+        expect(find.byType(UpdateRequiredPage), findsNothing);
+        expect(find.byType(UploadPage), findsNothing);
         expect(find.text('Open dialog'), findsNothing);
-        expect(find.byType(HomePage), findsNothing);
+        expect(find.byType(HomePage).hitTestable(), findsOneWidget);
       },
     );
+
+    testWidgets('a share queued during a transfer opens once the user leaves '
+        'the upload screen', (tester) async {
+      tester.view.physicalSize = const Size(1170, 2400);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final notifier = await _setup(
+        _Repo(
+          runUploadResult: const core.Failure(
+            core.OdinFailure(core.OdinFailureReason.unknown),
+          ),
+        ),
+        registerTheme: true,
+      );
+      addTearDown(notifier.dispose);
+      final dir = Directory.systemTemp.createTempSync('odin_queue_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final first = File('${dir.path}/a.txt')..writeAsStringSync('hello');
+      final shared = File('${dir.path}/b.txt')..writeAsStringSync('again');
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<OdinNotifier>.value(value: notifier),
+          ],
+          child: const MyApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final router = locator<AppRouter>();
+      unawaited(router.push(UploadRoute(uploadFiles: [first])));
+      await settle(tester);
+      expect(notifier.hasForegroundTransfer, isTrue);
+
+      // Shared while it runs, and still on the upload screen when it ends
+      // (showing its result or failure): the share waits.
+      notifier.queueShare([shared]);
+      // The upload reads the file size with real I/O.
+      for (var i = 0; i < 5 && notifier.hasForegroundTransfer; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await settle(tester);
+      }
+      expect(notifier.hasForegroundTransfer, isFalse, reason: 'it ended');
+
+      expect(notifier.queuedShares, hasLength(1));
+      expect(notifier.selectedFiles.single.path, first.path);
+
+      router.pop();
+      await settle(tester);
+      expect(notifier.queuedShares, isEmpty);
+      expect(find.byType(UploadPage), findsOneWidget);
+      expect(notifier.selectedFiles.single.path, shared.path);
+
+      // Leaving that one opens nothing more.
+      router.pop();
+      await settle(tester);
+      expect(find.byType(UploadPage), findsNothing);
+      expect(find.byType(HomePage).hitTestable(), findsOneWidget);
+    });
 
     testWidgets('the update page has one button and cannot be popped', (
       tester,

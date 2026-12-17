@@ -9,6 +9,7 @@ import { isBelowMin } from '../lib/version';
 import { minAppVersion } from './config';
 
 const B64URL = /^[A-Za-z0-9_-]+$/;
+const WORDS_ID = /^[0-9A-HJKMNP-TV-Z]{16}$/;
 const MAX_MANIFEST_B64 = Math.ceil((64 * 1024 * 4) / 3);
 const MAX_JSON_BODY = 128 * 1024;
 
@@ -72,13 +73,17 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
   const tooLarge = bodyTooLarge(req);
   if (tooLarge) return tooLarge;
 
-  let body: { ctSize?: unknown; expiryDays?: unknown; salt?: unknown; manifest?: unknown };
+  let body: { id?: unknown; ctSize?: unknown; expiryDays?: unknown; salt?: unknown; manifest?: unknown };
   try {
     body = await req.json();
   } catch {
     return jsonError(400, 'invalid JSON');
   }
-  const { ctSize, expiryDays, salt, manifest } = body ?? {};
+  const { id: wantedId, ctSize, expiryDays, salt, manifest } = body ?? {};
+  // Words codes: the client derives the id from the words, so a receiver can find it from them alone.
+  if (wantedId !== undefined && (typeof wantedId !== 'string' || !WORDS_ID.test(wantedId))) {
+    return jsonError(400, 'invalid id');
+  }
   if (typeof ctSize !== 'number' || !Number.isSafeInteger(ctSize) || ctSize < 16) {
     return jsonError(400, 'invalid ctSize');
   }
@@ -106,7 +111,16 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
     return jsonError(400, 'expiryDays not allowed for tier');
   }
 
-  const id = await newId(env.KV_METADATA);
+  if (typeof wantedId === 'string') {
+    const taken = await env.KV_METADATA.get<FileRecord>(wantedId, 'json');
+    // The same client asking again after it never got the first reply: without this its job could never
+    // start, because its words always give this id. Salt and manifest are not served while a file is still
+    // uploading, so only the client that sent them can repeat them. The new record replaces the old one.
+    const sameClient = taken?.status === 'uploading' && taken.salt === salt && taken.manifest === manifest;
+    if (taken !== null && !sameClient) return jsonError(409, 'id taken');
+    if (taken) await env.R2_BUCKET.resumeMultipartUpload(taken.r2Key, taken.uploadId).abort().catch(() => {});
+  }
+  const id = typeof wantedId === 'string' ? wantedId : await newId(env.KV_METADATA);
   const r2Key = `d${expiryDays}/${id}/${hex(randomBytes(8))}`;
   const { uploadId } = await env.R2_BUCKET.createMultipartUpload(r2Key);
   const partCount = partCountFor(ctSize);

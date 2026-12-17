@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -16,6 +17,10 @@ const mib = 1024 * 1024;
 late FakeWorker worker;
 late Directory tmp;
 late OdinRepository repo;
+
+/// Every wait `repo` asked for between retries; nothing really sleeps.
+final sleeps = <Duration>[];
+Future<void> fakeSleep(Duration d) async => sleeps.add(d);
 
 OdinClientConfig testConfig() => OdinClientConfig(
   environment: OdinEnvironment(
@@ -49,6 +54,7 @@ void main() {
   setUp(() async {
     tmp = await Directory.systemTemp.createTemp('odin_repo_test');
     worker = await FakeWorker.start();
+    sleeps.clear();
     repo = OdinRepositoryImpl(
       config: OdinClientConfig(
         environment: OdinEnvironment(
@@ -57,6 +63,7 @@ void main() {
           successfulStatusCode: 200,
         ),
       ),
+      sleep: fakeSleep,
     );
   });
 
@@ -72,7 +79,8 @@ void main() {
         final content = bytes(size);
         final src = await writeFile('file-$size.bin', content);
         final up = await upload([src.path]);
-        expect(up.code.id, matches(RegExp(r'^[0-9A-Z]{8}$')));
+        expect(up.code.id, matches(RegExp(r'^[0-9A-Z]{16}$')));
+        expect(up.code.id, await ShareCode.wordsIdFor(up.code.secret));
 
         final down = ok(await repo.download(up.code, outDir()));
         expect(down.extracted, isFalse);
@@ -221,9 +229,9 @@ void main() {
     final up = await upload([
       (await writeFile('x.txt', [1, 2, 3])).path,
     ]);
-    var wrong = ShareCode.newSecret();
+    var wrong = ShareCode.newWords();
     while (wrong == up.code.secret) {
-      wrong = ShareCode.newSecret();
+      wrong = ShareCode.newWords();
     }
     final wrongCode = ShareCode(up.code.id, wrong);
     expect(
@@ -235,7 +243,7 @@ void main() {
       OdinFailureReason.wrongCode,
     );
 
-    final unknown = ShareCode('ZZZZZZZZ', up.code.secret);
+    final unknown = ShareCode('ZZZZZZZZZZZZZZZZ', up.code.secret);
     expect(
       err(await repo.fetchInfo(unknown)).reason,
       OdinFailureReason.notFound,
@@ -325,13 +333,13 @@ void main() {
       ]),
     );
     job
-      ..id = 'K7QM3XPA'
+      ..id = 'K7QM3XPAK7QM3XPA'
       ..ownerSecret = 'owner'
       ..uploadToken = 'tok'
       ..etags[1] = 'e1';
     final pending = PendingUpload(
-      id: 'K7QM3XPA',
-      code: ShareCode('K7QM3XPA', job.secret),
+      id: 'K7QM3XPAK7QM3XPA',
+      code: ShareCode('K7QM3XPAK7QM3XPA', job.secret),
       ownerSecret: 'owner',
       expiresAt: DateTime.fromMillisecondsSinceEpoch(2000),
       createdAt: DateTime.fromMillisecondsSinceEpoch(1000),
@@ -1471,7 +1479,7 @@ void main() {
 
   group('error mapping, manifest validation, and secret hygiene', () {
     test('HTTP status codes and Retry-After map cleanly', () async {
-      final code = ShareCode('ABCD1234', ShareCode.newSecret());
+      final code = ShareCode('ABCD1234', _v3Secret());
       final cases = <(int, OdinFailureReason)>[
         (400, OdinFailureReason.invalidRequest),
         (401, OdinFailureReason.notFound),
@@ -1553,7 +1561,7 @@ void main() {
       );
 
       final salt = List<int>.generate(16, (i) => i);
-      final secret = ShareCode.newSecret();
+      final secret = _v3Secret();
       final code = ShareCode('MAKF1234', secret);
       final keys = await V3Keys.derive(secret, salt);
       final sealedBad = await sealManifest(keys, {
@@ -1599,7 +1607,7 @@ void main() {
     test(
       'secrets never leak via toString() or invalid header errors',
       () async {
-        final secret = ShareCode.newSecret();
+        final secret = _v3Secret();
         const ownerSecret = 'OWNER_SECRET_DO_NOT_LEAK';
         const uploadToken = 'UPLOAD_TOKEN_DO_NOT_LEAK';
         final salt = List<int>.generate(16, (i) => i + 1);
@@ -1755,6 +1763,7 @@ void main() {
       repo = OdinRepositoryImpl(
         config: testConfig(),
         stallTimeout: const Duration(milliseconds: 300),
+        sleep: fakeSleep,
       );
       final up = await upload([
         (await writeFile('slow.bin', bytes(3 * mib))).path,
@@ -1997,7 +2006,7 @@ void main() {
     );
 
     test(
-      'download stall preserves .odin-part, aborts server stream, and resumes with Range',
+      'download stall aborts the server stream and resumes by itself with Range',
       () async {
         final content = bytes(3 * mib + 7, 19);
         final up = await upload([
@@ -2110,21 +2119,24 @@ void main() {
             ),
           ),
           stallTimeout: const Duration(milliseconds: 300),
+          sleep: fakeSleep,
         );
         addTearDown(stallRepo.close);
 
         final save = outDir('stall_resume');
         final sw = Stopwatch()..start();
-        final first = await stallRepo.download(up.code, save);
+        final resumed = ok(await stallRepo.download(up.code, save));
         sw.stop();
-        expect(err(first).reason, OdinFailureReason.unknown);
         expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
-
-        final part = File(
-          p.join(save, 'stall_resume.bin.${up.code.id}.odin-part'),
+        expect(payloadAttempts, 2);
+        expect(secondRange, 'bytes=$chunkCt-');
+        expect(File(resumed.path).readAsBytesSync(), content);
+        expect(
+          File(
+            p.join(save, 'stall_resume.bin.${up.code.id}.odin-part'),
+          ).existsSync(),
+          isFalse,
         );
-        expect(part.existsSync(), isTrue);
-        expect(part.lengthSync(), greaterThanOrEqualTo(chunkPt));
 
         // Verify the stalled server stream was aborted on timeout.
         probeFirstStream.complete();
@@ -2132,11 +2144,6 @@ void main() {
           await firstStreamAborted.future.timeout(const Duration(seconds: 2)),
           isTrue,
         );
-
-        final resumed = ok(await stallRepo.download(up.code, save));
-        expect(secondRange, 'bytes=$chunkCt-');
-        expect(File(resumed.path).readAsBytesSync(), content);
-        expect(part.existsSync(), isFalse);
       },
     );
 
@@ -2300,6 +2307,7 @@ void main() {
             ),
           ),
           stallTimeout: const Duration(milliseconds: 300),
+          sleep: fakeSleep,
         );
         addTearDown(fastRepo.close);
 
@@ -2310,7 +2318,8 @@ void main() {
         final f = err(r);
         expect(f.statusCode, 500);
         expect(f.reason, OdinFailureReason.unknown);
-        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        // Four tries, each cut off by the 300 ms stall timeout.
+        expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
       },
     );
 
@@ -2397,6 +2406,7 @@ void main() {
           ),
           dio: dio,
           stallTimeout: const Duration(milliseconds: 250),
+          sleep: fakeSleep,
         );
         addTearDown(injectedRepo.close);
 
@@ -2410,7 +2420,8 @@ void main() {
         final f = err(r);
         expect(f.reason, OdinFailureReason.unknown);
         expect(f.message, 'The upload timed out.');
-        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        // Five tries, each cut off by the 250 ms stall watchdog.
+        expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
       },
     );
 
@@ -2529,7 +2540,7 @@ void main() {
             ..write('<html>Sign in to Wi-Fi</html>');
           await req.response.close();
         };
-        final code = ShareCode('K7QM3XPA', ShareCode.newSecret());
+        final code = ShareCode('K7QM3XPA', _v3Secret());
         final rPortalInfo = await customRepo.fetchInfo(code);
         expect(err(rPortalInfo).reason, OdinFailureReason.unknown);
       },
@@ -2613,14 +2624,15 @@ void main() {
   });
 
   group('followups', () {
-    test('a 503 on a part PUT is retryable and deletes nothing', () async {
+    test('a 503 on every part try is retryable and deletes nothing', () async {
       final src = await writeFile('r.bin', bytes(2000));
       final job = ok(await repo.prepareUpload([src.path]));
-      worker.failPart503Count = 1;
+      worker.failPart503Count = 5;
       final f = err(await repo.runUpload(job));
       expect(f.reason, OdinFailureReason.unknown);
       expect(f.statusCode, 503);
       expect(f.retryAfter, const Duration(seconds: 2));
+      expect(worker.partsPut(job.id!), [1, 1, 1, 1, 1]);
       expect(worker.log.where((l) => l.startsWith('DELETE')), isEmpty);
       final up = ok(await repo.runUpload(job));
       expect(up.code.id, job.id);
@@ -3066,11 +3078,7 @@ void main() {
         final job = ok(await repo.prepareUpload([src.path]));
         worker.failPart503Count = 1;
 
-        final f = err(await repo.runUpload(job));
-        expect(f.reason, OdinFailureReason.unknown);
-        expect(f.statusCode, 503);
-        expect(f.retryAfter, const Duration(seconds: 2));
-
+        // The retry happens inside the one call.
         final up = ok(await repo.runUpload(job));
         final part1Bodies = [
           for (final (n, body) in worker.partBodies)
@@ -3096,7 +3104,7 @@ final class _StallingUploadAdapter implements HttpClientAdapter {
     if (options.method == 'POST' && options.path == OdinEndPoint.uploads) {
       return ResponseBody.fromString(
         jsonEncode({
-          'id': 'K7QM3XPA',
+          'id': (options.data as Map)['id'] ?? 'K7QM3XPA',
           'ownerSecret': 'owner-sec',
           'uploadToken': 'upload-tok',
           'partSize': partSize,
@@ -3436,4 +3444,13 @@ Uint8List _buildFastManyEntryZip64(
     );
   out.add(eocd.buffer.asUint8List());
   return out.takeBytes();
+}
+
+/// A random old-format (v3) secret, for tests of codes older apps made.
+String _v3Secret() {
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  final r = Random.secure();
+  return String.fromCharCodes(
+    List.generate(20, (_) => alphabet.codeUnitAt(r.nextInt(32))),
+  );
 }

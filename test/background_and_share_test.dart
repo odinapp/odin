@@ -8,7 +8,7 @@ import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/services/share_intake.dart';
 import 'package:odin/services/transfer_tracker.dart';
 
-/// Records host calls as strings, e.g. `start:Uploading 0%:up`.
+/// Records host calls as strings, e.g. `start:Sending · 0%:up`.
 class FakeTransferHost implements TransferHost {
   final calls = <String>[];
 
@@ -356,12 +356,12 @@ void main() {
       await pumpEventQueue();
 
       tracker.progress(t, 50, 100);
-      expect(host.calls, ['start:Uploading 0%:up', 'start:Uploading 50%:up']);
+      expect(host.calls, ['start:Sending · 0%:up', 'start:Sending · 50%:up']);
 
       host.starts.last.complete();
       await pumpEventQueue();
       tracker.progress(t, 60, 100);
-      expect(host.calls.last, 'update:Uploading 60%:up');
+      expect(host.calls.last, 'update:Sending · 60%:up');
     });
 
     test('a stale failed start does not clear a newer transfer', () async {
@@ -371,15 +371,15 @@ void main() {
       tracker.end(a);
       final b = tracker.begin(upload: true);
       expect(host.calls, [
-        'start:Uploading 0%:up',
+        'start:Sending · 0%:up',
         'stop',
-        'start:Uploading 0%:up',
+        'start:Sending · 0%:up',
       ]);
 
       host.starts.first.completeError(StateError('late'));
       await pumpEventQueue();
       tracker.progress(b, 50, 100);
-      expect(host.calls.last, 'update:Uploading 50%:up');
+      expect(host.calls.last, 'update:Sending · 50%:up');
     });
 
     test('bad progress cannot corrupt the combined total', () {
@@ -388,11 +388,11 @@ void main() {
       final a = tracker.begin(upload: true);
       final b = tracker.begin(upload: true);
       tracker.progress(a, 50, 100);
-      expect(host.calls.last, 'update:Uploading 50%:up');
+      expect(host.calls.last, 'update:Sending · 50%:up');
 
       tracker.progress(b, 0, 0);
       tracker.progress(b, -20, -5);
-      expect(host.calls, ['start:Uploading 0%:up', 'update:Uploading 50%:up']);
+      expect(host.calls, ['start:Sending · 0%:up', 'update:Sending · 50%:up']);
     });
 
     test('starts with the first transfer and stops after the last', () {
@@ -402,15 +402,15 @@ void main() {
       final a = tracker.begin(upload: true);
       final b = tracker.begin(upload: true);
       tracker.end(a);
-      expect(host.calls, ['start:Uploading 0%:up']);
+      expect(host.calls, ['start:Sending · 0%:up']);
 
       tracker.end(b);
       tracker.end(b); // A second end is a no-op.
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending · 0%:up', 'stop']);
       expect(tracker.activeCount, 0);
 
       tracker.begin(upload: false);
-      expect(host.calls.last, 'start:Downloading 0%:down');
+      expect(host.calls.last, 'start:Receiving · 0%:down');
     });
 
     test('sends only a changed percentage', () {
@@ -423,9 +423,9 @@ void main() {
       tracker.progress(t, 109, 1000); // still 10%
       tracker.progress(t, 1000, 1000);
       expect(host.calls, [
-        'start:Downloading 0%:down',
-        'update:Downloading 10%:down',
-        'update:Downloading 100%:down',
+        'start:Receiving · 0%:down',
+        'update:Receiving · 10%:down',
+        'update:Receiving · 100%:down',
       ]);
     });
 
@@ -436,9 +436,9 @@ void main() {
       final down = tracker.begin(upload: false);
       tracker.progress(up, 50, 100);
       tracker.progress(down, 0, 100);
-      expect(host.calls.last, 'update:Transferring 25%:up');
+      expect(host.calls.last, 'update:Transferring · 25%:up');
       tracker.end(up);
-      expect(host.calls.last, 'update:Downloading 0%:down');
+      expect(host.calls.last, 'update:Receiving · 0%:down');
     });
 
     test('without a host it only counts', () {
@@ -457,11 +457,11 @@ void main() {
             done: done,
             total: total,
           );
-      expect(text(true, 42, 100), 'Uploading 42%');
-      expect(text(false, 10, 100), 'Downloading 10%');
-      expect(text(null, 1, 3), 'Transferring 33%');
-      expect(text(true, 5, 0), 'Uploading 0%');
-      expect(text(true, 200, 100), 'Uploading 100%');
+      expect(text(true, 42, 100), 'Sending · 42%');
+      expect(text(false, 10, 100), 'Receiving · 10%');
+      expect(text(null, 1, 3), 'Transferring · 33%');
+      expect(text(true, 5, 0), 'Sending · 0%');
+      expect(text(true, 200, 100), 'Sending · 100%');
     });
   });
 
@@ -519,7 +519,7 @@ void main() {
         {'error': ''},
       ]);
       expect(opened, isEmpty);
-      expect(messages, ['Odin can only send files.']);
+      expect(messages, ['Odin sends files, not links or text.']);
     });
 
     test('ignores an empty take', () {

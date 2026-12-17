@@ -3,7 +3,7 @@ import { handleConfig } from './handlers/config';
 import { handleComplete, handleDelete, handleInit, handlePart } from './handlers/uploads';
 import { handleReport } from './handlers/reports';
 import { handleInfo, handlePayload } from './handlers/files';
-import { handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
+import { handleAppleAppSiteAssociation, handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
 import { jsonError } from './lib/response';
 
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";
@@ -26,25 +26,30 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if (path === '/api/v3/config' && method === 'GET') return handleConfig(env);
   if (path === '/api/v3/reports' && method === 'POST') return handleReport(req, env, ctx);
   if (path === '/api/v3/uploads' && method === 'POST') return handleInit(req, env);
-  if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8})\/parts\/(\d+)$/.exec(path)) && method === 'PUT') {
+  if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/parts\/(\d+)$/.exec(path)) && method === 'PUT') {
     return handlePart(req, env, m[1], m[2]);
   }
-  if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8})\/complete$/.exec(path)) && method === 'POST') {
+  if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/complete$/.exec(path)) && method === 'POST') {
     return handleComplete(req, env, m[1]);
   }
-  if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8})$/.exec(path)) && method === 'DELETE') {
+  if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$/.exec(path)) && method === 'DELETE') {
     return handleDelete(req, env, m[1]);
   }
-  if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8})$/.exec(path)) && method === 'GET') {
+  if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$/.exec(path)) && method === 'GET') {
     return handleInfo(req, env, m[1]);
   }
-  if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8})\/payload$/.exec(path)) && method === 'GET') {
+  if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/payload$/.exec(path)) && method === 'GET') {
     return handlePayload(req, env, m[1]);
   }
-  if (/^\/d\/[0-9A-Za-z]{8}$/i.test(path) && (method === 'GET' || method === 'HEAD')) return handlePage(req, env);
-  if (path === '/privacy' && (method === 'GET' || method === 'HEAD')) return handlePage(req, env, '/privacy');
+  const page = method === 'GET' || method === 'HEAD';
+  // /d/ alone carries a words code in the fragment; /d/<id> an older v3 code. / and /d show the code form.
+  if (page && (path === '/' || /^\/d(\/([0-9A-Za-z]{8})?)?$/i.test(path))) return handlePage(req, env);
+  if (path === '/privacy' && page) return handlePage(req, env, '/privacy');
   if (STATIC_FILES.has(path) && method === 'GET') return handleStatic(req, env, path);
   if (path === '/.well-known/assetlinks.json' && method === 'GET') return handleAssetLinks(env);
+  if (path === '/.well-known/apple-app-site-association' && method === 'GET') return handleAppleAppSiteAssociation();
+  // Any other page path gets the receive page with a 404 status: it explains, and still takes a pasted link.
+  if (page && !/^\/(api|\.well-known)\//.test(path)) return handlePage(req, env, '/receive', 404);
   return jsonError(404, 'not found');
 }
 
