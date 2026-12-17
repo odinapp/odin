@@ -67,7 +67,8 @@ void _leaveRunning(ScaffoldMessengerState? messenger, OColor color) {
   if (_leaving) return;
   _leaving = true;
   final notifier = locator<OdinNotifier>();
-  if (notifier.apiStatus != ApiStatus.loading) return;
+  // Not apiStatus: it still says loading after an earlier upload was left.
+  if (!notifier.hasForegroundTransfer) return;
   notifier.leaveUpload();
   if (messenger != null) {
     _snack(messenger, color, 'Still sending. Find it under Your uploads.');
@@ -213,6 +214,7 @@ class _UploadPageState extends State<UploadPage> {
       return null; // The upload reports unreadable files itself.
     }
     if (total <= SharingPolicy.free.maxBytes || !mounted) return null;
+    if (sizeCleared[files] ?? false) return null; // Home already asked.
     final ok = await showPaywall(context, billing: billing, neededBytes: total);
     return ok ? null : total;
   }

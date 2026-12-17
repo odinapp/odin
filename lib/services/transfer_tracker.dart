@@ -15,7 +15,7 @@ abstract interface class TransferHost {
 }
 
 /// How a transfer ended, for the notification after the app was left.
-enum TransferOutcome { none, done, paused }
+enum TransferOutcome { none, done, paused, failed }
 
 /// A host that can also say things back: the user tapped Cancel or Copy link
 /// on the notification, or Android 15 ran out of foreground-service time
@@ -188,6 +188,7 @@ class TransferTracker {
       canCopy
           ? 'Upload done. Tap to copy the link.'
           : 'Upload done. Tap to open Odin.',
+    (true, TransferOutcome.failed) => 'Upload failed. Tap to open Odin.',
     (true, _) => 'Upload paused. Tap to resume.',
     (false, TransferOutcome.done) => 'Download saved.',
     (false, _) => 'Download paused. Tap to try again.',

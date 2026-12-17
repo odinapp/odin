@@ -506,142 +506,150 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
     return mobileClampedTextScale(
       context,
       child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: 16),
-              mobileToolbarIconButton(
-                context: context,
-                onPressed: () => locator<AppRouter>().popUntilRoot(),
-                tooltip: 'Back',
-                icon: SvgPicture.asset(
-                  oImage.arrowLeft,
-                  width: 20,
-                  height: 20,
-                  colorFilter: ColorFilter.mode(
-                    color.secondaryOnBackground,
-                    BlendMode.srcIn,
-                  ),
-                ),
-              ),
-              const Spacer(),
-              const Center(child: _SuccessMarkWithDelight()),
-              const SizedBox(height: 24),
-              Center(
-                child: Text(
-                  'Download complete',
-                  style: GoogleFonts.inter(
-                    color: color.secondary,
-                    fontSize: 28,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: -0.3,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Center(
-                child: Text(
-                  success != null
-                      ? _subtitle(success)
-                      : 'Your files are saved on this device.',
-                  textAlign: TextAlign.center,
-                  style: GoogleFonts.inter(
-                    color: color.secondaryOnBackground,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w400,
-                    height: 1.45,
-                  ),
-                  maxLines: 4,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              const Spacer(),
-              if (success != null) ...[
-                SizedBox(
-                  width: double.infinity,
-                  height: 52,
-                  child: ElevatedButton.icon(
-                    onPressed: () => _openFile(success),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: color.primary,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      elevation: 0,
-                    ),
-                    icon: const Icon(
-                      Icons.folder_open_rounded,
-                      color: Colors.white,
-                      size: 18,
-                    ),
-                    label: Text(
-                      success.extracted ? 'Open folder' : 'Open file',
-                      style: GoogleFonts.inter(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  height: 52,
-                  child: Builder(
-                    builder: (btnContext) => OutlinedButton.icon(
-                      onPressed: () => _share(success, btnContext),
-                      style: OutlinedButton.styleFrom(
-                        side: BorderSide(color: color.primary),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+        child: LayoutBuilder(
+          // Scrolls when the screen is short (landscape, large text).
+          builder: (context, constraints) => SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: IntrinsicHeight(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SizedBox(height: 16),
+                    mobileToolbarIconButton(
+                      context: context,
+                      onPressed: () => locator<AppRouter>().popUntilRoot(),
+                      tooltip: 'Back',
+                      icon: SvgPicture.asset(
+                        oImage.arrowLeft,
+                        width: 20,
+                        height: 20,
+                        colorFilter: ColorFilter.mode(
+                          color.secondaryOnBackground,
+                          BlendMode.srcIn,
                         ),
                       ),
-                      icon: Icon(
-                        Icons.share_rounded,
-                        color: color.primary,
-                        size: 18,
-                      ),
-                      label: Text(
-                        'Share',
+                    ),
+                    const Spacer(),
+                    const Center(child: _SuccessMarkWithDelight()),
+                    const SizedBox(height: 24),
+                    Center(
+                      child: Text(
+                        'Download complete',
                         style: GoogleFonts.inter(
-                          color: color.primary,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
+                          color: color.secondary,
+                          fontSize: 28,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: -0.3,
                         ),
                       ),
                     ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-              ],
-              Center(child: ReportButton(color: color)),
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  onPressed: () => locator<AppRouter>().popUntilRoot(),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: color.primary,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
+                    const SizedBox(height: 8),
+                    Center(
+                      child: Text(
+                        success != null
+                            ? _subtitle(success)
+                            : 'Your files are saved on this device.',
+                        textAlign: TextAlign.center,
+                        style: GoogleFonts.inter(
+                          color: color.secondaryOnBackground,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w400,
+                          height: 1.45,
+                        ),
+                        maxLines: 4,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                    elevation: 0,
-                  ),
-                  child: Text(
-                    'Back to home',
-                    style: GoogleFonts.inter(
-                      color: Colors.white,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
+                    const Spacer(),
+                    if (success != null) ...[
+                      SizedBox(
+                        width: double.infinity,
+                        height: 52,
+                        child: ElevatedButton.icon(
+                          onPressed: () => _openFile(success),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: color.primary,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            elevation: 0,
+                          ),
+                          icon: const Icon(
+                            Icons.folder_open_rounded,
+                            color: Colors.white,
+                            size: 18,
+                          ),
+                          label: Text(
+                            success.extracted ? 'Open folder' : 'Open file',
+                            style: GoogleFonts.inter(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        height: 52,
+                        child: Builder(
+                          builder: (btnContext) => OutlinedButton.icon(
+                            onPressed: () => _share(success, btnContext),
+                            style: OutlinedButton.styleFrom(
+                              side: BorderSide(color: color.primary),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                            icon: Icon(
+                              Icons.share_rounded,
+                              color: color.primary,
+                              size: 18,
+                            ),
+                            label: Text(
+                              'Share',
+                              style: GoogleFonts.inter(
+                                color: color.primary,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
+                    Center(child: ReportButton(color: color)),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 52,
+                      child: ElevatedButton(
+                        onPressed: () => locator<AppRouter>().popUntilRoot(),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: color.primary,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          elevation: 0,
+                        ),
+                        child: Text(
+                          'Back to home',
+                          style: GoogleFonts.inter(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 24),
+                  ],
                 ),
               ),
-              const SizedBox(height: 24),
-            ],
+            ),
           ),
         ),
       ),

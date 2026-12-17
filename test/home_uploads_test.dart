@@ -233,6 +233,34 @@ void main() {
     expect(router.pushed, isEmpty);
   });
 
+  testWidgets('Send anyway (plans did not load) lets the files through', (
+    tester,
+  ) async {
+    await pumpHome(tester, billing: _Billing());
+    late BuildContext ctx;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: Builder(
+          builder: (c) {
+            ctx = c;
+            return const Scaffold();
+          },
+        ),
+      ),
+    );
+    final files = <File>[_BigFile(312 * _mib)];
+
+    final result = checkSendSize(ctx, files);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Send anyway'));
+    await tester.tap(find.text('Send anyway'));
+    await tester.pumpAndSettle();
+
+    expect(await result, isTrue);
+    expect(sizeCleared[files], isTrue, reason: 'the upload page skips it');
+  });
+
   testWidgets('a file under the limit goes straight through', (tester) async {
     await pumpHome(tester, billing: _Billing());
     late BuildContext ctx;

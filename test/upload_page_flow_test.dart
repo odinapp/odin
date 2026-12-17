@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/app.dart';
 import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
@@ -13,6 +14,7 @@ import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/odin_storage_impl.dart';
+import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -39,6 +41,15 @@ class _Billing extends BillingService {
   Future<BillingResult> purchase(ProPlan plan) async => BillingResult.done;
   @override
   Future<BillingResult> restore() async => BillingResult.done;
+}
+
+class _SlowBilling extends _Billing {
+  _SlowBilling() : super(SharingPolicy.free);
+
+  final gate = Completer<void>();
+
+  @override
+  Future<void> configure() => gate.future;
 }
 
 class _Repo extends Fake implements core.OdinRepository {
@@ -292,6 +303,53 @@ void main() {
       await tester.pump();
       expect(find.text('Uploading…'), findsOneWidget);
       expect(find.textContaining('5 B of 10 B'), findsOneWidget);
+    });
+  });
+
+  group('review fixes', () {
+    test('a missing source file is not offered Try again', () {
+      const gone = core.OdinFailure(core.OdinFailureReason.sourceMissing);
+      expect(uploadCanRetry(gone), isFalse);
+      expect(uploadFailureTitle(gone), 'Upload failed');
+    });
+
+    testWidgets('Back before the upload starts does not say Still sending', (
+      tester,
+    ) async {
+      final billing = _SlowBilling();
+      addTearDown(billing.gate.complete);
+      final (_, router, notifier) = await pump(
+        tester,
+        billing: billing,
+        settle: false,
+      );
+      // What an earlier upload the user left behind leaves in apiStatus.
+      notifier.apiStatus = ApiStatus.loading;
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pump();
+
+      expect(router.pops, 1);
+      expect(find.textContaining('Still sending'), findsNothing);
+    });
+
+    testWidgets('files Home already cleared do not meet the paywall again', (
+      tester,
+    ) async {
+      final files = <File>[_FakeFile('/virtual/a.bin', 300 * _mib)];
+      sizeCleared[files] = true;
+      final (repo, router, _) = await pump(
+        tester,
+        billing: _Billing(SharingPolicy.free),
+        files: files,
+        settle: false,
+      );
+      await tester.pump(const Duration(seconds: 1));
+
+      expect(find.byType(PaywallSheet), findsNothing);
+      expect(repo.prepared, 1);
+      expect(router.pops, 0);
     });
   });
 

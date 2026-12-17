@@ -148,6 +148,7 @@ SharingTier _uploadTier() => locator.isRegistered<BillingService>()
 bool uploadCanRetry(core.OdinFailure? failure) => switch (failure?.reason) {
   core.OdinFailureReason.notFound ||
   core.OdinFailureReason.sourceChanged ||
+  core.OdinFailureReason.sourceMissing ||
   core.OdinFailureReason.tooLarge ||
   core.OdinFailureReason.invalidRequest ||
   core.OdinFailureReason.tooManyFiles ||

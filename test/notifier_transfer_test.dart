@@ -187,6 +187,21 @@ class _Host implements TransferHost {
   Future<void> stop() async {}
 }
 
+class _EventsHost extends _Host implements TransferHostEvents {
+  final finishedTexts = <String>[];
+  void Function(String event)? listener;
+
+  @override
+  set onEvent(void Function(String event)? l) => listener = l;
+
+  @override
+  Future<void> finished(
+    String text, {
+    required bool upload,
+    required bool canCopy,
+  }) async => finishedTexts.add(text);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -225,11 +240,12 @@ void main() {
     download,
     Future<int?> Function(String dir)? freeSpace,
     Future<String?> Function(String path)? publish,
+    TransferHost? host,
   }) {
     final n = OdinNotifier(
       repositoryFactory: (_) => _Repo(calls, run: run, download_: download),
       saveDirProvider: () async => tmp.path,
-      transferHost: _Host(),
+      transferHost: host ?? _Host(),
       publishDownload: publish,
       cachedCopyRoots: const [],
       appVersion: () => '9.9.9',
@@ -296,6 +312,166 @@ void main() {
       expect(n.uploadResult!.code.id, 'M8RN4YQB');
       finish.complete();
       await one;
+    });
+  });
+
+  group('review fixes', () {
+    /// Runs until cancelled the first time, then waits on [finish].
+    _Run stopThenWait(Completer<void> started, Completer<void> finish) {
+      var first = true;
+      return (job, cancel, onJobUpdate) async {
+        await _init(job, onJobUpdate);
+        if (first) {
+          first = false;
+          started.complete();
+          await cancel!.whenCancel;
+          return const core.Failure(
+            core.OdinFailure(core.OdinFailureReason.cancelled),
+          );
+        }
+        await finish.future;
+        return core.Success(_done(job));
+      };
+    }
+
+    test('Cancel on the notification stops an upload the user left', () async {
+      final host = _EventsHost();
+      final started = Completer<void>();
+      final n = make(host: host, run: stopThenWait(started, Completer<void>()));
+      final upload = n.upload([file()]);
+      await started.future;
+      n.leaveUpload();
+
+      host.listener!('cancel');
+
+      await upload.timeout(const Duration(seconds: 2));
+      expect(n.isUploading(n.pendingItems.single), isFalse);
+      calls.clear();
+      await n.resumePendingUploads();
+      expect(calls, isEmpty, reason: 'stopped by the user: stays paused');
+    });
+
+    test('a download does not cancel the upload on screen', () async {
+      final started = Completer<void>();
+      final finish = Completer<void>();
+      CancelToken? token;
+      final n = make(
+        run: (job, cancel, onJobUpdate) async {
+          token = cancel;
+          await _init(job, onJobUpdate);
+          started.complete();
+          await finish.future;
+          return core.Success(_done(job));
+        },
+        download: (_, _) async => const core.Failure(
+          core.OdinFailure(core.OdinFailureReason.unknown),
+        ),
+      );
+      final upload = n.upload([file()]);
+      await started.future;
+
+      // A share link opened over the upload page.
+      await n.lookUp(_link);
+      await n.download();
+
+      expect(token!.isCancelled, isFalse);
+      expect(n.isUploading(n.pendingItems.single), isTrue);
+      finish.complete();
+      await upload;
+      expect(n.pendingItems.single.job, isNull, reason: 'finished');
+    });
+
+    test('two taps on Try again run the upload once', () async {
+      final started = Completer<void>();
+      final finish = Completer<void>();
+      final n = make(run: stopThenWait(started, finish));
+      final upload = n.upload([file()]);
+      await started.future;
+      n.cancelCurrentRequest();
+      await upload;
+      calls.clear();
+
+      final one = n.retryUpload();
+      final two = n.retryUpload();
+      await pumpEventQueue();
+
+      expect(calls, ['run:$_id']);
+      finish.complete();
+      await Future.wait([one, two]);
+      expect(n.apiStatus, ApiStatus.success);
+    });
+
+    test('Try again shows the link when a resume finished it', () async {
+      var fail = true;
+      final n = make(
+        run: (job, cancel, onJobUpdate) async {
+          await _init(job, onJobUpdate);
+          if (fail) {
+            fail = false;
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.unknown),
+            );
+          }
+          return core.Success(_done(job));
+        },
+      );
+      await n.upload([file()]);
+      expect(n.apiStatus, ApiStatus.failed);
+      // The network came back and the automatic resume finished it.
+      await n.resumePendingUploads();
+      expect(n.pendingItems.single.job, isNull);
+      calls.clear();
+
+      await n.retryUpload();
+
+      expect(calls, isEmpty, reason: 'not sent a second time');
+      expect(n.apiStatus, ApiStatus.success);
+      expect(n.uploadResult!.code.id, _id);
+      expect(n.pendingItems, hasLength(1));
+    });
+
+    test('Cancel upload confirmed after it failed still deletes it', () async {
+      final n = make(
+        run: (job, cancel, onJobUpdate) async {
+          await _init(job, onJobUpdate);
+          return const core.Failure(
+            core.OdinFailure(core.OdinFailureReason.unknown),
+          );
+        },
+      );
+      await n.upload([file()]);
+      expect(n.pendingItems.single.job, isNotNull, reason: 'would resume');
+
+      await n.cancelUpload();
+
+      expect(n.pendingItems, isEmpty);
+    });
+
+    test('an upload that failed for good is not called paused', () async {
+      final binding = TestWidgetsFlutterBinding.instance;
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      addTearDown(() {
+        for (final state in [
+          AppLifecycleState.hidden,
+          AppLifecycleState.inactive,
+          AppLifecycleState.resumed,
+        ]) {
+          binding.handleAppLifecycleStateChanged(state);
+        }
+      });
+      final host = _EventsHost();
+      final n = make(
+        host: host,
+        run: (job, cancel, onJobUpdate) async {
+          await _init(job, onJobUpdate);
+          return const core.Failure(
+            core.OdinFailure(core.OdinFailureReason.notFound),
+          );
+        },
+      );
+      await n.upload([file()]);
+      await pumpEventQueue();
+      expect(host.finishedTexts, ['Upload failed. Tap to open Odin.']);
     });
   });
 

@@ -50,6 +50,10 @@ class SupportLink extends StatelessWidget {
   }
 }
 
+/// File lists the user already cleared at Home's size check (bought Pro or
+/// chose "Send anyway"), so the upload page doesn't show the paywall again.
+final sizeCleared = Expando<bool>();
+
 /// Shows the Odin Pro paywall. True when the user has Pro afterwards, or when
 /// plans can't load and the user chose to send anyway (the server decides).
 ///
