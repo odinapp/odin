@@ -95,7 +95,7 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.text('A code has 28 letters and numbers.'), findsOneWidget);
+      expect(find.text('That code is not complete.'), findsOneWidget);
       expect(notifier.miniApiStatus, ApiStatus.failed);
     });
   });

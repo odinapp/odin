@@ -191,15 +191,15 @@ void main() {
         );
         await tester.pumpAndSettle();
         // Nothing to report until a valid link is open.
-        expect(find.text('Report'), findsNothing);
+        expect(find.text('Report this file'), findsNothing);
 
         await tester.enterText(find.byType(TextField), _link);
         await tester.pump(const Duration(milliseconds: 500));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Report'));
+        await tester.tap(find.text('Report this file'));
         await tester.pumpAndSettle();
 
-        expect(find.text('Report this file'), findsOneWidget);
+        expect(find.text('Tell us what is wrong'), findsOneWidget);
         for (final label in [
           'Illegal content',
           'Child sexual abuse material',
@@ -207,7 +207,7 @@ void main() {
           'Copyright infringement',
           'Harassment',
           'Something else',
-          'Include the key so Odin can review the file',
+          'Include the link',
         ]) {
           expect(find.text(label), findsOneWidget, reason: label);
         }
