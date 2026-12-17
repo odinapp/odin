@@ -79,7 +79,7 @@ String _failureMessage(
   final parts = [
     if (failed.length == 1)
       failed.single.isEmpty
-          ? 'Odin can only send files.'
+          ? 'Odin sends files, not links or text.'
           : "Couldn't read ${failed.single}. Try picking it in Odin instead."
     else if (failed.length > 1)
       "Couldn't read ${failed.length} files.",
@@ -92,7 +92,8 @@ String _failureMessage(
 }
 
 /// Routes shared files to the upload page: never over a running transfer,
-/// and an open upload page is replaced instead of stacked.
+/// and an open upload page is replaced instead of stacked. During a transfer
+/// the files go to [queue] (`OdinNotifier.queueShare`) when it is given.
 void openSharedUpload({
   required List<File> files,
   required bool hasForegroundTransfer,
@@ -100,8 +101,12 @@ void openSharedUpload({
   required void Function(List<File> files) pushUpload,
   required void Function(List<File> files) replaceUpload,
   required void Function(String message) showMessage,
+  void Function(List<File> files)? queue,
 }) {
-  if (hasForegroundTransfer) {
+  if (hasForegroundTransfer && queue != null) {
+    queue(files);
+    showMessage('Got it. Odin opens these when the current transfer is done.');
+  } else if (hasForegroundTransfer) {
     showMessage('Finish the current transfer before sharing more files.');
   } else if (isOnUploadRoute) {
     replaceUpload(files);
