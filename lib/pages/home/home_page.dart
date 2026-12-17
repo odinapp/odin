@@ -424,25 +424,35 @@ class _MobileBody extends StatelessWidget {
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
-                            Expanded(
-                              child: Text(
-                                'odin',
-                                style: GoogleFonts.inter(
-                                  color: color.primary,
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w900,
-                                  letterSpacing: 0.5,
-                                ),
+                            Text(
+                              'odin',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: GoogleFonts.inter(
+                                color: color.primary,
+                                fontSize: 18,
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 0.5,
                               ),
                             ),
-                            if (_billing?.isAvailable ?? false)
-                              _HeaderTextButton(
-                                color: color,
-                                label: 'Pro',
-                                tooltip: 'Odin Pro',
-                                onPressed: () => ProPage.open(context),
+                            const SizedBox(width: 8),
+                            // Wraps under itself with large system text.
+                            Expanded(
+                              child: Wrap(
+                                alignment: WrapAlignment.end,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  if (_billing?.isAvailable ?? false)
+                                    _HeaderTextButton(
+                                      color: color,
+                                      label: 'Pro',
+                                      tooltip: 'Odin Pro',
+                                      onPressed: () => ProPage.open(context),
+                                    ),
+                                  _MobilePendingUploadsAction(color: color),
+                                ],
                               ),
-                            _MobilePendingUploadsAction(color: color),
+                            ),
                           ],
                         ),
                         const Spacer(),
@@ -717,9 +727,12 @@ class _MobilePrimaryButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: double.infinity,
-      height: 56,
+    // A minimum, not a fixed height: large system text must grow it.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(
+        minWidth: double.infinity,
+        minHeight: 56,
+      ),
       child: ElevatedButton(
         onPressed: () {
           HapticFeedback.lightImpact();
@@ -736,12 +749,14 @@ class _MobilePrimaryButton extends StatelessWidget {
         child: Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(
-              'Send files',
-              style: GoogleFonts.inter(
-                color: Colors.white,
-                fontSize: 17,
-                fontWeight: FontWeight.w700,
+            Expanded(
+              child: Text(
+                'Send files',
+                style: GoogleFonts.inter(
+                  color: Colors.white,
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
             SvgPicture.asset(
@@ -768,9 +783,12 @@ class _MobileSecondaryButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: double.infinity,
-      height: 68,
+    // A minimum, not a fixed height: large system text must grow it.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(
+        minWidth: double.infinity,
+        minHeight: 68,
+      ),
       child: ElevatedButton(
         onPressed: () {
           HapticFeedback.selectionClick();

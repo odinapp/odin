@@ -118,8 +118,10 @@ void main() {
     WidgetTester tester, {
     List<core.PendingUpload> items = const [],
     BillingService? billing,
+    double textScale = 1,
+    Size size = const Size(1170, 2532),
   }) async {
-    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
     SharedPreferences.setMockInitialValues({});
@@ -146,7 +148,16 @@ void main() {
     await tester.pumpWidget(
       ChangeNotifierProvider<OdinNotifier>.value(
         value: notifier,
-        child: MaterialApp(theme: ThemeData.dark(), home: const HomePage()),
+        child: MaterialApp(
+          theme: ThemeData.dark(),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(textScale)),
+            child: child!,
+          ),
+          home: const HomePage(),
+        ),
       ),
     );
     await tester.pumpAndSettle();
@@ -182,6 +193,14 @@ void main() {
     expect(find.text('Copy link'), findsOneWidget);
     expect(find.bySemanticsLabel('QR code of the share link'), findsOneWidget);
     expect(find.text(done.code!.typed), findsOneWidget);
+  });
+
+  testWidgets('Home fits a small phone at the largest text size', (
+    tester,
+  ) async {
+    await pumpHome(tester, textScale: 2, size: const Size(1125, 2001));
+    expect(tester.takeException(), isNull);
+    expect(find.text('I have a link or 5 words'), findsOneWidget);
   });
 
   testWidgets('delete asks by name and sits in the overflow menu', (
