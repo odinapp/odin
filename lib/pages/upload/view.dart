@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:auto_route/auto_route.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/svg.dart';
@@ -26,6 +27,7 @@ import 'package:odin/utilities/responsive.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart' as share_plus;
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 part 'widgets/main_container.dart';
 part 'widgets/back_button.dart';
@@ -39,6 +41,105 @@ part 'widgets/share_details.dart';
 
 String _fileBaseName(String path) => path.split(RegExp(r'[/\\]')).last;
 
+/// Set once the page starts leaving, so a double tap pops only once.
+bool _leaving = false;
+
+void _snack(ScaffoldMessengerState messenger, OColor color, String text) {
+  messenger.showSnackBar(
+    SnackBar(
+      content: Text(
+        text,
+        style: GoogleFonts.inter(
+          color: color.secondary,
+          fontSize: 14,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+      backgroundColor: color.cardOnBackground,
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      duration: const Duration(seconds: 4),
+    ),
+  );
+}
+
+/// Back (arrow or system): a running upload keeps going in the background.
+void _leaveRunning(ScaffoldMessengerState? messenger, OColor color) {
+  if (_leaving) return;
+  _leaving = true;
+  final notifier = locator<OdinNotifier>();
+  if (notifier.apiStatus != ApiStatus.loading) return;
+  notifier.leaveUpload();
+  if (messenger != null) {
+    _snack(messenger, color, 'Still sending. Find it under Your uploads.');
+  }
+}
+
+void _leave(BuildContext context) {
+  if (_leaving) return;
+  _leaveRunning(
+    ScaffoldMessenger.maybeOf(context),
+    OColor.withContext(context),
+  );
+  locator<AppRouter>().pop();
+}
+
+/// Cancel is the one destructive action, so it asks first.
+Future<void> _confirmCancel(BuildContext context) async {
+  if (_leaving) return;
+  final color = OColor.withContext(context);
+  final sure = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: color.cardOnBackground,
+      title: Text(
+        'Cancel this upload?',
+        style: GoogleFonts.inter(
+          color: color.secondary,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      content: Text(
+        "You'll need to send the files again.",
+        style: GoogleFonts.inter(color: color.secondaryOnBackground),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(false),
+          child: const Text('Keep sending'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(true),
+          child: const Text('Cancel upload'),
+        ),
+      ],
+    ),
+  );
+  if (sure != true || _leaving) return;
+  _leaving = true;
+  unawaited(locator<OdinNotifier>().cancelUpload());
+  locator<AppRouter>().pop();
+}
+
+/// Scrolls when the screen is short (landscape), fills it when it is tall.
+class _ScrollFill extends StatelessWidget {
+  const _ScrollFill({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: constraints.maxHeight),
+          child: IntrinsicHeight(child: child),
+        ),
+      ),
+    );
+  }
+}
+
 @RoutePage()
 class UploadPage extends StatefulWidget {
   const UploadPage({super.key, required this.uploadFiles});
@@ -51,45 +152,88 @@ class UploadPage extends StatefulWidget {
 
 class _UploadPageState extends State<UploadPage> {
   bool _started = false;
+  bool _declined = false;
+  bool _awake = false;
+  ScaffoldMessengerState? _messenger;
+  late final OdinNotifier _notifier = locator<OdinNotifier>();
 
   @override
   void initState() {
     super.initState();
-    locator<OdinNotifier>().resetUpload(widget.uploadFiles);
+    _leaving = false;
+    _notifier.resetUpload(widget.uploadFiles);
+    _notifier.addListener(_syncWakelock);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      setState(() => _started = true);
-      _uploadFiles();
+      if (mounted) _uploadFiles();
     });
   }
 
-  Future<void> _uploadFiles() async {
-    if (!await _hasTierFor(widget.uploadFiles)) {
-      // Like cancelling the picker: back home, nothing uploaded.
-      if (mounted) locator<AppRouter>().pop();
-      return;
-    }
-    await locator<OdinNotifier>().upload(widget.uploadFiles);
+  @override
+  void dispose() {
+    _notifier.removeListener(_syncWakelock);
+    _setAwake(false);
+    super.dispose();
   }
 
-  /// A free user over the free limit sees the paywall first. False when they
-  /// leave it without Pro.
-  Future<bool> _hasTierFor(List<File> files) async {
-    if (!locator.isRegistered<BillingService>()) return true;
+  /// Keeps the screen on while the upload runs on a phone.
+  void _syncWakelock() =>
+      _setAwake(_started && _notifier.apiStatus == ApiStatus.loading);
+
+  void _setAwake(bool on) {
+    if (on == _awake || kIsWeb) return;
+    if (defaultTargetPlatform != TargetPlatform.iOS &&
+        defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    _awake = on;
+    unawaited(
+      (on ? WakelockPlus.enable() : WakelockPlus.disable()).catchError((_) {}),
+    );
+  }
+
+  Future<void> _uploadFiles() async {
+    final needed = await _blockedBytes(widget.uploadFiles);
+    if (!mounted) return;
+    if (needed != null) {
+      // Like cancelling the picker: back home, nothing uploaded.
+      setState(() => _declined = true);
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (messenger != null) {
+        _snack(
+          messenger,
+          OColor.withContext(context),
+          'That is ${formatBytes(needed, 0)}. Free sends up to '
+          '${SharingPolicy.free.maxLabel}. Choose fewer files or get Pro.',
+        );
+      }
+      _leaving = true;
+      locator<AppRouter>().pop();
+      return;
+    }
+    setState(() => _started = true);
+    _syncWakelock();
+    await _notifier.upload(widget.uploadFiles);
+  }
+
+  /// A free user over the free limit sees the paywall first. Null when the
+  /// upload may start; otherwise the size they could not send.
+  Future<int?> _blockedBytes(List<File> files) async {
+    if (!locator.isRegistered<BillingService>()) return null;
     final billing = locator<BillingService>();
-    if (!billing.isAvailable) return true;
+    if (!billing.isAvailable) return null;
     await billing.configure();
-    if (billing.tier.isPaid) return true;
+    if (billing.tier.isPaid) return null;
     var total = 0;
     try {
       for (final f in files) {
         total += await f.length();
       }
     } on Object {
-      return true; // The upload reports unreadable files itself.
+      return null; // The upload reports unreadable files itself.
     }
-    if (total <= SharingPolicy.free.maxBytes || !mounted) return mounted;
-    return showPaywall(context, billing: billing);
+    if (total <= SharingPolicy.free.maxBytes || !mounted) return null;
+    final ok = await showPaywall(context, billing: billing, neededBytes: total);
+    return ok ? null : total;
   }
 
   @override
@@ -97,15 +241,12 @@ class _UploadPageState extends State<UploadPage> {
     oApp.currentContext = context;
     final OColor color = OColor.withContext(context);
     final mobile = isMobileLayout(context);
+    _messenger = ScaffoldMessenger.maybeOf(context);
 
     return KeepTransferOnBack(
       child: PopScope(
         onPopInvokedWithResult: (didPop, _) {
-          if (!didPop) return;
-          final notifier = locator<OdinNotifier>();
-          if (notifier.apiStatus == ApiStatus.loading) {
-            notifier.cancelCurrentRequest();
-          }
+          if (didPop) _leaveRunning(_messenger, color);
         },
         child: Scaffold(
           backgroundColor: color.background,
@@ -118,10 +259,12 @@ class _UploadPageState extends State<UploadPage> {
               ),
             ),
             child: () {
+              // Nothing moves while the page leaves after a declined paywall.
+              if (_declined) return const SizedBox.expand();
               final notifier = Provider.of<OdinNotifier>(context);
               if (!_started) {
                 return mobile
-                    ? _MobileLoadingBody(color: color)
+                    ? _MobileLoadingBody(color: color, waiting: true)
                     : const _Body();
               }
               switch (notifier.apiStatus) {
@@ -156,7 +299,7 @@ class _UploadPageState extends State<UploadPage> {
   }
 }
 
-// ── Desktop bodies (unchanged) ───────────────────────────────────────────────
+// ── Desktop bodies ───────────────────────────────────────────────────────────
 
 class _Body extends StatelessWidget {
   const _Body();
@@ -191,9 +334,12 @@ class _SuccessBody extends StatelessWidget {
 // ── Mobile: Loading ──────────────────────────────────────────────────────────
 
 class _MobileLoadingBody extends StatelessWidget {
-  const _MobileLoadingBody({required this.color});
+  const _MobileLoadingBody({required this.color, this.waiting = false});
 
   final OColor color;
+
+  /// The upload has not started yet.
+  final bool waiting;
 
   @override
   Widget build(BuildContext context) {
@@ -206,146 +352,113 @@ class _MobileLoadingBody extends StatelessWidget {
     final fileSize = notifier.selectedFiles.isNotEmpty
         ? formatBytes(notifier.selectedFilesSize, 0)
         : '';
-    final progress = notifier.progress;
-    final percent = notifier.progressPercentage;
 
     return mobileClampedTextScale(
       context,
       child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: 16),
-              // Back / cancel row
-              mobileToolbarIconButton(
-                context: context,
-                onPressed: () {
-                  locator<OdinNotifier>().cancelCurrentRequest();
-                  locator<AppRouter>().pop();
-                },
-                tooltip: 'Back',
-                icon: SvgPicture.asset(
-                  oImage.arrowLeft,
-                  width: 20,
-                  height: 20,
-                  colorFilter: ColorFilter.mode(
-                    color.secondaryOnBackground,
-                    BlendMode.srcIn,
-                  ),
-                ),
-              ),
-              const Spacer(),
-              // Heading
-              Text(
-                'Uploading...',
-                style: GoogleFonts.inter(
-                  color: color.secondary,
-                  fontSize: 36,
-                  fontWeight: FontWeight.w900,
-                  height: 1.1,
-                  letterSpacing: -0.5,
-                ),
-              ),
-              const SizedBox(height: 8),
-              if (fileName.isNotEmpty)
-                Text(
-                  fileName,
-                  style: GoogleFonts.inter(
-                    color: color.secondaryOnBackground,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w400,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              if (fileSize.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                Text(
-                  fileSize,
-                  style: GoogleFonts.inter(
-                    color: color.secondaryOnBackground,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
-              ],
-              const Spacer(),
-              // Description
-              Text(
-                'Encrypted on this device before it leaves. Only people '
-                'with the link or code can open it.',
-                style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w400,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 24),
-              // Progress bar
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: Stack(
-                  children: [
-                    Container(
-                      height: 6,
-                      width: double.infinity,
-                      color: const Color(0xFF2A2A2A),
-                    ),
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 100),
-                      height: 6,
-                      width:
-                          (MediaQuery.of(context).size.width - 48) * progress,
-                      decoration: BoxDecoration(
-                        color: color.primary,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '$percent%',
-                style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-              const SizedBox(height: 32),
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: OutlinedButton(
-                  onPressed: () {
-                    unawaited(locator<OdinNotifier>().cancelUpload());
-                    locator<AppRouter>().pop();
-                  },
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: color.secondaryOnBackground,
-                    side: BorderSide(
-                      color: color.secondaryOnBackground.withOpacity(0.2),
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
+        child: _ScrollFill(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 16),
+                mobileToolbarIconButton(
+                  context: context,
+                  onPressed: () => _leave(context),
+                  tooltip: 'Back',
+                  icon: SvgPicture.asset(
+                    oImage.arrowLeft,
+                    width: 20,
+                    height: 20,
+                    colorFilter: ColorFilter.mode(
+                      color.secondaryOnBackground,
+                      BlendMode.srcIn,
                     ),
                   ),
+                ),
+                const Spacer(),
+                Semantics(
+                  liveRegion: true,
                   child: Text(
-                    'Cancel',
+                    uploadPhaseText(notifier.uploadPhase),
+                    style: GoogleFonts.inter(
+                      color: color.secondary,
+                      fontSize: 30,
+                      fontWeight: FontWeight.w900,
+                      height: 1.15,
+                      letterSpacing: -0.5,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (fileName.isNotEmpty)
+                  Text(
+                    fileName,
                     style: GoogleFonts.inter(
                       color: color.secondaryOnBackground,
                       fontSize: 15,
-                      fontWeight: FontWeight.w600,
+                      fontWeight: FontWeight.w400,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                if (fileSize.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    fileSize,
+                    style: GoogleFonts.inter(
+                      color: color.secondaryOnBackground,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w400,
+                    ),
+                  ),
+                ],
+                const Spacer(),
+                Text(
+                  'Encrypted on this device before it leaves. Only people '
+                  'with the link or code can open it.',
+                  style: GoogleFonts.inter(
+                    color: color.secondaryOnBackground,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w400,
+                    height: 1.5,
+                  ),
+                ),
+                const SizedBox(height: 24),
+                _UploadBar(color: color, waiting: waiting),
+                const SizedBox(height: 12),
+                _TransferInfo(color: color),
+                const SizedBox(height: 32),
+                SizedBox(
+                  width: double.infinity,
+                  height: 52,
+                  child: OutlinedButton(
+                    onPressed: () => _confirmCancel(context),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: color.secondaryOnBackground,
+                      side: BorderSide(
+                        color: color.secondaryOnBackground.withValues(
+                          alpha: 0.2,
+                        ),
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      'Cancel',
+                      style: GoogleFonts.inter(
+                        color: color.secondaryOnBackground,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 24),
-            ],
+                const SizedBox(height: 24),
+              ],
+            ),
           ),
         ),
       ),
@@ -376,7 +489,7 @@ class _MobileSuccessBody extends StatelessWidget {
               const SizedBox(height: 16),
               mobileToolbarIconButton(
                 context: context,
-                onPressed: () => locator<AppRouter>().pop(),
+                onPressed: () => _leave(context),
                 tooltip: 'Back',
                 icon: SvgPicture.asset(
                   oImage.arrowLeft,
@@ -390,7 +503,7 @@ class _MobileSuccessBody extends StatelessWidget {
               ),
               const SizedBox(height: 16),
               Text(
-                'Files uploaded!',
+                'Your link is ready',
                 style: GoogleFonts.inter(
                   color: color.secondary,
                   fontSize: 28,
@@ -398,20 +511,14 @@ class _MobileSuccessBody extends StatelessWidget {
                   letterSpacing: -0.3,
                 ),
               ),
-              const SizedBox(height: 6),
-              Text(
-                'Send the link, show the QR code, or read out the code.',
-                style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 14,
-                  height: 1.45,
-                ),
-              ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 20),
               ShareDetails(
                 color: color,
                 result: result,
                 linkBase: notifier.linkBase,
+                fileCount: notifier.selectedFiles.length,
+                totalBytes: notifier.selectedFilesSize,
+                onSendMore: () => locator<AppRouter>().pop(),
               ),
               const SizedBox(height: 24),
             ],
@@ -432,125 +539,78 @@ class _MobileFailedBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final notifier = Provider.of<OdinNotifier>(context);
-    final message = uploadFailureMessage(notifier.uploadFailure);
-    // Nothing reached the server, so the same files go again.
-    final canRetry =
-        notifier.uploadFailure?.reason ==
-            core.OdinFailureReason.billingUnavailable &&
-        notifier.selectedFiles.isNotEmpty;
+    final failure = notifier.uploadFailure;
 
     return mobileClampedTextScale(
       context,
       child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: 16),
-              mobileToolbarIconButton(
-                context: context,
-                onPressed: () => locator<AppRouter>().pop(),
-                tooltip: 'Back',
-                icon: SvgPicture.asset(
-                  oImage.arrowLeft,
-                  width: 20,
-                  height: 20,
-                  colorFilter: ColorFilter.mode(
-                    color.secondaryOnBackground,
-                    BlendMode.srcIn,
-                  ),
-                ),
-              ),
-              const Spacer(),
-              Center(
-                child: Image.asset(
-                  oImage.faliure,
-                  width: 120,
-                  height: 120,
-                  excludeFromSemantics: true,
-                ),
-              ),
-              const SizedBox(height: 24),
-              Center(
-                child: Text(
-                  'Upload failed',
-                  style: GoogleFonts.inter(
-                    color: color.secondary,
-                    fontSize: 28,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: -0.3,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Center(
-                child: Text(
-                  message,
-                  textAlign: TextAlign.center,
-                  style: GoogleFonts.inter(
-                    color: color.secondaryOnBackground,
-                    fontSize: 14,
-                    height: 1.5,
-                  ),
-                ),
-              ),
-              const Spacer(),
-              if (canRetry) ...[
-                SizedBox(
-                  width: double.infinity,
-                  height: 52,
-                  child: ElevatedButton(
-                    onPressed: () => unawaited(
-                      locator<OdinNotifier>().upload(
-                        List.of(notifier.selectedFiles),
-                      ),
+        child: _ScrollFill(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: 16),
+                mobileToolbarIconButton(
+                  context: context,
+                  onPressed: () => _leave(context),
+                  tooltip: 'Back',
+                  icon: SvgPicture.asset(
+                    oImage.arrowLeft,
+                    width: 20,
+                    height: 20,
+                    colorFilter: ColorFilter.mode(
+                      color.secondaryOnBackground,
+                      BlendMode.srcIn,
                     ),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: color.primary,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      elevation: 0,
-                    ),
+                  ),
+                ),
+                const Spacer(),
+                Center(
+                  child: Image.asset(
+                    oImage.faliure,
+                    width: 120,
+                    height: 120,
+                    excludeFromSemantics: true,
+                  ),
+                ),
+                const SizedBox(height: 24),
+                Center(
+                  child: Semantics(
+                    liveRegion: true,
                     child: Text(
-                      'Try again',
+                      uploadFailureTitle(failure),
+                      textAlign: TextAlign.center,
                       style: GoogleFonts.inter(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
+                        color: color.secondary,
+                        fontSize: 28,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: -0.3,
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(height: 12),
-              ],
-              SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  onPressed: () => locator<AppRouter>().pop(),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: canRetry
-                        ? color.cardOnBackground
-                        : color.primary,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    elevation: 0,
-                  ),
+                const SizedBox(height: 8),
+                Center(
                   child: Text(
-                    'Back to home',
+                    uploadFailureMessage(
+                      failure,
+                      percent: notifier.progressPercentage,
+                      bytes: notifier.selectedFilesSize,
+                    ),
+                    textAlign: TextAlign.center,
                     style: GoogleFonts.inter(
-                      color: canRetry ? color.secondary : Colors.white,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
+                      color: color.secondaryOnBackground,
+                      fontSize: 14,
+                      height: 1.5,
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 24),
-            ],
+                const Spacer(),
+                _FailureActions(color: color),
+                const SizedBox(height: 24),
+              ],
+            ),
           ),
         ),
       ),
