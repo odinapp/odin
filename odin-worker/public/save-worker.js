@@ -43,7 +43,10 @@ onmessage = async ({ data }) => {
     await res.body.pipeThrough(decryptStream({ payload: data.key }, { ctSize: data.ctSize, plainSize: data.plainSize })).pipeTo(
       new WritableStream({
         async write(chunk) {
-          at += await access.write(chunk, { at });
+          const n = await access.write(chunk, { at });
+          // A full disk can write part of a chunk without throwing. Going on would save a damaged file.
+          if (n !== chunk.byteLength) throw Object.assign(new Error('short write'), { name: 'QuotaExceededError' });
+          at += n;
           postMessage({ done: at });
         },
       }),

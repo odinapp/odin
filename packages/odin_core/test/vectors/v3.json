@@ -142,6 +142,25 @@
     {
       "input": "https://odin.prismwalls.com/d/#",
       "error": true
+    },
+    {
+      "input": "ABCDEFGH-JKMN-PQRS-TVWX-YZAB-CDEF",
+      "id": "ABCDEFGH",
+      "secret": "JKMNPQRSTVWXYZABCDEF"
+    },
+    {
+      "input": "abcdefghjkmnpqrstvwxyzabcdef",
+      "id": "ABCDEFGH",
+      "secret": "JKMNPQRSTVWXYZABCDEF"
+    },
+    {
+      "input": "acorrn agentt agille alarm alias",
+      "id": "44DQJ785HHTXHX74",
+      "secret": "acorn-agent-agile-alarm-alias"
+    },
+    {
+      "input": "acİd acorn acre acts afar",
+      "error": true
     }
   ],
   "words": {

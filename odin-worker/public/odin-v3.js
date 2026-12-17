@@ -66,7 +66,11 @@ function word(token) {
 
 /** Typed or pasted words to the canonical "a-b-c-d-e". */
 function canonicalWords(input) {
-  const tokens = input.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  // Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not here, so only ASCII letters count.
+  const tokens = input
+    .split(/[^A-Za-z]+/)
+    .filter(Boolean)
+    .map((t) => t.toLowerCase());
   if (tokens.length === 0) throw new Error('Type the 5 words, or paste the link.');
   if (tokens.length !== WORD_COUNT) throw new Error(`A code is ${WORD_COUNT} words. This has ${tokens.length}.`);
   return tokens.map(word).join('-');
@@ -91,7 +95,16 @@ export function parseShareCode(input) {
     return fromSymbols(normalize(id), normalize(fragment));
   }
   // v3 codes almost always have a digit; words never do.
-  if (!/[0-9]/.test(input)) return { id: null, secret: canonicalWords(input) };
+  if (!/[0-9]/.test(input)) {
+    try {
+      return { id: null, secret: canonicalWords(input) };
+    } catch (e) {
+      // The rare all-letter v3 code: 28 symbols and no U. Five words with a slip each can also be 28
+      // letters, so words get the first try.
+      const letters = input.replace(/[^A-Za-z]/g, '');
+      if (letters.length !== 28 || /u/i.test(letters)) throw e;
+    }
+  }
   const symbols = normalize(input);
   if (symbols.length !== 28) throw new Error('That code is not complete.');
   return fromSymbols(symbols.slice(0, 8), symbols.slice(8));
@@ -123,6 +136,8 @@ export function wordsRoot(words) {
     });
     root.catch(() => roots.delete(words));
     roots.set(words, root);
+    // Every code tried on this page lands here; keep the few a retry or a download can still need.
+    if (roots.size > 16) roots.delete(roots.keys().next().value);
   }
   return root;
 }

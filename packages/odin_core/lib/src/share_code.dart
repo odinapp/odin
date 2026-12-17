@@ -66,7 +66,14 @@ final class ShareCode {
     // v3 codes almost always have a digit (all-letter odds: 1 in 35,000);
     // words never do.
     if (!input.contains(RegExp('[0-9]'))) {
-      return (id: null, secret: _words(input));
+      try {
+        return (id: null, secret: _words(input));
+      } on FormatException {
+        // The rare all-letter v3 code: 28 symbols and no U. Five words with
+        // a slip each can also be 28 letters, so words get the first try.
+        final letters = input.replaceAll(RegExp('[^A-Za-z]'), '');
+        if (letters.length != 28 || letters.contains(RegExp('[Uu]'))) rethrow;
+      }
     }
     final symbols = _normalize(input);
     if (symbols.length != 28) {
@@ -151,10 +158,12 @@ bool _isCanonicalWords(String s) {
 /// one wrong, missing or extra letter per word are forgiven when only one
 /// word fits.
 String _words(String input) {
+  // Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not
+  // in JavaScript, so only ASCII letters may count.
   final tokens = input
-      .toLowerCase()
-      .split(RegExp('[^a-z]+'))
+      .split(RegExp('[^A-Za-z]+'))
       .where((t) => t.isNotEmpty)
+      .map((t) => t.toLowerCase())
       .toList();
   if (tokens.isEmpty) {
     throw const FormatException('Type the 5 words, or paste the link.');

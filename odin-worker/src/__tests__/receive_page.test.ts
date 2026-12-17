@@ -274,6 +274,70 @@ describe('static files and baseline headers', () => {
     expect(js).toContain('createSyncAccessHandle');
   });
 
+  it('save worker writes the decrypted bytes, and stops when the disk takes only part of a chunk', async () => {
+    const plain = new TextEncoder().encode('hello odin');
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16));
+    const iv = new Uint8Array(12);
+    iv[11] = 1; // chunk 0, final
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, keys.payload, plain));
+    const g = globalThis as Record<string, unknown>;
+    let short = false;
+    let written = new Uint8Array(0);
+    const posted: Record<string, unknown>[] = [];
+    const access = {
+      truncate: () => void (written = new Uint8Array(0)),
+      write: (chunk: Uint8Array) => {
+        const n = short ? chunk.byteLength - 1 : chunk.byteLength;
+        written = Uint8Array.from([...written, ...chunk.subarray(0, n)]);
+        return n;
+      },
+      flush: () => {},
+      close: () => {},
+    };
+    Object.defineProperty(g.navigator as object, 'storage', {
+      configurable: true,
+      value: { getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle: async () => access }) }) },
+    });
+    const realFetch = g.fetch;
+    g.onmessage = null;
+    g.postMessage = (m: Record<string, unknown>) => posted.push(m);
+    g.fetch = async () => new Response(ct);
+    try {
+      await import('../../public/save-worker.js');
+      const run = (g.onmessage as unknown as (e: unknown) => Promise<void>).bind(g);
+      const job = { id: 'K7QM3XPA', key: keys.payload, ctSize: ct.length, plainSize: plain.length, file: 'f' };
+      await run({ data: job });
+      expect(posted.at(-1)).toEqual({ saved: true });
+      expect(written).toEqual(plain);
+      short = true;
+      posted.length = 0;
+      await run({ data: job });
+      expect(posted).toEqual([{ error: 'short write', name: 'QuotaExceededError' }]);
+      expect(downloadError(posted[0])).toContain("isn't enough free space");
+    } finally {
+      g.fetch = realFetch;
+      delete g.postMessage;
+      delete g.onmessage;
+      delete (g.navigator as Record<string, unknown>).storage;
+    }
+  });
+
+  it('keeps only the last few words roots in memory', async () => {
+    const g = globalThis as Record<string, unknown>;
+    let calls = 0;
+    g.hashwasm = { argon2id: async () => (calls++, new Uint8Array(32)) };
+    try {
+      const { wordsRoot } = await import('../../public/odin-v3.js');
+      for (let i = 0; i < 17; i++) await wordsRoot(`w-${i}`);
+      await wordsRoot('w-16'); // still cached
+      expect(calls).toBe(17);
+      await wordsRoot('w-0'); // the oldest was dropped
+      expect(calls).toBe(18);
+    } finally {
+      delete g.hashwasm;
+    }
+  });
+
   it('ignores Range on static files', async () => {
     const res = await SELF.fetch(`${BASE}/receive.js`, { headers: { Range: 'bytes=0-15' } });
     expect(res.status).toBe(200);

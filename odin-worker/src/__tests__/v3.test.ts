@@ -14,6 +14,7 @@ import type { FileRecord } from '../types';
 const BASE = 'https://odin.test';
 const SALT = b64url(new Uint8Array(16).fill(7));
 const MANIFEST = b64url(new Uint8Array(64).fill(9));
+const OTHER_SALT = b64url(new Uint8Array(16).fill(6));
 let ipSeq = 0;
 const freshIp = () => `10.0.${Math.floor(++ipSeq / 250)}.${ipSeq % 250}`;
 
@@ -131,9 +132,30 @@ describe('POST /api/v3/uploads', () => {
     const u: InitRes = await res.json();
     expect(u.id).toBe(id);
     expect((await env.KV_METADATA.get<FileRecord>(id, 'json'))!.status).toBe('uploading');
-    expect((await init({ ctSize: 100, id })).status).toBe(409);
+    expect((await init({ ctSize: 100, id, salt: OTHER_SALT })).status).toBe(409);
     expect((await putPart(u, 1, bytes(100))).status).toBe(200);
     expect((await SELF.fetch(`${BASE}/api/v3/files/${id}`, { headers: { 'CF-Connecting-IP': freshIp() } })).status).toBe(404);
+  });
+
+  it('lets the same client init a words-code id again after a lost reply, until it completes', async () => {
+    const id = 'X15TE2ZAVB6C688H';
+    const lost: InitRes = await (await init({ ctSize: 100, id })).json();
+    // Someone else (other salt or manifest) is refused.
+    expect((await init({ ctSize: 100, id, salt: OTHER_SALT })).status).toBe(409);
+    expect((await init({ ctSize: 100, id, manifest: b64url(new Uint8Array(64).fill(8)) })).status).toBe(409);
+    const again = await init({ ctSize: 100, id });
+    expect(again.status).toBe(200);
+    const u: InitRes = await again.json();
+    expect(u.id).toBe(id);
+    expect(u.uploadToken).not.toBe(lost.uploadToken);
+    // The first try's upload is gone: its token can no longer finish the file.
+    const part = await putPart(u, 1, bytes(100));
+    const { etag } = await part.json<{ etag: string }>();
+    expect((await complete(lost, [{ n: 1, etag }])).status).toBe(404);
+    expect((await complete(u, [{ n: 1, etag }])).status).toBe(200);
+    // A finished file is never replaced, even by the same salt and manifest.
+    expect((await init({ ctSize: 100, id })).status).toBe(409);
+    expect((await env.KV_METADATA.get<FileRecord>(id, 'json'))!.status).toBe('complete');
   });
 
   it('400 for a malformed client id', async () => {

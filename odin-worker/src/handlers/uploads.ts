@@ -111,7 +111,15 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
     return jsonError(400, 'expiryDays not allowed for tier');
   }
 
-  if (typeof wantedId === 'string' && (await env.KV_METADATA.get(wantedId)) !== null) return jsonError(409, 'id taken');
+  if (typeof wantedId === 'string') {
+    const taken = await env.KV_METADATA.get<FileRecord>(wantedId, 'json');
+    // The same client asking again after it never got the first reply: without this its job could never
+    // start, because its words always give this id. Salt and manifest are not served while a file is still
+    // uploading, so only the client that sent them can repeat them. The new record replaces the old one.
+    const sameClient = taken?.status === 'uploading' && taken.salt === salt && taken.manifest === manifest;
+    if (taken !== null && !sameClient) return jsonError(409, 'id taken');
+    if (taken) await env.R2_BUCKET.resumeMultipartUpload(taken.r2Key, taken.uploadId).abort().catch(() => {});
+  }
   const id = typeof wantedId === 'string' ? wantedId : await newId(env.KV_METADATA);
   const r2Key = `d${expiryDays}/${id}/${hex(randomBytes(8))}`;
   const { uploadId } = await env.R2_BUCKET.createMultipartUpload(r2Key);

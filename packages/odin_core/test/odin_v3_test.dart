@@ -31,6 +31,13 @@ const parseInputs = [
   'acid acorn acre acts afar acid',
   'acid acorn acre acts qqqqq',
   'https://odin.prismwalls.com/d/#',
+  // An all-letter v3 code is still a v3 code, not six words.
+  'ABCDEFGH-JKMN-PQRS-TVWX-YZAB-CDEF',
+  'abcdefghjkmnpqrstvwxyzabcdef',
+  // 28 letters, but five words with a slip each: words win.
+  'acorrn agentt agille alarm alias',
+  // Only ASCII letters are letters: Dart and JavaScript lowercase U+0130 differently.
+  'ac\u0130d acorn acre acts afar',
 ];
 const wordsSecret = 'acid-acorn-acre-acts-afar';
 final vectorFile = File('test/vectors/v3.json');
