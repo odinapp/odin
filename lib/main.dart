@@ -155,10 +155,26 @@ class _MyAppState extends State<MyApp> {
           pushUpload: (f) => router.push(sharedUploadRoute(f)),
           replaceUpload: (f) => router.replace(sharedUploadRoute(f)),
           showMessage: showMessage,
+          queue: locator<OdinNotifier>().queueShare,
         );
       },
       showMessage: showMessage,
     )..start();
+    locator<OdinNotifier>().addListener(_openQueuedShares);
+    router.addListener(_openQueuedShares);
+  }
+
+  /// Opens files shared during a transfer once it is over and the user has
+  /// left the upload screen (which may be showing the finished link).
+  void _openQueuedShares() {
+    final notifier = locator<OdinNotifier>();
+    final router = locator<AppRouter>();
+    if (notifier.hasForegroundTransfer ||
+        notifier.queuedShares.isEmpty ||
+        router.current.name == UploadRoute.name) {
+      return;
+    }
+    router.push(sharedUploadRoute(notifier.takeQueuedShares()));
   }
 
   @override
@@ -168,6 +184,10 @@ class _MyAppState extends State<MyApp> {
       locator<AppRouter>().removeListener(_startShareIntake);
     }
     _shareIntake?.dispose();
+    if (_shareIntake != null) {
+      locator<OdinNotifier>().removeListener(_openQueuedShares);
+      locator<AppRouter>().removeListener(_openQueuedShares);
+    }
     super.dispose();
   }
 

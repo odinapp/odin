@@ -38,7 +38,7 @@ bool inputIsLink(String input) =>
 /// True when a failure means the disk ran out of room.
 bool isDiskFull(core.OdinFailure? failure) =>
     failure != null &&
-    (failure.reason.name == 'diskFull' ||
+    (failure.reason == core.OdinFailureReason.diskFull ||
         (failure.message ?? '').contains('No space left'));
 
 /// Plain-language reason a download stopped (mobile + desktop). [neededBytes]

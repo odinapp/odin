@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -347,6 +348,13 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                           label: 'Resume',
                           size: bodySize,
                           onPressed: () => _resumeUpload(context, u),
+                        ),
+                      if (!u.isFinished && running && !deleting)
+                        _RowButton(
+                          color: color,
+                          label: 'Pause',
+                          size: bodySize,
+                          onPressed: () => unawaited(pending.pauseUpload(u)),
                         ),
                       if (canOpen)
                         _RowButton(

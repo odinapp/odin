@@ -578,7 +578,16 @@ class OdinNotifier with ChangeNotifier {
     uploadResult = null;
     uploadFailure = null;
     apiStatus = ApiStatus.loading;
-    final transfer = transfers.begin(upload: true);
+    final transfer = transfers.begin(
+      upload: true,
+      name: files.length == 1 ? p.basename(files.single.path) : null,
+      onCancel: () {
+        if (_cancelToken == cancel) cancelCurrentRequest();
+      },
+      // Android ran out of foreground time: stop without marking it paused by
+      // the user, so it resumes when the app is back.
+      onPause: cancel.cancel,
+    );
 
     core.OdinRepository? repo;
     core.UploadJob? preparedJob;
@@ -599,13 +608,16 @@ class OdinNotifier with ChangeNotifier {
 
       final prepared = resume != null
           ? core.Success<core.UploadJob, core.OdinFailure>(resume.job!)
-          : await activeRepo.prepareUpload([
-              for (final f in files) f.path,
-            ], expiryDays: _billing?.defaultExpiryDays ?? 1);
+          : await activeRepo.prepareUpload(
+              [for (final f in files) f.path],
+              expiryDays: _billing?.defaultExpiryDays ?? 1,
+              cancelToken: cancel,
+            );
       switch (prepared) {
         case core.Success(:final value):
           preparedJob = value;
           fg.job = value;
+          notifyListeners(); // uploadPhase: preparing -> uploading.
           if (cancel.isCancelled) {
             if (resume == null) {
               await _withDeleteToken(
@@ -644,7 +656,14 @@ class OdinNotifier with ChangeNotifier {
         ),
       );
     } finally {
-      transfers.end(transfer);
+      final link = fg.completed?.code.link(linkBase).toString();
+      transfers.end(
+        transfer,
+        outcome: link != null ? TransferOutcome.done : TransferOutcome.paused,
+        onCopyLink: link == null
+            ? null
+            : () => Clipboard.setData(ClipboardData(text: link)),
+      );
       repo?.close();
       final id = fg.id ?? preparedJob?.id;
       if (id != null && _runFutures[id] == done.future) {
@@ -687,6 +706,7 @@ class OdinNotifier with ChangeNotifier {
       switch (reason) {
         core.OdinFailureReason.notFound ||
         core.OdinFailureReason.sourceChanged ||
+        core.OdinFailureReason.sourceMissing ||
         core.OdinFailureReason.tooLarge ||
         core.OdinFailureReason.invalidRequest ||
         core.OdinFailureReason.tooManyFiles ||
@@ -961,7 +981,13 @@ class OdinNotifier with ChangeNotifier {
     _running[u.id] = cancel;
     _runFutures[u.id] = done.future;
     notifyListeners();
-    final transfer = transfers.begin(upload: true);
+    final transfer = transfers.begin(
+      upload: true,
+      name: u.fileSummary,
+      onCancel: () => unawaited(pauseUpload(u)),
+      onPause: cancel.cancel,
+    );
+    var finished = false;
 
     core.OdinRepository? repo;
     try {
@@ -984,12 +1010,16 @@ class OdinNotifier with ChangeNotifier {
       if (!job.isTempZip) {
         unawaited(_dropCachedCopies([File(job.sourcePath)]));
       }
+      finished = true;
       return null;
     } on Object catch (e) {
       logger.d('[OdinNotifier]: resume ${u.id} failed: $e');
       return core.OdinFailure(core.OdinFailureReason.unknown, message: '$e');
     } finally {
-      transfers.end(transfer);
+      transfers.end(
+        transfer,
+        outcome: finished ? TransferOutcome.done : TransferOutcome.paused,
+      );
       repo?.close();
       if (_running[u.id] == cancel) {
         _running.remove(u.id);
@@ -1174,6 +1204,11 @@ class OdinNotifier with ChangeNotifier {
 
   /// Deletes app-made copies among [files]; user files and copies still needed
   /// by another unfinished upload are kept.
+  /// Deletes Odin's cached copies of shared [files] (for example after the
+  /// user declines the paywall). Files outside Odin's caches are untouched.
+  Future<void> discardSharedCopies(List<File> files) =>
+      _dropCachedCopies(files);
+
   Future<void> _dropCachedCopies(List<File> files) async {
     if (kIsWeb || files.isEmpty) return;
     final roots = await _copyRoots();
@@ -1419,18 +1454,13 @@ class OdinNotifier with ChangeNotifier {
   }
 
   static bool _isDiskFull(core.OdinFailure f) =>
-      f.reason.name == 'diskFull' ||
+      f.reason == core.OdinFailureReason.diskFull ||
       RegExp(
         r'errno = (28|112)\b|No space left|not enough space',
         caseSensitive: false,
       ).hasMatch(f.message ?? '');
 
-  // ponytail: by name, so this builds before and after odin_core gains
-  // `OdinFailureReason.diskFull`; use the constant once it has landed.
-  static final _diskFullReason = core.OdinFailureReason.values.firstWhere(
-    (r) => r.name == 'diskFull',
-    orElse: () => core.OdinFailureReason.unknown,
-  );
+  static const _diskFullReason = core.OdinFailureReason.diskFull;
 
   /// Room a download of [info] needs: twice its size on Android (it is copied
   /// to Downloads) and for a zip (it is unpacked next to itself).
@@ -1470,7 +1500,15 @@ class OdinNotifier with ChangeNotifier {
     downloadSpaceNeeded = null;
     publishFailed = false;
     apiStatus = ApiStatus.loading;
-    final transfer = transfers.begin(upload: false);
+    final transfer = transfers.begin(
+      upload: false,
+      name: fileInfo?.name,
+      onCancel: () {
+        if (_cancelToken == cancel) cancelCurrentRequest();
+      },
+      onPause: cancel.cancel,
+    );
+    var saved = false;
 
     core.OdinRepository? repo;
     core.Result<core.DownloadResult, core.OdinFailure> result;
@@ -1517,6 +1555,7 @@ class OdinNotifier with ChangeNotifier {
       }
       if (result case core.Success(:final value) when cancel == _cancelToken) {
         result = core.Success(await _publish(value));
+        saved = true;
       }
     } on Object catch (e) {
       logger.d('[OdinNotifier]: download setup failed: $e');
@@ -1525,7 +1564,10 @@ class OdinNotifier with ChangeNotifier {
         core.OdinFailure(core.OdinFailureReason.unknown, message: '$e'),
       );
     } finally {
-      transfers.end(transfer);
+      transfers.end(
+        transfer,
+        outcome: saved ? TransferOutcome.done : TransferOutcome.paused,
+      );
       repo?.close();
       if (cancel == _cancelToken && _activeOp == _ForegroundOp.download) {
         _activeOp = _ForegroundOp.none;

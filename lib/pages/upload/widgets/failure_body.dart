@@ -201,8 +201,14 @@ String uploadFailureMessage(
     core.OdinFailureReason.tooManyFiles => core.tooManyFilesMessage,
     core.OdinFailureReason.notFound =>
       'This upload expired. Send the files again.',
+    core.OdinFailureReason.sourceMissing =>
+      'The original file is gone. Pick it again.',
+    core.OdinFailureReason.diskFull =>
+      'Your device is out of space. Free up some room, then try again.$saved',
     core.OdinFailureReason.invalidRequest =>
-      _fileGone.hasMatch(detail)
+      detail == core.emptyFolderMessage
+          ? detail
+          : _fileGone.hasMatch(detail)
           ? 'The original file is gone. Pick it again.'
           : 'Could not read the selected files.',
     _ when _diskFull.hasMatch(detail) =>

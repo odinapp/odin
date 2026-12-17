@@ -519,7 +519,7 @@ void main() {
         {'error': ''},
       ]);
       expect(opened, isEmpty);
-      expect(messages, ['Odin can only send files.']);
+      expect(messages, ['Odin sends files, not links or text.']);
     });
 
     test('ignores an empty take', () {

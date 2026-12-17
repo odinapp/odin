@@ -84,6 +84,7 @@ class _Repo extends Fake implements core.OdinRepository {
   @override
   Future<core.Result<core.UploadJob, core.OdinFailure>> prepareUpload(
     List<String> inputPaths, {
+    CancelToken? cancelToken,
     int expiryDays = 1,
     Directory? tempDirectory,
   }) async {

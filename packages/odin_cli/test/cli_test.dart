@@ -103,6 +103,7 @@ final class _FakeRepo implements OdinRepository {
   @override
   Future<Result<UploadJob, OdinFailure>> prepareUpload(
     List<String> inputPaths, {
+    CancelToken? cancelToken,
     int expiryDays = 1,
     Directory? tempDirectory,
   }) async {

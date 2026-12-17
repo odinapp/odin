@@ -27,7 +27,6 @@ import 'package:odin/utilities/responsive.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart' as share_plus;
-import 'package:wakelock_plus/wakelock_plus.dart';
 
 part 'widgets/main_container.dart';
 part 'widgets/back_button.dart';
@@ -153,7 +152,6 @@ class UploadPage extends StatefulWidget {
 class _UploadPageState extends State<UploadPage> {
   bool _started = false;
   bool _declined = false;
-  bool _awake = false;
   ScaffoldMessengerState? _messenger;
   late final OdinNotifier _notifier = locator<OdinNotifier>();
 
@@ -162,7 +160,6 @@ class _UploadPageState extends State<UploadPage> {
     super.initState();
     _leaving = false;
     _notifier.resetUpload(widget.uploadFiles);
-    _notifier.addListener(_syncWakelock);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _uploadFiles();
     });
@@ -170,27 +167,10 @@ class _UploadPageState extends State<UploadPage> {
 
   @override
   void dispose() {
-    _notifier.removeListener(_syncWakelock);
-    _setAwake(false);
     super.dispose();
   }
 
   /// Keeps the screen on while the upload runs on a phone.
-  void _syncWakelock() =>
-      _setAwake(_started && _notifier.apiStatus == ApiStatus.loading);
-
-  void _setAwake(bool on) {
-    if (on == _awake || kIsWeb) return;
-    if (defaultTargetPlatform != TargetPlatform.iOS &&
-        defaultTargetPlatform != TargetPlatform.android) {
-      return;
-    }
-    _awake = on;
-    unawaited(
-      (on ? WakelockPlus.enable() : WakelockPlus.disable()).catchError((_) {}),
-    );
-  }
-
   Future<void> _uploadFiles() async {
     final needed = await _blockedBytes(widget.uploadFiles);
     if (!mounted) return;
@@ -206,12 +186,13 @@ class _UploadPageState extends State<UploadPage> {
           '${SharingPolicy.free.maxLabel}. Choose fewer files or get Pro.',
         );
       }
+      // The shared copies in Odin's cache are no longer needed.
+      unawaited(_notifier.discardSharedCopies(widget.uploadFiles));
       _leaving = true;
       locator<AppRouter>().pop();
       return;
     }
     setState(() => _started = true);
-    _syncWakelock();
     await _notifier.upload(widget.uploadFiles);
   }
 

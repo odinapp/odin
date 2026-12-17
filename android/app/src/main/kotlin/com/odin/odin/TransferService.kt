@@ -16,8 +16,6 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import io.flutter.embedding.android.FlutterActivity
-import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 
@@ -43,24 +41,21 @@ class TransferService : Service() {
         private var onActiveChanged: (() -> Unit)? = null
 
         // Native -> Dart: cancel, copyLink, timeout. Dart -> native: finished.
-        // Opened on the messenger of the activity that starts a transfer, so
-        // MainActivity needs no change.
+        // Opened on the messenger MainActivity passes to attach().
         private var events: MethodChannel? = null
         private var eventsMessenger: BinaryMessenger? = null
         private var appContext: Context? = null
 
+        private var attached: BinaryMessenger? = null
+
+        /** MainActivity hands over its engine's messenger for the events channel. */
+        fun attach(messenger: BinaryMessenger) {
+            attached = messenger
+        }
+
         private fun bind(context: Context) {
             appContext = context.applicationContext
-            // getFlutterEngine is protected and MainActivity is not ours to edit.
-            // ponytail: reflection; MainActivity should pass its messenger instead.
-            val engine = try {
-                FlutterActivity::class.java.getDeclaredMethod("getFlutterEngine")
-                    .apply { isAccessible = true }
-                    .invoke(context as? FlutterActivity ?: return) as? FlutterEngine
-            } catch (_: Exception) {
-                null
-            }
-            val messenger = engine?.dartExecutor?.binaryMessenger ?: return
+            val messenger = attached ?: return
             if (messenger === eventsMessenger) return
             events?.setMethodCallHandler(null)
             eventsMessenger = messenger

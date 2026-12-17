@@ -1,14 +1,13 @@
 package com.odin.odin
 
-import android.Manifest
 import android.content.ContentResolver
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.provider.OpenableColumns
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
@@ -179,6 +178,7 @@ class MainActivity : FlutterActivity() {
         TransferService.setActiveListener(null)
         TransferService.stop()
         TransferService.setActiveListener(onTransferActiveChanged)
+        TransferService.attach(messenger)
         syncBackHandling()
 
         shareChannel = MethodChannel(messenger, "com.odin.odin/share").apply {
@@ -239,6 +239,11 @@ class MainActivity : FlutterActivity() {
                             result.error("share", e.message ?: "Could not share file.", null)
                         }
                     }
+                    "freeSpace" -> {
+                        val path = call.argument<String>("path")
+                            ?: return@setMethodCallHandler result.error("freeSpace", "missing path", null)
+                        result.success(runCatching { StatFs(path).availableBytes }.getOrNull())
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -252,7 +257,7 @@ class MainActivity : FlutterActivity() {
                 try {
                     when (call.method) {
                         "start" -> {
-                            askForNotificationsOnce()
+                            TransferService.askForNotificationsOnce(this@MainActivity)
                             TransferService.start(this@MainActivity, call.argument("text")!!, call.argument("upload")!!)
                         }
                         "update" -> TransferService.update(call.argument("text")!!, call.argument("upload")!!)
@@ -324,17 +329,6 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         receiveShare(intent)
-    }
-
-    private fun askForNotificationsOnce() {
-        if (Build.VERSION.SDK_INT < 33 || isFinishing || isDestroyed) return
-        val prefs = getSharedPreferences("odin_transfers", MODE_PRIVATE)
-        if (prefs.getBoolean("asked_notifications", false)) return
-        prefs.edit().putBoolean("asked_notifications", true).apply()
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            // Transfers run either way; without it the notification is hidden.
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        }
     }
 
     private fun receiveShare(intent: Intent?) {
