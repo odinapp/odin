@@ -161,7 +161,8 @@ class _MyAppState extends State<MyApp> {
       showMessage: showMessage,
     )..start();
     locator<OdinNotifier>().addListener(_openQueuedShares);
-    router.addListener(_openQueuedShares);
+    // The router doesn't notify on pop; its history does.
+    router.navigationHistory.addListener(_openQueuedShares);
   }
 
   /// Opens files shared during a transfer once it is over and the user has
@@ -186,7 +187,7 @@ class _MyAppState extends State<MyApp> {
     _shareIntake?.dispose();
     if (_shareIntake != null) {
       locator<OdinNotifier>().removeListener(_openQueuedShares);
-      locator<AppRouter>().removeListener(_openQueuedShares);
+      locator<AppRouter>().navigationHistory.removeListener(_openQueuedShares);
     }
     super.dispose();
   }
