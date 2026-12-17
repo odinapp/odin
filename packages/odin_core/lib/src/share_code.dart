@@ -100,7 +100,9 @@ final class ShareCode {
   static Future<String> wordsIdFor(String words) async {
     final out = await Hkdf(hmac: Hmac.sha256(), outputLength: 10).deriveKey(
       secretKey: SecretKey(await wordsRoot(words)),
-      nonce: const <int>[],
+      // RFC 5869: no salt means HashLen zero bytes. Spelled out, because
+      // Android's native HMAC (cryptography_flutter) rejects an empty key.
+      nonce: List<int>.filled(32, 0),
       info: utf8.encode('odin/words/id'),
     );
     return _base32(await out.extractBytes());
