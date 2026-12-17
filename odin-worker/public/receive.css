@@ -12,6 +12,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 body {
   margin: 0;
@@ -46,12 +47,13 @@ input {
   border-radius: 12px;
   background: #111;
   color: var(--text);
-  font: 15px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 16px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; /* under 16px, iOS zooms on focus */
 }
 input::placeholder { color: #8a8a8a; }
 
 button { font: inherit; cursor: pointer; }
 button.primary {
+  min-height: 44px;
   padding: 12px 20px;
   border: 0;
   border-radius: 12px;
@@ -62,7 +64,28 @@ button.primary {
 }
 button.primary:hover { background: var(--primary-dark); }
 button.primary:disabled { opacity: 0.5; cursor: default; }
-button.link { padding: 4px 0; border: 0; background: none; color: var(--primary-text); font-weight: 600; }
+button.link { min-height: 44px; padding: 4px 0; border: 0; background: none; color: var(--primary-text); font-weight: 600; }
+.button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: none;
+  color: var(--text);
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+}
+.button:hover { background: #262626; }
+.apps { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.apps > * { flex: 1 1 140px; }
+.note { margin: 16px 0 0; padding: 12px 14px; border-radius: 12px; background: #2a2340; }
+.help { margin: 4px 0 0 26px; font-size: 0.9rem; }
+#retry { margin-top: 12px; }
+#link-out { width: 100%; margin-top: 12px; }
 
 :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 input:focus-visible { outline-offset: 0; }
@@ -73,7 +96,7 @@ input:focus-visible { outline-offset: 0; }
   border-radius: 16px;
   background: var(--card);
 }
-.card #download { width: 100%; margin-top: 20px; }
+.card .wide { width: 100%; margin-top: 20px; }
 
 #files {
   margin: 16px 0;
@@ -119,7 +142,7 @@ progress::-moz-progress-bar { background: var(--primary); }
 .doc a { color: var(--primary-text); }
 .doc ul { padding-left: 20px; }
 
-.report-link { display: block; margin-top: 16px; font-weight: 400; color: var(--muted); text-decoration: underline; }
+.report-link { display: block; margin-top: 8px; font-weight: 400; color: var(--muted); text-decoration: underline; }
 #report-form { margin-top: 16px; padding-top: 16px; border-top: 1px solid #2a2a2a; }
 #report-form h3 { margin: 0 0 12px; font-size: 1rem; }
 #report-form label { margin: 12px 0 6px; font-size: 0.9rem; }
@@ -133,7 +156,7 @@ progress::-moz-progress-bar { background: var(--primary); }
   border-radius: 12px;
   background: #111;
   color: var(--text);
-  font: 15px/1.4 Inter, system-ui, -apple-system, sans-serif;
+  font: 16px/1.4 Inter, system-ui, -apple-system, sans-serif;
 }
 #report-form textarea { resize: vertical; }
 #report-status { min-height: 1.5em; margin: 12px 0 0; }

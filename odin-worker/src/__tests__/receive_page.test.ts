@@ -1,18 +1,32 @@
 import { describe, it, expect } from 'vitest';
 import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import worker from '../index';
-import { PAGE_CSP, parseFingerprints } from '../handlers/web';
+import { PAGE_CSP, STATIC_FILES, WORKER_CSP, parseFingerprints } from '../handlers/web';
 import { ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
+import { WORDS } from '../../public/words.js';
 import {
+  APP_STORE,
   BLOB_MAX,
+  BLOB_MAX_IOS,
+  OPFS_MARGIN,
+  PLAY_STORE,
+  TransferRate,
+  appLinks,
   buildReport,
+  downloadError,
   expiresIn,
+  extractShareInput,
   formatBytes,
+  formatTimeLeft,
   fromB64url,
   httpError,
+  isInAppBrowser,
+  platformOf,
+  progressText,
   safeName,
   sanitizeDisplayText,
   savePath,
+  userError,
   validateFileMeta,
 } from '../../public/receive.js';
 
@@ -62,8 +76,8 @@ describe('GET /privacy', () => {
   it('does not serve the raw privacy.html file', async () => {
     const res = await SELF.fetch(`${BASE}/privacy.html`);
     expect(res.status).toBe(404);
-    expectBaselineHeaders(res);
-    await res.arrayBuffer();
+    expectBaselineHeaders(res, PAGE_CSP);
+    expect(await res.text()).not.toContain('Privacy policy</h1>');
   });
 
   it('returns 500 with a generic error when /privacy assets are unavailable', async () => {
@@ -101,7 +115,9 @@ describe('GET /d/:id', () => {
   it('has a report form that needs no inline script or style, with the key switch on', async () => {
     const html = await (await SELF.fetch(`${BASE}/d/K7QM3XPA`)).text();
     expect(html).toContain('id="report-form"');
-    expect(html).toMatch(/<input id="report-key" type="checkbox" checked>/);
+    expect(html).toMatch(/<input id="report-key" type="checkbox" checked[ >]/);
+    expect(html).toContain('Include the link');
+    expect(html).toContain("Lets Odin open the file to check it. Without it we can't see what's inside.");
     for (const r of ['illegal', 'csam', 'malware', 'copyright', 'harassment', 'other']) {
       expect(html).toContain(`<option value="${r}">`);
     }
@@ -142,14 +158,56 @@ describe('GET /d/:id', () => {
     expect(await res.text()).toContain('/argon2.js');
   });
 
-  it('returns 404 with security headers and no-store for anything that is not an 8-symbol id', async () => {
-    for (const p of ['/d', '/d/K7QM3XP', '/d/K7QM3XPAA', '/d/K7QM3XPA/', '/d/K7QM-XPA', '/receive', '/receive.html', '/nope']) {
+  it('serves the code form page for / and /d', async () => {
+    for (const p of ['/', '/d', '/D', '/d/']) {
       const res = await SELF.fetch(`${BASE}${p}`);
+      expect(res.status, p).toBe(200);
+      expect(res.headers.get('Content-Type')).toMatch(/^text\/html/);
+      expectBaselineHeaders(res, PAGE_CSP);
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(await res.text()).toContain('Paste the link or type the 5 words');
+    }
+  });
+
+  it('answers other page paths with the receive page and a 404 status', async () => {
+    for (const p of ['/d/K7QM3XP', '/d/K7QM3XPAA', '/d/K7QM3XPA/', '/d/K7QM-XPA', '/d/K7QM3XPA%237XK2', '/receive', '/receive.html', '/nope']) {
+      const res = await SELF.fetch(`${BASE}${p}`);
+      expect(res.status, p).toBe(404);
+      expect(res.headers.get('Content-Type'), p).toMatch(/^text\/html/);
+      expectBaselineHeaders(res, PAGE_CSP);
+      expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(await res.text()).toContain('<h1>Receive files</h1>');
+    }
+    const head = await SELF.fetch(`${BASE}/nope`, { method: 'HEAD' });
+    expect(head.status).toBe(404);
+    expect(await head.text()).toBe('');
+  });
+
+  it('keeps JSON 404s for API and well-known paths and for other methods', async () => {
+    for (const [p, method] of [
+      ['/api/v3/nope', 'GET'],
+      ['/.well-known/nope', 'GET'],
+      ['/nope', 'POST'],
+    ]) {
+      const res = await SELF.fetch(`${BASE}${p}`, { method });
       expect(res.status, p).toBe(404);
       expectBaselineHeaders(res);
       expect(res.headers.get('Cache-Control')).toBe('no-store');
-      await res.arrayBuffer();
+      expect(await res.json()).toEqual({ error: 'not found' });
     }
+  });
+
+  it('has page meta for link previews, never with a secret, and phone-friendly inputs', async () => {
+    const html = await (await SELF.fetch(`${BASE}/d/`)).text();
+    expect(html).toContain('<meta name="theme-color" content="#151515">');
+    expect(html).toContain('<meta name="description"');
+    expect(html).toContain('<meta property="og:title" content="Someone sent you files with Odin">');
+    expect(html).toContain('<meta property="og:description"');
+    expect(html).not.toContain('og:url');
+    expect(html).toContain('<label for="code">Paste the link or type the 5 words</label>');
+    expect(html).toMatch(/<button id="retry" type="button" class="primary" hidden>Try again<\/button>/);
+    for (const id of ['open-app', 'get-app', 'copy-link', 'note']) expect(html).toContain(`id="${id}"`);
   });
 
   it('returns 500 with security headers when ASSETS is missing or returns non-200', async () => {
@@ -189,7 +247,7 @@ describe('GET /d/:id', () => {
 });
 
 describe('static files and baseline headers', () => {
-  for (const path of ['/receive.js', '/odin-v3.js']) {
+  for (const path of ['/receive.js', '/odin-v3.js', '/words.js', '/argon2.js']) {
     it(`${path} is JavaScript with security headers and no-cache`, async () => {
       const res = await SELF.fetch(`${BASE}${path}`);
       expect(res.status).toBe(200);
@@ -199,6 +257,22 @@ describe('static files and baseline headers', () => {
       await res.arrayBuffer();
     });
   }
+
+  it('serves the save worker with a CSP that lets it fetch the file and import the decrypter', async () => {
+    expect(STATIC_FILES.has('/save-worker.js')).toBe(true);
+    const res = await SELF.fetch(`${BASE}/save-worker.js`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toMatch(/^(text|application)\/javascript/);
+    expect(res.headers.get('Content-Security-Policy')).toBe(WORKER_CSP);
+    expect(WORKER_CSP).toContain("connect-src 'self'");
+    expect(WORKER_CSP).toContain("script-src 'self'");
+    expect(WORKER_CSP).not.toContain('unsafe');
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('Cache-Control')).toBe('no-cache');
+    const js = await res.text();
+    expect(js).toContain("from './odin-v3.js'");
+    expect(js).toContain('createSyncAccessHandle');
+  });
 
   it('ignores Range on static files', async () => {
     const res = await SELF.fetch(`${BASE}/receive.js`, { headers: { Range: 'bytes=0-15' } });
@@ -219,6 +293,9 @@ describe('static files and baseline headers', () => {
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*progress::-webkit-progress-value[\s\S]*\}/);
     expect(css).toContain('.doc p:not(.brand)');
     expect(css).not.toMatch(/\.doc p\s*,/);
+    expect(css).toContain('[hidden] { display: none !important; }');
+    expect(css).not.toMatch(/font: 1[0-5]px/); // iOS zooms into inputs under 16px
+    expect(css).toMatch(/button\.link \{ min-height: 44px;/);
   });
 
   it('sets baseline security headers on /api/v3/config', async () => {
@@ -408,19 +485,120 @@ describe('receive.js helpers', () => {
   });
 
   it('chooses the save path and validates sizes', () => {
-    expect(savePath(5 * 1024 ** 3, true)).toBe('picker');
-    expect(savePath(5 * 1024 ** 3, true, ctLen(5 * 1024 ** 3))).toBe('picker');
-    expect(savePath(BLOB_MAX, false)).toBe('blob');
-    expect(savePath(BLOB_MAX, false, ctLen(BLOB_MAX))).toBe('blob');
-    expect(savePath(BLOB_MAX + 1, false)).toBe('too-big');
-    expect(savePath(BLOB_MAX + 1, false, ctLen(BLOB_MAX + 1))).toBe('too-big');
+    const big = 5 * 1024 ** 3;
+    expect(savePath(big, { picker: true })).toBe('picker');
+    expect(savePath(big, { picker: true, opfs: true }, ctLen(big))).toBe('picker');
+    expect(savePath(BLOB_MAX, {})).toBe('blob');
+    expect(savePath(BLOB_MAX, {}, ctLen(BLOB_MAX))).toBe('blob');
+    expect(savePath(BLOB_MAX + 1, {})).toBe('too-big');
+    expect(savePath(BLOB_MAX + 1, {}, ctLen(BLOB_MAX + 1))).toBe('too-big');
+    // OPFS lifts the memory limit when there is room on disk.
+    expect(savePath(big, { opfs: true })).toBe('opfs');
+    expect(savePath(big, { opfs: true, free: big + OPFS_MARGIN })).toBe('opfs');
+    expect(savePath(big, { opfs: true, free: big })).toBe('no-space');
+    expect(savePath(1024, { opfs: true, free: 0 })).toBe('blob');
+    // iPhone gets a smaller in-memory limit.
+    expect(savePath(BLOB_MAX_IOS, { blobMax: BLOB_MAX_IOS })).toBe('blob');
+    expect(savePath(BLOB_MAX_IOS + 1, { blobMax: BLOB_MAX_IOS })).toBe('too-big');
 
-    expect(() => savePath(100, true, 100)).toThrow(/Ciphertext size/);
-    expect(() => savePath(BLOB_MAX, false, ctLen(BLOB_MAX) + 1)).toThrow(/Ciphertext size/);
+    expect(() => savePath(100, { picker: true }, 100)).toThrow(/Ciphertext size/);
+    expect(() => savePath(BLOB_MAX, {}, ctLen(BLOB_MAX) + 1)).toThrow(/Ciphertext size/);
     for (const bad of [-1, NaN, null, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-      expect(() => savePath(bad as unknown as number, false)).toThrow(/Ciphertext size/);
-      expect(() => savePath(0, false, bad as unknown as number)).toThrow(/Ciphertext size/);
+      expect(() => savePath(bad as unknown as number, {})).toThrow(/Ciphertext size/);
+      expect(() => savePath(0, {}, bad as unknown as number)).toThrow(/Ciphertext size/);
     }
+  });
+
+  it('finds the link or code in pasted text', () => {
+    const words = WORDS.slice(0, 5);
+    const link = `https://odin.prismwalls.com/d/#${words.join('-')}`;
+    expect(extractShareInput(`Hey, here's the file ${link} thanks!\nSee you`)).toBe(link);
+    expect(parseShareCode(extractShareInput(`${link}\nSent with Odin`))).toEqual({ id: null, secret: words.join('-') });
+    // %23 is an encoded #.
+    const v3 = parseShareCode(extractShareInput('https://odin.prismwalls.com/d/K7QM3XPA%237XK2QF9MPR4TW8ZDH3NV'));
+    expect(v3).toEqual({ id: 'K7QM3XPA', secret: '7XK2QF9MPR4TW8ZDH3NV' });
+    expect(parseShareCode(extractShareInput('code: K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV thx'))).toEqual(v3);
+    // Five code words inside a sentence.
+    expect(extractShareInput(`The code is ${words.join(' ')}. Enjoy!`)).toBe(words.join(' '));
+    expect(extractShareInput(`  ${words.join(' ')}  `)).toBe(words.join(' '));
+    // Nothing to find: left as is, so the parser can explain.
+    expect(extractShareInput('hello there')).toBe('hello there');
+  });
+
+  it('detects the platform and in-app browsers', () => {
+    const iphone =
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+    const android = 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36';
+    const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
+    expect(platformOf(iphone)).toBe('ios');
+    expect(platformOf(mac, 5)).toBe('ios'); // iPad
+    expect(platformOf(mac, 0)).toBe('desktop');
+    expect(platformOf(android)).toBe('android');
+    expect(isInAppBrowser(iphone)).toBe(false);
+    expect(isInAppBrowser(android)).toBe(false);
+    for (const tag of ['Instagram 300.0', '[FBAN/FBIOS;FBAV/450.0]', 'WhatsApp/2.24', 'GSA/300.0', 'Telegram-iOS', 'LinkedInApp']) {
+      expect(isInAppBrowser(`${iphone} ${tag}`), tag).toBe(true);
+    }
+    expect(isInAppBrowser(android.replace('Pixel 9)', 'Pixel 9; wv)'))).toBe(true);
+  });
+
+  it('builds the app and store links per platform', () => {
+    const link = 'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar';
+    expect(appLinks(link, 'ios')).toEqual({ open: link, store: APP_STORE });
+    expect(APP_STORE).toBe('https://apps.apple.com/app/id6761715226');
+    expect(PLAY_STORE).toBe('https://play.google.com/store/apps/details?id=com.odin.odin');
+    const android = appLinks(link, 'android');
+    expect(android.store).toBe(PLAY_STORE);
+    expect(android.open).toBe(
+      'intent://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar#Intent;scheme=https;package=com.odin.odin;' +
+        `S.browser_fallback_url=${encodeURIComponent(PLAY_STORE)};end`,
+    );
+    expect(appLinks(link, 'desktop')).toEqual({ open: null, store: null });
+  });
+
+  it('ports TransferRate: smoothed speed, time left and stalls', () => {
+    let now = 0;
+    const rate = new TransferRate(5000, () => now);
+    const MB = 1024 * 1024;
+    expect(rate.describe(100 * MB)).toBeNull();
+    rate.add(0);
+    now = 100;
+    rate.add(MB); // too close to measure
+    expect(rate.bytesPerSecond).toBeNull();
+    now = 1000;
+    rate.add(10 * MB);
+    expect(rate.bytesPerSecond).toBe(10 * MB);
+    expect(rate.describe(100 * MB)).toBe('10.0 MB/s · about 10 s left');
+    now = 2000;
+    rate.add(30 * MB); // a 20 MB/s second moves the average a fifth of the way
+    expect(rate.bytesPerSecond).toBeCloseTo(12 * MB);
+    expect(progressText(30 * MB, 100 * MB, rate)).toBe('30.0 MB of 100.0 MB · 12.0 MB/s · about 5 s left');
+    now = 13000;
+    expect(rate.describe(100 * MB)).toBe('Waiting for the network…');
+    rate.add(0); // restart from zero
+    expect(rate.bytesPerSecond).toBeNull();
+    expect(progressText(0, 100 * MB, rate)).toBe('0 B of 100.0 MB');
+  });
+
+  it('formats time left like the app', () => {
+    expect(formatTimeLeft(3000)).toBe('almost done');
+    expect(formatTimeLeft(41000)).toBe('about 45 s left');
+    expect(formatTimeLeft(150000)).toBe('about 3 min left');
+    expect(formatTimeLeft(3600000)).toBe('about 1 h left');
+    expect(formatTimeLeft(4800000)).toBe('about 1 h 20 min left');
+    expect(formatTimeLeft(7170000)).toBe('about 2 h left');
+  });
+
+  it('turns download failures into plain words', () => {
+    expect(downloadError(new TypeError('Load failed'))).toMatch(/^The connection dropped/);
+    expect(downloadError(Object.assign(new Error('x'), { name: 'NetworkError' }))).toMatch(/^The connection dropped/);
+    expect(downloadError(new Error('Chunk 3 failed authentication.'))).toMatch(/damaged or incomplete/);
+    expect(downloadError(new Error('The download is truncated.'))).toMatch(/damaged or incomplete/);
+    expect(downloadError(Object.assign(new Error('quota'), { name: 'QuotaExceededError' }))).toMatch(/free space/);
+    expect(downloadError(userError('Too many tries, wait a minute.'))).toBe('Too many tries, wait a minute.');
+    expect(downloadError(new Error('The operation failed for an operation-specific reason'))).toBe(
+      'Something went wrong. Tap Download to try again.',
+    );
   });
 
   it('describes the expiry', () => {
@@ -434,7 +612,7 @@ describe('receive.js helpers', () => {
 
   it('maps API errors to the page copy', () => {
     expect(httpError(200)).toBeNull();
-    expect(httpError(404)).toBe('This file has expired or the link is wrong.');
+    expect(httpError(404)).toMatch(/^We couldn't find this file\. It may have expired/);
     expect(httpError(429)).toBe('Too many tries, wait a minute.');
     expect(httpError(500)).toMatch(/Try again/);
   });
