@@ -226,7 +226,7 @@ void main() {
       final billing = FakeBilling();
       expect(billing.defaultExpiryDays, 1);
       billing.setTier(SharingPolicy.month);
-      expect(billing.defaultExpiryDays, 30); // No choice yet: the longest.
+      expect(billing.defaultExpiryDays, 1); // No choice yet: 24 hours.
       await billing.setDefaultExpiryDays(7);
       expect(billing.defaultExpiryDays, 7);
       await billing.setDefaultExpiryDays(30);
@@ -307,7 +307,7 @@ void main() {
 
       await tester.tap(find.text('Weekly'));
       await tester.pump();
-      await tester.tap(find.text('Subscribe'));
+      await tester.tap(find.textContaining('Subscribe'));
       await tester.pumpAndSettle();
 
       expect(billing.purchased, [_weekly]);
@@ -321,7 +321,7 @@ void main() {
       await _pumpPaywall(tester, billing);
 
       final subscribe = tester.widget<ElevatedButton>(
-        find.widgetWithText(ElevatedButton, 'Subscribe'),
+        find.widgetWithText(ElevatedButton, r'Subscribe · $4.99 per month'),
       );
       subscribe.onPressed!();
       subscribe.onPressed!(); // Before the frame that disables the button.
@@ -334,12 +334,12 @@ void main() {
       final billing = FakeBilling()..purchaseResult = BillingResult.cancelled;
       await _pumpPaywall(tester, billing);
 
-      await tester.tap(find.text('Subscribe'));
+      await tester.tap(find.textContaining('Subscribe'));
       await tester.pumpAndSettle();
 
       expect(billing.purchased, [_monthly]);
       expect(billing.tier, SharingPolicy.free);
-      expect(find.text('Subscribe'), findsOneWidget);
+      expect(find.textContaining('Subscribe'), findsOneWidget);
       expect(find.text("You're on Odin Pro."), findsNothing);
       expect(find.byType(SnackBar), findsNothing);
     });
@@ -351,7 +351,7 @@ void main() {
           'No connection. Try again.',
         );
       await _pumpPaywall(tester, billing);
-      await tester.tap(find.text('Subscribe'));
+      await tester.tap(find.textContaining('Subscribe'));
       await tester.pumpAndSettle();
       expect(find.text('No connection. Try again.'), findsOneWidget);
     });
@@ -379,13 +379,13 @@ void main() {
       await _pumpPaywall(tester, billing);
 
       expect(find.textContaining("Couldn't load plans"), findsOneWidget);
-      expect(find.text('Subscribe'), findsNothing);
+      expect(find.textContaining('Subscribe'), findsNothing);
 
       billing.offeringsFail = false;
       await tester.tap(find.text('Try again'));
       await tester.pumpAndSettle();
       expect(billing.offeringsCalls, 2);
-      expect(find.text('Subscribe'), findsOneWidget);
+      expect(find.textContaining('Subscribe'), findsOneWidget);
     });
   });
 
@@ -503,10 +503,10 @@ void main() {
 
       await tester.tap(find.text('30 days'));
       await tester.pumpAndSettle();
-      expect(find.text('Subscribe'), findsOneWidget);
+      expect(find.textContaining('Subscribe'), findsOneWidget);
 
       // Buying monthly there makes 30 days the default.
-      await tester.tap(find.text('Subscribe'));
+      await tester.tap(find.textContaining('Subscribe'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Continue'));
       await tester.pumpAndSettle();
@@ -520,6 +520,7 @@ void main() {
     testWidgets('a weekly subscriber picks 24 hours, and 30 days stays '
         'locked', (tester) async {
       final billing = FakeBilling(initial: SharingPolicy.week);
+      await billing.setDefaultExpiryDays(7);
       await pumpPro(tester, billing);
 
       expect(find.text('Odin Pro, weekly'), findsOneWidget);
@@ -570,7 +571,7 @@ void main() {
       billing.setTier(SharingPolicy.free);
       await notifier.upload([file]);
 
-      expect(repo.prepared, [30, 7, 7, 1]);
+      expect(repo.prepared, [1, 7, 7, 1]);
       expect(repo.customerIds, [
         r'$RCAnonymousID:test',
         r'$RCAnonymousID:test',
@@ -631,11 +632,11 @@ void main() {
         _FakeFile('/virtual/b.bin', 41 * _mib),
       ]);
 
-      expect(find.text('Subscribe'), findsOneWidget);
-      await tester.tapAt(const Offset(20, 20)); // The barrier.
+      expect(find.textContaining('Subscribe'), findsOneWidget);
+      await tester.tap(find.byTooltip('Close'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Subscribe'), findsNothing);
+      expect(find.textContaining('Subscribe'), findsNothing);
       expect(repo.prepared, isEmpty);
       expect(router.pops, 1);
     });
@@ -647,12 +648,12 @@ void main() {
         _FakeFile('/virtual/a.bin', 101 * _mib),
       ]);
 
-      await tester.tap(find.text('Subscribe'));
+      await tester.tap(find.textContaining('Subscribe'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Continue'));
       await tester.pumpAndSettle();
 
-      expect(repo.prepared, [30]);
+      expect(repo.prepared, [1]);
       expect(repo.customerIds, [r'$RCAnonymousID:test']);
       expect(router.pops, 0);
     });
@@ -680,7 +681,7 @@ void main() {
       await tester.tap(find.text('Try again'));
       await tester.pumpAndSettle();
 
-      expect(repo.prepared, [30, 30]);
+      expect(repo.prepared, [1, 1]);
       expect(find.text('Upload failed'), findsNothing);
     });
 
@@ -690,7 +691,7 @@ void main() {
       final (repo, _) = await pumpUpload(tester, FakeBilling(), [
         _FakeFile('/virtual/a.bin', 100 * _mib),
       ]);
-      expect(find.text('Subscribe'), findsNothing);
+      expect(find.textContaining('Subscribe'), findsNothing);
       expect(repo.prepared, [1]);
       expect(repo.customerIds, [null]);
     });

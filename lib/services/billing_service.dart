@@ -67,9 +67,10 @@ abstract class BillingService {
   /// The default link duration the user picked, before clamping. Null: none.
   ValueListenable<int?> get preferredExpiryDays => _preferredExpiry;
 
-  /// Days a new upload lasts: the user's default, clamped to their tier.
+  /// Days a new upload lasts: the user's default, clamped to their tier. With
+  /// no choice yet it is 24 hours for everyone, Pro included.
   int get defaultExpiryDays =>
-      SharingPolicy.clampExpiry(_preferredExpiry.value, _tier.value);
+      SharingPolicy.clampExpiry(_preferredExpiry.value ?? 1, _tier.value);
 
   /// False: no paywall, no Pro screen (desktop and web).
   bool get isAvailable;
