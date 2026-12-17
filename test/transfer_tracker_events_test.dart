@@ -106,7 +106,7 @@ void main() {
       if (background) {
         expect(
           host.calls.last,
-          'finished:Upload done. Tap to copy the link.:true',
+          'finished:Upload done. Tap Copy link to share it.:true',
         );
         host.listener!('copyLink');
         expect(copied, 1);

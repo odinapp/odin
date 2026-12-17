@@ -64,6 +64,11 @@ class FakeBilling extends BillingService {
   @override
   String? get appUserId => r'$RCAnonymousID:test';
 
+  bool confirmed = true;
+
+  @override
+  bool get tierConfirmed => confirmed;
+
   @override
   String? get managementUrl =>
       tier.isPaid ? 'https://apps.apple.com/account/subscriptions' : null;
@@ -695,6 +700,16 @@ void main() {
       expect(find.textContaining('Subscribe'), findsNothing);
       expect(repo.prepared, [1]);
       expect(repo.customerIds, [null]);
+    });
+
+    testWidgets('an unconfirmed plan sends the app user id so the server '
+        'can check it', (tester) async {
+      final (repo, _) = await pumpUpload(
+        tester,
+        FakeBilling()..confirmed = false,
+        [_FakeFile('/virtual/a.bin', 100 * _mib)],
+      );
+      expect(repo.customerIds, [r'$RCAnonymousID:test']);
     });
   });
 

@@ -186,7 +186,7 @@ class TransferTracker {
   }) => switch ((upload, outcome)) {
     (true, TransferOutcome.done) =>
       canCopy
-          ? 'Upload done. Tap to copy the link.'
+          ? 'Upload done. Tap Copy link to share it.'
           : 'Upload done. Tap to open Odin.',
     (true, TransferOutcome.failed) => 'Upload failed. Tap to open Odin.',
     (true, _) => 'Upload paused. Tap to resume.',

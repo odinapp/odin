@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:odin/services/clipboard_pickup.dart';
 
 const _hosts = {'odin.prismwalls.com'};
@@ -54,6 +55,7 @@ void main() {
         return answer;
       },
       open: opened.add,
+      notOdin: () => log.add('notOdin'),
     );
 
     setUp(() {
@@ -92,9 +94,18 @@ void main() {
       expect(log, ['done']);
     });
 
-    test('does not open text that is not an Odin share', () async {
+    test('does not open text that is not an Odin share, and says so', () async {
       await make(text: 'milk, eggs').run();
       expect(opened, isEmpty);
+      expect(log.last, 'notOdin');
+    });
+
+    test('a fresh install is a first run; an update from an older version '
+        'is not', () async {
+      SharedPreferences.setMockInitialValues({});
+      expect(await ClipboardPickup.storedIsFirstRun(), isTrue);
+      SharedPreferences.setMockInitialValues({'flutter.default_expiry': 7});
+      expect(await ClipboardPickup.storedIsFirstRun(), isFalse);
     });
   });
 }

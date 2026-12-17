@@ -189,7 +189,11 @@ class OdinNotifier with ChangeNotifier {
   /// plan. Free users never send it.
   String? get _customerId {
     final billing = _billing;
-    return billing != null && billing.tier.isPaid ? billing.appUserId : null;
+    // Free users send nothing; a subscriber whose plan couldn't be checked
+    // (offline at launch, "Send anyway") lets the server check it.
+    return billing != null && (billing.tier.isPaid || !billing.tierConfirmed)
+        ? billing.appUserId
+        : null;
   }
 
   /// Moves a finished download somewhere the user can find it (Android: the

@@ -78,6 +78,10 @@ abstract class BillingService {
   /// The RevenueCat app user id (anonymous). Null until configured.
   String? get appUserId;
 
+  /// False while the store hasn't confirmed [tier] (offline at launch). Then
+  /// uploads send [appUserId] so the server can check the plan itself.
+  bool get tierConfirmed => true;
+
   /// Where a subscriber manages or cancels. Null for free users.
   String? get managementUrl;
 
@@ -158,6 +162,10 @@ class RevenueCatBillingService extends BillingService {
   String? _appUserId;
   String? _managementUrl;
   String? _activeProductId;
+  bool _tierConfirmed = false;
+
+  @override
+  bool get tierConfirmed => _tierConfirmed;
 
   @override
   bool get isAvailable => true;
@@ -190,6 +198,7 @@ class RevenueCatBillingService extends BillingService {
   }
 
   void _apply(CustomerInfo info) {
+    _tierConfirmed = true;
     _managementUrl = info.managementURL;
     final active = info.entitlements.active;
     _activeProductId =

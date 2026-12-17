@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:odin/utilities/persistent_storage/persistent_storage.dart';
 import 'package:odin_core/odin_core.dart' as core;
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// The text to open if it is an Odin share link or five words, else null.
 /// A link must point at one of [hosts]; other sites' `/d/` links are ignored.
@@ -31,6 +32,7 @@ class ClipboardPickup {
     required this.ask,
     required this.open,
     required this.hosts,
+    this.notOdin,
     Future<bool> Function()? hasStrings,
     Future<String?> Function()? readText,
   }) : hasStrings = hasStrings ?? Clipboard.hasStrings,
@@ -48,6 +50,9 @@ class ClipboardPickup {
   final Future<bool> Function() ask;
   final void Function(String text) open;
   final Set<String> hosts;
+
+  /// Called when the person tapped Open but the clipboard held no Odin link.
+  final void Function()? notOdin;
   final Future<bool> Function() hasStrings;
   final Future<String?> Function() readText;
 
@@ -56,13 +61,26 @@ class ClipboardPickup {
     await markDone();
     if (!canPrompt() || !await hasStrings() || !await ask()) return;
     final share = odinShareFromText(await readText(), hosts);
-    if (share != null) open(share);
+    if (share != null) {
+      open(share);
+    } else {
+      notOdin?.call();
+    }
   }
 
   static const _key = 'clipboard_pickup_done';
 
-  static Future<bool> storedIsFirstRun() async =>
-      !await OPersistentStorage().exists(key: _key);
+  /// A fresh install: never prompted, and no saved settings yet. People who
+  /// update from an older version already have settings, so they're skipped.
+  static Future<bool> storedIsFirstRun() async {
+    if (await OPersistentStorage().exists(key: _key)) return false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getKeys().isEmpty;
+    } on Object {
+      return false;
+    }
+  }
 
   static Future<void> storedMarkDone() => OPersistentStorage().store<String>(
     key: _key,

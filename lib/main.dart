@@ -140,6 +140,9 @@ class _MyAppState extends State<MyApp> {
       },
       ask: _askOpenCopied,
       open: (text) => router.push(DownloadRoute(initialCode: text)),
+      notOdin: () => _messenger.currentState?.showSnackBar(
+        const SnackBar(content: Text("That isn't an Odin link.")),
+      ),
     ).run().catchError((Object e) => logger.d('clipboard pickup: $e'));
     // Only Android queues shares; listening everywhere keeps this testable.
     locator<OdinNotifier>().addListener(_openQueuedShares);
