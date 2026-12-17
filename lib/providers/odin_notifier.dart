@@ -23,6 +23,9 @@ const _uploadingLifetime = Duration(hours: 24);
 
 enum _ForegroundOp { none, upload, download }
 
+/// What the foreground upload is doing, for the progress text.
+enum UploadPhase { preparing, uploading, finishing }
+
 class _ForegroundUpload {
   _ForegroundUpload({
     required this.token,
@@ -211,6 +214,28 @@ class OdinNotifier with ChangeNotifier {
   double get progress => _progress;
   int get progressPercentage => _progressPercentage;
 
+  core.TransferRate _rate = core.TransferRate();
+
+  /// Bytes done and in total for the foreground upload or download.
+  int transferDone = 0;
+  int transferTotal = 0;
+
+  /// "12.3 MB/s · about 2 min left" for the foreground transfer, or null
+  /// until the speed is known.
+  String? get transferStats => _rate.describe(transferTotal);
+
+  UploadPhase get uploadPhase => _foregroundUpload?.job == null
+      ? UploadPhase.preparing
+      : transferTotal > 0 && transferDone >= transferTotal
+      ? UploadPhase.finishing
+      : UploadPhase.uploading;
+
+  void _resetRate() {
+    _rate = core.TransferRate();
+    transferDone = 0;
+    transferTotal = 0;
+  }
+
   // Upload
   core.UploadResult? uploadResult;
   core.OdinFailure? uploadFailure;
@@ -351,6 +376,9 @@ class OdinNotifier with ChangeNotifier {
 
   void _updateProgressState(int done, int total) {
     if (total <= 0) return;
+    _rate.add(done);
+    transferDone = done;
+    transferTotal = total;
     _progress = (done / total).clamp(0.0, 1.0);
     _progressPercentage = (_progress * 100).toInt();
   }
@@ -369,6 +397,7 @@ class OdinNotifier with ChangeNotifier {
     _foregroundUpload = null;
     selectedFiles = files;
     selectedFilesSize = 0;
+    _resetRate();
     _progress = 0;
     _progressPercentage = 0;
     uploadResult = null;
@@ -388,6 +417,7 @@ class OdinNotifier with ChangeNotifier {
     _activeOp = _ForegroundOp.upload;
     selectedFiles = files;
     selectedFilesSize = 0;
+    _resetRate();
     _progress = 0;
     _progressPercentage = 0;
     uploadResult = null;
@@ -1098,6 +1128,7 @@ class OdinNotifier with ChangeNotifier {
     _activeDownload = currentDone.future;
 
     _activeOp = _ForegroundOp.download;
+    _resetRate();
     _progress = 0;
     _progressPercentage = 0;
     downloadResult = null;
