@@ -193,6 +193,7 @@ class _ProPageState extends State<ProPage> {
             ),
           ),
         ),
+        SupportLink(appUserId: _billing.appUserId),
         const SizedBox(height: 24),
       ],
     );
