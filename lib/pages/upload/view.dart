@@ -400,7 +400,7 @@ class _MobileLoadingBody extends StatelessWidget {
                 const Spacer(),
                 Text(
                   'Encrypted on this device before it leaves. Only people '
-                  'with the link or code can open it.',
+                  'with the link or the 5 words can open it.',
                   style: GoogleFonts.inter(
                     color: color.secondaryOnBackground,
                     fontSize: 14,

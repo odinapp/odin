@@ -33,6 +33,7 @@ class ClipboardPickup {
     required this.open,
     required this.hosts,
     this.notOdin,
+    this.openEmpty,
     Future<bool> Function()? hasStrings,
     Future<String?> Function()? readText,
   }) : hasStrings = hasStrings ?? Clipboard.hasStrings,
@@ -53,6 +54,9 @@ class ClipboardPickup {
 
   /// Called when the person tapped Open but the clipboard held no Odin link.
   final void Function()? notOdin;
+
+  /// Called when the clipboard couldn't be read at all.
+  final void Function()? openEmpty;
   final Future<bool> Function() hasStrings;
   final Future<String?> Function() readText;
 
@@ -60,7 +64,19 @@ class ClipboardPickup {
     if (!await isFirstRun()) return;
     await markDone();
     if (!canPrompt() || !await hasStrings() || !await ask()) return;
-    final share = odinShareFromText(await readText(), hosts);
+    String? text;
+    try {
+      text = await readText();
+    } on Object {
+      text = null;
+    }
+    if (text == null) {
+      // iOS refused the read (paste not allowed): open the receive screen so
+      // they can paste with the system menu, which needs no permission.
+      openEmpty?.call();
+      return;
+    }
+    final share = odinShareFromText(text, hosts);
     if (share != null) {
       open(share);
     } else {

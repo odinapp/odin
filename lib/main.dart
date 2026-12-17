@@ -140,6 +140,7 @@ class _MyAppState extends State<MyApp> {
       },
       ask: _askOpenCopied,
       open: (text) => router.push(DownloadRoute(initialCode: text)),
+      openEmpty: () => router.push(DownloadRoute()),
       notOdin: () => _messenger.currentState?.showSnackBar(
         const SnackBar(content: Text("That isn't an Odin link.")),
       ),

@@ -56,6 +56,7 @@ void main() {
       },
       open: opened.add,
       notOdin: () => log.add('notOdin'),
+      openEmpty: () => log.add('openEmpty'),
     );
 
     setUp(() {
@@ -98,6 +99,14 @@ void main() {
       await make(text: 'milk, eggs').run();
       expect(opened, isEmpty);
       expect(log.last, 'notOdin');
+    });
+
+    test('a refused clipboard read opens the receive screen instead of '
+        'saying it is not an Odin link', () async {
+      await make(text: null).run();
+      expect(opened, isEmpty);
+      expect(log.last, 'openEmpty');
+      expect(log, isNot(contains('notOdin')));
     });
 
     test('a fresh install is a first run; an update from an older version '

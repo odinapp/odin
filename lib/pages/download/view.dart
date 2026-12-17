@@ -85,7 +85,7 @@ String lookupFailureMessage(core.OdinFailure? failure, {bool isLink = false}) {
   return switch (failure?.reason) {
     null => '',
     core.OdinFailureReason.invalidRequest =>
-      failure?.message ?? 'That is not a valid link or code.',
+      failure?.message ?? 'That is not a valid link or set of 5 words.',
     core.OdinFailureReason.wrongCode =>
       isLink
           ? "This link doesn't match the file. Ask the sender to send it again."
