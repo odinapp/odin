@@ -12,6 +12,7 @@ import 'package:odin/providers/booter_notifier.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/route_observer.dart';
 import 'package:odin/router/router.dart';
+import 'package:odin/services/clipboard_pickup.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
@@ -80,19 +81,42 @@ class MyApp extends StatefulWidget {
 class _MyAppState extends State<MyApp> {
   final _messenger = GlobalKey<ScaffoldMessengerState>();
   ShareIntake? _shareIntake;
+  bool _started = false;
   bool _waitingForRoute = false;
 
   @override
   void initState() {
     super.initState();
-    if (!kIsWeb && Platform.isAndroid) {
+    if (!kIsWeb) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _startShareIntake());
     }
   }
 
+  Future<bool> _askOpenCopied() async {
+    final context = locator<AppRouter>().navigatorKey.currentContext;
+    if (context == null) return false;
+    return await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Open the link you copied?'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('No thanks'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Open'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
   // Wait for the first route so HomeRoute sits under a shared UploadRoute.
   void _startShareIntake() {
-    if (!mounted || _shareIntake != null) return;
+    if (!mounted || _started) return;
     final router = locator<AppRouter>();
     if (router.stack.isEmpty) {
       if (!_waitingForRoute) {
@@ -105,14 +129,25 @@ class _MyAppState extends State<MyApp> {
       _waitingForRoute = false;
       router.removeListener(_startShareIntake);
     }
+    _started = true;
+    ClipboardPickup(
+      isFirstRun: ClipboardPickup.storedIsFirstRun,
+      markDone: ClipboardPickup.storedMarkDone,
+      canPrompt: () => router.current.name == HomeRoute.name,
+      hosts: {
+        'odin.prismwalls.com',
+        ?Uri.tryParse(locator<EnvironmentService>().environment.apiUrl)?.host,
+      },
+      ask: _askOpenCopied,
+      open: (text) => router.push(DownloadRoute(initialCode: text)),
+    ).run().catchError((Object e) => logger.d('clipboard pickup: $e'));
+    if (!Platform.isAndroid) return;
     void showMessage(String message) {
-      if (locator<OdinNotifier>().updateRequired) return;
       _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
     }
 
     _shareIntake = ShareIntake(
       openUpload: (files) {
-        if (locator<OdinNotifier>().updateRequired) return;
         openSharedUpload(
           files: files,
           hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
@@ -148,11 +183,29 @@ class _MyAppState extends State<MyApp> {
       theme: theme.lightTheme,
       darkTheme: theme.darkTheme,
       themeMode: ThemeMode.dark,
-      // Covers every route, so a too-old app cannot get past it.
-      builder: (context, child) =>
-          context.select<OdinNotifier, bool>((n) => n.updateRequired)
-          ? const UpdateRequiredPage()
-          : (child ?? const SizedBox.shrink()),
+      // A too-old app cannot send, but it can still receive.
+      builder: (context, child) {
+        final app = child ?? const SizedBox.shrink();
+        if (!context.select<OdinNotifier, bool>((n) => n.updateRequired)) {
+          return app;
+        }
+        // Sending is blocked; receiving is not.
+        return ListenableBuilder(
+          listenable: appRouter,
+          builder: (context, _) => Stack(
+            children: [
+              app,
+              if (appRouter.stack.isNotEmpty &&
+                  appRouter.current.name == UploadRoute.name)
+                Positioned.fill(
+                  child: UpdateRequiredPage(
+                    onDismiss: () => appRouter.maybePop(),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
       routerConfig: appRouter.config(
         navigatorObservers: () => [AppRouteObserver()],
         deepLinkBuilder: shareLinkDeepLink,
