@@ -20,7 +20,13 @@ class AppRouter extends RootStackRouter {
   @override
   List<AutoRoute> get routes => [
     RedirectRoute(path: '/home-page', redirectTo: '/'),
+    // Share links. A words link's path is just "/d/" (the words are in the
+    // fragment); without a route for it, a link that arrives while the app
+    // is running is dropped before shareLinkDeepLink sees it.
+    RedirectRoute(path: '/d', redirectTo: '/download'),
     RedirectRoute(path: '/d/*', redirectTo: '/download'),
+    RedirectRoute(path: '/D', redirectTo: '/download'),
+    RedirectRoute(path: '/D/*', redirectTo: '/download'),
     AutoRoute(page: HomeRoute.page, initial: true),
     AutoRoute(path: '/upload', page: UploadRoute.page),
     AutoRoute(path: '/download', page: DownloadRoute.page),

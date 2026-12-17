@@ -440,6 +440,57 @@ void main() {
       },
     );
 
+    for (final link in [
+      _sampleLink,
+      'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
+      _sampleLink.replaceFirst('/d/', '/D/'),
+      'https://odin.prismwalls.com/D/#acid-acorn-acre-acts-afar',
+    ]) {
+      testWidgets(
+        'a link that arrives while the app is running opens DownloadPage: $link',
+        (tester) async {
+          tester.view.physicalSize = const Size(1200, 2400);
+          tester.view.devicePixelRatio = 3;
+          addTearDown(tester.view.reset);
+
+          final (router, notifier, fetchedCodes) = await setUpRouter();
+          addTearDown(() {
+            router.dispose();
+            notifier.dispose();
+          });
+
+          await tester.pumpWidget(
+            ChangeNotifierProvider<OdinNotifier>.value(
+              value: notifier,
+              child: MaterialApp.router(
+                theme: ThemeData.dark(),
+                routerConfig: router.config(deepLinkBuilder: shareLinkDeepLink),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(HomePage), findsOneWidget);
+
+          // What Android sends on onNewIntent for an App Link (warm start).
+          await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+            SystemChannels.navigation.name,
+            SystemChannels.navigation.codec.encodeMethodCall(
+              MethodCall('pushRouteInformation', {
+                'location': link,
+                'state': null,
+              }),
+            ),
+            (_) {},
+          );
+          await tester.pumpAndSettle();
+
+          expect(find.byType(DownloadPage), findsOneWidget);
+          final page = tester.widget<DownloadPage>(find.byType(DownloadPage));
+          expect(page.initialCode, link);
+        },
+      );
+    }
+
     testWidgets('upper-case /D/ App Link opens DownloadPage', (tester) async {
       tester.view.physicalSize = const Size(1200, 2400);
       tester.view.devicePixelRatio = 3;
