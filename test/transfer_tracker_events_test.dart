@@ -78,7 +78,7 @@ void main() {
     expect(tracker.activeCount, 0);
     expect(host.calls, [
       'start:Sending · 0%',
-      'finished:Upload paused. Tap to resume.:false',
+      'finished:Upload paused. Resume it from Your uploads in Odin.:false',
     ]);
 
     // Next transfer starts the service again.

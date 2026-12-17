@@ -269,7 +269,8 @@ class TransferService : Service() {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
         return builder
-            .addAction(0, "Cancel", serviceAction(this, ACTION_CANCEL, 1))
+            // Pauses (the upload stays resumable from Your uploads), so say so.
+            .addAction(0, "Pause", serviceAction(this, ACTION_CANCEL, 1))
             .setSmallIcon(if (upload) android.R.drawable.stat_sys_upload else android.R.drawable.stat_sys_download)
             .setContentTitle("Odin")
             .setContentText(text)

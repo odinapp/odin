@@ -755,6 +755,10 @@ class _CodeInputState extends State<_CodeInput>
         enableSuggestions: false,
         keyboardType: TextInputType.text,
         textCapitalization: TextCapitalization.none,
+        // Wraps so all 5 words stay visible with large text; Done still
+        // submits instead of adding a new line.
+        minLines: 1,
+        maxLines: 3,
         textInputAction: TextInputAction.done,
         onSubmitted: widget.onSubmitted,
         inputFormatters: [LengthLimitingTextInputFormatter(1024)],
