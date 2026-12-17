@@ -141,6 +141,10 @@ class _MyAppState extends State<MyApp> {
       ask: _askOpenCopied,
       open: (text) => router.push(DownloadRoute(initialCode: text)),
     ).run().catchError((Object e) => logger.d('clipboard pickup: $e'));
+    // Only Android queues shares; listening everywhere keeps this testable.
+    locator<OdinNotifier>().addListener(_openQueuedShares);
+    // The router doesn't notify on pop; its history does.
+    router.navigationHistory.addListener(_openQueuedShares);
     if (!Platform.isAndroid) return;
     void showMessage(String message) {
       _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
@@ -160,9 +164,6 @@ class _MyAppState extends State<MyApp> {
       },
       showMessage: showMessage,
     )..start();
-    locator<OdinNotifier>().addListener(_openQueuedShares);
-    // The router doesn't notify on pop; its history does.
-    router.navigationHistory.addListener(_openQueuedShares);
   }
 
   /// Opens files shared during a transfer once it is over and the user has
@@ -185,7 +186,7 @@ class _MyAppState extends State<MyApp> {
       locator<AppRouter>().removeListener(_startShareIntake);
     }
     _shareIntake?.dispose();
-    if (_shareIntake != null) {
+    if (_started) {
       locator<OdinNotifier>().removeListener(_openQueuedShares);
       locator<AppRouter>().navigationHistory.removeListener(_openQueuedShares);
     }

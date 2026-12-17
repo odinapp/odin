@@ -144,8 +144,10 @@ Future<bool> checkSendSize(BuildContext context, List<File> files) async {
     '${canBuy && !tier.isPaid ? '' : ' Choose fewer files.'}',
   );
   if (!canBuy || tier.isPaid) return false;
-  await showPaywall(context, billing: billing, neededBytes: total);
-  return billing!.tier.maxBytes >= total;
+  // True also for "Send anyway" when plans can't load: the server decides.
+  final ok = await showPaywall(context, billing: billing, neededBytes: total);
+  if (ok) sizeCleared[files] = true;
+  return ok;
 }
 
 void showOdinHomeSnackBar(BuildContext context, String message) {

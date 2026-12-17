@@ -54,6 +54,13 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
   }
 
   void onInputChanged(String value) {
+    // The last lookup no longer matches the text: nothing to download until
+    // the new one lands.
+    if (notifier.miniApiStatus == ApiStatus.success) {
+      notifier
+        ..resetDownload()
+        ..miniApiStatus = ApiStatus.init;
+    }
     setState(() {});
     _debounce.call(() => notifier.lookUp(value));
   }
@@ -179,6 +186,8 @@ class _DownloadButton extends StatelessWidget {
       child: Semantics(
         button: true,
         label: loading ? 'Downloading' : label,
+        enabled: ready && !loading,
+        onTap: ready && !loading ? notifier.download : null,
         excludeSemantics: true,
         child: ElevatedButton(
           onPressed: ready && !loading ? notifier.download : null,

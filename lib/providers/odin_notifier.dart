@@ -582,7 +582,13 @@ class OdinNotifier with ChangeNotifier {
       upload: true,
       name: files.length == 1 ? p.basename(files.single.path) : null,
       onCancel: () {
-        if (_cancelToken == cancel) cancelCurrentRequest();
+        if (_cancelToken == cancel) {
+          cancelCurrentRequest();
+        } else {
+          // Left with Back and still running: stop it and keep it paused.
+          fg.stopped = true;
+          cancel.cancel();
+        }
       },
       // Android ran out of foreground time: stop without marking it paused by
       // the user, so it resumes when the app is back.
@@ -592,6 +598,7 @@ class OdinNotifier with ChangeNotifier {
     core.OdinRepository? repo;
     core.UploadJob? preparedJob;
     core.Result<core.UploadResult, core.OdinFailure> result;
+    var gone = false; // Failed for good: nothing is left to resume.
     try {
       if (resume == null) {
         var totalSize = 0;
@@ -646,6 +653,9 @@ class OdinNotifier with ChangeNotifier {
         case core.Failure(:final value):
           result = core.Failure(value);
       }
+      if (result case core.Failure(:final value)) {
+        gone = _isPermanentUploadFailure(value.reason);
+      }
     } on Object catch (e) {
       logger.d('[OdinNotifier]: upload setup failed: $e');
       if (cancel != _cancelToken) return;
@@ -659,7 +669,11 @@ class OdinNotifier with ChangeNotifier {
       final link = fg.completed?.code.link(linkBase).toString();
       transfers.end(
         transfer,
-        outcome: link != null ? TransferOutcome.done : TransferOutcome.paused,
+        outcome: link != null
+            ? TransferOutcome.done
+            : gone
+            ? TransferOutcome.failed
+            : TransferOutcome.paused,
         onCopyLink: link == null
             ? null
             : () => Clipboard.setData(ClipboardData(text: link)),
@@ -987,7 +1001,7 @@ class OdinNotifier with ChangeNotifier {
       onCancel: () => unawaited(pauseUpload(u)),
       onPause: cancel.cancel,
     );
-    var finished = false;
+    var outcome = TransferOutcome.paused;
 
     core.OdinRepository? repo;
     try {
@@ -1005,21 +1019,21 @@ class OdinNotifier with ChangeNotifier {
       );
       if (result case core.Failure(:final value)) {
         logger.d('[OdinNotifier]: resume ${u.id} stopped: ${value.reason}');
+        if (_isPermanentUploadFailure(value.reason)) {
+          outcome = TransferOutcome.failed;
+        }
         return value;
       }
       if (!job.isTempZip) {
         unawaited(_dropCachedCopies([File(job.sourcePath)]));
       }
-      finished = true;
+      outcome = TransferOutcome.done;
       return null;
     } on Object catch (e) {
       logger.d('[OdinNotifier]: resume ${u.id} failed: $e');
       return core.OdinFailure(core.OdinFailureReason.unknown, message: '$e');
     } finally {
-      transfers.end(
-        transfer,
-        outcome: finished ? TransferOutcome.done : TransferOutcome.paused,
-      );
+      transfers.end(transfer, outcome: outcome);
       repo?.close();
       if (_running[u.id] == cancel) {
         _running.remove(u.id);
@@ -1037,7 +1051,14 @@ class OdinNotifier with ChangeNotifier {
   /// server and from "Your uploads", instead of leaving it paused.
   Future<void> cancelUpload() async {
     final fg = _foregroundUpload;
-    if (fg == null) return;
+    if (fg == null) {
+      // It failed while the confirm was open: don't leave it to resume on
+      // its own. (A finished share is kept; delete it from Your uploads.)
+      final id = _retryId;
+      final left = id == null ? null : _pendingById(id);
+      if (left != null) await deletePendingUpload(left);
+      return;
+    }
     _foregroundUpload = null;
 
     final markedIds = <String>{};
@@ -1300,23 +1321,53 @@ class OdinNotifier with ChangeNotifier {
   /// same fields as [upload] (apiStatus, progress, transferStats,
   /// uploadResult, uploadFailure).
   Future<void> retryUpload() async {
+    // A second tap while the first is still getting ready must not start a
+    // second run of the same upload.
+    if (_retrying) return;
     final id = _retryId;
     var item = id == null ? null : _pendingById(id);
+    if (item != null && _showIfFinished(item)) return;
     if (id == null ||
         item?.job == null ||
         _deletedIds.contains(id) ||
         isDeleting(item!)) {
       return upload(selectedFiles);
     }
-    await _setUserPaused(id, false);
-    // An automatic resume may have picked it up meanwhile: take it over.
-    _running[id]?.cancel();
-    await _runFutures[id]?.catchError((_) {});
+    _retrying = true;
+    try {
+      await _setUserPaused(id, false);
+      // An automatic resume may have picked it up meanwhile: take it over.
+      _running[id]?.cancel();
+      await _runFutures[id]?.catchError((_) {});
+    } finally {
+      _retrying = false;
+    }
     item = _pendingById(id);
+    if (item != null && _showIfFinished(item)) return;
     if (item?.job == null || _deletedIds.contains(id)) {
       return upload(selectedFiles);
     }
     return _uploadInForeground(selectedFiles, resume: item);
+  }
+
+  bool _retrying = false;
+
+  /// An automatic resume finished the failed upload meanwhile: show its link
+  /// instead of sending the files a second time.
+  bool _showIfFinished(core.PendingUpload item) {
+    final code = item.code;
+    if (item.job != null || code == null || _deletedIds.contains(item.id)) {
+      return false;
+    }
+    _retryId = null;
+    uploadFailure = null;
+    uploadResult = core.UploadResult(
+      code: code,
+      ownerSecret: item.ownerSecret ?? '',
+      expiresAt: item.expiresAt,
+    );
+    apiStatus = ApiStatus.success;
+    return true;
   }
 
   /// Stops the active foreground upload or download. A stopped upload stays
@@ -1484,7 +1535,11 @@ class OdinNotifier with ChangeNotifier {
     final code = _code;
     if (code == null) return;
     final info = fileInfo;
-    _cancelToken.cancel();
+    if (_activeOp == _ForegroundOp.upload) {
+      leaveUpload(); // e.g. a share link opened over the upload page.
+    } else {
+      _cancelToken.cancel();
+    }
     final cancel = _cancelToken = CancelToken();
     final priorDownload = _activeDownload;
     final currentDone = Completer<void>();

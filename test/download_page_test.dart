@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -22,6 +24,19 @@ class _Repo extends Fake implements core.OdinRepository {
 
   final core.Result<void, core.OdinFailure>? reportResult;
   int reports = 0;
+  int downloads = 0;
+
+  @override
+  Future<core.Result<core.DownloadResult, core.OdinFailure>> download(
+    core.ShareCode code,
+    String saveDir, {
+    core.OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    bool autoExtract = true,
+  }) async {
+    downloads++;
+    return const core.Failure(core.OdinFailure(core.OdinFailureReason.unknown));
+  }
 
   @override
   Future<core.Result<core.FileInfo, core.OdinFailure>> fetchInfo(
@@ -68,6 +83,7 @@ Future<OdinNotifier> _setup(_Repo repo) async {
     );
   final notifier = OdinNotifier(
     repositoryFactory: (_) => repo,
+    saveDirProvider: () async => Directory.systemTemp.path,
     appVersion: () => '2.1.0',
   );
   locator.registerSingleton<EnvironmentService>(env);
@@ -262,5 +278,88 @@ void main() {
           .onPressed,
       isNotNull,
     );
+  });
+
+  testWidgets('a changed link cannot download the old one before the new '
+      'lookup lands', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final repo = _Repo();
+    final notifier = await _setup(repo);
+    addTearDown(notifier.dispose);
+
+    await tester.pumpWidget(_app(notifier, const DownloadPage()));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), _link);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+
+    // Another share typed over it; the lookup waits on the debounce.
+    await tester.enterText(
+      find.byType(TextField),
+      'https://odin.prismwalls.com/d/M8RN4YQB#8YM3RG0NQS5VX9AEJ4PW',
+    );
+    await tester.pump();
+    await tester.tap(find.byType(ElevatedButton));
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(repo.downloads, 0);
+
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Download'));
+    await tester.pumpAndSettle();
+    expect(repo.downloads, 1);
+  });
+
+  testWidgets('a screen reader can press Download', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final handle = tester.ensureSemantics();
+    final notifier = await _setup(_Repo());
+    addTearDown(notifier.dispose);
+
+    await tester.pumpWidget(_app(notifier, const DownloadPage()));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), _link);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('Download')),
+      isSemantics(isButton: true, isEnabled: true, hasTapAction: true),
+    );
+    handle.dispose();
+  });
+
+  testWidgets('Download complete fits a phone in landscape', (tester) async {
+    tester.view.physicalSize = const Size(667, 375);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final notifier = await _setup(_Repo());
+    addTearDown(notifier.dispose);
+
+    await tester.pumpWidget(_app(notifier, const DownloadPage()));
+    await tester.pumpAndSettle();
+    notifier.downloadResult = core.DownloadResult(
+      path: '${Directory.systemTemp.path}/photo.jpg',
+      extracted: false,
+      info: core.FileInfo(
+        name: 'photo.jpg',
+        size: 2048,
+        zipped: false,
+        fileCount: 1,
+        files: const [core.FileEntry(path: 'photo.jpg', size: 2048)],
+        ctSize: 2080,
+        expiresAt: DateTime.utc(2026, 12, 20),
+      ),
+    );
+    notifier.notifyListeners();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    expect(tester.takeException(), isNull);
+    await tester.ensureVisible(find.text('Back to home'));
+    expect(find.text('Back to home').hitTestable(), findsOneWidget);
   });
 }

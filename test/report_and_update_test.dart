@@ -456,6 +456,67 @@ void main() {
       },
     );
 
+    testWidgets('a share queued during a transfer opens once the user leaves '
+        'the upload screen', (tester) async {
+      tester.view.physicalSize = const Size(1170, 2400);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final notifier = await _setup(
+        _Repo(
+          runUploadResult: const core.Failure(
+            core.OdinFailure(core.OdinFailureReason.unknown),
+          ),
+        ),
+        registerTheme: true,
+      );
+      addTearDown(notifier.dispose);
+      final dir = Directory.systemTemp.createTempSync('odin_queue_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final first = File('${dir.path}/a.txt')..writeAsStringSync('hello');
+      final shared = File('${dir.path}/b.txt')..writeAsStringSync('again');
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<OdinNotifier>.value(value: notifier),
+          ],
+          child: const MyApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final router = locator<AppRouter>();
+      unawaited(router.push(UploadRoute(uploadFiles: [first])));
+      await settle(tester);
+      expect(notifier.hasForegroundTransfer, isTrue);
+
+      // Shared while it runs, and still on the upload screen when it ends
+      // (showing its result or failure): the share waits.
+      notifier.queueShare([shared]);
+      // The upload reads the file size with real I/O.
+      for (var i = 0; i < 5 && notifier.hasForegroundTransfer; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await settle(tester);
+      }
+      expect(notifier.hasForegroundTransfer, isFalse, reason: 'it ended');
+
+      expect(notifier.queuedShares, hasLength(1));
+      expect(notifier.selectedFiles.single.path, first.path);
+
+      router.pop();
+      await settle(tester);
+      expect(notifier.queuedShares, isEmpty);
+      expect(find.byType(UploadPage), findsOneWidget);
+      expect(notifier.selectedFiles.single.path, shared.path);
+
+      // Leaving that one opens nothing more.
+      router.pop();
+      await settle(tester);
+      expect(find.byType(UploadPage), findsNothing);
+      expect(find.byType(HomePage).hitTestable(), findsOneWidget);
+    });
+
     testWidgets('the update page has one button and cannot be popped', (
       tester,
     ) async {
