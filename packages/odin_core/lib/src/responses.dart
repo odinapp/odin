@@ -29,6 +29,16 @@ enum OdinFailureReason {
   /// The source file changed since the upload started; it was aborted.
   sourceChanged,
 
+  /// The picked file (or the temp zip made from it) is no longer on this
+  /// device, for example after the app cache was cleared. The upload was
+  /// aborted; the user has to pick the files again.
+  sourceMissing,
+
+  /// This device ran out of storage (ENOSPC) while writing: zipping a
+  /// selection, or saving a download. A download keeps its `.odin-part` and
+  /// resumes once space is freed.
+  diskFull,
+
   cancelled,
 
   /// The selection holds more files than one share may (`maxShareEntries`).

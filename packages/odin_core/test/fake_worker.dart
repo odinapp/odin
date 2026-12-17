@@ -37,6 +37,14 @@ final class FakeWorker {
   /// Next N part PUTs / completes answer 503 with `Retry-After: 2`.
   int failPart503Count = 0;
   int failComplete503Count = 0;
+
+  /// Next N part PUTs lose their connection before any response.
+  int dropPartCount = 0;
+
+  /// Next N payload GETs end cleanly (chunked, no error) after
+  /// [truncatePayloadAt] bytes, as a proxy that cuts a stream short would.
+  int truncatePayloadCount = 0;
+  int truncatePayloadAt = 0;
   int failDeleteNotFoundCount = 0;
   int failPayloadNotFoundCount = 0;
   bool ignoreRange = false;
@@ -292,6 +300,11 @@ final class FakeWorker {
       await req.drain<void>();
       return _error(req.response, 401, 'invalid upload token');
     }
+    if (dropPartCount > 0) {
+      dropPartCount--;
+      (await req.response.detachSocket(writeHeaders: false)).destroy();
+      return;
+    }
     if (n < 1 || n > token.partCount) {
       await req.drain<void>();
       return _error(req.response, 400, 'invalid part number');
@@ -436,12 +449,18 @@ final class FakeWorker {
         );
       }
     }
-    res.contentLength = blob.length - start;
+    var stop = blob.length;
+    if (truncatePayloadCount > 0) {
+      truncatePayloadCount--;
+      stop = min(start + truncatePayloadAt, blob.length);
+    } else {
+      res.contentLength = blob.length - start;
+    }
     lastPayloadAborted = false;
     lastPayloadBytesSent = 0;
     try {
-      for (var at = start; at < blob.length; at += 256 * 1024) {
-        final end = min(at + 256 * 1024, blob.length);
+      for (var at = start; at < stop; at += 256 * 1024) {
+        final end = min(at + 256 * 1024, stop);
         res.add(Uint8List.sublistView(blob, at, end));
         await res.flush();
         lastPayloadBytesSent += end - at;

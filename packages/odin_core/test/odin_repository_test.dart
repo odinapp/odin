@@ -18,6 +18,10 @@ late FakeWorker worker;
 late Directory tmp;
 late OdinRepository repo;
 
+/// Every wait `repo` asked for between retries; nothing really sleeps.
+final sleeps = <Duration>[];
+Future<void> fakeSleep(Duration d) async => sleeps.add(d);
+
 OdinClientConfig testConfig() => OdinClientConfig(
   environment: OdinEnvironment(
     apiUrl: worker.baseUri.toString(),
@@ -50,6 +54,7 @@ void main() {
   setUp(() async {
     tmp = await Directory.systemTemp.createTemp('odin_repo_test');
     worker = await FakeWorker.start();
+    sleeps.clear();
     repo = OdinRepositoryImpl(
       config: OdinClientConfig(
         environment: OdinEnvironment(
@@ -58,6 +63,7 @@ void main() {
           successfulStatusCode: 200,
         ),
       ),
+      sleep: fakeSleep,
     );
   });
 
@@ -1757,6 +1763,7 @@ void main() {
       repo = OdinRepositoryImpl(
         config: testConfig(),
         stallTimeout: const Duration(milliseconds: 300),
+        sleep: fakeSleep,
       );
       final up = await upload([
         (await writeFile('slow.bin', bytes(3 * mib))).path,
@@ -1999,7 +2006,7 @@ void main() {
     );
 
     test(
-      'download stall preserves .odin-part, aborts server stream, and resumes with Range',
+      'download stall aborts the server stream and resumes by itself with Range',
       () async {
         final content = bytes(3 * mib + 7, 19);
         final up = await upload([
@@ -2112,21 +2119,24 @@ void main() {
             ),
           ),
           stallTimeout: const Duration(milliseconds: 300),
+          sleep: fakeSleep,
         );
         addTearDown(stallRepo.close);
 
         final save = outDir('stall_resume');
         final sw = Stopwatch()..start();
-        final first = await stallRepo.download(up.code, save);
+        final resumed = ok(await stallRepo.download(up.code, save));
         sw.stop();
-        expect(err(first).reason, OdinFailureReason.unknown);
         expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
-
-        final part = File(
-          p.join(save, 'stall_resume.bin.${up.code.id}.odin-part'),
+        expect(payloadAttempts, 2);
+        expect(secondRange, 'bytes=$chunkCt-');
+        expect(File(resumed.path).readAsBytesSync(), content);
+        expect(
+          File(
+            p.join(save, 'stall_resume.bin.${up.code.id}.odin-part'),
+          ).existsSync(),
+          isFalse,
         );
-        expect(part.existsSync(), isTrue);
-        expect(part.lengthSync(), greaterThanOrEqualTo(chunkPt));
 
         // Verify the stalled server stream was aborted on timeout.
         probeFirstStream.complete();
@@ -2134,11 +2144,6 @@ void main() {
           await firstStreamAborted.future.timeout(const Duration(seconds: 2)),
           isTrue,
         );
-
-        final resumed = ok(await stallRepo.download(up.code, save));
-        expect(secondRange, 'bytes=$chunkCt-');
-        expect(File(resumed.path).readAsBytesSync(), content);
-        expect(part.existsSync(), isFalse);
       },
     );
 
@@ -2302,6 +2307,7 @@ void main() {
             ),
           ),
           stallTimeout: const Duration(milliseconds: 300),
+          sleep: fakeSleep,
         );
         addTearDown(fastRepo.close);
 
@@ -2312,7 +2318,8 @@ void main() {
         final f = err(r);
         expect(f.statusCode, 500);
         expect(f.reason, OdinFailureReason.unknown);
-        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        // Four tries, each cut off by the 300 ms stall timeout.
+        expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
       },
     );
 
@@ -2399,6 +2406,7 @@ void main() {
           ),
           dio: dio,
           stallTimeout: const Duration(milliseconds: 250),
+          sleep: fakeSleep,
         );
         addTearDown(injectedRepo.close);
 
@@ -2412,7 +2420,8 @@ void main() {
         final f = err(r);
         expect(f.reason, OdinFailureReason.unknown);
         expect(f.message, 'The upload timed out.');
-        expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+        // Five tries, each cut off by the 250 ms stall watchdog.
+        expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
       },
     );
 
@@ -2615,14 +2624,15 @@ void main() {
   });
 
   group('followups', () {
-    test('a 503 on a part PUT is retryable and deletes nothing', () async {
+    test('a 503 on every part try is retryable and deletes nothing', () async {
       final src = await writeFile('r.bin', bytes(2000));
       final job = ok(await repo.prepareUpload([src.path]));
-      worker.failPart503Count = 1;
+      worker.failPart503Count = 5;
       final f = err(await repo.runUpload(job));
       expect(f.reason, OdinFailureReason.unknown);
       expect(f.statusCode, 503);
       expect(f.retryAfter, const Duration(seconds: 2));
+      expect(worker.partsPut(job.id!), [1, 1, 1, 1, 1]);
       expect(worker.log.where((l) => l.startsWith('DELETE')), isEmpty);
       final up = ok(await repo.runUpload(job));
       expect(up.code.id, job.id);
@@ -3068,11 +3078,7 @@ void main() {
         final job = ok(await repo.prepareUpload([src.path]));
         worker.failPart503Count = 1;
 
-        final f = err(await repo.runUpload(job));
-        expect(f.reason, OdinFailureReason.unknown);
-        expect(f.statusCode, 503);
-        expect(f.retryAfter, const Duration(seconds: 2));
-
+        // The retry happens inside the one call.
         final up = ok(await repo.runUpload(job));
         final part1Bodies = [
           for (final (n, body) in worker.partBodies)
