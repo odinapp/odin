@@ -300,7 +300,7 @@ final class _LoopbackWorker {
       final body =
           jsonDecode(await utf8.decodeStream(req)) as Map<String, dynamic>;
       final ctSize = body['ctSize'] as int;
-      final id = _token(8);
+      final id = (body['id'] as String?) ?? _token(8);
       final rec = records[id] = _LoopbackRecord(
         ctSize: ctSize,
         partCount: partCountFor(ctSize),
@@ -321,7 +321,7 @@ final class _LoopbackWorker {
     }
 
     final partMatch = RegExp(
-      r'^/api/v3/uploads/([0-9A-Z]{8})/parts/(\d+)$',
+      r'^/api/v3/uploads/([0-9A-Z]{8,16})/parts/(\d+)$',
     ).firstMatch(path);
     if (partMatch != null && req.method == 'PUT') {
       final id = partMatch[1]!;
@@ -341,7 +341,7 @@ final class _LoopbackWorker {
     }
 
     final completeMatch = RegExp(
-      r'^/api/v3/uploads/([0-9A-Z]{8})/complete$',
+      r'^/api/v3/uploads/([0-9A-Z]{8,16})/complete$',
     ).firstMatch(path);
     if (completeMatch != null && req.method == 'POST') {
       final id = completeMatch[1]!;
@@ -382,7 +382,7 @@ final class _LoopbackWorker {
     }
 
     final deleteMatch = RegExp(
-      r'^/api/v3/uploads/([0-9A-Z]{8})$',
+      r'^/api/v3/uploads/([0-9A-Z]{8,16})$',
     ).firstMatch(path);
     if (deleteMatch != null && req.method == 'DELETE') {
       deleteCalls++;
@@ -404,7 +404,9 @@ final class _LoopbackWorker {
       return;
     }
 
-    final infoMatch = RegExp(r'^/api/v3/files/([0-9A-Z]{8})$').firstMatch(path);
+    final infoMatch = RegExp(
+      r'^/api/v3/files/([0-9A-Z]{8,16})$',
+    ).firstMatch(path);
     if (infoMatch != null && req.method == 'GET') {
       final rec = records[infoMatch[1]!];
       if (rec == null || rec.expiresAt == null) {
@@ -422,7 +424,7 @@ final class _LoopbackWorker {
     }
 
     final payloadMatch = RegExp(
-      r'^/api/v3/files/([0-9A-Z]{8})/payload$',
+      r'^/api/v3/files/([0-9A-Z]{8,16})/payload$',
     ).firstMatch(path);
     if (payloadMatch != null && req.method == 'GET') {
       final rec = records[payloadMatch[1]!];
@@ -848,7 +850,7 @@ void main() {
           err: err,
           cancelToken: token,
         );
-        expect(exit, 1);
+        expect(exit, 130);
         final parsed = jsonDecode(err.toString()) as Map<String, dynamic>;
         expect(parsed['error'], 'cancelled');
         expect(worker.records, isEmpty);
@@ -919,7 +921,7 @@ void main() {
           cancelToken: token,
         );
 
-        expect(exit, 1);
+        expect(exit, 130);
         final parsed = jsonDecode(err.toString()) as Map<String, dynamic>;
         expect(parsed['error'], 'cancelled');
         expect(worker.records, isEmpty);
