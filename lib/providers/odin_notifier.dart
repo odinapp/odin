@@ -1008,6 +1008,16 @@ class OdinNotifier with ChangeNotifier {
     }
   }
 
+  /// Back from the upload screen. Contract for the UI: the upload keeps going
+  /// in the background and shows under Your uploads.
+  // TODO(WP-N): keep it running instead of stopping it.
+  void leaveUpload() => cancelCurrentRequest();
+
+  /// "Try again" on a failed foreground upload. Contract for the UI: drives the
+  /// same fields as [upload] (apiStatus, progress, uploadResult/Failure).
+  // TODO(WP-N): resume from the saved job instead of starting over.
+  Future<void> retryUpload() => upload(selectedFiles);
+
   /// Stops the active foreground upload or download.
   void cancelCurrentRequest() {
     final op = _activeOp;

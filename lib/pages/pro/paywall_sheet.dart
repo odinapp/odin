@@ -13,9 +13,11 @@ final termsUrl = Uri.parse(
 final privacyUrl = Uri.parse('https://odin.prismwalls.com/privacy');
 
 /// Shows the Odin Pro paywall. True when the user has Pro afterwards.
+/// [neededBytes]: the size the user tried to send, to explain why it opened.
 Future<bool> showPaywall(
   BuildContext context, {
   BillingService? billing,
+  int? neededBytes,
 }) async {
   final service = billing ?? locator<BillingService>();
   final color = OColor.withContext(context);
