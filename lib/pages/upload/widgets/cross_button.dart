@@ -19,8 +19,11 @@ class _CrossButton extends StatelessWidget {
           ),
         ),
         // Cancel deletes the upload, like the mobile Cancel button.
-        onPressed: () => unawaited(locator<OdinNotifier>().cancelUpload()),
-        child: SvgPicture.asset(oImage.cross),
+        onPressed: () => _confirmCancel(context),
+        child: Semantics(
+          label: 'Cancel upload',
+          child: SvgPicture.asset(oImage.cross),
+        ),
       ),
     );
   }

@@ -15,7 +15,7 @@ class _HeaderText extends StatelessWidget {
         24.toAutoScaledHeight,
       ),
       child: Text(
-        'Uploading...',
+        uploadPhaseText(Provider.of<OdinNotifier>(context).uploadPhase),
         style: color.textStyle(
           color: color.secondary,
           fontSize: 48.toAutoScaledFont,

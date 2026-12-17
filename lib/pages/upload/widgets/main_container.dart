@@ -49,6 +49,15 @@ class MainContent extends StatelessWidget {
                   'Your files are encrypted on this device before they leave. '
                   'Only people with the link or code can open them.',
             ),
+            _TransferInfo(
+              color: color,
+              padding: EdgeInsets.fromLTRB(
+                60.toAutoScaledWidth,
+                0,
+                60.toAutoScaledWidth,
+                16.toAutoScaledHeight,
+              ),
+            ),
           ],
         ),
         const Spacer(),

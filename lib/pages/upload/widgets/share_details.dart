@@ -1,6 +1,19 @@
 part of '../view.dart';
 
-/// The link, its QR code and the typed code of a finished upload.
+/// "Thu 3:45 PM", or "Dec 28, 3:45 PM" when it is more than 5 days away.
+String _expiryLabel(DateTime expiresAt, [DateTime? now]) {
+  final local = expiresAt.toLocal();
+  final near = local.difference(now ?? DateTime.now()).inDays < 5;
+  return DateFormat(near ? 'E h:mm a' : 'MMM d, h:mm a').format(local);
+}
+
+/// What the OS share sheet sends along with the link.
+String shareMessage(String link, DateTime expiresAt, [DateTime? now]) =>
+    'I sent you files with Odin. Open the link on any phone or computer, no '
+    'app needed. It works until ${_expiryLabel(expiresAt, now)}:\n$link';
+
+/// The finished upload: share and copy the link, the words to read out, a QR
+/// code, and how long it all works.
 class ShareDetails extends StatelessWidget {
   const ShareDetails({
     super.key,
@@ -8,93 +21,176 @@ class ShareDetails extends StatelessWidget {
     required this.result,
     required this.linkBase,
     this.wide = false,
+    this.fileCount,
+    this.totalBytes,
+    this.onSendMore,
   });
 
   final OColor color;
   final core.UploadResult result;
   final Uri linkBase;
 
-  /// QR beside the link and code instead of above them.
+  /// QR beside the link and words instead of under them.
   final bool wide;
+
+  /// For the summary line. Left out when unknown.
+  final int? fileCount;
+  final int? totalBytes;
+
+  /// Shows a "Send more files" button when set.
+  final VoidCallback? onSendMore;
 
   @override
   Widget build(BuildContext context) {
     final link = result.code.link(linkBase).toString();
     final typed = result.code.typed;
-    final expires = DateFormat.MMMEd().add_jm().format(
-      result.expiresAt.toLocal(),
-    );
+    final words = result.code.isWords;
+    final until = 'link works until ${_expiryLabel(result.expiresAt)}';
+    final count = fileCount ?? 0;
+    final summary = count > 0
+        ? '$count ${count == 1 ? 'file' : 'files'}'
+              '${(totalBytes ?? 0) > 0 ? ', ${formatBytes(totalBytes!, 0)}' : ''}'
+              ' · $until'
+        : '${until[0].toUpperCase()}${until.substring(1)}';
 
-    final qr = Semantics(
-      label: 'QR code of the share link',
-      child: Container(
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
+    final qr = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _ShareLabel(color: color, text: 'Other ways'),
+        const SizedBox(height: 4),
+        Text(
+          'Let them scan this with a phone camera.',
+          style: GoogleFonts.inter(
+            color: color.secondaryOnBackground,
+            fontSize: 13,
+          ),
         ),
-        child: QrImageView(
-          data: link,
-          size: wide ? 196 : 168,
-          padding: EdgeInsets.zero,
-          semanticsLabel: '',
+        const SizedBox(height: 12),
+        Semantics(
+          label: 'QR code of the share link',
+          child: Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: QrImageView(
+              data: link,
+              size: wide ? 196 : 168,
+              padding: EdgeInsets.zero,
+              semanticsLabel: '',
+            ),
+          ),
         ),
-      ),
+      ],
     );
 
     final details = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        _ShareLabel(color: color, text: 'LINK'),
-        const SizedBox(height: 8),
-        _ShareField(
+        Text(
+          summary,
+          style: GoogleFonts.inter(
+            color: color.secondaryOnBackground,
+            fontSize: 14,
+            height: 1.4,
+          ),
+        ),
+        const SizedBox(height: 16),
+        Builder(
+          builder: (btnContext) => _BigButton(
+            color: color,
+            label: 'Share link',
+            icon: Icons.ios_share_rounded,
+            filled: true,
+            onPressed: () =>
+                _shareLink(btnContext, shareMessage(link, result.expiresAt)),
+          ),
+        ),
+        const SizedBox(height: 12),
+        _BigButton(
           color: color,
-          text: link,
+          label: 'Copy link',
+          icon: Icons.copy_rounded,
+          onPressed: () => _copy(context, color, link, 'Link'),
+        ),
+        const SizedBox(height: 28),
+        Text(
+          words ? 'Or read out these 5 words' : 'Or read out this code',
           style: GoogleFonts.inter(
             color: color.secondary,
-            fontSize: 14,
-            fontWeight: FontWeight.w500,
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
           ),
-          actions: [
-            _CopyButton(color: color, value: link, what: 'Link'),
-            Builder(
-              builder: (btnContext) => IconButton(
-                tooltip: 'Share link',
-                onPressed: () => _shareLink(btnContext, link),
+        ),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.fromLTRB(16, 12, 4, 12),
+          decoration: BoxDecoration(
+            color: color.cardOnBackground,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: color.primary.withValues(alpha: 0.25)),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Semantics(
+                  label: words ? 'The 5 words: $typed' : 'The code: $typed',
+                  excludeSemantics: true,
+                  child: SelectableText(
+                    typed,
+                    style: words
+                        ? GoogleFonts.inter(
+                            color: color.secondary,
+                            fontSize: 24,
+                            fontWeight: FontWeight.w700,
+                            height: 1.35,
+                          )
+                        : GoogleFonts.jetBrainsMono(
+                            color: color.secondary,
+                            fontSize: 22,
+                            fontWeight: FontWeight.w700,
+                            height: 1.35,
+                          ),
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: words ? 'Copy the words' : 'Copy the code',
+                onPressed: () =>
+                    _copy(context, color, typed, words ? 'Words' : 'Code'),
                 icon: Icon(
-                  Icons.ios_share_rounded,
+                  Icons.copy_rounded,
                   size: 20,
                   color: color.secondaryOnBackground,
                 ),
               ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 20),
-        _ShareLabel(color: color, text: 'CODE'),
-        const SizedBox(height: 8),
-        _ShareField(
-          color: color,
-          text: typed,
-          style: GoogleFonts.jetBrainsMono(
-            color: color.secondary,
-            fontSize: 18,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 0.5,
+            ],
           ),
-          actions: [_CopyButton(color: color, value: typed, what: 'Code')],
         ),
+        const SizedBox(height: 8),
+        Text(
+          'Or in the Odin app, tap Receive files and type this.',
+          style: GoogleFonts.inter(
+            color: color.secondaryOnBackground,
+            fontSize: 13,
+            height: 1.45,
+          ),
+        ),
+        if (!wide) ...[const SizedBox(height: 28), qr],
         const SizedBox(height: 20),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(Icons.info_outline_rounded, color: color.primary, size: 20),
+            Icon(Icons.lock_outline_rounded, color: color.primary, size: 20),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                'Anyone with the link or code can open these files. They are '
-                'end-to-end encrypted and expire $expires.',
+                'Only people you send this to can open it. Files are '
+                'encrypted before leaving your ${wide ? 'computer' : 'phone'}.',
                 style: GoogleFonts.inter(
                   color: color.secondaryOnBackground,
                   fontSize: 13,
@@ -104,6 +200,21 @@ class ShareDetails extends StatelessWidget {
             ),
           ],
         ),
+        if (onSendMore != null) ...[
+          const SizedBox(height: 12),
+          TextButton(
+            onPressed: onSendMore,
+            style: TextButton.styleFrom(minimumSize: const Size(44, 48)),
+            child: Text(
+              'Send more files',
+              style: GoogleFonts.inter(
+                color: color.primary,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
       ],
     );
 
@@ -111,30 +222,78 @@ class ShareDetails extends StatelessWidget {
       return Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          qr,
-          const SizedBox(width: 32),
           Expanded(child: details),
+          const SizedBox(width: 32),
+          qr,
         ],
       );
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Center(child: qr),
-        const SizedBox(height: 24),
-        details,
-      ],
-    );
+    return details;
   }
 
-  Future<void> _shareLink(BuildContext btnContext, String link) async {
+  Future<void> _shareLink(BuildContext btnContext, String message) async {
     final box = btnContext.findRenderObject() as RenderBox?;
     await share_plus.Share.share(
-      link,
+      message,
       sharePositionOrigin: box == null
           ? null
           : box.localToGlobal(Offset.zero) & box.size,
+    );
+  }
+}
+
+void _copy(BuildContext context, OColor color, String value, String what) {
+  Clipboard.setData(ClipboardData(text: value));
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  if (messenger != null) _snack(messenger, color, '$what copied');
+}
+
+class _BigButton extends StatelessWidget {
+  const _BigButton({
+    required this.color,
+    required this.label,
+    required this.icon,
+    required this.onPressed,
+    this.filled = false,
+  });
+
+  final OColor color;
+  final String label;
+  final IconData icon;
+  final VoidCallback onPressed;
+  final bool filled;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = GoogleFonts.inter(fontSize: 15, fontWeight: FontWeight.w700);
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(12),
+    );
+    return SizedBox(
+      width: double.infinity,
+      height: 52,
+      child: filled
+          ? ElevatedButton.icon(
+              onPressed: onPressed,
+              icon: Icon(icon, size: 20),
+              label: Text(label, style: style),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: color.primary,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                shape: shape,
+              ),
+            )
+          : OutlinedButton.icon(
+              onPressed: onPressed,
+              icon: Icon(icon, size: 20),
+              label: Text(label, style: style),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: color.secondary,
+                side: BorderSide(color: color.primary.withValues(alpha: 0.5)),
+                shape: shape,
+              ),
+            ),
     );
   }
 }
@@ -150,120 +309,10 @@ class _ShareLabel extends StatelessWidget {
     return Text(
       text,
       style: GoogleFonts.inter(
-        color: color.primary,
-        fontSize: 11,
-        fontWeight: FontWeight.w700,
-        letterSpacing: 2.5,
+        color: color.secondary,
+        fontSize: 15,
+        fontWeight: FontWeight.w600,
       ),
     );
   }
-}
-
-class _ShareField extends StatelessWidget {
-  const _ShareField({
-    required this.color,
-    required this.text,
-    required this.style,
-    required this.actions,
-  });
-
-  final OColor color;
-  final String text;
-  final TextStyle style;
-  final List<Widget> actions;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
-      decoration: BoxDecoration(
-        color: color.cardOnBackground,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: color.primary.withValues(alpha: 0.25)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: SelectableText(text, style: style, maxLines: 1),
-            ),
-          ),
-          ...actions,
-        ],
-      ),
-    );
-  }
-}
-
-class _CopyButton extends StatelessWidget {
-  const _CopyButton({
-    required this.color,
-    required this.value,
-    required this.what,
-  });
-
-  final OColor color;
-  final String value;
-  final String what;
-
-  @override
-  Widget build(BuildContext context) {
-    return IconButton(
-      tooltip: 'Copy ${what.toLowerCase()}',
-      onPressed: () {
-        Clipboard.setData(ClipboardData(text: value));
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '$what copied',
-              style: GoogleFonts.inter(
-                color: color.secondary,
-                fontSize: 14,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-            backgroundColor: color.cardOnBackground,
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-            ),
-            duration: const Duration(seconds: 2),
-          ),
-        );
-      },
-      icon: Icon(
-        Icons.copy_rounded,
-        size: 20,
-        color: color.secondaryOnBackground,
-      ),
-    );
-  }
-}
-
-SharingTier _uploadTier() => locator.isRegistered<BillingService>()
-    ? locator<BillingService>().tier
-    : SharingPolicy.free;
-
-/// Plain-language reason an upload stopped.
-String uploadFailureMessage(core.OdinFailure? failure) {
-  return switch (failure?.reason) {
-    core.OdinFailureReason.cancelled =>
-      'Upload paused. You can resume it from Your uploads.',
-    core.OdinFailureReason.tooLarge =>
-      'That is over the ${_uploadTier().maxLabel} limit.',
-    core.OdinFailureReason.billingUnavailable =>
-      "Couldn't check your Odin Pro subscription. Try again in a moment.",
-    core.OdinFailureReason.rateLimited =>
-      'Too many uploads from this network. Wait a minute and try again.',
-    core.OdinFailureReason.sourceChanged =>
-      'A file changed during the upload. Send it again.',
-    core.OdinFailureReason.tooManyFiles => core.tooManyFilesMessage,
-    core.OdinFailureReason.invalidRequest =>
-      'Could not read the selected files.',
-    _ =>
-      'The upload stopped. Check your connection. If it had started, you can '
-          'resume it from Your uploads.',
-  };
 }
