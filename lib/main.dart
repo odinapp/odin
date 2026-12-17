@@ -211,7 +211,12 @@ class _MyAppState extends State<MyApp> {
         }
         // Sending is blocked; receiving is not.
         return ListenableBuilder(
-          listenable: appRouter,
+          // The router itself does not notify when a page is popped; its
+          // history does.
+          listenable: Listenable.merge([
+            appRouter,
+            appRouter.navigationHistory,
+          ]),
           builder: (context, _) => Stack(
             children: [
               app,
@@ -219,7 +224,12 @@ class _MyAppState extends State<MyApp> {
                   appRouter.current.name == UploadRoute.name)
                 Positioned.fill(
                   child: UpdateRequiredPage(
-                    onDismiss: () => appRouter.maybePop(),
+                    // Also closes dialogs hidden under the gate, so one tap
+                    // always leaves the send screen.
+                    onDismiss: () => appRouter.popUntil(
+                      (r) =>
+                          r is PageRoute && r.settings.name != UploadRoute.name,
+                    ),
                   ),
                 ),
             ],

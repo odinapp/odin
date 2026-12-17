@@ -11,6 +11,7 @@ import 'package:odin/pages/download/view.dart';
 import 'package:odin/pages/download/widgets/report_sheet.dart';
 import 'package:odin/pages/home/home_page.dart';
 import 'package:odin/pages/update/update_required_page.dart';
+import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/environment_service.dart';
@@ -160,6 +161,12 @@ Future<OdinNotifier> _setup(
     locator.registerSingleton<OTheme>(OTheme());
   }
   return notifier;
+}
+
+Future<void> settle(WidgetTester tester) async {
+  for (var i = 0; i < 3; i++) {
+    await tester.pump(const Duration(milliseconds: 400));
+  }
 }
 
 void main() {
@@ -394,13 +401,17 @@ void main() {
     });
 
     testWidgets(
-      'MyApp covers open dialogs and ignores back when update is required',
+      'MyApp gates only the send screen, over its dialogs, and Not now goes '
+      'home',
       (tester) async {
         tester.view.physicalSize = const Size(1170, 2400);
         tester.view.devicePixelRatio = 3;
         addTearDown(tester.view.reset);
         final notifier = await _setup(_Repo(), registerTheme: true);
         addTearDown(notifier.dispose);
+        final dir = Directory.systemTemp.createTempSync('odin_gate_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final file = File('${dir.path}/a.txt')..writeAsStringSync('hello');
 
         await tester.pumpWidget(
           MultiProvider(
@@ -413,30 +424,35 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(HomePage), findsOneWidget);
 
-        final homeContext = tester.element(find.byType(HomePage));
+        // Home (and receiving) stays usable when the app is too old.
+        notifier.requireUpdate();
+        await tester.pumpAndSettle();
+        expect(find.byType(UpdateRequiredPage), findsNothing);
+        expect(find.byType(HomePage).hitTestable(), findsOneWidget);
+
+        // The send screen is covered, dialogs on it included.
+        unawaited(locator<AppRouter>().push(UploadRoute(uploadFiles: [file])));
+        // The send screen's progress bar never settles: pump by time.
+        await settle(tester);
+        expect(find.byType(UpdateRequiredPage), findsOneWidget);
+        expect(find.text('Update Odin'), findsOneWidget);
         unawaited(
           showDialog<void>(
-            context: homeContext,
+            context: tester.element(find.byType(UploadPage)),
             builder: (_) => const AlertDialog(title: Text('Open dialog')),
           ),
         );
-        await tester.pumpAndSettle();
-        expect(find.text('Open dialog'), findsOneWidget);
-
-        notifier.requireUpdate();
-        await tester.pumpAndSettle();
-
+        await settle(tester);
+        expect(find.text('Open dialog').hitTestable(), findsNothing);
         expect(find.byType(UpdateRequiredPage), findsOneWidget);
-        expect(find.text('Update Odin'), findsOneWidget);
-        expect(find.text('Open dialog'), findsNothing);
-        expect(find.byType(HomePage), findsNothing);
 
-        await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
-
-        expect(find.byType(UpdateRequiredPage), findsOneWidget);
+        // Not now leaves the send screen in one tap.
+        await tester.tap(find.text('Not now'));
+        await settle(tester);
+        expect(find.byType(UpdateRequiredPage), findsNothing);
+        expect(find.byType(UploadPage), findsNothing);
         expect(find.text('Open dialog'), findsNothing);
-        expect(find.byType(HomePage), findsNothing);
+        expect(find.byType(HomePage).hitTestable(), findsOneWidget);
       },
     );
 
