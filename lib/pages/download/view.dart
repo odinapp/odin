@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:auto_route/auto_route.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:flutter/services.dart';
@@ -25,40 +28,158 @@ import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart' as share_plus;
 
 part 'widgets/desktop_download_flow.dart';
+part 'widgets/receive_logic.dart';
+part 'widgets/receive_parts.dart';
 
-/// Plain-language reason a download stopped (mobile + desktop).
-String downloadFailureMessage(core.OdinFailure? failure) {
-  return switch (failure?.reason) {
-    null => '',
+/// True when [input] is a link (it has `/d/`) rather than typed words or code.
+bool inputIsLink(String input) =>
+    RegExp('/d/', caseSensitive: false).hasMatch(input);
+
+/// True when a failure means the disk ran out of room.
+bool isDiskFull(core.OdinFailure? failure) =>
+    failure != null &&
+    (failure.reason.name == 'diskFull' ||
+        (failure.message ?? '').contains('No space left'));
+
+/// Plain-language reason a download stopped (mobile + desktop). [neededBytes]
+/// is the size of the share, for the disk-full text.
+String downloadFailureMessage(core.OdinFailure? failure, {int? neededBytes}) {
+  if (failure == null) return '';
+  if (isDiskFull(failure)) {
+    final need = neededBytes == null
+        ? 'more space'
+        : 'about ${formatBytes(neededBytes, neededBytes < 1 << 30 ? 0 : 1)} free';
+    return 'Not enough space on this device. You need $need. '
+        'Free up some space, then resume. Your progress is saved.';
+  }
+  return switch (failure.reason) {
     core.OdinFailureReason.cancelled =>
-      'Download paused. Tap Download to carry on where it stopped.',
+      'Download paused. Your progress is saved.',
     core.OdinFailureReason.corrupted =>
       'The file failed its integrity check, so nothing was saved.',
     core.OdinFailureReason.notFound =>
       'This file is no longer available. It may have expired.',
     core.OdinFailureReason.rateLimited =>
-      'Too many requests from this network. Wait a minute and try again.',
+      'Too many requests from this network. Wait a minute, then resume. '
+          'Your progress is saved.',
     _ =>
-      'The download stopped. Check your connection and tap Download to carry '
-          'on.',
+      'The download stopped. Check your connection, then resume. '
+          'Your progress is saved.',
   };
 }
 
-/// Plain-language reason a link or code could not be opened.
-String lookupFailureMessage(core.OdinFailure? failure) {
+/// "Resume download" when a failure left progress to pick up, "Try again"
+/// when it did not, else "Download".
+String downloadButtonLabel(core.OdinFailure? failure) {
+  if (failure == null) return 'Download';
+  return switch (failure.reason) {
+    core.OdinFailureReason.notFound ||
+    core.OdinFailureReason.corrupted => 'Try again',
+    _ => 'Resume download',
+  };
+}
+
+/// Plain-language reason a link or code could not be opened. [isLink] picks
+/// the wording for a pasted link over typed words.
+String lookupFailureMessage(core.OdinFailure? failure, {bool isLink = false}) {
   return switch (failure?.reason) {
     null => '',
     core.OdinFailureReason.invalidRequest =>
       failure?.message ?? 'That is not a valid link or code.',
-    core.OdinFailureReason.wrongCode => "That code doesn't match this file.",
+    core.OdinFailureReason.wrongCode =>
+      isLink
+          ? "This link doesn't match the file. Ask the sender to send it again."
+          : "That code doesn't match this file.",
     core.OdinFailureReason.notFound =>
-      'No file uses this code. It may have expired, or the code has a typo.',
+      isLink
+          ? "This link doesn't work any more. It may have expired or the "
+                'sender deleted it. Ask them to send it again.'
+          : 'No file uses these words. It may have expired, or a word has '
+                'a typo.',
     core.OdinFailureReason.rateLimited =>
       'Too many tries from this network. Wait a minute and try again.',
     core.OdinFailureReason.corrupted =>
       'This file looks damaged. Ask the sender to share it again.',
     _ => 'Could not reach Odin. Check your connection and try again.',
   };
+}
+
+/// Whether "Try again" can help with a lookup failure.
+bool lookupRetryable(core.OdinFailure? failure) =>
+    failure != null &&
+    (failure.reason == core.OdinFailureReason.unknown ||
+        failure.reason == core.OdinFailureReason.rateLimited);
+
+/// The helper line under the input: a word counter while typing words,
+/// "Unlocking…" during the slow key step, or the lookup error. Null for none.
+({String text, bool error})? receiveHelper(
+  String input,
+  ApiStatus? status,
+  core.OdinFailure? failure,
+) {
+  if (input.trim().isEmpty) return null;
+  switch (status) {
+    case ApiStatus.loading:
+      return (text: 'Unlocking…', error: false);
+    case ApiStatus.failed:
+      return (
+        text: lookupFailureMessage(failure, isLink: inputIsLink(input)),
+        error: true,
+      );
+    case ApiStatus.success:
+      return null;
+    default:
+  }
+  if (inputIsLink(input) || input.contains(RegExp('[0-9]'))) return null;
+  final n = input.split(RegExp('[^A-Za-z]+')).where((w) => w.isNotEmpty).length;
+  return n >= 1 && n < core.shareWordCount
+      ? (text: '$n of ${core.shareWordCount} words', error: false)
+      : null;
+}
+
+/// "expires in 5 h".
+String expiryText(DateTime expiresAt, [DateTime? now]) {
+  final d = expiresAt.difference(now ?? DateTime.now());
+  if (d.inMinutes <= 0) return 'expires soon';
+  if (d.inMinutes < 60) return 'expires in ${d.inMinutes} min';
+  if (d.inHours < 48) return 'expires in ${d.inHours} h';
+  return 'expires in ${d.inDays} days';
+}
+
+/// "180 MB of 480 MB", or "Saving…" / "Unpacking…" once all bytes arrived.
+String downloadProgressText(int done, int total, {bool zipped = false}) {
+  if (total <= 0) return 'Starting…';
+  if (done >= total) return zipped ? 'Unpacking…' : 'Saving…';
+  String f(int n) => formatBytes(n, n < 1024 * 1024 ? 0 : 1);
+  return '${f(done)} of ${f(total)}';
+}
+
+/// Where a finished download went, in words.
+String savedWhereText(core.DownloadResult r, TargetPlatform platform) {
+  if (platform == TargetPlatform.iOS) {
+    return 'Saved in Files > On My iPhone > Odin';
+  }
+  if (platform == TargetPlatform.android) {
+    return r.path.contains('/Download/')
+        ? 'Saved in Downloads'
+        : 'Saved inside Odin only. Tap Share to send it to another app.';
+  }
+  return 'Saved at ${r.path}';
+}
+
+/// What the finished screen says: what was saved and where.
+String downloadSavedSubtitle(core.DownloadResult r, TargetPlatform platform) {
+  final where = savedWhereText(r, platform);
+  if (r.extractionFailed) {
+    return "Couldn't unpack the folder, so Odin saved the .zip instead.\n"
+        '$where';
+  }
+  final what = !r.extracted
+      ? _basename(r.path)
+      : r.info.fileCount == 1
+      ? '1 file'
+      : '${r.info.fileCount} files';
+  return '$what\n$where';
 }
 
 /// One line about a share, e.g. `3 files · 12.4 MB` or `photo.jpg · 2 MB`.
@@ -152,46 +273,31 @@ class _MobileDownloadBody extends StatefulWidget {
   State<_MobileDownloadBody> createState() => _MobileDownloadBodyState();
 }
 
-class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
-  late final TextEditingController _controller;
-  late final FocusNode _focusNode;
-  final ODebounce _debounce = ODebounce(const Duration(milliseconds: 400));
-
+class _MobileDownloadBodyState extends State<_MobileDownloadBody>
+    with _ReceiveLogic {
   OColor get color => widget.color;
+
+  @override
+  String? get initialCode => widget.initialCode;
 
   @override
   void initState() {
     super.initState();
-    _controller = TextEditingController(text: widget.initialCode);
-    _focusNode = FocusNode();
-    // Clear download result immediately so the first frame never shows a stale
-    // success UI from a prior session on the same [OdinNotifier].
-    locator<OdinNotifier>().resetDownload();
-    // Reset stale status from a previous upload/download — deferred to avoid
-    // calling notifyListeners() during an ongoing build.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final n = locator<OdinNotifier>();
-      n.apiStatus = ApiStatus.init;
-      n.miniApiStatus = ApiStatus.init;
-      if (_controller.text.isNotEmpty) {
-        n.lookUp(_controller.text);
-      } else {
-        _focusNode.requestFocus();
-      }
-    });
+    initReceive();
   }
 
   @override
   void dispose() {
-    _debounce.dispose();
-    _controller.dispose();
-    _focusNode.dispose();
+    disposeReceive();
     super.dispose();
   }
 
-  void _onChanged(String value) {
-    _debounce.call(() => locator<OdinNotifier>().lookUp(value));
+  Future<void> _back(OdinNotifier n) async {
+    if (n.apiStatus == ApiStatus.loading &&
+        !await stopDownloadAfterConfirm(context, n)) {
+      return;
+    }
+    if (mounted) locator<AppRouter>().pop();
   }
 
   @override
@@ -205,6 +311,9 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
     if (notifier.downloadResult != null) {
       return _MobileDownloadSuccess(color: color);
     }
+
+    final info = notifier.fileInfo;
+    final showCard = miniStatus == ApiStatus.success && info != null;
 
     return mobileClampedTextScale(
       context,
@@ -221,12 +330,7 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
                     const SizedBox(height: 16),
                     mobileToolbarIconButton(
                       context: context,
-                      onPressed: () {
-                        if (apiStatus == ApiStatus.loading) {
-                          notifier.cancelCurrentRequest();
-                        }
-                        locator<AppRouter>().pop();
-                      },
+                      onPressed: () => _back(notifier),
                       tooltip: 'Back',
                       icon: SvgPicture.asset(
                         oImage.arrowLeft,
@@ -251,7 +355,7 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
                     ),
                     const SizedBox(height: 10),
                     Text(
-                      'Paste the link or type the code someone sent you. '
+                      'Paste the link, or type the 5 words someone sent you. '
                       'The file is decrypted on this device.',
                       style: GoogleFonts.inter(
                         color: color.secondaryOnBackground,
@@ -261,94 +365,41 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
                       ),
                     ),
                     const SizedBox(height: 28),
-                    _CodeInput(
-                      color: color,
-                      controller: _controller,
-                      focusNode: _focusNode,
-                      miniStatus: miniStatus,
-                      enabled: apiStatus != ApiStatus.loading,
-                      onChanged: _onChanged,
-                    ),
-                    // Metadata / error hint
-                    if (miniStatus == ApiStatus.success) ...[
-                      const SizedBox(height: 10),
-                      _MobileMetadataHint(color: color),
+                    if (!hideInput(notifier)) ...[
+                      _CodeInput(
+                        color: color,
+                        controller: controller,
+                        focusNode: focusNode,
+                        miniStatus: miniStatus,
+                        enabled: apiStatus != ApiStatus.loading,
+                        onChanged: onInputChanged,
+                        onSubmitted: (_) => submit(),
+                        onPaste: paste,
+                      ),
+                      helper(color, notifier),
+                    ] else if (miniStatus == ApiStatus.loading)
+                      helper(color, notifier),
+                    if (showCard) ...[
+                      const SizedBox(height: 12),
+                      _ReadyCard(color: color, info: info),
+                      changeLink(color, notifier),
                       Align(
                         alignment: Alignment.centerLeft,
                         child: ReportButton(color: color),
                       ),
-                    ] else if (miniStatus == ApiStatus.failed) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        lookupFailureMessage(notifier.fileInfoFailure),
-                        style: GoogleFonts.inter(
-                          color: color.error,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w400,
-                        ),
-                      ),
                     ],
                     const Spacer(),
-                    // Download progress
                     if (apiStatus == ApiStatus.loading) ...[
-                      _MobileDownloadProgress(
+                      _ReceiveProgress(
                         color: color,
-                        progress: notifier.progress,
-                        percentage: notifier.progressPercentage,
-                        onCancel: notifier.cancelCurrentRequest,
+                        notifier: notifier,
+                        onCancel: () =>
+                            stopDownloadAfterConfirm(context, notifier),
                       ),
                       const SizedBox(height: 12),
                     ],
-                    // Download button
-                    SizedBox(
-                      width: double.infinity,
-                      height: 52,
-                      child: ElevatedButton(
-                        onPressed:
-                            miniStatus == ApiStatus.success &&
-                                apiStatus != ApiStatus.loading
-                            ? notifier.download
-                            : null,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: color.primary,
-                          disabledBackgroundColor: const Color(0xFF2A2A2A),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          elevation: 0,
-                        ),
-                        child: apiStatus == ApiStatus.loading
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : Text(
-                                'Download files',
-                                style: GoogleFonts.inter(
-                                  color: miniStatus == ApiStatus.success
-                                      ? Colors.white
-                                      : color.secondaryOnBackground,
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                      ),
-                    ),
-                    if (notifier.downloadFailure != null) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        downloadFailureMessage(notifier.downloadFailure),
-                        style: GoogleFonts.inter(
-                          color: color.error,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w400,
-                        ),
-                      ),
-                    ],
+                    _DownloadButton(color: color, notifier: notifier),
+                    _DownloadFailureNote(color: color, notifier: notifier),
                     const SizedBox(height: 24),
                   ],
                 ),
@@ -357,143 +408,6 @@ class _MobileDownloadBodyState extends State<_MobileDownloadBody> {
           ),
         ),
       ),
-    );
-  }
-}
-
-// ── Mobile: Download progress ─────────────────────────────────────────────────
-
-class _MobileDownloadProgress extends StatelessWidget {
-  const _MobileDownloadProgress({
-    required this.color,
-    required this.progress,
-    required this.percentage,
-    required this.onCancel,
-  });
-
-  final OColor color;
-  final double progress;
-  final int percentage;
-  final VoidCallback onCancel;
-
-  @override
-  Widget build(BuildContext context) {
-    final hasProgress = progress > 0;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'Downloading',
-              style: GoogleFonts.inter(
-                color: color.secondaryOnBackground,
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-            const Spacer(),
-            if (hasProgress)
-              Text(
-                '$percentage%',
-                style: GoogleFonts.inter(
-                  color: color.primary,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            TextButton(
-              onPressed: onCancel,
-              child: Text(
-                'Cancel',
-                style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-            value: hasProgress ? progress : null,
-            minHeight: 4,
-            backgroundColor: color.borderSubtleOnBackground,
-            valueColor: AlwaysStoppedAnimation(color.primary),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-// ── Mobile: Metadata hint ─────────────────────────────────────────────────────
-
-class _MobileMetadataHint extends StatelessWidget {
-  const _MobileMetadataHint({required this.color});
-
-  final OColor color;
-
-  @override
-  Widget build(BuildContext context) {
-    final info = Provider.of<OdinNotifier>(context).fileInfo;
-    if (info == null) return const SizedBox.shrink();
-
-    final fileCount = info.fileCount;
-    final names = info.fileCount == 1
-        ? const <String>[]
-        : info.files.map((f) => f.path).take(3).toList(growable: false);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(Icons.check_circle_rounded, color: color.primary, size: 14),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                '${fileInfoSummary(info)} — ready to download',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.inter(
-                  color: color.primary,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        ),
-        if (names.isNotEmpty) ...[
-          const SizedBox(height: 6),
-          ...names.map(
-            (name) => Text(
-              '• $name',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: GoogleFonts.inter(
-                color: color.secondaryOnBackground,
-                fontSize: 11,
-                fontWeight: FontWeight.w400,
-              ),
-            ),
-          ),
-          if (fileCount > names.length)
-            Text(
-              '+${fileCount - names.length} more',
-              style: GoogleFonts.inter(
-                color: color.secondaryOnBackground,
-                fontSize: 11,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-        ],
-      ],
     );
   }
 }
@@ -512,38 +426,37 @@ class _MobileDownloadSuccess extends StatefulWidget {
 class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
   OColor get color => widget.color;
 
-  String _subtitle(core.DownloadResult r) {
-    // Android moves finished downloads into the public Downloads folder.
-    final where = r.path.contains('/Download/') ? ' in Downloads' : '';
-    if (r.extractionFailed) {
-      return "Couldn't unpack the folder, so Odin saved the .zip instead.";
-    }
-    if (!r.extracted) return 'Saved as ${_basename(r.path)}$where';
-    final count = r.info.fileCount;
-    return count == 1
-        ? 'Extracted 1 file to ${_basename(r.path)}$where'
-        : 'Extracted $count files to ${_basename(r.path)}$where';
-  }
+  String _subtitle(core.DownloadResult r) =>
+      downloadSavedSubtitle(r, defaultTargetPlatform);
 
   Future<void> _openFile(core.DownloadResult success) async {
-    final published = await OdinNotifier.openPublishedDownload(
-      success.path,
-      extracted: success.extracted,
-    );
-    if (published != null) {
-      if (published.isNotEmpty && mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Could not open: $published')));
-      }
-      return;
-    }
-    final result = await OpenFilex.open(success.path);
-    if (result.type != ResultType.done && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not open: ${result.message}')),
+    try {
+      final published = await OdinNotifier.openPublishedDownload(
+        success.path,
+        extracted: success.extracted,
       );
+      if (published != null) {
+        if (published.isNotEmpty && mounted) _openFailed(published, success);
+        return;
+      }
+      final result = await OpenFilex.open(success.path);
+      if (result.type != ResultType.done && mounted) {
+        _openFailed(result.message, success);
+      }
+    } on Object catch (e) {
+      if (mounted) _openFailed('$e', success);
     }
+  }
+
+  void _openFailed(String why, core.DownloadResult success) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          "Couldn't open it. ${savedWhereText(success, defaultTargetPlatform)}."
+          ' Tap Share to send it to another app.',
+        ),
+      ),
+    );
   }
 
   Future<void> _share(
@@ -556,6 +469,7 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
     )) {
       return;
     }
+    if (!btnContext.mounted) return;
     final box = btnContext.findRenderObject() as RenderBox?;
     final sharePositionOrigin = box == null
         ? null
@@ -639,7 +553,7 @@ class _MobileDownloadSuccessState extends State<_MobileDownloadSuccess> {
                     fontWeight: FontWeight.w400,
                     height: 1.45,
                   ),
-                  maxLines: 2,
+                  maxLines: 4,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
@@ -744,6 +658,8 @@ class _CodeInput extends StatefulWidget {
     required this.focusNode,
     required this.miniStatus,
     required this.onChanged,
+    required this.onPaste,
+    this.onSubmitted,
     this.enabled = true,
     this.fontSize = 16,
   });
@@ -753,6 +669,8 @@ class _CodeInput extends StatefulWidget {
   final FocusNode focusNode;
   final ApiStatus? miniStatus;
   final ValueChanged<String> onChanged;
+  final VoidCallback onPaste;
+  final ValueChanged<String>? onSubmitted;
   final bool enabled;
   final double fontSize;
 
@@ -800,13 +718,6 @@ class _CodeInputState extends State<_CodeInput>
     super.dispose();
   }
 
-  Future<void> _paste() async {
-    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text?.trim();
-    if (!mounted || !widget.enabled || text == null || text.isEmpty) return;
-    widget.controller.text = text;
-    widget.onChanged(text);
-  }
-
   @override
   Widget build(BuildContext context) {
     final color = widget.color;
@@ -834,8 +745,10 @@ class _CodeInputState extends State<_CodeInput>
         onChanged: widget.onChanged,
         autocorrect: false,
         enableSuggestions: false,
-        keyboardType: TextInputType.url,
-        textCapitalization: TextCapitalization.characters,
+        keyboardType: TextInputType.text,
+        textCapitalization: TextCapitalization.none,
+        textInputAction: TextInputAction.done,
+        onSubmitted: widget.onSubmitted,
         inputFormatters: [LengthLimitingTextInputFormatter(1024)],
         style: GoogleFonts.jetBrainsMono(
           color: status == ApiStatus.success ? color.primary : color.secondary,
@@ -844,10 +757,10 @@ class _CodeInputState extends State<_CodeInput>
         ),
         cursorColor: color.primary,
         decoration: InputDecoration(
-          labelText: 'Link or code',
+          labelText: 'Paste the link or type the 5 words',
           labelStyle: GoogleFonts.inter(color: color.secondaryOnBackground),
           floatingLabelStyle: GoogleFonts.inter(color: color.primary),
-          hintText: 'Paste a link or type a code',
+          hintText: 'Link or 5 words',
           hintStyle: GoogleFonts.inter(
             color: color.secondaryOnBackground.withValues(alpha: 0.5),
             fontSize: widget.fontSize,
@@ -877,8 +790,12 @@ class _CodeInputState extends State<_CodeInput>
                   ),
                 )
               : IconButton(
-                  tooltip: 'Paste',
-                  onPressed: widget.enabled ? _paste : null,
+                  tooltip: 'Paste from clipboard',
+                  constraints: const BoxConstraints(
+                    minWidth: 48,
+                    minHeight: 48,
+                  ),
+                  onPressed: widget.enabled ? widget.onPaste : null,
                   icon: Icon(
                     Icons.content_paste_rounded,
                     color: color.secondaryOnBackground,

@@ -1816,8 +1816,9 @@ void main() {
         final dlFuture = notifier.download();
         await tester.pump();
 
-        final field = tester.widget<TextField>(find.byType(TextField));
-        expect(field.enabled, isFalse);
+        // A link that opened by itself keeps its raw URL out of sight.
+        expect(find.byType(TextField), findsNothing);
+        expect(find.text('Cancel'), findsOneWidget);
 
         notifier.cancelCurrentRequest();
         dlGate.complete();
@@ -2292,7 +2293,7 @@ void main() {
         // Active download on DownloadPage: predictive back backgrounds instead of popping.
         router.push(DownloadRoute(initialCode: _sampleLink));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Download files'));
+        await tester.tap(find.text('Download'));
         await tester.pump();
         await dlStarted.future;
         await tester.pump();
@@ -2307,6 +2308,10 @@ void main() {
 
         // In-app Back arrow while downloading cancels and pops.
         await tester.tap(find.byTooltip('Back'));
+        // The progress bar animates forever, so settle by hand.
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Stop downloading?'), findsOneWidget);
+        await tester.tap(find.text('Stop'));
         await tester.pumpAndSettle();
         expect(cancelled, isTrue);
         expect(systemPops, ['background']);
@@ -2319,7 +2324,7 @@ void main() {
         cancelled = false;
         router.push(DownloadRoute(initialCode: _sampleLink));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Download files'));
+        await tester.tap(find.text('Download'));
         await tester.pump();
         await dlStarted.future;
         dlFinish.complete();
