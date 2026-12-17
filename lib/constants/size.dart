@@ -1,5 +1,11 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:odin/constants/app.dart';
+
+/// Smallest font size the auto-scaling helpers return, so text stays readable
+/// in narrow windows.
+const double minScaledFontSize = 12;
 
 abstract class DimensionalPolicies {
   DimensionalPolicies._();
@@ -124,14 +130,14 @@ extension AutoScaledFontX on double {
   double get toAutoScaledFont {
     final autoScaledFont = this * DimensionalPolicies.policyRatioForWidth;
 
-    return autoScaledFont;
+    return math.max(minScaledFontSize, autoScaledFont);
   }
 
   double toAutoScaledFontForContext(BuildContext context) {
     final autoScaledFont =
         this * DimensionalPolicies.getPolicyRatioForWidthWithContext(context);
 
-    return autoScaledFont;
+    return math.max(minScaledFontSize, autoScaledFont);
   }
 }
 
@@ -139,14 +145,14 @@ extension AutoScaledFontIntX on int {
   double get toAutoScaledFont {
     final autoScaledFont = this * DimensionalPolicies.policyRatioForWidth;
 
-    return autoScaledFont;
+    return math.max(minScaledFontSize, autoScaledFont);
   }
 
   double toAutoScaledFontForContext(BuildContext context) {
     final autoScaledFont =
         this * DimensionalPolicies.getPolicyRatioForWidthWithContext(context);
 
-    return autoScaledFont;
+    return math.max(minScaledFontSize, autoScaledFont);
   }
 }
 

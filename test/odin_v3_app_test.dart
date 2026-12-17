@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1615,6 +1616,7 @@ void main() {
         expect(labelRect.left, greaterThanOrEqualTo(cardRect.left));
         expect(labelRect.right, lessThanOrEqualTo(cardRect.right));
       },
+      variant: TargetPlatformVariant.only(TargetPlatform.macOS),
     );
 
     testWidgets(
