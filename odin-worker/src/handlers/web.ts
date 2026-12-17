@@ -2,11 +2,11 @@ import type { Env } from '../types';
 import { jsonError } from '../lib/response';
 
 export const PAGE_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; " +
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src data:; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 // The only files in public/ that are served. Everything else (dotfiles, future additions) stays private.
-export const STATIC_FILES = new Set(['/receive.js', '/receive.css', '/odin-v3.js']);
+export const STATIC_FILES = new Set(['/receive.js', '/receive.css', '/odin-v3.js', '/words.js', '/argon2.js']);
 
 const RAW_SHA256 = /^[0-9A-F]{64}$/;
 const COLON_SHA256 = /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/;
@@ -75,5 +75,17 @@ export function handleAssetLinks(env: Env): Response {
       },
     ],
     { headers: { 'Cache-Control': 'public, max-age=300' } },
+  );
+}
+
+/** iOS universal links: share links open the Odin app when it is installed. */
+export function handleAppleAppSiteAssociation(): Response {
+  return Response.json(
+    {
+      applinks: {
+        details: [{ appIDs: ['X2955Z4CKQ.com.hash.odin'], components: [{ '/': '/d/*' }, { '/': '/D/*' }] }],
+      },
+    },
+    { headers: { 'Cache-Control': 'public, max-age=3600' } },
   );
 }

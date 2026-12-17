@@ -14,3 +14,4 @@ export 'src/share_code.dart';
 export 'src/storage.dart';
 export 'src/upload_preparation.dart';
 export 'src/utils/byte_formatter.dart';
+export 'src/words.dart';

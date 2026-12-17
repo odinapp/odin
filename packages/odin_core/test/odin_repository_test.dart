@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -72,7 +73,8 @@ void main() {
         final content = bytes(size);
         final src = await writeFile('file-$size.bin', content);
         final up = await upload([src.path]);
-        expect(up.code.id, matches(RegExp(r'^[0-9A-Z]{8}$')));
+        expect(up.code.id, matches(RegExp(r'^[0-9A-Z]{16}$')));
+        expect(up.code.id, await ShareCode.wordsIdFor(up.code.secret));
 
         final down = ok(await repo.download(up.code, outDir()));
         expect(down.extracted, isFalse);
@@ -221,9 +223,9 @@ void main() {
     final up = await upload([
       (await writeFile('x.txt', [1, 2, 3])).path,
     ]);
-    var wrong = ShareCode.newSecret();
+    var wrong = ShareCode.newWords();
     while (wrong == up.code.secret) {
-      wrong = ShareCode.newSecret();
+      wrong = ShareCode.newWords();
     }
     final wrongCode = ShareCode(up.code.id, wrong);
     expect(
@@ -235,7 +237,7 @@ void main() {
       OdinFailureReason.wrongCode,
     );
 
-    final unknown = ShareCode('ZZZZZZZZ', up.code.secret);
+    final unknown = ShareCode('ZZZZZZZZZZZZZZZZ', up.code.secret);
     expect(
       err(await repo.fetchInfo(unknown)).reason,
       OdinFailureReason.notFound,
@@ -325,13 +327,13 @@ void main() {
       ]),
     );
     job
-      ..id = 'K7QM3XPA'
+      ..id = 'K7QM3XPAK7QM3XPA'
       ..ownerSecret = 'owner'
       ..uploadToken = 'tok'
       ..etags[1] = 'e1';
     final pending = PendingUpload(
-      id: 'K7QM3XPA',
-      code: ShareCode('K7QM3XPA', job.secret),
+      id: 'K7QM3XPAK7QM3XPA',
+      code: ShareCode('K7QM3XPAK7QM3XPA', job.secret),
       ownerSecret: 'owner',
       expiresAt: DateTime.fromMillisecondsSinceEpoch(2000),
       createdAt: DateTime.fromMillisecondsSinceEpoch(1000),
@@ -1471,7 +1473,7 @@ void main() {
 
   group('error mapping, manifest validation, and secret hygiene', () {
     test('HTTP status codes and Retry-After map cleanly', () async {
-      final code = ShareCode('ABCD1234', ShareCode.newSecret());
+      final code = ShareCode('ABCD1234', _v3Secret());
       final cases = <(int, OdinFailureReason)>[
         (400, OdinFailureReason.invalidRequest),
         (401, OdinFailureReason.notFound),
@@ -1553,7 +1555,7 @@ void main() {
       );
 
       final salt = List<int>.generate(16, (i) => i);
-      final secret = ShareCode.newSecret();
+      final secret = _v3Secret();
       final code = ShareCode('MAKF1234', secret);
       final keys = await V3Keys.derive(secret, salt);
       final sealedBad = await sealManifest(keys, {
@@ -1599,7 +1601,7 @@ void main() {
     test(
       'secrets never leak via toString() or invalid header errors',
       () async {
-        final secret = ShareCode.newSecret();
+        final secret = _v3Secret();
         const ownerSecret = 'OWNER_SECRET_DO_NOT_LEAK';
         const uploadToken = 'UPLOAD_TOKEN_DO_NOT_LEAK';
         final salt = List<int>.generate(16, (i) => i + 1);
@@ -2529,7 +2531,7 @@ void main() {
             ..write('<html>Sign in to Wi-Fi</html>');
           await req.response.close();
         };
-        final code = ShareCode('K7QM3XPA', ShareCode.newSecret());
+        final code = ShareCode('K7QM3XPA', _v3Secret());
         final rPortalInfo = await customRepo.fetchInfo(code);
         expect(err(rPortalInfo).reason, OdinFailureReason.unknown);
       },
@@ -3096,7 +3098,7 @@ final class _StallingUploadAdapter implements HttpClientAdapter {
     if (options.method == 'POST' && options.path == OdinEndPoint.uploads) {
       return ResponseBody.fromString(
         jsonEncode({
-          'id': 'K7QM3XPA',
+          'id': (options.data as Map)['id'] ?? 'K7QM3XPA',
           'ownerSecret': 'owner-sec',
           'uploadToken': 'upload-tok',
           'partSize': partSize,
@@ -3436,4 +3438,13 @@ Uint8List _buildFastManyEntryZip64(
     );
   out.add(eocd.buffer.asUint8List());
   return out.takeBytes();
+}
+
+/// A random old-format (v3) secret, for tests of codes older apps made.
+String _v3Secret() {
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  final r = Random.secure();
+  return String.fromCharCodes(
+    List.generate(20, (_) => alphabet.codeUnitAt(r.nextInt(32))),
+  );
 }

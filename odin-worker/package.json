@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "vitest run",
+    "test": "vitest run && node --no-warnings src/__tests__/words_vectors.node.mjs",
     "test:watch": "vitest"
   },
   "devDependencies": {

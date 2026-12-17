@@ -7,7 +7,7 @@ const MAX_BODY = 8 * 1024;
 const TTL_S = 90 * 86400;
 /** Stored reports per file, counted separately for keyed and keyless reports. */
 export const REPORTS_PER_KIND = 5;
-const ID = /^[0-9A-Z]{8}$/;
+const ID = /^[0-9A-Z]{8}([0-9A-Z]{8})?$/;
 
 function optString(v: unknown, max: number): string | null | undefined {
   if (v === undefined || v === null || v === '') return null;

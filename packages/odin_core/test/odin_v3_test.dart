@@ -22,7 +22,17 @@ const parseInputs = [
   'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3N',
   'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV0',
   'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NU',
+  'acid acorn acre acts afar',
+  ' Acid, ACORN. acre  acts-afar ',
+  'acid acorrn acre acts afra',
+  'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
+  'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar see you there',
+  'acid acorn acre acts',
+  'acid acorn acre acts afar acid',
+  'acid acorn acre acts qqqqq',
+  'https://odin.prismwalls.com/d/#',
 ];
+const wordsSecret = 'acid-acorn-acre-acts-afar';
 final vectorFile = File('test/vectors/v3.json');
 
 Uint8List plaintext(int n) =>
@@ -84,6 +94,7 @@ Future<Uint8List> decrypt(
 
 Future<Map<String, Object?>> buildVectors() async {
   final k = await V3Keys.derive(secret, salt);
+  final wk = await V3Keys.derive(wordsSecret, salt);
   final manifest = jsonDecode(manifestJson) as Map<String, Object?>;
   final payloads = <Map<String, Object?>>[];
   for (final n in sizes) {
@@ -101,7 +112,7 @@ Future<Map<String, Object?>> buildVectors() async {
   final parse = <Map<String, Object?>>[];
   for (final input in parseInputs) {
     try {
-      final c = ShareCode.parse(input);
+      final c = await ShareCode.parse(input);
       parse.add({'input': input, 'id': c.id, 'secret': c.secret});
     } on FormatException {
       parse.add({'input': input, 'error': true});
@@ -126,6 +137,17 @@ Future<Map<String, Object?>> buildVectors() async {
     },
     'payloads': payloads,
     'parse': parse,
+    'words': {
+      'listSha256': hex(
+        (await Sha256().hash(utf8.encode(shareWords.join('\n')))).bytes,
+      ),
+      'count': shareWords.length,
+      'secret': wordsSecret,
+      'root': hex(await wordsRoot(wordsSecret)),
+      'id': await ShareCode.wordsIdFor(wordsSecret),
+      'manifestKey': hex(wk.manifest.bytes),
+      'payloadKey': hex(wk.payload.bytes),
+    },
   };
 }
 

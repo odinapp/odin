@@ -1,5 +1,9 @@
 // Odin v3 decrypt-side codec. Plain ES module, WebCrypto only, no build step.
 // Mirrors packages/odin_core/lib/src/odin_v3.dart and share_code.dart.
+// Words codes also need Argon2id: /argon2.js (hash-wasm 4.12.0, MIT) sets
+// globalThis.hashwasm; load it before using a words code.
+
+import { WORDS } from './words.js';
 
 export const CHUNK_PT = 1 << 20;
 export const TAG_LEN = 16;
@@ -36,7 +40,44 @@ function fromSymbols(id, secret) {
   return { id, secret };
 }
 
-/** Accepts a share link or a typed code. Returns {id, secret}. */
+export const WORD_COUNT = 5;
+const WORD_SET = new Set(WORDS);
+
+function oneEditApart(a, b) {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  if (a.length === b.length) {
+    return (
+      a.slice(i + 1) === b.slice(i + 1) ||
+      (i + 1 < a.length && a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2))
+    );
+  }
+  return a.length > b.length ? a.slice(i + 1) === b.slice(i) : a.slice(i) === b.slice(i + 1);
+}
+
+function word(token) {
+  if (WORD_SET.has(token)) return token;
+  const near = WORDS.filter((w) => oneEditApart(w, token));
+  if (near.length === 1) return near[0];
+  if (near.length === 0) throw new Error(`"${token}" is not one of the code words.`);
+  throw new Error(`"${token}": did you mean ${near.slice(0, 3).join(' or ')}?`);
+}
+
+/** Typed or pasted words to the canonical "a-b-c-d-e". */
+function canonicalWords(input) {
+  const tokens = input.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  if (tokens.length === 0) throw new Error('Type the 5 words, or paste the link.');
+  if (tokens.length !== WORD_COUNT) throw new Error(`A code is ${WORD_COUNT} words. This has ${tokens.length}.`);
+  return tokens.map(word).join('-');
+}
+
+export const isWordsSecret = (secret) => secret.includes('-');
+
+/**
+ * Accepts a share link or a typed code, without the slow key step. Returns
+ * {id, secret}; a words code has id null until resolveShareCode.
+ */
 export function parseShareCode(input) {
   const m = /\/d\//i.exec(input);
   if (m) {
@@ -44,11 +85,71 @@ export function parseShareCode(input) {
     const hash = rest.indexOf('#');
     if (hash < 0) throw new Error('That link is missing its secret.');
     const id = rest.slice(0, hash).split(/[/?]/)[0];
-    return fromSymbols(normalize(id), normalize(rest.slice(hash + 1)));
+    // A link pasted from a chat often has more text after it.
+    const fragment = rest.slice(hash + 1).split(/\s/)[0];
+    if (id === '') return { id: null, secret: canonicalWords(fragment) };
+    return fromSymbols(normalize(id), normalize(fragment));
   }
+  // v3 codes almost always have a digit; words never do.
+  if (!/[0-9]/.test(input)) return { id: null, secret: canonicalWords(input) };
   const symbols = normalize(input);
-  if (symbols.length !== 28) throw new Error('A code has 28 letters and numbers.');
+  if (symbols.length !== 28) throw new Error('That code is not complete.');
   return fromSymbols(symbols.slice(0, 8), symbols.slice(8));
+}
+
+/** parseShareCode, then the words id (Argon2id, about a second). */
+export async function resolveShareCode(input) {
+  const c = parseShareCode(input);
+  return c.id === null ? { id: await wordsId(c.secret), secret: c.secret } : c;
+}
+
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const roots = new Map();
+
+/** The 32-byte root of a words code. Must match wordsRoot in share_code.dart. */
+export function wordsRoot(words) {
+  let root = roots.get(words);
+  if (!root) {
+    const argon2id = globalThis.hashwasm?.argon2id;
+    if (!argon2id) return Promise.reject(new Error('This browser could not load the decrypter. Reload the page.'));
+    root = argon2id({
+      password: words,
+      salt: new TextEncoder().encode('odin-share-words'),
+      parallelism: 1,
+      iterations: 3,
+      memorySize: 64 * 1024,
+      hashLength: 32,
+      outputType: 'binary',
+    });
+    root.catch(() => roots.delete(words));
+    roots.set(words, root);
+  }
+  return root;
+}
+
+/** The server id of a words code: 80 bits of HKDF(root), 16 symbols. */
+export async function wordsId(words) {
+  const ikm = await crypto.subtle.importKey('raw', await wordsRoot(words), 'HKDF', false, ['deriveBits']);
+  const bits = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new TextEncoder().encode('odin/words/id') },
+      ikm,
+      80,
+    ),
+  );
+  let out = '';
+  let acc = 0;
+  let n = 0;
+  for (const b of bits) {
+    acc = (acc << 8) | b;
+    n += 8;
+    while (n >= 5) {
+      n -= 5;
+      out += CROCKFORD[(acc >> n) & 31];
+    }
+    acc &= (1 << n) - 1;
+  }
+  return out;
 }
 
 // ---- Keys ----------------------------------------------------------------
@@ -56,7 +157,8 @@ export function parseShareCode(input) {
 /** HKDF-SHA256 -> non-extractable AES-256-GCM keys {manifest, payload}. */
 export async function deriveKeys(secret, salt) {
   if (salt.length !== 16) throw new RangeError('salt must be 16 bytes');
-  const ikm = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), 'HKDF', false, ['deriveKey']);
+  const raw = isWordsSecret(secret) ? await wordsRoot(secret) : new TextEncoder().encode(secret);
+  const ikm = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveKey']);
   const derive = (info) =>
     crypto.subtle.deriveKey(
       { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode(info) },

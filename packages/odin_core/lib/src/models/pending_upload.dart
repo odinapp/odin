@@ -40,7 +40,7 @@ class PendingUpload {
     final job = j['job'] as Map?;
     return PendingUpload(
       id: j['id'] as String,
-      code: code == null ? null : ShareCode.parse(code),
+      code: code == null ? null : ShareCode.restore(j['id'] as String, code),
       ownerSecret: j['ownerSecret'] as String?,
       expiresAt: DateTime.fromMillisecondsSinceEpoch(j['expiresAt'] as int),
       createdAt: DateTime.fromMillisecondsSinceEpoch(j['createdAt'] as int),

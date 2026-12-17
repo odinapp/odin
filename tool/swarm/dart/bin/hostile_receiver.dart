@@ -1,3 +1,4 @@
+import 'dart:math';
 // Hostile senders vs the real odin_core receiver. A hostile sender knows the secret, so it can seal any
 // manifest and payload. Each case uploads raw to a LOCAL worker, then calls repo.download into a sandbox and
 // checks: the expected outcome, nothing written outside the save dir, no pre-existing file changed.
@@ -54,7 +55,7 @@ Future<ShareCode> share(
   List<int> Function(List<int> ct)? tamper,
   List<int>? kvSalt,
 }) async {
-  final secret = ShareCode.newSecret();
+  final secret = _v3Secret();
   final salt = List<int>.generate(
     16,
     (i) => (i * 37 + DateTime.now().microsecond) & 0xff,
@@ -454,9 +455,7 @@ final cases = <String, Future<void> Function()>{
     );
     // Wrong secret, right id.
     final good = await share(m, data);
-    final (r2, c2, o2) = await receive(
-      ShareCode(good.id, ShareCode.newSecret()),
-    );
+    final (r2, c2, o2) = await receive(ShareCode(good.id, _v3Secret()));
     check(
       'wrong secret -> failure, nothing written',
       r2 is Failure && c2.isEmpty && o2.isEmpty,
@@ -672,4 +671,13 @@ Future<void> main(List<String> argv) async {
   http.close(force: true);
   stdout.writeln('\n${total - fails}/$total passed');
   exit(fails);
+}
+
+/// An old-format (v3) secret: these shares go through the server-made id path.
+String _v3Secret() {
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  final r = Random.secure();
+  return String.fromCharCodes(
+    List.generate(20, (_) => alphabet.codeUnitAt(r.nextInt(32))),
+  );
 }

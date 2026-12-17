@@ -85,7 +85,8 @@ describe('GET /d/:id', () => {
     expectBaselineHeaders(res, PAGE_CSP);
     expect(PAGE_CSP).toContain('img-src data:');
     expect(PAGE_CSP).not.toContain("img-src 'self'");
-    expect(PAGE_CSP).not.toContain('unsafe');
+    // Only Argon2's WebAssembly may compile; no unsafe-eval or unsafe-inline.
+    expect(PAGE_CSP.replace("'wasm-unsafe-eval'", '')).not.toContain('unsafe');
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
     expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
     expect(res.headers.get('Cache-Control')).toBe('no-store');
@@ -134,8 +135,15 @@ describe('GET /d/:id', () => {
     }
   });
 
+  it('serves /d/ for words codes, whose secret is all in the fragment', async () => {
+    const res = await SELF.fetch(`${BASE}/d/`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Security-Policy')).toContain("'wasm-unsafe-eval'");
+    expect(await res.text()).toContain('/argon2.js');
+  });
+
   it('returns 404 with security headers and no-store for anything that is not an 8-symbol id', async () => {
-    for (const p of ['/d/', '/d/K7QM3XP', '/d/K7QM3XPAA', '/d/K7QM3XPA/', '/d/K7QM-XPA', '/receive', '/receive.html', '/nope']) {
+    for (const p of ['/d', '/d/K7QM3XP', '/d/K7QM3XPAA', '/d/K7QM3XPA/', '/d/K7QM-XPA', '/receive', '/receive.html', '/nope']) {
       const res = await SELF.fetch(`${BASE}${p}`);
       expect(res.status, p).toBe(404);
       expectBaselineHeaders(res);
@@ -218,6 +226,17 @@ describe('static files and baseline headers', () => {
     expect(res.status).toBe(200);
     expectBaselineHeaders(res);
     await res.json();
+  });
+});
+
+describe('GET /.well-known/apple-app-site-association', () => {
+  it('lets the iOS app open /d/ links', async () => {
+    const res = await SELF.fetch(`${BASE}/.well-known/apple-app-site-association`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toMatch(/^application\/json/);
+    expect(await res.json()).toEqual({
+      applinks: { details: [{ appIDs: ['X2955Z4CKQ.com.hash.odin'], components: [{ '/': '/d/*' }, { '/': '/D/*' }] }] },
+    });
   });
 });
 

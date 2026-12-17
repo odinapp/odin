@@ -187,7 +187,7 @@ class OdinRepositoryImpl implements OdinRepository {
           isTempZip: src.isTempZip,
           sourceSize: src.size,
           sourceMtimeMs: src.mtimeMs,
-          secret: ShareCode.newSecret(),
+          secret: ShareCode.newWords(),
           salt: _randomBytes(16),
           expiryDays: expiryDays,
           ctSize: ctSize,
@@ -237,12 +237,20 @@ class OdinRepositoryImpl implements OdinRepository {
         final keys = await V3Keys.derive(job.secret, job.salt);
 
         if (job.id == null) {
+          final wordsId = ShareCode.isWordsSecret(job.secret)
+              ? await ShareCode.wordsIdFor(job.secret)
+              : null;
           // Use `<dynamic>` so Dio preserves `ResponseType.plain` instead of
           // forcing `ResponseType.json` (which Dio does for any non-dynamic,
           // non-String type argument).
           final r = await _dio.post<dynamic>(
             OdinEndPoint.uploads,
             data: {
+              // A words code's id comes from the words, so the receiver can
+              // find the file from them alone. ponytail: a taken id (odds
+              // about 1 in 10^9 per upload at a million live files) fails
+              // this job; the user sends again and gets new words.
+              'id': ?wordsId,
               'ctSize': job.ctSize,
               'expiryDays': job.expiryDays,
               'salt': _b64(job.salt),
@@ -304,6 +312,7 @@ class OdinRepositoryImpl implements OdinRepository {
           } on Object {
             throw const _BadResponse();
           }
+          if (wordsId != null && id != wordsId) throw const _BadResponse();
           job
             ..id = id
             ..ownerSecret = ownerSecret

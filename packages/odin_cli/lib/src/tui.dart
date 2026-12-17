@@ -861,9 +861,8 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     }
     if (msg is KeyMsg && msg.key == 'enter') {
       final token = input.value.trim();
-      final ShareCode code;
       try {
-        code = ShareCode.parse(token);
+        ShareCode.check(token);
       } on FormatException catch (e) {
         return (
           copyWith(screen: TuiScreen.error, errorMessage: e.message),
@@ -876,7 +875,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
         height: 10,
       );
       final nextOpId = opId + 1;
-      _startFetchMetadata(code, nextOpId);
+      _startFetchMetadata(token, nextOpId);
       return (
         copyWith(
           screen: TuiScreen.downloadPickDir,
@@ -1111,8 +1110,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
     });
   }
 
-  void _startFetchMetadata(ShareCode code, int opId) {
+  void _startFetchMetadata(String token, int opId) {
     Future<void>(() async {
+      final code = await ShareCode.parse(token);
       send(_MetadataCompletedMsg(opId, await repo.fetchInfo(code)));
     });
   }
@@ -1137,7 +1137,7 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
   void _startDownload(String dir, CancelToken token, int opId) {
     Future<void>(() async {
       final result = await repo.download(
-        ShareCode.parse(downloadToken),
+        await ShareCode.parse(downloadToken),
         dir,
         cancelToken: token,
         onProgress: (received, total) =>

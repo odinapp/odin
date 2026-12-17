@@ -629,8 +629,9 @@ class OdinNotifier with ChangeNotifier {
       final source = File(job.sourcePath);
       if (!await source.exists() || job.sourceSize == 0) return;
       final random = Random.secure();
+      // A throwaway v3-style secret: skips the words key step.
       final keys = await core.V3Keys.derive(
-        core.ShareCode.newSecret(),
+        List.generate(20, (_) => 'ABCDEFGHJK'[random.nextInt(10)]).join(),
         List.generate(16, (_) => random.nextInt(256)),
       );
       final stopwatch = Stopwatch()..start();
@@ -1015,9 +1016,8 @@ class OdinNotifier with ChangeNotifier {
     downloadFailure = null;
     _code = null;
 
-    final core.ShareCode code;
     try {
-      code = core.ShareCode.parse(input);
+      core.ShareCode.check(input);
     } on FormatException catch (e) {
       if (!_looksFinished(input)) {
         miniApiStatus = ApiStatus.init;
@@ -1033,8 +1033,12 @@ class OdinNotifier with ChangeNotifier {
 
     miniApiStatus = ApiStatus.loading;
     core.OdinRepository? repo;
+    final core.ShareCode code;
     final core.Result<core.FileInfo, core.OdinFailure> result;
     try {
+      // A words code needs the slow key step (about a second) to find its id.
+      code = await core.ShareCode.parse(input);
+      if (token != _lookupToken) return;
       repo = await _createRepository();
       result = await repo.fetchInfo(code, cancelToken: token);
     } on Object catch (e) {
@@ -1063,6 +1067,20 @@ class OdinNotifier with ChangeNotifier {
   }
 
   static bool _looksFinished(String input) {
+    if (!input.contains(RegExp('[0-9]')) &&
+        !RegExp('/d/', caseSensitive: false).hasMatch(input)) {
+      // Words: done once the fifth word is a whole word or is followed by a
+      // space, so the user isn't told "not a word" halfway through typing it.
+      final words = input
+          .toLowerCase()
+          .split(RegExp('[^a-z]+'))
+          .where((w) => w.isNotEmpty)
+          .toList();
+      return words.length > core.shareWordCount ||
+          (words.length == core.shareWordCount &&
+              (core.shareWords.contains(words.last) ||
+                  RegExp(r'[^A-Za-z]$').hasMatch(input)));
+    }
     final symbols = input.replaceAll(RegExp('[^0-9A-Za-z]'), '');
     return RegExp('/d/', caseSensitive: false).hasMatch(input) ||
         symbols.length >= 28 ||

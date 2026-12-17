@@ -1,6 +1,6 @@
 // Odin receive page. Plain ES module, no build step. The secret is read from
 // location.hash, removed from the address bar, and only ever used here.
-import { ctLen, parseShareCode, deriveKeys, openManifest, decryptStream } from './odin-v3.js';
+import { ctLen, parseShareCode, deriveKeys, openManifest, decryptStream, wordsId } from './odin-v3.js';
 
 /** Largest file the in-memory Blob fallback saves (browsers without showSaveFilePicker). */
 export const BLOB_MAX = 250 * 1024 * 1024;
@@ -216,6 +216,11 @@ async function open(code) {
   $('report-open').setAttribute('aria-expanded', 'false');
   setStatus('Opening…');
   try {
+    if (code.id === null) {
+      // Words code: the id comes from the words (Argon2id, about a second).
+      setStatus('Unlocking…');
+      code = { id: await wordsId(code.secret), secret: code.secret };
+    }
     const info = await getJson(`/api/v3/files/${code.id}`);
     if (!info || typeof info !== 'object' || info.v !== 3) {
       throw new Error('The file metadata is invalid.');
@@ -224,7 +229,9 @@ async function open(code) {
     const manifest = await openManifest(keys, fromB64url(info.manifest));
     validateFileMeta(info, manifest);
     share = { id: code.id, info, keys, manifest };
-    shareLink = `${location.origin}/d/${code.id}#${code.secret}`;
+    shareLink = code.secret.includes('-')
+      ? `${location.origin}/d/#${code.secret}`
+      : `${location.origin}/d/${code.id}#${code.secret}`;
     showCard();
     setStatus('');
     $('code').removeAttribute('aria-invalid');
@@ -481,7 +488,8 @@ function main() {
     }
     $('code').removeAttribute('aria-invalid');
     $('code').value = '';
-    if (location.pathname !== `/d/${typed.id}`) history.replaceState(null, '', `/d/${typed.id}`);
+    const path = `/d/${typed.id ?? ''}`;
+    if (location.pathname !== path) history.replaceState(null, '', path);
     open(typed);
   });
   // A new link in the same tab only changes the hash, so start over from it.

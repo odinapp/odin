@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import 'share_code.dart';
+
 const int chunkPt = 1 << 20;
 const int chunkCt = chunkPt + _tagLen;
 const int partChunks = 8;
@@ -42,7 +44,12 @@ final class V3Keys {
       throw ArgumentError.value(salt.length, 'salt', 'must be 16 bytes');
     }
     final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
-    final ikm = SecretKey(ascii.encode(secret));
+    // Words codes go through Argon2id first; v3 secrets are already 100 bits.
+    final ikm = SecretKey(
+      ShareCode.isWordsSecret(secret)
+          ? await wordsRoot(secret)
+          : ascii.encode(secret),
+    );
     Future<SecretKeyData> key(String info) =>
         hkdf.deriveKey(secretKey: ikm, nonce: salt, info: ascii.encode(info));
     return V3Keys._(

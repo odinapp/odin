@@ -5,11 +5,15 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 void main() {
-  test('ShareCode.parse accepts an upper-cased link', () {
+  test('ShareCode.parse accepts an upper-cased link', () async {
     const id = 'K7QM3XPA';
     const secret = '7XK2QF9MPR4TW8ZDH3NV';
-    final lower = ShareCode.parse('https://odin.prismwalls.com/d/$id#$secret');
-    final upper = ShareCode.parse('HTTPS://ODIN.PRISMWALLS.COM/D/$id#$secret');
+    final lower = await ShareCode.parse(
+      'https://odin.prismwalls.com/d/$id#$secret',
+    );
+    final upper = await ShareCode.parse(
+      'HTTPS://ODIN.PRISMWALLS.COM/D/$id#$secret',
+    );
     expect(upper, lower);
     expect(upper.id, id);
   });

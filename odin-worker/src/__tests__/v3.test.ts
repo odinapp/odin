@@ -124,6 +124,24 @@ describe('POST /api/v3/uploads', () => {
     expect(JSON.stringify(rec)).not.toContain(u.ownerSecret);
   });
 
+  it('takes a words-code id from the client, once', async () => {
+    const id = 'X15TE2ZAVB6C688G';
+    const res = await init({ ctSize: 100, id });
+    expect(res.status).toBe(200);
+    const u: InitRes = await res.json();
+    expect(u.id).toBe(id);
+    expect((await env.KV_METADATA.get<FileRecord>(id, 'json'))!.status).toBe('uploading');
+    expect((await init({ ctSize: 100, id })).status).toBe(409);
+    expect((await putPart(u, 1, bytes(100))).status).toBe(200);
+    expect((await SELF.fetch(`${BASE}/api/v3/files/${id}`, { headers: { 'CF-Connecting-IP': freshIp() } })).status).toBe(404);
+  });
+
+  it('400 for a malformed client id', async () => {
+    for (const id of ['K7QM3XPA', 'X15TE2ZAVB6C688U', 'x15te2zavb6c688g', 'X15TE2ZAVB6C688GG', 42, null]) {
+      expect((await init({ ctSize: 100, id })).status, String(id)).toBe(400);
+    }
+  });
+
   it('413 when ctSize exceeds the tier', async () => {
     expect((await init({ ctSize: ctLen(100 * 1024 * 1024) })).status).toBe(200);
     expect((await init({ ctSize: ctLen(100 * 1024 * 1024) + 1 })).status).toBe(413);

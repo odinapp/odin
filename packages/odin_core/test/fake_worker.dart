@@ -133,16 +133,22 @@ final class FakeWorker {
         return await _init(req);
       }
       m = RegExp(
-        r'^/api/v3/uploads/([0-9A-Z]{8})/parts/(\d+)$',
+        r'^/api/v3/uploads/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)/parts/(\d+)$',
       ).firstMatch(path);
       if (m != null && req.method == 'PUT') {
         return await _part(req, m[1]!, int.parse(m[2]!));
       }
-      m = RegExp(r'^/api/v3/uploads/([0-9A-Z]{8})/complete$').firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/uploads/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)/complete$',
+      ).firstMatch(path);
       if (m != null && req.method == 'POST') return await _complete(req, m[1]!);
-      m = RegExp(r'^/api/v3/uploads/([0-9A-Z]{8})$').firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/uploads/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$',
+      ).firstMatch(path);
       if (m != null && req.method == 'DELETE') return _delete(req, m[1]!);
-      m = RegExp(r'^/api/v3/files/([0-9A-Z]{8})$').firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/files/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$',
+      ).firstMatch(path);
       if (m != null && req.method == 'GET') {
         if (infoOverrides.containsKey(m[1]!)) {
           return _json(res, 200, infoOverrides[m[1]!]!);
@@ -157,7 +163,9 @@ final class FakeWorker {
           'expiresAt': rec.expiresAt!.toIso8601String(),
         });
       }
-      m = RegExp(r'^/api/v3/files/([0-9A-Z]{8})/payload$').firstMatch(path);
+      m = RegExp(
+        r'^/api/v3/files/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)/payload$',
+      ).firstMatch(path);
       if (m != null && req.method == 'GET') return await _payload(req, m[1]!);
       return _error(res, 404, 'not found');
     } on Object catch (e) {
@@ -207,7 +215,7 @@ final class FakeWorker {
     if (body == null) return;
     final id = body['id'];
     const reasons = ReportReason.values;
-    if (id is! String || !RegExp(r'^[0-9A-Z]{8}$').hasMatch(id)) {
+    if (id is! String || !RegExp(r'^[0-9A-Z]{8}([0-9A-Z]{8})?$').hasMatch(id)) {
       return _error(req.response, 400, 'invalid id');
     }
     if (!reasons.any((r) => r.name == body['reason'])) {
@@ -242,7 +250,15 @@ final class FakeWorker {
     if (body['expiryDays'] != 1) {
       return _error(req.response, 400, 'expiryDays not allowed for tier');
     }
-    final id = _token(8);
+    final asked = body['id'];
+    if (asked != null &&
+        (asked is! String || !RegExp(r'^[0-9A-Z]{16}$').hasMatch(asked))) {
+      return _error(req.response, 400, 'invalid id');
+    }
+    if (asked != null && records.containsKey(asked)) {
+      return _error(req.response, 409, 'id taken');
+    }
+    final id = asked as String? ?? _token(8);
     final partCount = partCountFor(ctSize);
     final uploadToken = _token(40);
     final rec = records[id] = _Record(

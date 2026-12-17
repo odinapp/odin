@@ -423,7 +423,7 @@ Future<int> _runDownload(
   }
   final ShareCode code;
   try {
-    code = ShareCode.parse(command.rest.join(' '));
+    code = await ShareCode.parse(command.rest.join(' '));
   } on FormatException catch (e) {
     return _invalidArgument(e.message, isJson: isJson, err: err);
   }
