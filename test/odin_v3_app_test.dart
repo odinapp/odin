@@ -841,9 +841,9 @@ void main() {
       await notifier.upload([tempFile()]);
       expect(notifier.apiStatus, ApiStatus.success);
       expect(host.calls, [
-        'start:Uploading 0%:up',
-        'update:Uploading 42%:up',
-        'update:Uploading 100%:up',
+        'start:Sending · 0%:up',
+        'update:Sending · 42%:up',
+        'update:Sending · 100%:up',
         'stop',
       ]);
       expectNoSecrets();
@@ -873,7 +873,7 @@ void main() {
       notifier.cancelCurrentRequest();
       await upload;
       expect(notifier.transfers.activeCount, 0);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending · 0%:up', 'stop']);
     });
 
     test('a failed or throwing upload stops the service', () async {
@@ -888,7 +888,7 @@ void main() {
       addTearDown(failing.dispose);
       await failing.upload([tempFile()]);
       expect(failing.apiStatus, ApiStatus.failed);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending · 0%:up', 'stop']);
 
       host.calls.clear();
       final throwing = OdinNotifier(
@@ -900,7 +900,7 @@ void main() {
       addTearDown(throwing.dispose);
       await throwing.upload([tempFile()]);
       expect(throwing.apiStatus, ApiStatus.failed);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending · 0%:up', 'stop']);
     });
 
     test('resumed uploads keep it running until the last ends', () async {
@@ -934,7 +934,7 @@ void main() {
 
       gates[_id2]!.complete();
       await Future.wait(runs);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending · 0%:up', 'stop']);
     });
 
     test('resumePendingUploads keeps the service up across uploads', () async {
@@ -959,7 +959,7 @@ void main() {
 
       await notifier.resumePendingUploads();
       expect(ran, [_id1, _id2]);
-      expect(host.calls, ['start:Uploading 0%:up', 'stop']);
+      expect(host.calls, ['start:Sending · 0%:up', 'stop']);
       expect(notifier.transfers.activeCount, 0);
     });
 
@@ -1084,8 +1084,8 @@ void main() {
       expect(notifier.downloadFailure, isNotNull);
 
       const once = [
-        'start:Downloading 0%:down',
-        'update:Downloading 10%:down',
+        'start:Receiving · 0%:down',
+        'update:Receiving · 10%:down',
         'stop',
       ];
       expect(host.calls, [...once, ...once]);
