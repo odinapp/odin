@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/colors.dart';
-import 'package:odin/pages/upload/view.dart' show uploadFailureMessage;
+import 'package:odin/pages/upload/view.dart'
+    show ShareDetails, uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
@@ -22,6 +23,8 @@ class PendingUploadsHomeSection extends StatefulWidget {
     this.compact = true,
     this.maxListHeight = 200,
     this.showHeader = true,
+    this.limit,
+    this.hideWhenEmpty = false,
   });
 
   final OColor color;
@@ -31,6 +34,13 @@ class PendingUploadsHomeSection extends StatefulWidget {
   /// When false (e.g. bottom sheet), only the list or empty state is shown;
   /// the parent supplies the title row.
   final bool showHeader;
+
+  /// Show only the newest [limit] rows (Home cards). Null: all, with the full
+  /// words of each link.
+  final int? limit;
+
+  /// Draw nothing when there are no uploads (Home), not the empty message.
+  final bool hideWhenEmpty;
 
   @override
   State<PendingUploadsHomeSection> createState() =>
@@ -88,7 +98,11 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
     core.PendingUpload upload,
   ) async {
     final failure = await context.read<OdinNotifier>().resumeUpload(upload);
-    if (failure == null || !context.mounted) return;
+    if (failure == null ||
+        failure.reason == core.OdinFailureReason.cancelled ||
+        !context.mounted) {
+      return;
+    }
     _showFeedback(context, uploadFailureMessage(failure), isError: true);
   }
 
@@ -147,7 +161,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
       builder: (ctx) => AlertDialog(
         backgroundColor: color.cardOnBackground,
         title: Text(
-          'Delete upload?',
+          'Delete ${upload.fileSummary ?? 'this upload'}?',
           style: GoogleFonts.inter(
             color: color.secondary,
             fontSize: 18,
@@ -155,7 +169,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
           ),
         ),
         content: Text(
-          'This permanently removes the files from Odin. This cannot be undone.',
+          "The link stops working for everyone. Your own files aren't touched.",
           style: GoogleFonts.inter(
             color: color.secondaryOnBackground,
             fontSize: 14,
@@ -194,7 +208,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
     _showFeedback(
       context,
       success
-          ? 'Upload removed from Odin.'
+          ? 'Deleted. The link no longer works.'
           : 'Could not delete. Check your connection and try again.',
       isError: !success,
     );
@@ -211,6 +225,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
       builder: (context, pending, _) {
         final notice = _buildNotice(color);
         if (pending.pendingItems.isEmpty) {
+          if (widget.hideWhenEmpty) return notice ?? const SizedBox.shrink();
           if (!widget.showHeader) {
             return Column(
               mainAxisSize: MainAxisSize.min,
@@ -224,169 +239,194 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
           return const SizedBox.shrink();
         }
 
-        final list = SizedBox(
-          height: widget.maxListHeight,
-          child: ListView.separated(
-            shrinkWrap: true,
-            physics: const ClampingScrollPhysics(),
-            itemCount: pending.pendingItems.length,
-            separatorBuilder: (context, index) =>
-                SizedBox(height: widget.compact ? 8 : 10),
-            itemBuilder: (context, index) {
-              final u = pending.pendingItems[index];
-              final title = pendingUploadFileLabel(u.fileSummary ?? u.id);
-              final running = pending.isUploading(u);
-              final deleting = pending.isDeleting(u);
-              final progress = pending.uploadProgressOf(u);
-              return Container(
-                padding: EdgeInsets.symmetric(
-                  horizontal: widget.compact ? 12 : 14,
-                  vertical: widget.compact ? 10 : 12,
-                ),
-                decoration: BoxDecoration(
-                  color: color.cardOnBackground,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: color.secondaryOnBackground.withValues(alpha: 0.12),
+        final items = widget.limit == null
+            ? pending.pendingItems
+            : pending.pendingItems.take(widget.limit!).toList();
+        Widget buildRow(BuildContext context, int index) {
+          final u = items[index];
+          final title = pendingUploadFileLabel(u.fileSummary ?? u.id);
+          final running = pending.isUploading(u);
+          final deleting = pending.isDeleting(u);
+          final progress = pending.uploadProgressOf(u);
+          final percent = ((running ? progress ?? 0 : _doneShare(u)) * 100)
+              .floor();
+          final status = deleting
+              ? 'Deleting…'
+              : u.isFinished
+              ? pendingLinkLeftLabel(u)
+              : running
+              ? 'Sending… $percent%'
+              : 'Paused at $percent%';
+          final canOpen = u.isFinished && u.code != null && !deleting;
+          return Semantics(
+            container: true,
+            label: '$title. $status',
+            child: Material(
+              color: color.cardOnBackground,
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: canOpen
+                    ? () => showUploadDetailsSheet(context, color, u)
+                    : null,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 56),
+                  padding: EdgeInsets.fromLTRB(
+                    widget.compact ? 12 : 14,
+                    widget.compact ? 10 : 12,
+                    4,
+                    widget.compact ? 10 : 12,
                   ),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: GoogleFonts.inter(
-                              color: color.secondary,
-                              fontSize: bodySize,
-                              fontWeight: FontWeight.w600,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: color.secondaryOnBackground.withValues(
+                        alpha: 0.12,
+                      ),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.inter(
+                                color: color.secondary,
+                                fontSize: bodySize,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
-                          SizedBox(height: widget.compact ? 4 : 6),
-                          if (u.isFinished) ...[
-                            if (u.code != null)
+                            SizedBox(height: widget.compact ? 2 : 4),
+                            Text(
+                              status,
+                              style: GoogleFonts.inter(
+                                color: color.primary,
+                                fontSize: tokenSize,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (widget.limit == null &&
+                                u.isFinished &&
+                                u.code != null) ...[
+                              const SizedBox(height: 4),
                               Text(
                                 u.code!.typed,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
                                 style: GoogleFonts.jetBrainsMono(
                                   color: color.secondaryOnBackground,
                                   fontSize: tokenSize,
                                 ),
                               ),
-                            Text(
-                              OdinNotifier.timeRemainingLabel(u),
-                              style: GoogleFonts.inter(
-                                color: color.primary,
-                                fontSize: tokenSize,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ] else ...[
-                            Text(
-                              deleting
-                                  ? 'Deleting...'
-                                  : running
-                                  ? 'Uploading ${((progress ?? 0) * 100).toInt()}%'
-                                  : 'Paused',
-                              style: GoogleFonts.inter(
-                                color: color.primary,
-                                fontSize: tokenSize,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(4),
-                              child: LinearProgressIndicator(
-                                value: running ? progress : _doneShare(u),
-                                minHeight: 4,
-                                backgroundColor: color.borderSubtleOnBackground,
-                                valueColor: AlwaysStoppedAnimation(
-                                  color.primary,
+                            ],
+                            if (!u.isFinished && !deleting) ...[
+                              const SizedBox(height: 6),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: LinearProgressIndicator(
+                                  value: running ? progress : _doneShare(u),
+                                  minHeight: 4,
+                                  backgroundColor:
+                                      color.borderSubtleOnBackground,
+                                  valueColor: AlwaysStoppedAnimation(
+                                    color.primary,
+                                  ),
                                 ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      if (!u.isFinished && !running && !deleting)
+                        _RowButton(
+                          color: color,
+                          label: 'Resume',
+                          size: bodySize,
+                          onPressed: () => _resumeUpload(context, u),
+                        ),
+                      if (canOpen)
+                        _RowButton(
+                          color: color,
+                          label: 'Share',
+                          size: bodySize,
+                          onPressed: () =>
+                              showUploadDetailsSheet(context, color, u),
+                        ),
+                      if (!deleting)
+                        PopupMenuButton<String>(
+                          tooltip: 'More for $title',
+                          icon: Icon(
+                            Icons.more_vert_rounded,
+                            color: color.secondaryOnBackground,
+                          ),
+                          style: IconButton.styleFrom(
+                            minimumSize: const Size(44, 44),
+                          ),
+                          onSelected: (v) {
+                            if (v == 'copy' && u.code != null) {
+                              Clipboard.setData(
+                                ClipboardData(
+                                  text: u.code!
+                                      .link(pending.linkBase)
+                                      .toString(),
+                                ),
+                              );
+                              _showFeedback(context, 'Link copied');
+                            } else if (v == 'delete') {
+                              _confirmDelete(context, u);
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            if (u.isFinished && u.code != null)
+                              const PopupMenuItem(
+                                value: 'copy',
+                                child: Text('Copy link'),
+                              ),
+                            PopupMenuItem(
+                              value: 'delete',
+                              child: Text(
+                                'Delete',
+                                style: TextStyle(color: color.error),
                               ),
                             ),
                           ],
-                        ],
-                      ),
-                    ),
-                    SizedBox(width: widget.compact ? 6 : 8),
-                    if (!u.isFinished && !running && !deleting)
-                      TextButton(
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
                         ),
-                        onPressed: () => _resumeUpload(context, u),
-                        child: Text(
-                          'Resume',
-                          style: GoogleFonts.inter(
-                            color: color.primary,
-                            fontSize: bodySize,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    if (u.isFinished && u.code != null)
-                      IconButton(
-                        tooltip: 'Copy link',
-                        style: IconButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          padding: const EdgeInsets.all(10),
-                          tapTargetSize: MaterialTapTargetSize.padded,
-                        ),
-                        onPressed: deleting
-                            ? null
-                            : () {
-                                Clipboard.setData(
-                                  ClipboardData(
-                                    text: u.code!
-                                        .link(pending.linkBase)
-                                        .toString(),
-                                  ),
-                                );
-                                _showFeedback(context, 'Link copied');
-                              },
-                        icon: Icon(
-                          Icons.copy_rounded,
-                          size: widget.compact ? 18 : 20,
-                          color: color.secondaryOnBackground,
-                        ),
-                      ),
-                    TextButton(
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                      ),
-                      onPressed: deleting
-                          ? null
-                          : () => _confirmDelete(context, u),
-                      child: Text(
-                        deleting ? 'Deleting...' : 'Delete',
-                        style: GoogleFonts.inter(
-                          color: deleting
-                              ? color.secondaryOnBackground
-                              : color.error,
-                          fontSize: bodySize,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+
+        final gap = SizedBox(height: widget.compact ? 8 : 10);
+        // A short Home list is a plain Column (the Home body measures its
+        // height); the long ones scroll.
+        final list = widget.limit != null
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < items.length; i++) ...[
+                    if (i > 0) gap,
+                    buildRow(context, i),
                   ],
+                ],
+              )
+            : ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: widget.maxListHeight),
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  physics: const ClampingScrollPhysics(),
+                  itemCount: items.length,
+                  separatorBuilder: (context, index) => gap,
+                  itemBuilder: buildRow,
                 ),
               );
-            },
-          ),
-        );
 
         if (!widget.showHeader) {
           if (notice == null) return list;
@@ -402,7 +442,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              'Your uploads',
+              'Your uploads (${pending.pendingItems.length})',
               style: GoogleFonts.inter(
                 color: color.secondary,
                 fontSize: titleSize,
@@ -412,7 +452,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
             ),
             SizedBox(height: widget.compact ? 6 : 8),
             Text(
-              'Remove files from Odin before they expire. Copy the link to share again.',
+              'Share a link again, or delete it before it expires.',
               style: GoogleFonts.inter(
                 color: color.secondaryOnBackground,
                 fontSize: tokenSize,
@@ -447,7 +487,7 @@ class _PendingUploadsSheetEmpty extends StatelessWidget {
           ),
           const SizedBox(height: 16),
           Text(
-            'No active uploads',
+            'Nothing here yet',
             textAlign: TextAlign.center,
             style: GoogleFonts.inter(
               color: color.secondary,
@@ -457,7 +497,7 @@ class _PendingUploadsSheetEmpty extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            'After you send files, they show up here so you can copy the link or delete early.',
+            'Files you send show up here, so you can share the link again or delete it early.',
             textAlign: TextAlign.center,
             style: GoogleFonts.inter(
               color: color.secondaryOnBackground,
@@ -476,4 +516,109 @@ double _doneShare(core.PendingUpload u) {
   final job = u.job;
   if (job == null || job.partCount == 0) return 0;
   return job.etags.length / job.partCount;
+}
+
+/// "Link works 23 h more" for a finished upload.
+String pendingLinkLeftLabel(core.PendingUpload u) {
+  final d = u.expiresAt.difference(DateTime.now());
+  if (d.isNegative) return 'Link expired';
+  if (d.inDays > 0) return 'Link works ${d.inDays} d more';
+  if (d.inHours > 0) return 'Link works ${d.inHours} h more';
+  if (d.inMinutes > 0) return 'Link works ${d.inMinutes} min more';
+  return 'Link ends soon';
+}
+
+class _RowButton extends StatelessWidget {
+  const _RowButton({
+    required this.color,
+    required this.label,
+    required this.size,
+    required this.onPressed,
+  });
+
+  final OColor color;
+  final String label;
+  final double size;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return TextButton(
+      style: TextButton.styleFrom(
+        minimumSize: const Size(44, 44),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+      ),
+      onPressed: onPressed,
+      child: Text(
+        label,
+        style: GoogleFonts.inter(
+          color: color.primary,
+          fontSize: size,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
+}
+
+/// The link, QR and 5 words of a finished upload, read-only.
+Future<void> showUploadDetailsSheet(
+  BuildContext context,
+  OColor color,
+  core.PendingUpload u,
+) {
+  final code = u.code;
+  if (code == null) return Future.value();
+  final linkBase = context.read<OdinNotifier>().linkBase;
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: color.background,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+    ),
+    clipBehavior: Clip.antiAlias,
+    builder: (ctx) => SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  u.fileSummary ?? 'Your files',
+                  style: GoogleFonts.inter(
+                    color: color.secondary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Close',
+                onPressed: () => Navigator.of(ctx).pop(),
+                style: IconButton.styleFrom(minimumSize: const Size(48, 48)),
+                icon: Icon(
+                  Icons.close_rounded,
+                  color: color.secondaryOnBackground,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          ShareDetails(
+            color: color,
+            result: core.UploadResult(
+              code: code,
+              ownerSecret: u.ownerSecret ?? '',
+              expiresAt: u.expiresAt,
+            ),
+            linkBase: linkBase,
+          ),
+        ],
+      ),
+    ),
+  );
 }

@@ -43,13 +43,20 @@ Future<bool> _linuxFilePickerAvailable() async {
   return false;
 }
 
+const _iCloudMessage =
+    "Couldn't load that photo or video. If it's in iCloud, open Photos, let it "
+    'download to this phone, then try again.';
+
+const _noneUsableMessage =
+    "Couldn't open what you picked. If it's in iCloud or another cloud app, "
+    'download it to this device first, then try again.';
+
 String _mediaErrorMessage(String code) => switch (code) {
   'photo_access_denied' =>
     'Photo library access is turned off. Allow access for Odin in Settings.',
   'photo_access_restricted' =>
     'Photo library access is restricted on this device.',
-  'invalid_image' || 'flutter_image_picker_copy_video_error' =>
-    'Could not load the selected photo or video. Make sure it is downloaded on this device and try again.',
+  'invalid_image' || 'flutter_image_picker_copy_video_error' => _iCloudMessage,
   _ => 'Could not open the photo library. Try again, or restart the app.',
 };
 
@@ -119,7 +126,9 @@ class FileService {
           .map((e) => File(e.path))
           .toList();
       if (files.isEmpty) {
-        return const FilePickResult();
+        return picked.isEmpty
+            ? const FilePickResult()
+            : const FilePickResult(errorMessage: _noneUsableMessage);
       }
       return FilePickResult(files: files);
     } on PlatformException catch (e, st) {
@@ -190,7 +199,9 @@ class FileService {
           .map((e) => File(e.path!))
           .toList();
       if (files.isEmpty) {
-        return const FilePickResult();
+        return result.files.isEmpty
+            ? const FilePickResult()
+            : const FilePickResult(errorMessage: _noneUsableMessage);
       }
       return FilePickResult(files: files);
     } on PlatformException catch (e, st) {
@@ -207,6 +218,23 @@ class FileService {
       return const FilePickResult(
         errorMessage:
             'Could not open the file picker. Try again, or restart the app.',
+      );
+    }
+  }
+
+  /// Picks one folder (desktop). Odin zips it before sending.
+  Future<FilePickResult> pickDirectory() async {
+    try {
+      final path = await FilePicker.platform.getDirectoryPath();
+      if (path == null) return const FilePickResult();
+      if (path.isEmpty) {
+        return const FilePickResult(errorMessage: _noneUsableMessage);
+      }
+      return FilePickResult(files: [File(path)]);
+    } catch (e, st) {
+      logger.e('$e', error: e, stackTrace: st);
+      return const FilePickResult(
+        errorMessage: 'Could not open the folder picker. Try again.',
       );
     }
   }

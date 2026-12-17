@@ -170,9 +170,9 @@ void main() {
       final open = await harness(tester);
 
       for (final (label, call) in [
-        ('Photo Library', 'media'),
-        ('Take Photo', 'camera'),
-        ('Choose Files', 'files'),
+        ('Photos and videos', 'media'),
+        ('Take a photo', 'camera'),
+        ('Files', 'files'),
       ]) {
         final result = open();
         await tester.pumpAndSettle();
@@ -235,7 +235,7 @@ void main() {
 
         final first = open();
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Photo Library'));
+        await tester.tap(find.text('Photos and videos'));
         await tester.pumpAndSettle();
         expect(fake.calls, ['media']);
 
@@ -251,7 +251,7 @@ void main() {
         final failing = open();
         await tester.pumpAndSettle();
         final failingResult = expectLater(failing, throwsStateError);
-        await tester.tap(find.text('Photo Library'));
+        await tester.tap(find.text('Photos and videos'));
         await tester.pumpAndSettle();
         await failingResult;
 
@@ -259,7 +259,7 @@ void main() {
         final afterError = open();
         await tester.pumpAndSettle();
         expect(find.byType(CupertinoActionSheet), findsOneWidget);
-        await tester.tap(find.text('Photo Library'));
+        await tester.tap(find.text('Photos and videos'));
         await tester.pumpAndSettle();
         expect((await afterError)?.files?.single.path, '/tmp/photo.jpg');
         expect(fake.calls, ['media', 'media', 'media']);
@@ -277,19 +277,22 @@ void main() {
 
         expect(result?.files?.single.path, '/tmp/a.bin');
         expect(fake.calls, ['files']);
-        expect(find.text('Photo Library'), findsNothing);
+        expect(find.text('Photos and videos'), findsNothing);
         expect(find.byType(CupertinoActionSheet), findsNothing);
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
 
-    testWidgets('Android opens the file picker directly', (tester) async {
+    testWidgets('Android shows the same sheet as iOS', (tester) async {
       final open = await harness(tester);
 
-      expect((await open())?.files, isNotEmpty);
+      final result = open();
+      await tester.pumpAndSettle();
+      expect(find.text('What do you want to send?'), findsOneWidget);
+      await tester.tap(find.text('Files'));
+      await tester.pumpAndSettle();
+      expect((await result)?.files, isNotEmpty);
       expect(fake.calls, ['files']);
-      expect(find.text('Photo Library'), findsNothing);
-      expect(find.byType(CupertinoActionSheet), findsNothing);
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   });
 
@@ -342,8 +345,10 @@ void main() {
 
       await tester.tap(find.text('Send files'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Take Photo'));
-      await tester.pumpAndSettle();
+      await tester.tap(find.text('Take a photo'));
+      // The spinner runs while the camera is open, so settle by hand.
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
 
       tester.view.physicalSize = const Size(1024, 768);
       await tester.pump();
@@ -370,8 +375,10 @@ void main() {
 
       await tester.tap(find.text('Send files'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Take Photo'));
-      await tester.pumpAndSettle();
+      await tester.tap(find.text('Take a photo'));
+      // The spinner runs while the camera is open, so settle by hand.
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
 
       tester.view.physicalSize = const Size(1024, 768);
       await tester.pump();
@@ -396,7 +403,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byType(CupertinoActionSheet), findsOneWidget);
 
-        await tester.tap(find.text('Photo Library'));
+        await tester.tap(find.text('Photos and videos'));
         await tester.pumpAndSettle();
 
         expect(fake.calls, ['media']);
@@ -457,7 +464,6 @@ void main() {
       () async {
         for (final handler in <Future<List<XFile>> Function()>[
           () async => const <XFile>[],
-          () async => [XFile('')],
           () async => throw PlatformException(code: 'multiple_request'),
           () async => throw PlatformException(code: 'already_active'),
         ]) {
@@ -468,6 +474,13 @@ void main() {
         }
       },
     );
+
+    test('pickMedia says so when nothing it returned is usable', () async {
+      imagePicker.onPickMultipleMedia = () async => [XFile('')];
+      final result = await service.pickMedia();
+      expect(result.files, isNull);
+      expect(result.errorMessage, contains('iCloud'));
+    });
 
     test('pickMedia returns distinct error messages by failure kind', () async {
       Future<String> messageFor(Object error) async {
@@ -495,9 +508,9 @@ void main() {
       expect(denied, contains('Settings'));
       expect(restricted, contains('restricted'));
       expect(restricted, isNot(contains('Settings')));
-      expect(invalidImage, contains('downloaded'));
+      expect(invalidImage, contains('iCloud'));
       expect(invalidImage, isNot(contains('Settings')));
-      expect(copyVideoError, contains('downloaded'));
+      expect(copyVideoError, contains('iCloud'));
       expect(copyVideoError, isNot(contains('Settings')));
       expect(generic, isNotEmpty);
       expect(generic, isNot(contains('Settings')));

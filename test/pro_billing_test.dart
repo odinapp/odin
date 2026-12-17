@@ -700,17 +700,20 @@ void main() {
     test('the policy line mentions Pro only where it can be bought', () {
       expect(
         mobilePolicyCopy(FakeBilling()).text,
-        'Free: 100 MB, 24 hours · Pro: 5 GB, up to 30 days',
+        'Free: up to 100 MB, links last 24 hours.',
       );
       expect(
         mobilePolicyCopy(FakeBilling(initial: SharingPolicy.week)).text,
-        'Odin Pro: 5 GB, up to 7 days',
+        'Odin Pro: up to 5 GB, links last up to 7 days.',
       );
       expect(
         mobilePolicyCopy(NoBillingService()).text,
-        '24h expiry · 100 MB max',
+        'Free: up to 100 MB, links last 24 hours.',
       );
-      expect(mobilePolicyCopy(null).text, '24h expiry · 100 MB max');
+      expect(
+        mobilePolicyCopy(null).text,
+        'Free: up to 100 MB, links last 24 hours.',
+      );
     });
 
     testWidgets('the mobile header has an Odin Pro button that opens the '
@@ -734,7 +737,7 @@ void main() {
 
       expect(find.byTooltip('Odin Pro'), findsOneWidget);
       expect(
-        find.text('Free: 100 MB, 24 hours · Pro: 5 GB, up to 30 days'),
+        find.text('Free: up to 100 MB, links last 24 hours.'),
         findsOneWidget,
       );
       await tester.tap(find.byTooltip('Odin Pro'));
@@ -769,12 +772,15 @@ void main() {
       await pumpDesktopHome(tester, billing);
 
       expect(
-        find.text('Free: 100 MB, 24 hours · Pro: 5 GB, up to 30 days'),
+        find.text('Free: up to 100 MB, links last 24 hours.'),
         findsOneWidget,
       );
       billing.setTier(SharingPolicy.month);
       await tester.pump();
-      expect(find.text('Odin Pro: 5 GB, up to 30 days'), findsOneWidget);
+      expect(
+        find.text('Odin Pro: up to 5 GB, links last up to 30 days.'),
+        findsOneWidget,
+      );
 
       await tester.tap(find.byTooltip('Odin Pro'));
       await tester.pumpAndSettle();
@@ -786,7 +792,10 @@ void main() {
     ) async {
       await pumpDesktopHome(tester, NoBillingService());
       expect(find.byTooltip('Odin Pro'), findsNothing);
-      expect(find.text('24h expiry · 100 MB max'), findsOneWidget);
+      expect(
+        find.text('Free: up to 100 MB, links last 24 hours.'),
+        findsOneWidget,
+      );
     });
   });
 }

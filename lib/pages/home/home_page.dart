@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:auto_route/auto_route.dart';
 import 'package:flutter/cupertino.dart'
     show
@@ -13,12 +15,14 @@ import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
 import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/pages/pro/pro_page.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/constants/size.dart';
+import 'package:odin/utilities/byte_formatter.dart';
 import 'package:odin/utilities/mobile_a11y.dart';
 import 'package:odin/utilities/responsive.dart';
 import 'package:odin/widgets/pending_uploads_home_section.dart';
@@ -34,18 +38,22 @@ part 'widgets/secondary_button.dart';
 
 bool _pickFilesInFlight = false;
 
-/// Opens the Send picker. On iOS, the document picker can't reach the photo
-/// library or the camera, so an action sheet offers them first. Returns null
-/// when the user cancels the sheet.
+/// Opens the Send picker. On phones an action sheet asks what to send first
+/// (the document picker can't reach the photo library or the camera). Returns
+/// null when the user cancels. [onBusy] is true while the chosen picker works.
 Future<FilePickResult?> pickFilesToSend(
   BuildContext context, {
   bool? isWeb,
+  ValueChanged<bool>? onBusy,
 }) async {
   if (_pickFilesInFlight) return null;
   _pickFilesInFlight = true;
   try {
     final picker = locator<FileService>();
-    if ((isWeb ?? kIsWeb) || defaultTargetPlatform != TargetPlatform.iOS) {
+    final phone =
+        defaultTargetPlatform == TargetPlatform.iOS ||
+        defaultTargetPlatform == TargetPlatform.android;
+    if ((isWeb ?? kIsWeb) || !phone) {
       return await picker.pickMultipleFiles();
     }
     var chosen = false;
@@ -62,18 +70,19 @@ Future<FilePickResult?> pickFilesToSend(
         await showCupertinoModalPopup<Future<FilePickResult> Function()>(
           context: context,
           builder: (sheet) => CupertinoActionSheet(
+            title: const Text('What do you want to send?'),
             actions: [
               CupertinoActionSheetAction(
                 onPressed: () => choose(sheet, picker.pickMedia),
-                child: const Text('Photo Library'),
+                child: const Text('Photos and videos'),
               ),
               CupertinoActionSheetAction(
                 onPressed: () => choose(sheet, picker.takePhoto),
-                child: const Text('Take Photo'),
+                child: const Text('Take a photo'),
               ),
               CupertinoActionSheetAction(
                 onPressed: () => choose(sheet, picker.pickMultipleFiles),
-                child: const Text('Choose Files'),
+                child: const Text('Files'),
               ),
             ],
             cancelButton: CupertinoActionSheetAction(
@@ -84,10 +93,59 @@ Future<FilePickResult?> pickFilesToSend(
           ),
         );
     if (source == null) return null;
-    return await source();
+    onBusy?.call(true);
+    try {
+      return await source();
+    } finally {
+      onBusy?.call(false);
+    }
   } finally {
     _pickFilesInFlight = false;
   }
+}
+
+/// Bytes in [files]; folders are walked. Unreadable paths count as 0 (the
+/// upload reports them itself). Plain files use a sync stat, which is cheap.
+Future<int> _totalBytes(List<File> files) async {
+  var total = 0;
+  for (final f in files) {
+    try {
+      if (FileSystemEntity.typeSync(f.path) == FileSystemEntityType.directory) {
+        await for (final e in Directory(
+          f.path,
+        ).list(recursive: true, followLinks: false)) {
+          if (e is File) total += await e.length();
+        }
+      } else {
+        total += f.lengthSync();
+      }
+    } on Object {
+      continue;
+    }
+  }
+  return total;
+}
+
+/// Checks [files] against the user's plan before the Upload page opens. Over
+/// the limit: says so, offers the paywall to free users, and returns false
+/// unless they end up with a plan that fits.
+Future<bool> checkSendSize(BuildContext context, List<File> files) async {
+  final billing = _billing;
+  final canBuy = billing?.isAvailable ?? false;
+  if (canBuy) await billing!.configure();
+  final total = await _totalBytes(files);
+  final tier = billing?.tier ?? SharingPolicy.free;
+  if (total <= tier.maxBytes) return true;
+  if (!context.mounted) return false;
+  final plan = tier.isPaid ? 'Odin Pro' : 'Free';
+  showOdinHomeSnackBar(
+    context,
+    "That's ${formatBytes(total, 0)}. $plan sends up to ${tier.maxLabel}."
+    '${canBuy && !tier.isPaid ? '' : ' Choose fewer files.'}',
+  );
+  if (!canBuy || tier.isPaid) return false;
+  await showPaywall(context, billing: billing, neededBytes: total);
+  return billing!.tier.maxBytes >= total;
 }
 
 void showOdinHomeSnackBar(BuildContext context, String message) {
@@ -124,17 +182,31 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  Future<void> _onSend() async {
-    final pick = await pickFilesToSend(context);
+  bool _busy = false;
+
+  Future<void> _onSend() => _handle(
+    pickFilesToSend(
+      context,
+      onBusy: (b) {
+        if (mounted) setState(() => _busy = b);
+      },
+    ),
+  );
+
+  Future<void> _onSendFolder() =>
+      _handle(locator<FileService>().pickDirectory());
+
+  Future<void> _handle(Future<FilePickResult?> picking) async {
+    final pick = await picking;
     if (pick == null || !mounted) return;
     if (pick.errorMessage != null) {
       showOdinHomeSnackBar(context, pick.errorMessage!);
       return;
     }
     final files = pick.files;
-    if (files != null && files.isNotEmpty) {
-      locator<AppRouter>().push(UploadRoute(uploadFiles: files));
-    }
+    if (files == null || files.isEmpty) return;
+    if (!await checkSendSize(context, files) || !mounted) return;
+    locator<AppRouter>().push(UploadRoute(uploadFiles: files));
   }
 
   @override
@@ -144,17 +216,35 @@ class _HomePageState extends State<HomePage> {
 
     return Scaffold(
       backgroundColor: color.background,
-      body: Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            colors: [color.background, color.backgroundContainer],
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [color.background, color.backgroundContainer],
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                ),
+              ),
+              child: isMobileLayout(context)
+                  ? _MobileBody(color: color, onSend: _onSend)
+                  : _Body(onSend: _onSend, onSendFolder: _onSendFolder),
+            ),
           ),
-        ),
-        child: isMobileLayout(context)
-            ? _MobileBody(color: color, onSend: _onSend)
-            : _Body(onSend: _onSend),
+          if (_busy)
+            Positioned.fill(
+              child: ColoredBox(
+                color: Colors.black.withValues(alpha: 0.35),
+                child: Center(
+                  child: Semantics(
+                    label: 'Getting your files',
+                    child: const CircularProgressIndicator(),
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -163,9 +253,16 @@ class _HomePageState extends State<HomePage> {
 // ── Desktop layout (unchanged) ──────────────────────────────────────────────
 
 class _Body extends StatelessWidget {
-  const _Body({required this.onSend});
+  const _Body({required this.onSend, required this.onSendFolder});
 
   final VoidCallback onSend;
+  final VoidCallback onSendFolder;
+
+  bool get _hasFolderPicker =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.linux);
 
   @override
   Widget build(BuildContext context) {
@@ -173,27 +270,49 @@ class _Body extends StatelessWidget {
 
     return desktopClampedTextScale(
       context,
-      child: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            MainContainer(color: color, onSend: onSend),
-            54.toVerticalSizedBox,
-            const OrDivider(),
-            SecondaryButton(color: color),
-            16.toVerticalSizedBox,
-            _DesktopPolicyStrip(color: color),
-            32.toVerticalSizedBox,
-            SizedBox(
-              width: 1040.toAutoScaledWidth,
-              child: PendingUploadsHomeSection(
-                color: color,
-                compact: false,
-                maxListHeight: 220,
+      child: LayoutBuilder(
+        builder: (context, box) => SingleChildScrollView(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: box.maxHeight),
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 24),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    MainContainer(color: color, onSend: onSend),
+                    if (_hasFolderPicker) ...[
+                      12.toVerticalSizedBox,
+                      TextButton.icon(
+                        onPressed: onSendFolder,
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(44, 44),
+                          foregroundColor: color.secondary,
+                        ),
+                        icon: const Icon(Icons.folder_open_rounded),
+                        label: const Text('Choose a folder'),
+                      ),
+                    ],
+                    32.toVerticalSizedBox,
+                    const OrDivider(),
+                    SecondaryButton(color: color),
+                    16.toVerticalSizedBox,
+                    _DesktopPolicyStrip(color: color),
+                    32.toVerticalSizedBox,
+                    SizedBox(
+                      width: 1040.toAutoScaledWidth,
+                      child: PendingUploadsHomeSection(
+                        color: color,
+                        compact: false,
+                        maxListHeight: 220,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -217,25 +336,38 @@ class _DesktopPolicyStrip extends StatelessWidget {
   }
 
   Widget _strip(({String text, String label}) copy) {
+    final more =
+        !(_billing?.isAvailable ?? false) &&
+        defaultTargetPlatform != TargetPlatform.iOS;
     return Semantics(
       label: copy.label,
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          ExcludeSemantics(
-            child: Text(
+      child: ExcludeSemantics(
+        child: Column(
+          children: [
+            Text(
               copy.text,
               textAlign: TextAlign.center,
               style: color.textStyle(
                 color: color.secondaryOnBackground,
-                fontSize: 13.toAutoScaledFont,
+                fontSize: 14.toAutoScaledFont,
                 fontWeight: FontWeight.w500,
                 height: 1.35,
                 letterSpacing: 0.12,
               ),
             ),
-          ),
-        ],
+            if (more)
+              Text(
+                'Need more? Pro is in the iOS and Android apps.',
+                textAlign: TextAlign.center,
+                style: color.textStyle(
+                  color: color.secondaryOnBackground,
+                  fontSize: 14.toAutoScaledFont,
+                  fontWeight: FontWeight.w500,
+                  height: 1.35,
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -277,59 +409,83 @@ class _MobileBody extends StatelessWidget {
             ),
           ),
           SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const SizedBox(height: 12),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'odin',
+            child: LayoutBuilder(
+              builder: (context, box) => SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: box.maxHeight),
+                  child: IntrinsicHeight(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const SizedBox(height: 12),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'odin',
+                                style: GoogleFonts.inter(
+                                  color: color.primary,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 0.5,
+                                ),
+                              ),
+                            ),
+                            if (_billing?.isAvailable ?? false)
+                              _HeaderTextButton(
+                                color: color,
+                                label: 'Pro',
+                                tooltip: 'Odin Pro',
+                                onPressed: () => ProPage.open(context),
+                              ),
+                            _MobilePendingUploadsAction(color: color),
+                          ],
+                        ),
+                        const Spacer(),
+                        Text(
+                          'Send big files to anyone',
                           style: GoogleFonts.inter(
-                            color: color.primary,
-                            fontSize: 18,
+                            color: color.secondary,
+                            fontSize: 38,
                             fontWeight: FontWeight.w900,
-                            letterSpacing: 0.5,
+                            height: 1.1,
+                            letterSpacing: -0.5,
                           ),
                         ),
-                      ),
-                      if (_billing?.isAvailable ?? false)
-                        mobileToolbarIconButton(
-                          context: context,
-                          tooltip: 'Odin Pro',
-                          onPressed: () => ProPage.open(context),
-                          icon: Icon(
-                            Icons.workspace_premium_outlined,
-                            size: 24,
+                        const SizedBox(height: 12),
+                        Text(
+                          'Photos, videos and folders. Encrypted, no account. '
+                          'They open it in a browser.',
+                          style: GoogleFonts.inter(
                             color: color.secondaryOnBackground,
+                            fontSize: 16,
+                            height: 1.4,
                           ),
                         ),
-                      _MobilePendingUploadsAction(color: color),
-                    ],
-                  ),
-                  const Spacer(),
-                  Text(
-                    'Open-source\neasy file\nsharing for\neveryone.',
-                    style: GoogleFonts.inter(
-                      color: color.secondary,
-                      fontSize: 40,
-                      fontWeight: FontWeight.w900,
-                      height: 1.1,
-                      letterSpacing: -0.5,
+                        const Spacer(flex: 2),
+                        PendingUploadsHomeSection(
+                          color: color,
+                          showHeader: false,
+                          hideWhenEmpty: true,
+                          limit: 2,
+                          maxListHeight: 220,
+                        ),
+                        const SizedBox(height: 12),
+                        _MobilePrimaryButton(color: color, onPressed: onSend),
+                        const SizedBox(height: 12),
+                        _MobileSecondaryButton(
+                          color: color,
+                          onPressed: _onReceive,
+                        ),
+                        const SizedBox(height: 10),
+                        _MobilePolicyStrip(color: color),
+                        const SizedBox(height: 16),
+                      ],
                     ),
                   ),
-                  const Spacer(flex: 2),
-                  _MobilePrimaryButton(color: color, onPressed: onSend),
-                  const SizedBox(height: 12),
-                  _MobileSecondaryButton(color: color, onPressed: _onReceive),
-                  const SizedBox(height: 10),
-                  _MobilePolicyStrip(color: color),
-                  const SizedBox(height: 16),
-                ],
+                ),
               ),
             ),
           ),
@@ -395,7 +551,7 @@ Future<void> showMobilePendingUploadsSheet(
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        'Delete early or copy a share link.',
+                        'Share a link again, or delete it before it expires.',
                         style: GoogleFonts.inter(
                           color: color.secondaryOnBackground,
                           fontSize: 13,
@@ -439,52 +595,73 @@ class _MobilePendingUploadsAction extends StatelessWidget {
     return Consumer<OdinNotifier>(
       builder: (context, pending, _) {
         final n = pending.pendingItems.length;
-        final icon = Icon(
-          Icons.upload_outlined,
-          size: 24,
-          color: n > 0 ? color.primary : color.secondaryOnBackground,
-        );
-        return mobileToolbarIconButton(
-          context: context,
-          tooltip: n == 0 ? 'Your uploads' : 'Your uploads, $n active',
-          onPressed: () {
-            showMobilePendingUploadsSheet(context, color: color);
-          },
-          icon: icon,
+        return _HeaderTextButton(
+          color: color,
+          label: n == 0 ? 'Your uploads' : 'Your uploads ($n)',
+          highlight: n > 0,
+          onPressed: () => showMobilePendingUploadsSheet(context, color: color),
         );
       },
     );
   }
 }
 
+class _HeaderTextButton extends StatelessWidget {
+  const _HeaderTextButton({
+    required this.color,
+    required this.label,
+    required this.onPressed,
+    this.tooltip,
+    this.highlight = false,
+  });
+
+  final OColor color;
+  final String label;
+  final String? tooltip;
+  final bool highlight;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final button = TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(44, 44),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        foregroundColor: highlight
+            ? color.primary
+            : color.secondaryOnBackground,
+      ),
+      child: Text(
+        label,
+        style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w700),
+      ),
+    );
+    return tooltip == null ? button : Tooltip(message: tooltip!, child: button);
+  }
+}
+
 BillingService? get _billing =>
     locator.isRegistered<BillingService>() ? locator<BillingService>() : null;
 
-/// The home policy line: limits, and that Pro exists where it can be bought.
+/// The home policy line: this user's limits.
 ({String text, String label}) mobilePolicyCopy(BillingService? billing) {
   final tier = billing?.tier ?? SharingPolicy.free;
   final longest = SharingPolicy.expiryLabel(tier.expiryDays.last);
   if (tier.isPaid) {
     return (
-      text: 'Odin Pro: ${tier.maxLabel}, up to $longest',
+      text: 'Odin Pro: up to ${tier.maxLabel}, links last up to $longest.',
       label:
           'Odin Pro. Upload up to ${tier.maxLabel}. Links last up to $longest.',
     );
   }
-  if (billing?.isAvailable ?? false) {
-    return (
-      text: 'Free: 100 MB, 24 hours · Pro: 5 GB, up to 30 days',
-      label:
-          'Free uploads: up to 100 MB, links last 24 hours. '
-          'Odin Pro: up to 5 GB, links last up to 30 days.',
-    );
-  }
   return (
     text:
-        '${SharingPolicy.fileLifetimeHours}h expiry · ${SharingPolicy.maxUploadShortLabel} max',
+        'Free: up to ${tier.maxLabel}, links last '
+        '${SharingPolicy.expiryLabel(1)}.',
     label:
-        'Files expire after ${SharingPolicy.fileLifetimeHours} hours. '
-        'Maximum upload size ${SharingPolicy.maxUploadShortLabel}.',
+        'Free uploads: up to ${tier.maxLabel}. Links last '
+        '${SharingPolicy.expiryLabel(1)}.',
   );
 }
 
@@ -517,10 +694,9 @@ class _MobilePolicyStrip extends StatelessWidget {
                 textAlign: TextAlign.center,
                 style: GoogleFonts.inter(
                   color: color.secondaryOnBackground,
-                  fontSize: 12,
+                  fontSize: 14,
                   fontWeight: FontWeight.w400,
-                  height: 1.25,
-                  letterSpacing: 0.15,
+                  height: 1.3,
                 ),
               ),
             ),
@@ -592,7 +768,7 @@ class _MobileSecondaryButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return SizedBox(
       width: double.infinity,
-      height: 56,
+      height: 68,
       child: ElevatedButton(
         onPressed: () {
           HapticFeedback.selectionClick();
@@ -609,14 +785,30 @@ class _MobileSecondaryButton extends StatelessWidget {
         child: Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(
-              'Receive files',
-              style: GoogleFonts.inter(
-                color: color.secondary,
-                fontSize: 17,
-                fontWeight: FontWeight.w700,
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Receive files',
+                    style: GoogleFonts.inter(
+                      color: color.secondary,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  Text(
+                    'I have a link or 5 words',
+                    style: GoogleFonts.inter(
+                      color: color.secondaryOnBackground,
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
               ),
             ),
+            const SizedBox(width: 8),
             SvgPicture.asset(
               oImage.cloudDownload,
               width: 20,
