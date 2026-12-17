@@ -41,12 +41,15 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/payload$/.exec(path)) && method === 'GET') {
     return handlePayload(req, env, m[1]);
   }
-  // /d/ alone carries a words code in the fragment; /d/<id> an older v3 code.
-  if (/^\/d\/([0-9A-Za-z]{8})?$/i.test(path) && (method === 'GET' || method === 'HEAD')) return handlePage(req, env);
-  if (path === '/privacy' && (method === 'GET' || method === 'HEAD')) return handlePage(req, env, '/privacy');
+  const page = method === 'GET' || method === 'HEAD';
+  // /d/ alone carries a words code in the fragment; /d/<id> an older v3 code. / and /d show the code form.
+  if (page && (path === '/' || /^\/d(\/([0-9A-Za-z]{8})?)?$/i.test(path))) return handlePage(req, env);
+  if (path === '/privacy' && page) return handlePage(req, env, '/privacy');
   if (STATIC_FILES.has(path) && method === 'GET') return handleStatic(req, env, path);
   if (path === '/.well-known/assetlinks.json' && method === 'GET') return handleAssetLinks(env);
   if (path === '/.well-known/apple-app-site-association' && method === 'GET') return handleAppleAppSiteAssociation();
+  // Any other page path gets the receive page with a 404 status: it explains, and still takes a pasted link.
+  if (page && !/^\/(api|\.well-known)\//.test(path)) return handlePage(req, env, '/receive', 404);
   return jsonError(404, 'not found');
 }
 
