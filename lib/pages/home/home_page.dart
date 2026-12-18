@@ -106,8 +106,9 @@ Future<FilePickResult?> pickFilesToSend(
 
 /// Bytes in [files]; folders are walked. Unreadable paths count as 0 (the
 /// upload reports them itself). Plain files use a sync stat, which is cheap.
-Future<int> _totalBytes(List<File> files) async {
+Future<({int total, bool complete})> _totalBytes(List<File> files) async {
   var total = 0;
+  var complete = true;
   for (final f in files) {
     try {
       if (FileSystemEntity.typeSync(f.path) == FileSystemEntityType.directory) {
@@ -120,20 +121,31 @@ Future<int> _totalBytes(List<File> files) async {
         total += f.lengthSync();
       }
     } on Object {
+      complete = false;
       continue;
     }
   }
-  return total;
+  return (total: total, complete: complete);
 }
 
 /// Checks [files] against the user's plan before the Upload page opens. Over
 /// the limit: says so, offers the paywall to free users, and returns false
 /// unless they end up with a plan that fits.
 Future<bool> checkSendSize(BuildContext context, List<File> files) async {
+  final cached = knownUploadBytes[files];
+  final int total;
+  if (cached != null) {
+    total = cached;
+  } else {
+    final measured = await _totalBytes(files);
+    total = measured.total;
+    if (measured.complete) knownUploadBytes[files] = total;
+  }
+  // Free-sized shares never wait on RevenueCat.
+  if (total <= SharingPolicy.free.maxBytes) return true;
   final billing = _billing;
   final canBuy = billing?.isAvailable ?? false;
-  if (canBuy) await billing!.configure();
-  final total = await _totalBytes(files);
+  if (canBuy && !billing!.tierConfirmed) await billing.configure();
   final tier = billing?.tier ?? SharingPolicy.free;
   if (total <= tier.maxBytes) return true;
   if (!context.mounted) return false;

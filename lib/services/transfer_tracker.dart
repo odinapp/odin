@@ -89,20 +89,29 @@ class TransferTracker {
     this._host, {
     bool Function()? isBackground,
     this.stallAfter = const Duration(seconds: 20),
-  }) : _isBackground = isBackground ?? _appInBackground {
+    this.progressThrottle = const Duration(milliseconds: 250),
+    DateTime Function()? clock,
+  }) : _isBackground = isBackground ?? _appInBackground,
+       _now = clock ?? DateTime.now {
     final host = _host;
     if (host is TransferHostEvents) host.onEvent = _onEvent;
   }
 
   final TransferHost? _host;
   final bool Function() _isBackground;
+  final DateTime Function() _now;
 
   /// No progress for this long shows "Waiting for connection…".
   final Duration stallAfter;
+
+  /// Minimum interval between intermediate notification progress updates.
+  final Duration progressThrottle;
   final _active = <Object, _Transfer>{};
   String? _shown;
   var _epoch = 0;
-  Timer? _stall;
+  Timer? _watchdog;
+  DateTime? _lastProgressAt;
+  DateTime? _lastProgressSyncAt;
   // Android 15 ended the service. Stay quiet until the transfers are over.
   var _timedOut = false;
   VoidCallback? _copyLink;
@@ -132,20 +141,30 @@ class TransferTracker {
   }) {
     final handle = Object();
     _active[handle] = _Transfer(upload, name, onCancel, onPause);
-    _sync();
-    _armStall();
+    if (_host != null) {
+      _lastProgressAt = _now();
+    }
+    _sync(force: true);
+    _ensureWatchdog();
     return handle;
   }
 
   void progress(Object handle, int done, int total) {
     final t = _active[handle];
     if (t == null) return;
-    final moved = done != t.done;
+    final clampedDone = done < 0 ? 0 : done;
+    final clampedTotal = total < 0 ? 0 : total;
+    final moved = clampedDone != t.done;
+    final firstTotal = t.total == 0 && clampedTotal > 0;
+    final completed = clampedTotal > 0 && clampedDone >= clampedTotal;
     t
-      ..done = done < 0 ? 0 : done
-      ..total = total < 0 ? 0 : total;
-    _sync();
-    if (moved) _armStall();
+      ..done = clampedDone
+      ..total = clampedTotal;
+    if (_host == null) return;
+    if (moved) _lastProgressAt = _now();
+    _sync(
+      force: firstTotal || completed || _shown == null || _shown == waitingText,
+    );
   }
 
   /// [outcome] posts a normal notification when the app is in the background.
@@ -157,7 +176,7 @@ class TransferTracker {
   }) {
     final t = _active.remove(handle);
     if (t == null) return;
-    _sync();
+    _sync(force: true);
     final host = _host;
     if (outcome == TransferOutcome.none ||
         host is! TransferHostEvents ||
@@ -204,7 +223,9 @@ class TransferTracker {
         _copyLink?.call();
       case 'timeout':
         _timedOut = true;
-        _stall?.cancel();
+        _stopWatchdog();
+        _lastProgressAt = null;
+        _lastProgressSyncAt = null;
         _shown = null;
         for (final t in _active.values.toList()) {
           t.onPause?.call();
@@ -212,17 +233,44 @@ class TransferTracker {
     }
   }
 
-  void _armStall() {
-    _stall?.cancel();
+  Duration get _watchdogInterval {
+    final quarter = stallAfter ~/ 4;
+    const maxInterval = Duration(seconds: 5);
+    const minInterval = Duration(milliseconds: 10);
+    if (quarter > maxInterval) return maxInterval;
+    if (quarter < minInterval) return minInterval;
+    return quarter;
+  }
+
+  void _ensureWatchdog() {
     final host = _host;
-    if (host == null || _timedOut || _active.isEmpty) return;
-    _stall = Timer(stallAfter, () {
-      if (_timedOut || _active.isEmpty) return;
-      _shown = waitingText;
-      _call(
-        host.update(waitingText, upload: _active.values.any((t) => t.upload)),
-      );
+    if (_watchdog != null || host == null || _timedOut || _active.isEmpty) {
+      return;
+    }
+    _watchdog = Timer.periodic(_watchdogInterval, (_) {
+      if (_timedOut || _active.isEmpty) {
+        _stopWatchdog();
+        return;
+      }
+      final last = _lastProgressAt;
+      if (last == null || _shown == waitingText) return;
+      if (_now().difference(last) >= stallAfter) {
+        _shown = waitingText;
+        _call(
+          host.update(waitingText, upload: _active.values.any((t) => t.upload)),
+        );
+      }
     });
+  }
+
+  void _stopWatchdog() {
+    _watchdog?.cancel();
+    _watchdog = null;
+  }
+
+  /// Releases any active stall watchdog timer.
+  void dispose() {
+    _stopWatchdog();
   }
 
   static const waitingText = 'Waiting for connection…';
@@ -245,11 +293,13 @@ class TransferTracker {
     return '$subject · $percent%';
   }
 
-  void _sync() {
+  void _sync({bool force = false}) {
     final host = _host;
     if (host == null) return;
     if (_active.isEmpty) {
-      _stall?.cancel();
+      _stopWatchdog();
+      _lastProgressAt = null;
+      _lastProgressSyncAt = null;
       if (_timedOut) {
         _timedOut = false;
         return;
@@ -261,6 +311,12 @@ class TransferTracker {
       return;
     }
     if (_timedOut) return;
+    final now = _now();
+    if (!force &&
+        _lastProgressSyncAt != null &&
+        now.difference(_lastProgressSyncAt!) < progressThrottle) {
+      return;
+    }
     final all = _active.values;
     final upload = all.any((t) => t.upload);
     final text = notificationText(
@@ -282,6 +338,7 @@ class TransferTracker {
         },
       );
     } else {
+      _lastProgressSyncAt = now;
       _call(host.update(text, upload: upload));
     }
   }

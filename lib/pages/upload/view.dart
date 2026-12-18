@@ -202,18 +202,27 @@ class _UploadPageState extends State<UploadPage> {
   Future<int?> _blockedBytes(List<File> files) async {
     if (!locator.isRegistered<BillingService>()) return null;
     final billing = locator<BillingService>();
-    if (!billing.isAvailable) return null;
-    await billing.configure();
-    if (billing.tier.isPaid) return null;
-    var total = 0;
-    try {
-      for (final f in files) {
-        total += await f.length();
+    if (!billing.isAvailable || billing.tier.isPaid) return null;
+    final cached = knownUploadBytes[files];
+    final int total;
+    if (cached != null) {
+      total = cached;
+    } else {
+      var sum = 0;
+      try {
+        for (final f in files) {
+          sum += await f.length();
+        }
+      } on Object {
+        return null; // The upload reports unreadable files itself.
       }
-    } on Object {
-      return null; // The upload reports unreadable files itself.
+      total = sum;
+      knownUploadBytes[files] = total;
     }
+    // Free-sized shares never wait on RevenueCat.
     if (total <= SharingPolicy.free.maxBytes || !mounted) return null;
+    if (!billing.tierConfirmed) await billing.configure();
+    if (billing.tier.isPaid || !mounted) return null;
     if (sizeCleared[files] ?? false) return null; // Home already asked.
     final ok = await showPaywall(context, billing: billing, neededBytes: total);
     return ok ? null : total;
