@@ -11,12 +11,18 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.FileUtils
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Copies a finished download into the public Downloads folder through
@@ -27,6 +33,10 @@ object PublicDownloads {
     /** MediaStore URIs for recently published paths, keyed by published path. */
     private val publishedUris = ConcurrentHashMap<String, List<Uri>>()
     private const val MAX_CACHED_PATHS = 32
+    private const val COPY_BUFFER_BYTES = 1 shl 20
+    private val copyPool = Executors.newFixedThreadPool(4) { runnable ->
+        Thread(runnable, "OdinDownloadCopy").apply { isDaemon = true }
+    }
 
     /** The new path, or null where MediaStore Downloads doesn't exist (Android 9 and older). */
     fun publish(resolver: ContentResolver, src: File): String? {
@@ -44,15 +54,51 @@ object PublicDownloads {
         if (files.isEmpty()) return null
 
         val folder = freeFolderName(resolver, src.name)
-        val pending = mutableListOf<Pair<Uri, String>>()
+        val created = ConcurrentLinkedQueue<Uri>()
         try {
-            for (file in files) {
+            val pending = if (files.size == 1) {
+                val file = files[0]
                 val sub = file.parentFile!!.relativeTo(src).path
                 val relPath = listOf(root, folder, sub)
                     .filter { it.isNotEmpty() }
                     .joinToString("/") + "/"
                 val uri = insertPending(resolver, file, relPath)
-                pending.add(uri to relPath)
+                created.add(uri)
+                listOf(uri to relPath)
+            } else {
+                val aborted = AtomicBoolean(false)
+                val futures = files.map { file ->
+                    val sub = file.parentFile!!.relativeTo(src).path
+                    val relPath = listOf(root, folder, sub)
+                        .filter { it.isNotEmpty() }
+                        .joinToString("/") + "/"
+                    copyPool.submit(Callable<Pair<Uri, String>> {
+                        if (aborted.get()) throw IOException("Publish aborted")
+                        val uri = insertPending(resolver, file, relPath)
+                        created.add(uri)
+                        if (aborted.get()) throw IOException("Publish aborted")
+                        uri to relPath
+                    })
+                }
+                var firstError: Exception? = null
+                val results = ArrayList<Pair<Uri, String>>(files.size)
+                for (future in futures) {
+                    try {
+                        results.add(future.get())
+                    } catch (e: ExecutionException) {
+                        aborted.set(true)
+                        if (firstError == null) {
+                            val cause = e.cause
+                            firstError = cause as? Exception
+                                ?: IOException(cause?.message ?: "Publish failed", cause)
+                        }
+                    } catch (e: Exception) {
+                        aborted.set(true)
+                        if (firstError == null) firstError = e
+                    }
+                }
+                if (firstError != null) throw firstError
+                results
             }
             var folderPath: String? = null
             for ((index, entry) in pending.withIndex()) {
@@ -73,7 +119,7 @@ object PublicDownloads {
             remember(resultPath, pending.map { it.first })
             return resultPath
         } catch (e: Exception) {
-            pending.forEach { (uri, _) -> runCatching { resolver.delete(uri, null, null) } }
+            created.forEach { uri -> runCatching { resolver.delete(uri, null, null) } }
             throw e
         }
     }
@@ -325,7 +371,13 @@ object PublicDownloads {
             ?: throw IOException("MediaStore refused the file")
         try {
             (resolver.openOutputStream(uri) ?: throw IOException("no output stream")).use { out ->
-                file.inputStream().use { it.copyTo(out, 1 shl 16) }
+                file.inputStream().use { input ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        FileUtils.copy(input, out)
+                    } else {
+                        input.copyTo(out, COPY_BUFFER_BYTES)
+                    }
+                }
             }
         } catch (e: Exception) {
             runCatching { resolver.delete(uri, null, null) }

@@ -54,6 +54,10 @@ class SupportLink extends StatelessWidget {
 /// chose "Send anyway"), so the upload page doesn't show the paywall again.
 final sizeCleared = Expando<bool>();
 
+/// Total byte size already measured for a picked/shared [List<File>], so Home,
+/// UploadPage and OdinNotifier do not re-stat the same files repeatedly.
+final knownUploadBytes = Expando<int>();
+
 /// Shows the Odin Pro paywall. True when the user has Pro afterwards, or when
 /// plans can't load and the user chose to send anyway (the server decides).
 ///

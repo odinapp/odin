@@ -18,8 +18,10 @@ class ConfigBooter implements Booter<void> {
   Future<void> bootUp() async {
     logger.d('ConfigBooter.bootUp');
 
-    await locator<EnvironmentService>().init();
-    await locator<core.OdinStorage>().init();
+    await Future.wait([
+      locator<EnvironmentService>().init(),
+      locator<core.OdinStorage>().init(),
+    ]);
     // Odin Pro: never blocks boot; uploads read the tier when they start.
     unawaited(locator<BillingService>().configure());
     final notifier = locator<OdinNotifier>();

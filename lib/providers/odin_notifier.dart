@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:odin/amenities/app_info/amenity.dart';
 import 'package:flutter/services.dart';
+import 'package:odin/pages/pro/paywall_sheet.dart' show knownUploadBytes;
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/services/environment_service.dart';
@@ -127,6 +128,9 @@ class OdinNotifier with ChangeNotifier {
     BillingService? billing,
     Future<void> Function(bool on)? keepScreenOn,
     Future<int?> Function(String dir)? freeSpace,
+    Duration progressThrottle = const Duration(milliseconds: 60),
+    Duration pendingSaveDebounce = const Duration(seconds: 2),
+    DateTime Function()? clock,
   }) : _repositoryFactory = repositoryFactory,
        _keepScreenOnImpl = keepScreenOn ?? _wakelock,
        _freeSpace = freeSpace ?? _defaultFreeSpace,
@@ -138,14 +142,21 @@ class OdinNotifier with ChangeNotifier {
        _cachedCopyRoots = cachedCopyRoots,
        _directCopyRoots = directCopyRoots,
        _appVersion = appVersion ?? _defaultAppVersion,
+       _progressThrottle = progressThrottle,
+       _pendingSaveDebounce = pendingSaveDebounce,
+       _now = clock ?? DateTime.now,
        transfers = TransferTracker(
          transferHost ?? TransferTracker.platformHost(),
+         clock: clock,
        );
 
   final core.OdinRepository Function(core.OdinClientConfig config)?
   _repositoryFactory;
   final Future<String> Function()? _saveDirProvider;
   final String Function() _appVersion;
+  final Duration _progressThrottle;
+  final Duration _pendingSaveDebounce;
+  final DateTime Function() _now;
 
   static String _defaultAppVersion() => AppInfoAmenity.instance.info.version;
 
@@ -324,10 +335,37 @@ class OdinNotifier with ChangeNotifier {
       ? UploadPhase.finishing
       : UploadPhase.uploading;
 
+  DateTime? _lastProgressNotifyAt;
+  Timer? _progressNotifyTimer;
+
   void _resetRate() {
     _rate = core.TransferRate();
     transferDone = 0;
     transferTotal = 0;
+    _lastProgressNotifyAt = null;
+    _progressNotifyTimer?.cancel();
+    _progressNotifyTimer = null;
+  }
+
+  void _notifyProgress({required bool immediate}) {
+    if (_disposed) return;
+    final now = _now();
+    final last = _lastProgressNotifyAt;
+    if (immediate ||
+        last == null ||
+        now.difference(last) >= _progressThrottle) {
+      _lastProgressNotifyAt = now;
+      notifyListeners();
+      return;
+    }
+    if (_progressNotifyTimer != null) return;
+    final remaining = _progressThrottle - now.difference(last);
+    _progressNotifyTimer = Timer(remaining, () {
+      _progressNotifyTimer = null;
+      if (_disposed) return;
+      _lastProgressNotifyAt = _now();
+      notifyListeners();
+    });
   }
 
   // Upload
@@ -385,6 +423,8 @@ class OdinNotifier with ChangeNotifier {
   bool _pendingLoaded = false;
   Future<void>? _loadFuture;
   Future<void> _saveQueue = Future<void>.value();
+  Timer? _pendingSaveTimer;
+  bool _pendingSaveDirty = false;
   final _deletedIds = <String>{};
   final _deletingIds = <String>{};
   List<core.PendingUpload> get pendingItems => List.unmodifiable(_pendingItems);
@@ -428,12 +468,21 @@ class OdinNotifier with ChangeNotifier {
 
   @override
   void notifyListeners() {
+    _progressNotifyTimer?.cancel();
+    _progressNotifyTimer = null;
     if (!_disposed) super.notifyListeners();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _progressNotifyTimer?.cancel();
+    _progressNotifyTimer = null;
+    _pendingSaveTimer?.cancel();
+    _pendingSaveTimer = null;
+    if (_pendingSaveDirty && locator.isRegistered<core.OdinStorage>()) {
+      unawaited(_flushPendingSave());
+    }
     _activeOp = _ForegroundOp.none;
     _lifecycle?.dispose();
     unawaited(_onlineSub?.cancel());
@@ -447,6 +496,10 @@ class OdinNotifier with ChangeNotifier {
       token.cancel();
     }
     _deleteTokens.clear();
+    _repository?.close();
+    _repository = null;
+    _repositoryKey = null;
+    transfers.dispose();
     _apiStatusSubject.close();
     _miniApiStatusSubject.close();
     super.dispose();
@@ -469,17 +522,37 @@ class OdinNotifier with ChangeNotifier {
   Uri get linkBase =>
       Uri.parse(locator<EnvironmentService>().environment.apiUrl);
 
-  Future<core.OdinRepository> _createRepository() async {
+  core.OdinRepository? _repository;
+  ({String apiUrl, String apiVersion, String appVersion})? _repositoryKey;
+
+  Future<core.OdinRepository> _getRepository() async {
     final envService = locator<EnvironmentService>();
     if (!envService.isInitialized) {
       await envService.init();
     }
-    final config = core.OdinClientConfig(
-      environment: envService.environment,
-      appVersion: _appVersion(),
+    final env = envService.environment;
+    final version = _appVersion();
+    final key = (
+      apiUrl: env.apiUrl,
+      apiVersion: env.apiVersion,
+      appVersion: version,
     );
-    return _repositoryFactory?.call(config) ??
+    final existing = _repository;
+    if (existing != null && _repositoryKey == key) {
+      return existing;
+    }
+    existing?.close();
+    final config = core.OdinClientConfig(environment: env, appVersion: version);
+    final created =
+        _repositoryFactory?.call(config) ??
         core.OdinRepositoryImpl(config: config);
+    if (_disposed) {
+      created.close();
+      return created;
+    }
+    _repository = created;
+    _repositoryKey = key;
+    return created;
   }
 
   Future<String> getSaveDirectory() async {
@@ -521,7 +594,7 @@ class OdinNotifier with ChangeNotifier {
   void _setProgress(int done, int total) {
     if (total <= 0) return;
     _updateProgressState(done, total);
-    notifyListeners();
+    _notifyProgress(immediate: done == 0 || done >= total);
   }
 
   // --- Upload ---
@@ -599,22 +672,29 @@ class OdinNotifier with ChangeNotifier {
       onPause: cancel.cancel,
     );
 
-    core.OdinRepository? repo;
     core.UploadJob? preparedJob;
     core.Result<core.UploadResult, core.OdinFailure> result;
     var gone = false; // Failed for good: nothing is left to resume.
     try {
       if (resume == null) {
-        var totalSize = 0;
-        for (final file in files) {
-          totalSize += await file.length();
+        final cachedSize = knownUploadBytes[files];
+        final int totalSize;
+        if (cachedSize != null) {
+          totalSize = cachedSize;
+        } else {
+          var sum = 0;
+          for (final file in files) {
+            sum += await file.length();
+          }
+          totalSize = sum;
+          knownUploadBytes[files] = totalSize;
         }
         if (cancel.isCancelled) return;
         selectedFilesSize = totalSize;
         notifyListeners();
       }
 
-      final activeRepo = repo = await _createRepository();
+      final activeRepo = await _getRepository();
       if (cancel.isCancelled) return;
 
       final prepared = resume != null
@@ -682,7 +762,6 @@ class OdinNotifier with ChangeNotifier {
             ? null
             : () => Clipboard.setData(ClipboardData(text: link)),
       );
-      repo?.close();
       final id = fg.id ?? preparedJob?.id;
       if (id != null && _runFutures[id] == done.future) {
         _runFutures.remove(id);
@@ -761,14 +840,20 @@ class OdinNotifier with ChangeNotifier {
         cancelToken: cancel,
         customerId: _customerId,
         onProgress: (done, total) {
+          final isFirst = firstDone == null;
           firstDone ??= done;
           final id = job.id;
           if (id != null && total > 0) {
             _runningProgress[id] = (done / total).clamp(0.0, 1.0);
           }
           transfers.progress(transfer, done, total);
+          final prevPhase = uploadPhase;
           onProgress?.call(done, total);
-          notifyListeners();
+          final completed = total > 0 && done >= total;
+          final phaseChanged = uploadPhase != prevPhase;
+          _notifyProgress(
+            immediate: isFirst || done == 0 || completed || phaseChanged,
+          );
         },
         onJobUpdate: (j) {
           final id = j.id!;
@@ -778,17 +863,20 @@ class OdinNotifier with ChangeNotifier {
           _running[id] = cancel;
           _runFutures[id] = trackedFuture;
           final itemCreated = j.createdAt ?? created;
-          return _upsertPending(
-            core.PendingUpload(
-              id: id,
-              code: core.ShareCode(id, j.secret),
-              ownerSecret: j.ownerSecret,
-              expiresAt: itemCreated.add(_uploadingLifetime),
-              createdAt: itemCreated,
-              fileSummary: j.fileSummary,
-              job: j,
-            ),
+          final item = core.PendingUpload(
+            id: id,
+            code: core.ShareCode(id, j.secret),
+            ownerSecret: j.ownerSecret,
+            expiresAt: itemCreated.add(_uploadingLifetime),
+            createdAt: itemCreated,
+            fileSummary: j.fileSummary,
+            job: j,
           );
+          if (_pendingLoaded && _pendingById(id) != null) {
+            _upsertPendingDebounced(item);
+            return null;
+          }
+          return _upsertPending(item);
         },
       );
       stopwatch.stop();
@@ -823,8 +911,11 @@ class OdinNotifier with ChangeNotifier {
             );
             await _removePending(job.id!);
             if (job.isTempZip) await core.deleteTempZip(job.sourcePath);
+          } else {
+            // Retryable failures (cancelled, paused, unknown, rateLimited)
+            // keep the job saved; flush any debounced part progress now.
+            await _flushPendingSave();
           }
-        // Retryable failures (cancelled, unknown, rateLimited) stay saved.
       }
       return result;
     } finally {
@@ -941,8 +1032,19 @@ class OdinNotifier with ChangeNotifier {
   /// Resumes unfinished uploads when the app comes back to the foreground and
   /// each time [online] fires (the network came back). Call once, after boot.
   void autoResume(Stream<Object?> online) {
-    _lifecycle ??= AppLifecycleListener(onResume: _resumeSoon);
+    _lifecycle ??= AppLifecycleListener(
+      onResume: _resumeSoon,
+      onPause: _flushPendingOnBackground,
+      onInactive: _flushPendingOnBackground,
+      onHide: _flushPendingOnBackground,
+    );
     _onlineSub ??= online.listen((_) => _resumeSoon());
+  }
+
+  void _flushPendingOnBackground() {
+    if (_pendingSaveDirty && locator.isRegistered<core.OdinStorage>()) {
+      unawaited(_flushPendingSave());
+    }
   }
 
   void _resumeSoon() {
@@ -958,6 +1060,9 @@ class OdinNotifier with ChangeNotifier {
   /// resumed on its own, only by [resumeUpload].
   Future<void> pauseUpload(core.PendingUpload u) async {
     await _setUserPaused(u.id, true);
+    if (_pendingSaveDirty && locator.isRegistered<core.OdinStorage>()) {
+      unawaited(_flushPendingSave());
+    }
     final fg = _foregroundUpload;
     if (fg != null && (fg.id ?? fg.job?.id) == u.id) {
       cancelCurrentRequest();
@@ -1007,9 +1112,8 @@ class OdinNotifier with ChangeNotifier {
     );
     var outcome = TransferOutcome.paused;
 
-    core.OdinRepository? repo;
     try {
-      repo = await _createRepository();
+      final repo = await _getRepository();
       if (cancel.isCancelled || _deletedIds.contains(u.id)) {
         return null;
       }
@@ -1038,7 +1142,6 @@ class OdinNotifier with ChangeNotifier {
       return core.OdinFailure(core.OdinFailureReason.unknown, message: '$e');
     } finally {
       transfers.end(transfer, outcome: outcome);
-      repo?.close();
       if (_running[u.id] == cancel) {
         _running.remove(u.id);
         _runningProgress.remove(u.id);
@@ -1105,9 +1208,8 @@ class OdinNotifier with ChangeNotifier {
       final createdAt = job?.createdAt ?? capturedItem?.createdAt;
       if (id != null && !_deletingIds.contains(id)) {
         _deletingIds.add(id);
-        core.OdinRepository? repo;
         try {
-          final activeRepo = repo = await _createRepository();
+          final activeRepo = await _getRepository();
           if (completed != null && secret != null) {
             await _withDeleteToken(
               (token) => activeRepo.delete(
@@ -1134,7 +1236,6 @@ class OdinNotifier with ChangeNotifier {
         } on Object catch (e) {
           logger.d('[OdinNotifier]: cancel delete failed: $e');
         } finally {
-          repo?.close();
           _deletingIds.remove(id);
         }
       }
@@ -1442,14 +1543,13 @@ class OdinNotifier with ChangeNotifier {
     }
 
     miniApiStatus = ApiStatus.loading;
-    core.OdinRepository? repo;
     final core.ShareCode code;
     final core.Result<core.FileInfo, core.OdinFailure> result;
     try {
       // A words code needs the slow key step (about a second) to find its id.
       code = await core.ShareCode.parse(input);
       if (token != _lookupToken) return;
-      repo = await _createRepository();
+      final repo = await _getRepository();
       result = await repo.fetchInfo(code, cancelToken: token);
     } on Object catch (e) {
       if (token != _lookupToken) return;
@@ -1460,8 +1560,6 @@ class OdinNotifier with ChangeNotifier {
       miniApiStatus = ApiStatus.failed;
       logger.d('[OdinNotifier]: lookup failed: $e');
       return;
-    } finally {
-      repo?.close();
     }
     if (token != _lookupToken) return; // The input changed meanwhile.
     switch (result) {
@@ -1569,7 +1667,6 @@ class OdinNotifier with ChangeNotifier {
     );
     var saved = false;
 
-    core.OdinRepository? repo;
     core.Result<core.DownloadResult, core.OdinFailure> result;
     try {
       if (priorDownload != null) {
@@ -1577,7 +1674,7 @@ class OdinNotifier with ChangeNotifier {
       }
       if (cancel != _cancelToken || cancel.isCancelled) return;
 
-      repo = await _createRepository();
+      final repo = await _getRepository();
       final saveDir = await getSaveDirectory();
       if (cancel != _cancelToken || cancel.isCancelled) return;
 
@@ -1627,7 +1724,6 @@ class OdinNotifier with ChangeNotifier {
         transfer,
         outcome: saved ? TransferOutcome.done : TransferOutcome.paused,
       );
-      repo?.close();
       if (cancel == _cancelToken && _activeOp == _ForegroundOp.download) {
         _activeOp = _ForegroundOp.none;
       }
@@ -1668,9 +1764,8 @@ class OdinNotifier with ChangeNotifier {
         core.OdinFailure(core.OdinFailureReason.invalidRequest),
       );
     }
-    core.OdinRepository? repo;
     try {
-      repo = await _createRepository();
+      final repo = await _getRepository();
       return await repo.reportFile(
         id: code.id,
         reason: reason,
@@ -1682,8 +1777,6 @@ class OdinNotifier with ChangeNotifier {
       return core.Failure(
         core.OdinFailure(core.OdinFailureReason.unknown, message: '$e'),
       );
-    } finally {
-      repo?.close();
     }
   }
 
@@ -1700,9 +1793,8 @@ class OdinNotifier with ChangeNotifier {
   /// Boot-time check against `MIN_APP_VERSION`. Never blocks and never throws:
   /// offline, a slow server or a bad value all mean "carry on".
   Future<void> checkMinVersion() async {
-    core.OdinRepository? repo;
     try {
-      repo = await _createRepository();
+      final repo = await _getRepository();
       final result = await repo.getConfig();
       if (result case core.Success(:final value)) {
         if (core.isVersionBelow(_appVersion(), value.minAppVersion)) {
@@ -1711,8 +1803,6 @@ class OdinNotifier with ChangeNotifier {
       }
     } on Object catch (e) {
       logger.d('[OdinNotifier]: min version check skipped: $e');
-    } finally {
-      repo?.close();
     }
   }
 
@@ -1762,6 +1852,9 @@ class OdinNotifier with ChangeNotifier {
   }
 
   Future<void> _enqueueSave() {
+    _pendingSaveTimer?.cancel();
+    _pendingSaveTimer = null;
+    _pendingSaveDirty = false;
     final storage = locator<core.OdinStorage>();
     final next = _saveQueue.then((_) async {
       await storage.init();
@@ -1771,10 +1864,34 @@ class OdinNotifier with ChangeNotifier {
     return next;
   }
 
+  Future<void> _flushPendingSave() {
+    _pendingSaveTimer?.cancel();
+    _pendingSaveTimer = null;
+    if (!_pendingSaveDirty) return _saveQueue;
+    return _enqueueSave();
+  }
+
+  void _upsertPendingDebounced(core.PendingUpload upload) {
+    if (_deletedIds.contains(upload.id)) return;
+    final i = _pendingItems.indexWhere((u) => u.id == upload.id);
+    if (i >= 0) {
+      _pendingItems[i] = upload;
+    } else {
+      _pendingItems.insert(0, upload);
+    }
+    notifyListeners();
+    _pendingSaveDirty = true;
+    _pendingSaveTimer ??= Timer(_pendingSaveDebounce, () {
+      _pendingSaveTimer = null;
+      if (_pendingSaveDirty && locator.isRegistered<core.OdinStorage>()) {
+        unawaited(_flushPendingSave());
+      }
+    });
+  }
+
   Future<void> _abortStaleUploads(List<core.UploadJob> stale) async {
-    core.OdinRepository? repo;
     try {
-      final activeRepo = repo = await _createRepository();
+      final activeRepo = await _getRepository();
       await _withDeleteToken((token) async {
         for (final job in stale) {
           if (token.isCancelled) break;
@@ -1784,7 +1901,6 @@ class OdinNotifier with ChangeNotifier {
     } on Object catch (e) {
       logger.d('[OdinNotifier]: stale upload cleanup failed: $e');
     } finally {
-      repo?.close();
       for (final job in stale) {
         if (job.isTempZip) await core.deleteTempZip(job.sourcePath);
       }
@@ -1860,9 +1976,8 @@ class OdinNotifier with ChangeNotifier {
       orElse: () => upload,
     )!;
 
-    core.OdinRepository? repo;
     try {
-      final activeRepo = repo = await _createRepository();
+      final activeRepo = await _getRepository();
       final job = latest.job;
       final secret = latest.ownerSecret;
       final result = job != null
@@ -1900,8 +2015,6 @@ class OdinNotifier with ChangeNotifier {
       logger.d('[OdinNotifier]: delete failed: $e');
       notifyListeners();
       return false;
-    } finally {
-      repo?.close();
     }
   }
 

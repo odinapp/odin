@@ -6,6 +6,7 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
   late final FocusNode focusNode;
   final ODebounce _debounce = ODebounce(const Duration(milliseconds: 400));
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  String? _lastPrewarmedWords;
 
   /// True once the user asks to change a deep-linked link.
   bool editingLink = false;
@@ -18,6 +19,9 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
     controller = TextEditingController(text: initialCode);
     focusNode = FocusNode();
     notifier.resetDownload();
+    if (controller.text.isNotEmpty) {
+      _prewarmWords(controller.text);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final n = notifier;
@@ -53,6 +57,19 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
     focusNode.dispose();
   }
 
+  void _prewarmWords(String input) {
+    try {
+      final checked = core.ShareCode.check(input);
+      if (checked.id != null || checked.secret == _lastPrewarmedWords) return;
+      _lastPrewarmedWords = checked.secret;
+      unawaited(
+        core.ShareCode.wordsIdFor(checked.secret).catchError((_) => ''),
+      );
+    } on FormatException {
+      // Partial or invalid input: wait until 5 valid words are present.
+    }
+  }
+
   void onInputChanged(String value) {
     // The last lookup no longer matches the text: nothing to download until
     // the new one lands.
@@ -62,6 +79,7 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
         ..miniApiStatus = ApiStatus.init;
     }
     setState(() {});
+    _prewarmWords(value);
     _debounce.call(() => notifier.lookUp(value));
   }
 
