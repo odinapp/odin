@@ -214,8 +214,7 @@ class OdinRepositoryImpl implements OdinRepository {
   HttpClient _client() => _httpClient ??= HttpClient()
     ..connectionTimeout = _config.connectTimeout
     ..idleTimeout = const Duration(seconds: 30)
-    ..maxConnectionsPerHost = 16
-    ..autoUncompress = false;
+    ..maxConnectionsPerHost = 16;
 
   CryptoPool _pool() => _cryptoPool ??= CryptoPool();
 
@@ -1645,6 +1644,9 @@ class OdinRepositoryImpl implements OdinRepository {
     }
     cancelToken?.whenCancel.then((_) => abortReq());
     req.headers.set('X-App-Version', _config.appVersion);
+    // Ciphertext is incompressible; never negotiate content-encoding on payload
+    // streams so Range byte offsets stay exact and no CPU is wasted.
+    req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
     if (rangeStart != null && rangeEnd != null) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-$rangeEnd');
     } else if (rangeStart != null && rangeStart > 0) {
