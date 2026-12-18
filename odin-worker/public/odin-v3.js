@@ -11,6 +11,9 @@ export const CHUNK_CT = CHUNK_PT + TAG_LEN;
 export const PART_CHUNKS = 8;
 export const PART_SIZE = CHUNK_CT * PART_CHUNKS;
 export const MANIFEST_CT_MAX = 65536;
+export const PARALLEL_STREAMS = 4;
+export const PARALLEL_MIN_BYTES = 2 * PART_SIZE;
+const DECRYPT_CONCURRENCY = 6;
 
 const chunkCount = (plainLen) => Math.max(1, Math.ceil(plainLen / CHUNK_PT));
 
@@ -19,6 +22,28 @@ export function ctLen(plainLen) {
   const ct = plainLen + TAG_LEN * chunkCount(plainLen);
   if (!Number.isSafeInteger(ct)) throw new RangeError('plainLen');
   return ct;
+}
+
+/**
+ * Splits a payload into `streams` contiguous chunk-aligned byte ranges for parallel Range fetches.
+ * Each entry covers chunks `[startChunk, endChunk)` at ciphertext bytes `[byteStart, byteEnd]`
+ * and plaintext offset `plainOffset`.
+ */
+export function planRanges(ctSize, plainSize, streams = PARALLEL_STREAMS) {
+  if (!Number.isSafeInteger(plainSize) || plainSize < 0 || !Number.isSafeInteger(ctSize) || ctSize !== ctLen(plainSize)) {
+    throw new Error('Ciphertext size does not match the manifest.');
+  }
+  const chunks = chunkCount(plainSize);
+  const count = Math.max(1, Math.min(streams, chunks));
+  const out = [];
+  for (let r = 0; r < count; r++) {
+    const startChunk = Math.floor((r * chunks) / count);
+    const endChunk = Math.floor(((r + 1) * chunks) / count);
+    const byteStart = startChunk * CHUNK_CT;
+    const byteEnd = endChunk === chunks ? ctSize - 1 : endChunk * CHUNK_CT - 1;
+    out.push({ startChunk, endChunk, byteStart, byteEnd, plainOffset: startChunk * CHUNK_PT });
+  }
+  return out;
 }
 
 // ---- Share code ----------------------------------------------------------
@@ -117,23 +142,101 @@ export async function resolveShareCode(input) {
 }
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const ARGON2_SALT = new TextEncoder().encode('odin-share-words');
+const ARGON2_WORKER_IDLE_MS = 10_000;
 const roots = new Map();
+let argon2Worker = null;
+let argon2WorkerCtor = null;
+let argon2WorkerBroken = false;
+let argon2Seq = 0;
+let argon2IdleTimer = null;
+const argon2Pending = new Map();
+
+function argon2MainThread(words) {
+  const argon2id = globalThis.hashwasm?.argon2id;
+  if (!argon2id) return Promise.reject(new Error('This browser could not load the decrypter. Reload the page.'));
+  return argon2id({
+    password: words,
+    salt: ARGON2_SALT,
+    parallelism: 1,
+    iterations: 3,
+    memorySize: 64 * 1024,
+    hashLength: 32,
+    outputType: 'binary',
+  });
+}
+
+function scheduleArgon2Shutdown() {
+  if (argon2IdleTimer !== null) clearTimeout(argon2IdleTimer);
+  if (argon2Pending.size > 0 || !argon2Worker) return;
+  argon2IdleTimer = setTimeout(() => {
+    argon2IdleTimer = null;
+    if (argon2Pending.size === 0 && argon2Worker) {
+      argon2Worker.terminate();
+      argon2Worker = null;
+    }
+  }, ARGON2_WORKER_IDLE_MS);
+}
+
+function computeWordsRoot(words) {
+  if (typeof Worker !== 'function') return argon2MainThread(words);
+  if (argon2WorkerCtor !== Worker) {
+    argon2WorkerCtor = Worker;
+    argon2WorkerBroken = false;
+    if (argon2IdleTimer !== null) {
+      clearTimeout(argon2IdleTimer);
+      argon2IdleTimer = null;
+    }
+    if (argon2Worker) {
+      argon2Worker.terminate();
+      argon2Worker = null;
+    }
+  }
+  if (argon2WorkerBroken) return argon2MainThread(words);
+  if (!argon2Worker) {
+    try {
+      const w = new Worker('/argon2-worker.js');
+      w.onmessage = ({ data }) => {
+        const entry = argon2Pending.get(data.id);
+        if (!entry) return;
+        argon2Pending.delete(data.id);
+        scheduleArgon2Shutdown();
+        if (data.error !== undefined) entry.reject(new Error(data.error));
+        else entry.resolve(data.root instanceof Uint8Array ? data.root : new Uint8Array(data.root));
+      };
+      w.onerror = (e) => {
+        e?.preventDefault?.();
+        argon2WorkerBroken = true;
+        if (argon2Worker === w) argon2Worker = null;
+        w.terminate();
+        const inflight = [...argon2Pending.values()];
+        argon2Pending.clear();
+        for (const entry of inflight) {
+          argon2MainThread(entry.words).then(entry.resolve, entry.reject);
+        }
+      };
+      argon2Worker = w;
+    } catch {
+      argon2WorkerBroken = true;
+      return argon2MainThread(words);
+    }
+  }
+  if (argon2IdleTimer !== null) {
+    clearTimeout(argon2IdleTimer);
+    argon2IdleTimer = null;
+  }
+  return new Promise((resolve, reject) => {
+    const id = ++argon2Seq;
+    argon2Pending.set(id, { words, resolve, reject });
+    argon2Worker.postMessage({ id, words });
+  });
+}
 
 /** The 32-byte root of a words code. Must match wordsRoot in share_code.dart. */
 export function wordsRoot(words) {
   let root = roots.get(words);
   if (!root) {
-    const argon2id = globalThis.hashwasm?.argon2id;
-    if (!argon2id) return Promise.reject(new Error('This browser could not load the decrypter. Reload the page.'));
-    root = argon2id({
-      password: words,
-      salt: new TextEncoder().encode('odin-share-words'),
-      parallelism: 1,
-      iterations: 3,
-      memorySize: 64 * 1024,
-      hashLength: 32,
-      outputType: 'binary',
-    });
+    root = computeWordsRoot(words);
     root.catch(() => roots.delete(words));
     roots.set(words, root);
     // Every code tried on this page lands here; keep the few a retry or a download can still need.
@@ -226,11 +329,17 @@ export async function openManifest(keys, sealed) {
 
 /**
  * TransformStream from ciphertext bytes (any piece sizes) to plaintext chunks.
- * Starts at chunk `startChunk` for a ranged resume. A chunk is emitted only
- * after its tag verifies; any failure errors the stream, and the caller must
- * discard what it already wrote.
+ * Starts at chunk `startChunk` and stops at `endChunk` (default: total chunks) for ranged
+ * resume or parallel range downloads. Uses a pipelined FIFO queue of up to `concurrency`
+ * in-flight WebCrypto decrypts while emitting strictly in chunk order only after each chunk's
+ * tag verifies; any failure errors the stream, and the caller must discard what it already wrote.
+ * @param {{ payload: CryptoKey }} keys
+ * @param {{ ctSize: number, plainSize: number, startChunk?: number, endChunk?: number, concurrency?: number }} opts
  */
-export function decryptStream(keys, { ctSize, plainSize, startChunk = 0 }) {
+export function decryptStream(
+  keys,
+  { ctSize, plainSize, startChunk = 0, endChunk, concurrency = DECRYPT_CONCURRENCY },
+) {
   if (!Number.isSafeInteger(plainSize) || plainSize < 0 || !Number.isSafeInteger(ctSize)) {
     throw new Error('Ciphertext size does not match the manifest.');
   }
@@ -245,28 +354,57 @@ export function decryptStream(keys, { ctSize, plainSize, startChunk = 0 }) {
   }
   const chunks = chunkCount(plainSize);
   if (!Number.isSafeInteger(startChunk) || startChunk < 0 || startChunk >= chunks) throw new RangeError('startChunk');
+  const limit = endChunk === undefined ? chunks : endChunk;
+  if (!Number.isSafeInteger(limit) || limit <= startChunk || limit > chunks) throw new RangeError('endChunk');
+  const maxInFlight = Math.max(1, concurrency | 0);
   const lastLen = ctSize - (chunks - 1) * CHUNK_CT;
-  const buf = new Uint8Array(CHUNK_CT);
+  const chunkLen = (idx) => (idx === chunks - 1 ? lastLen : CHUNK_CT);
+  let buf = null;
   let fill = 0;
   let i = startChunk;
+  const pending = [];
+
+  const enqueueDecrypt = (ct, idx) => {
+    const p = open(keys.payload, ct, idx, idx === chunks - 1);
+    p.catch(() => {});
+    pending.push(p);
+  };
+
   return new TransformStream({
     async transform(piece, controller) {
       for (let at = 0; at < piece.length; ) {
-        if (i === chunks) throw new Error('Trailing bytes after the final chunk.');
-        const want = (i === chunks - 1 ? lastLen : CHUNK_CT) - fill;
-        const take = Math.min(want, piece.length - at);
-        buf.set(piece.subarray(at, at + take), fill);
-        fill += take;
-        at += take;
-        if (take === want) {
-          controller.enqueue(await open(keys.payload, buf.subarray(0, fill), i, i === chunks - 1));
-          fill = 0;
+        if (i === limit) throw new Error('Trailing bytes after the final chunk.');
+        const total = chunkLen(i);
+        if (fill === 0 && piece.length - at >= total) {
+          const ct = piece.slice(at, at + total);
+          at += total;
+          enqueueDecrypt(ct, i);
           i++;
+        } else {
+          if (buf === null) buf = new Uint8Array(total);
+          const want = total - fill;
+          const take = Math.min(want, piece.length - at);
+          buf.set(piece.subarray(at, at + take), fill);
+          fill += take;
+          at += take;
+          if (take === want) {
+            const ct = buf;
+            buf = null;
+            fill = 0;
+            enqueueDecrypt(ct, i);
+            i++;
+          }
+        }
+        if (pending.length >= maxInFlight) {
+          controller.enqueue(await pending.shift());
         }
       }
     },
-    flush() {
-      if (i !== chunks) throw new Error('The download is truncated.');
+    async flush(controller) {
+      while (pending.length > 0) {
+        controller.enqueue(await pending.shift());
+      }
+      if (i !== limit) throw new Error('The download is truncated.');
     },
   });
 }

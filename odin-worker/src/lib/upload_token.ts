@@ -9,14 +9,29 @@ export interface UploadClaims {
   exp: number;
 }
 
-async function hmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
+const KEY_CACHE_MAX = 4;
+const keyCache = new Map<string, Promise<CryptoKey>>();
+
+function hmacKey(secret: string): Promise<CryptoKey> {
+  if (typeof secret !== 'string' || secret.length === 0) {
+    return Promise.reject(new Error('UPLOAD_TOKEN_KEY is empty'));
+  }
+  let pending = keyCache.get(secret);
+  if (pending) return pending;
+  pending = crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign', 'verify'],
   );
+  pending.catch(() => keyCache.delete(secret));
+  if (keyCache.size >= KEY_CACHE_MAX) {
+    const oldest = keyCache.keys().next().value;
+    if (oldest !== undefined) keyCache.delete(oldest);
+  }
+  keyCache.set(secret, pending);
+  return pending;
 }
 
 export async function signUploadToken(claims: UploadClaims, secret: string): Promise<string> {

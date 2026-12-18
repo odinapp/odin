@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import worker from '../index';
-import { PAGE_CSP, STATIC_FILES, WORKER_CSP, parseFingerprints } from '../handlers/web';
-import { ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
+import { ARGON2_WORKER_CSP, PAGE_CSP, STATIC_FILES, WORKER_CSP, parseFingerprints } from '../handlers/web';
+import { CHUNK_PT, PARALLEL_MIN_BYTES, ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
 import { WORDS } from '../../public/words.js';
 import {
   APP_STORE,
@@ -21,11 +21,13 @@ import {
   fromB64url,
   httpError,
   isInAppBrowser,
+  pipeDecrypted,
   platformOf,
   progressText,
   safeName,
   sanitizeDisplayText,
   savePath,
+  saveToBlob,
   userError,
   validateFileMeta,
 } from '../../public/receive.js';
@@ -258,6 +260,75 @@ describe('static files and baseline headers', () => {
     });
   }
 
+  it('serves the argon2 worker with wasm-unsafe-eval CSP and no connect-src', async () => {
+    expect(STATIC_FILES.has('/argon2-worker.js')).toBe(true);
+    const res = await SELF.fetch(`${BASE}/argon2-worker.js`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toMatch(/^(text|application)\/javascript/);
+    expect(res.headers.get('Content-Security-Policy')).toBe(ARGON2_WORKER_CSP);
+    expect(ARGON2_WORKER_CSP).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    expect(ARGON2_WORKER_CSP.replace("'wasm-unsafe-eval'", '')).not.toContain('unsafe');
+    expect(ARGON2_WORKER_CSP).not.toContain('connect-src');
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('Cache-Control')).toBe('no-cache');
+    const js = await res.text();
+    expect(js).toContain("importScripts('/argon2.js')");
+  });
+
+  it('wordsRoot runs in /argon2-worker.js when Worker is available, and falls back to main thread on worker error', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const realWorker = g.Worker;
+    const realHashwasm = g.hashwasm;
+    const spawned: string[] = [];
+    const expectedWorkerRoot = new Uint8Array(32).fill(42);
+    const expectedFallbackRoot = new Uint8Array(32).fill(99);
+    let fallbackCalls = 0;
+
+    class GoodWorker {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(url: string) {
+        spawned.push(url);
+      }
+      postMessage(msg: { id: number; words: string }) {
+        queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, root: expectedWorkerRoot } }));
+      }
+      terminate() {}
+    }
+
+    class BrokenWorker {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(url: string) {
+        spawned.push(url);
+      }
+      postMessage() {
+        queueMicrotask(() => this.onerror?.({ preventDefault() {} }));
+      }
+      terminate() {}
+    }
+
+    try {
+      const { wordsRoot } = await import('../../public/odin-v3.js');
+      g.hashwasm = { argon2id: async () => (fallbackCalls++, expectedFallbackRoot) };
+      g.Worker = GoodWorker;
+      const r1 = await wordsRoot('worker-test-code-1');
+      expect(r1).toEqual(expectedWorkerRoot);
+      expect(spawned).toEqual(['/argon2-worker.js']);
+      expect(fallbackCalls).toBe(0);
+
+      g.Worker = BrokenWorker;
+      const r2 = await wordsRoot('worker-test-code-2');
+      expect(r2).toEqual(expectedFallbackRoot);
+      expect(fallbackCalls).toBe(1);
+    } finally {
+      if (realWorker === undefined) delete g.Worker;
+      else g.Worker = realWorker;
+      if (realHashwasm === undefined) delete g.hashwasm;
+      else g.hashwasm = realHashwasm;
+    }
+  });
+
   it('serves the save worker with a CSP that lets it fetch the file and import the decrypter', async () => {
     expect(STATIC_FILES.has('/save-worker.js')).toBe(true);
     const res = await SELF.fetch(`${BASE}/save-worker.js`);
@@ -317,10 +388,173 @@ describe('static files and baseline headers', () => {
     } finally {
       g.fetch = realFetch;
       delete g.postMessage;
-      delete g.onmessage;
       delete (g.navigator as Record<string, unknown>).storage;
     }
   });
+
+  it('save worker and receive.js run 4-way parallel Range downloads for >= 16 MiB and fall back on HTTP 200', async () => {
+    // Build a real 16-chunk (16 MiB, >= PARALLEL_MIN_BYTES) encrypted payload.
+    const plain = new Uint8Array(16 * CHUNK_PT);
+    for (let c = 0; c < 16; c++) {
+      plain[c * CHUNK_PT] = c + 1;
+      plain[(c + 1) * CHUNK_PT - 1] = (c * 13 + 7) & 0xff;
+    }
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16).fill(3));
+    const ctParts: Uint8Array[] = [];
+    for (let c = 0; c < 16; c++) {
+      const iv = new Uint8Array(12);
+      new DataView(iv.buffer).setUint32(7, c);
+      iv[11] = c === 15 ? 1 : 0;
+      const piece = plain.subarray(c * CHUNK_PT, (c + 1) * CHUNK_PT);
+      ctParts.push(new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, keys.payload, piece)));
+    }
+    const ct = new Uint8Array(ctLen(plain.length));
+    let off = 0;
+    for (const p of ctParts) (ct.set(p, off), (off += p.length));
+    expect(ct.length).toBe(PARALLEL_MIN_BYTES);
+
+    const g = globalThis as Record<string, unknown>;
+    const realFetch = g.fetch;
+    const rangeHeaders: (string | null)[] = [];
+    let force200 = false;
+    let reverseDelay = false;
+
+    const mockFetch = async (_input: unknown, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get('Range');
+      rangeHeaders.push(range);
+      if (force200 || !range) {
+        return new Response(ct, { status: 200, headers: { 'Content-Length': String(ct.length) } });
+      }
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      const slice = ct.subarray(start, end + 1);
+      if (reverseDelay && start === 0) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          'Content-Range': `bytes ${start}-${end}/${ct.length}`,
+          'Content-Length': String(slice.length),
+        },
+      });
+    };
+
+    const shareObj = {
+      id: 'K7QM3XPA',
+      info: { ctSize: ct.length },
+      keys,
+      manifest: { size: plain.length },
+    };
+
+    try {
+      g.fetch = mockFetch;
+
+      // 1. save-worker.js OPFS parallel 4-way 206 writes at exact offsets
+      const opfsBuf = new Uint8Array(plain.length);
+      const posted: Record<string, unknown>[] = [];
+      const access = {
+        truncate: () => opfsBuf.fill(0),
+        write: (chunk: Uint8Array, opts?: { at?: number }) => {
+          opfsBuf.set(chunk, opts?.at ?? 0);
+          return chunk.byteLength;
+        },
+        flush: () => {},
+        close: () => {},
+      };
+      Object.defineProperty(g.navigator as object, 'storage', {
+        configurable: true,
+        value: { getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle: async () => access }) }) },
+      });
+      g.postMessage = (m: Record<string, unknown>) => posted.push(m);
+      await import('../../public/save-worker.js');
+      const runWorker = (g.onmessage as unknown as (e: unknown) => Promise<void>).bind(g);
+      const job = { id: 'K7QM3XPA', key: keys.payload, ctSize: ct.length, plainSize: plain.length, file: 'big' };
+      await runWorker({ data: job });
+      expect(rangeHeaders).toHaveLength(4);
+      expect(posted.at(-1)).toEqual({ saved: true });
+      expect(posted.some((m) => m.done === plain.length)).toBe(true);
+      expect(opfsBuf[0]).toBe(1);
+      expect(opfsBuf[15 * CHUNK_PT]).toBe(16);
+      expect(opfsBuf[plain.length - 1]).toBe(plain[plain.length - 1]);
+
+      // 2. save-worker.js graceful fallback on HTTP 200
+      rangeHeaders.length = 0;
+      posted.length = 0;
+      force200 = true;
+      await runWorker({ data: job });
+      expect(posted.at(-1)).toEqual({ saved: true });
+      expect(opfsBuf[0]).toBe(1);
+      expect(opfsBuf[15 * CHUNK_PT]).toBe(16);
+
+      // 3. saveToBlob 4-way parallel 206
+      force200 = false;
+      rangeHeaders.length = 0;
+      const blobProgress: number[] = [];
+      const blob = await saveToBlob(shareObj, (n: number) => blobProgress.push(n), new AbortController().signal);
+      expect(rangeHeaders).toHaveLength(4);
+      expect(blob.size).toBe(plain.length);
+      expect(blobProgress.at(-1)).toBe(plain.length);
+      const blobBytes = new Uint8Array(await blob.arrayBuffer());
+      expect(blobBytes[0]).toBe(1);
+      expect(blobBytes[8 * CHUNK_PT]).toBe(9);
+      expect(blobBytes[plain.length - 1]).toBe(plain[plain.length - 1]);
+
+      // 4. pipeDecrypted into seekable FileSystemWritableFileStream-like sink (positioned writes)
+      rangeHeaders.length = 0;
+      const seekBuf = new Uint8Array(plain.length);
+      let seekClosed = false;
+      const seekSink = Object.assign(
+        new WritableStream({
+          write(entry: { type: string; position: number; data: Uint8Array }) {
+            expect(entry.type).toBe('write');
+            seekBuf.set(entry.data, entry.position);
+          },
+          close() {
+            seekClosed = true;
+          },
+        }),
+        { seek: async () => {} },
+      );
+      await pipeDecrypted(shareObj, () => {}, new AbortController().signal, seekSink);
+      expect(rangeHeaders).toHaveLength(4);
+      expect(seekClosed).toBe(true);
+      expect(seekBuf[0]).toBe(1);
+      expect(seekBuf[12 * CHUNK_PT]).toBe(13);
+      expect(seekBuf[plain.length - 1]).toBe(plain[plain.length - 1]);
+
+      // 5. pipeDecrypted into generic sequential WritableStream (even when range 0 is delayed!)
+      rangeHeaders.length = 0;
+      reverseDelay = true;
+      const seqFirstBytes: number[] = [];
+      const seqSink = new WritableStream<Uint8Array>({
+        write(chunk) {
+          seqFirstBytes.push(chunk[0]);
+        },
+      });
+      await pipeDecrypted(shareObj, () => {}, new AbortController().signal, seqSink);
+      expect(rangeHeaders).toHaveLength(4);
+      expect(seqFirstBytes).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+      // 6. pipeDecrypted graceful fallback when server returns 200 instead of 206
+      reverseDelay = false;
+      force200 = true;
+      const fbFirstBytes: number[] = [];
+      await pipeDecrypted(
+        shareObj,
+        () => {},
+        new AbortController().signal,
+        new WritableStream<Uint8Array>({ write: (c) => void fbFirstBytes.push(c[0]) }),
+      );
+      expect(fbFirstBytes).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    } finally {
+      g.fetch = realFetch;
+      delete g.postMessage;
+      delete g.onmessage;
+      delete (g.navigator as Record<string, unknown>).storage;
+    }
+  }, 20_000);
 
   it('keeps only the last few words roots in memory', async () => {
     const g = globalThis as Record<string, unknown>;

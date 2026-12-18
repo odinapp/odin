@@ -1,7 +1,7 @@
 import type { Env, FileRecord } from '../types';
 import { PART_SIZE, UPLOAD_TTL_S, ctLen, partCountFor, partLength } from '../lib/v3';
 import { TIERS, resolveTier, type TierName } from '../lib/tier';
-import { hashSecret, hex, newId, newOwnerSecret, randomBytes, secretMatches } from '../lib/code';
+import { fromB64url, hashSecret, hex, newId, newOwnerSecret, randomBytes, secretMatches } from '../lib/code';
 import { signUploadToken, verifyUploadToken, type UploadClaims } from '../lib/upload_token';
 import { rateLimited } from '../lib/ratelimit';
 import { jsonError } from '../lib/response';
@@ -9,9 +9,19 @@ import { isBelowMin } from '../lib/version';
 import { minAppVersion } from './config';
 
 const B64URL = /^[A-Za-z0-9_-]+$/;
+const B64URL_PADDED = /^[A-Za-z0-9_-]+={0,2}$/;
 const WORDS_ID = /^[0-9A-HJKMNP-TV-Z]{16}$/;
 const MAX_MANIFEST_B64 = Math.ceil((64 * 1024 * 4) / 3);
 const MAX_JSON_BODY = 128 * 1024;
+const MAX_SINGLE_META_HEADER = 12 * 1024;
+
+interface ValidatedMeta {
+  wantedId: string | undefined;
+  ctSize: number;
+  expiryDays: number;
+  salt: string;
+  manifest: string;
+}
 
 // Checked before req.json(), which would otherwise buffer up to the platform's 100 MB limit.
 function bodyTooLarge(req: Request): Response | null {
@@ -57,7 +67,7 @@ function unavailable(message: string): Response {
   return res;
 }
 
-export async function handleInit(req: Request, env: Env): Promise<Response> {
+async function checkUploadEntry(req: Request, env: Env): Promise<Response | null> {
   const limited = await rateLimited(env.RL_INIT, req);
   if (limited) return limited;
 
@@ -69,62 +79,113 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
       { status: 426, headers: { 'Cache-Control': 'no-store' } },
     );
   }
+  return null;
+}
 
-  const tooLarge = bodyTooLarge(req);
-  if (tooLarge) return tooLarge;
-
-  let body: { id?: unknown; ctSize?: unknown; expiryDays?: unknown; salt?: unknown; manifest?: unknown };
-  try {
-    body = await req.json();
-  } catch {
-    return jsonError(400, 'invalid JSON');
+function validateMeta(
+  raw: unknown,
+  singleMaxBytes?: number,
+): { ok: true; meta: ValidatedMeta } | { ok: false; res: Response } {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { ok: false, res: jsonError(400, 'invalid JSON') };
   }
-  const { id: wantedId, ctSize, expiryDays, salt, manifest } = body ?? {};
+  const { id: wantedId, ctSize, expiryDays, salt, manifest } = raw as {
+    id?: unknown;
+    ctSize?: unknown;
+    expiryDays?: unknown;
+    salt?: unknown;
+    manifest?: unknown;
+  };
   // Words codes: the client derives the id from the words, so a receiver can find it from them alone.
   if (wantedId !== undefined && (typeof wantedId !== 'string' || !WORDS_ID.test(wantedId))) {
-    return jsonError(400, 'invalid id');
+    return { ok: false, res: jsonError(400, 'invalid id') };
   }
   if (typeof ctSize !== 'number' || !Number.isSafeInteger(ctSize) || ctSize < 16) {
-    return jsonError(400, 'invalid ctSize');
+    return { ok: false, res: jsonError(400, 'invalid ctSize') };
   }
-  if (typeof expiryDays !== 'number') return jsonError(400, 'invalid expiryDays');
+  if (singleMaxBytes !== undefined && ctSize > singleMaxBytes) {
+    return { ok: false, res: jsonError(413, 'single upload exceeds maximum part size') };
+  }
+  if (typeof expiryDays !== 'number') {
+    return { ok: false, res: jsonError(400, 'invalid expiryDays') };
+  }
   if (typeof salt !== 'string' || salt.length !== 22 || !B64URL.test(salt)) {
-    return jsonError(400, 'invalid salt');
+    return { ok: false, res: jsonError(400, 'invalid salt') };
   }
   if (typeof manifest !== 'string' || manifest.length > MAX_MANIFEST_B64 || !B64URL.test(manifest)) {
-    return jsonError(400, 'invalid manifest');
+    return { ok: false, res: jsonError(400, 'invalid manifest') };
   }
+  return { ok: true, meta: { wantedId, ctSize, expiryDays, salt, manifest } };
+}
 
+async function authorizeAndCheckId(
+  req: Request,
+  env: Env,
+  meta: ValidatedMeta,
+  ctx?: ExecutionContext,
+): Promise<{ ok: true; tierName: TierName } | { ok: false; res: Response }> {
+  const { wantedId, ctSize, expiryDays, salt, manifest } = meta;
   const tooBigFor = (t: TierName) => ctSize > ctLen(TIERS[t].maxBytes);
   const badExpiryFor = (t: TierName) => !(TIERS[t].expiryDays as readonly number[]).includes(expiryDays);
-  const { tier: tierName, unavailable } = await resolveTier(req, env, (t) => !tooBigFor(t) && !badExpiryFor(t));
+
+  const [{ tier: tierName, unavailable: billingDown }, taken] = await Promise.all([
+    resolveTier(req, env, (t) => !tooBigFor(t) && !badExpiryFor(t), ctx),
+    typeof wantedId === 'string' ? env.KV_METADATA.get<FileRecord>(wantedId, 'json') : Promise.resolve(null),
+  ]);
+
   const tooBig = tooBigFor(tierName);
   const badExpiry = badExpiryFor(tierName);
   // RevenueCat was down: only a request that needs a paid tier has to wait; free-sized ones go ahead.
-  if (unavailable && (tooBig || badExpiry)) {
+  if (billingDown && (tooBig || badExpiry)) {
     const res = jsonError(503, 'billing_unavailable');
     res.headers.set('Retry-After', '30');
-    return res;
+    return { ok: false, res };
   }
-  if (tooBig) return jsonError(413, 'file too large for tier');
-  if (badExpiry) {
-    return jsonError(400, 'expiryDays not allowed for tier');
-  }
+  if (tooBig) return { ok: false, res: jsonError(413, 'file too large for tier') };
+  if (badExpiry) return { ok: false, res: jsonError(400, 'expiryDays not allowed for tier') };
 
   if (typeof wantedId === 'string') {
-    const taken = await env.KV_METADATA.get<FileRecord>(wantedId, 'json');
     // The same client asking again after it never got the first reply: without this its job could never
     // start, because its words always give this id. Salt and manifest are not served while a file is still
     // uploading, so only the client that sent them can repeat them. The new record replaces the old one.
     const sameClient = taken?.status === 'uploading' && taken.salt === salt && taken.manifest === manifest;
-    if (taken !== null && !sameClient) return jsonError(409, 'id taken');
-    if (taken) await env.R2_BUCKET.resumeMultipartUpload(taken.r2Key, taken.uploadId).abort().catch(() => {});
+    if (taken !== null && !sameClient) return { ok: false, res: jsonError(409, 'id taken') };
+    if (taken && taken.uploadId) {
+      await env.R2_BUCKET.resumeMultipartUpload(taken.r2Key, taken.uploadId).abort().catch(() => {});
+    }
   }
+  return { ok: true, tierName };
+}
+
+export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+  const blocked = await checkUploadEntry(req, env);
+  if (blocked) return blocked;
+
+  const tooLarge = bodyTooLarge(req);
+  if (tooLarge) return tooLarge;
+
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    return jsonError(400, 'invalid JSON');
+  }
+  const validated = validateMeta(raw);
+  if (!validated.ok) return validated.res;
+  const { wantedId, ctSize, expiryDays, salt, manifest } = validated.meta;
+
+  const auth = await authorizeAndCheckId(req, env, validated.meta, ctx);
+  if (!auth.ok) return auth.res;
+  const { tierName } = auth;
+
   const id = typeof wantedId === 'string' ? wantedId : await newId(env.KV_METADATA);
   const r2Key = `d${expiryDays}/${id}/${hex(randomBytes(8))}`;
-  const { uploadId } = await env.R2_BUCKET.createMultipartUpload(r2Key);
   const partCount = partCountFor(ctSize);
   const ownerSecret = newOwnerSecret();
+  const [{ uploadId }, ownerHash] = await Promise.all([
+    env.R2_BUCKET.createMultipartUpload(r2Key),
+    hashSecret(ownerSecret),
+  ]);
   const record: FileRecord = {
     status: 'uploading',
     r2Key,
@@ -133,17 +194,86 @@ export async function handleInit(req: Request, env: Env): Promise<Response> {
     partCount,
     salt,
     manifest,
-    ownerHash: await hashSecret(ownerSecret),
+    ownerHash,
     tier: tierName,
     expiryDays,
     createdAt: new Date().toISOString(),
   };
-  await env.KV_METADATA.put(id, JSON.stringify(record), { expirationTtl: UPLOAD_TTL_S });
-  const uploadToken = await signUploadToken(
-    { id, r2Key, uploadId, ctSize, partCount, exp: Math.floor(Date.now() / 1000) + UPLOAD_TTL_S },
-    env.UPLOAD_TOKEN_KEY,
-  );
+  const [, uploadToken] = await Promise.all([
+    env.KV_METADATA.put(id, JSON.stringify(record), { expirationTtl: UPLOAD_TTL_S }),
+    signUploadToken(
+      { id, r2Key, uploadId, ctSize, partCount, exp: Math.floor(Date.now() / 1000) + UPLOAD_TTL_S },
+      env.UPLOAD_TOKEN_KEY,
+    ),
+  ]);
   return Response.json({ id, ownerSecret, uploadToken, partSize: PART_SIZE, partCount });
+}
+
+export async function handleSingleUpload(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+  const blocked = await checkUploadEntry(req, env);
+  if (blocked) return blocked;
+
+  const metaHeader = req.headers.get('X-Odin-Meta');
+  if (!metaHeader || metaHeader.length > MAX_SINGLE_META_HEADER || !B64URL_PADDED.test(metaHeader)) {
+    return jsonError(400, 'invalid X-Odin-Meta');
+  }
+  let raw: unknown;
+  try {
+    const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(fromB64url(metaHeader));
+    raw = JSON.parse(decoded);
+  } catch {
+    return jsonError(400, 'invalid X-Odin-Meta');
+  }
+
+  const validated = validateMeta(raw, PART_SIZE);
+  if (!validated.ok) return validated.res;
+  const { wantedId, ctSize, expiryDays, salt, manifest } = validated.meta;
+
+  const cl = req.headers.get('Content-Length');
+  if (cl === null) return jsonError(411, 'Content-Length required');
+  if (!/^\d+$/.test(cl) || Number(cl) !== ctSize || !req.body) {
+    return jsonError(400, `body must be exactly ${ctSize} bytes`);
+  }
+
+  const auth = await authorizeAndCheckId(req, env, validated.meta, ctx);
+  if (!auth.ok) return auth.res;
+  const { tierName } = auth;
+
+  const id = typeof wantedId === 'string' ? wantedId : await newId(env.KV_METADATA);
+  const r2Key = `d${expiryDays}/${id}/${hex(randomBytes(8))}`;
+  const ownerSecret = newOwnerSecret();
+
+  let obj: R2Object | null;
+  let ownerHash: string;
+  try {
+    [obj, ownerHash] = await Promise.all([env.R2_BUCKET.put(r2Key, req.body), hashSecret(ownerSecret)]);
+  } catch (err) {
+    const code = r2ErrorCode(err);
+    if (code !== null && R2_CLIENT_ERRORS.has(code)) return jsonError(400, 'upload failed');
+    return unavailable('upload failed, try again');
+  }
+  if (!obj || obj.size !== ctSize) {
+    if (obj) await env.R2_BUCKET.delete(r2Key).catch(() => {});
+    return jsonError(422, `stored ${obj?.size ?? 0} bytes, expected ${ctSize}`);
+  }
+
+  const expiration = Math.floor(Date.now() / 1000) + expiryDays * 86400;
+  const done: FileRecord = {
+    status: 'complete',
+    r2Key,
+    uploadId: '',
+    ctSize,
+    partCount: 1,
+    salt,
+    manifest,
+    ownerHash,
+    tier: tierName,
+    expiryDays,
+    createdAt: new Date().toISOString(),
+    expiresAt: new Date(expiration * 1000).toISOString(),
+  };
+  await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
+  return Response.json({ id, ownerSecret, expiresAt: done.expiresAt });
 }
 
 export async function handlePart(req: Request, env: Env, id: string, nStr: string): Promise<Response> {
@@ -187,9 +317,18 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
   const tooLarge = bodyTooLarge(req);
   if (tooLarge) return tooLarge;
 
+  const [jsonRes, rec] = await Promise.all([
+    req.json().then(
+      (value) => ({ ok: true as const, value }),
+      () => ({ ok: false as const }),
+    ),
+    env.KV_METADATA.get<FileRecord>(id, 'json'),
+  ]);
+
   let parts: R2UploadedPart[];
   try {
-    const body = (await req.json()) as { parts?: { n?: unknown; etag?: unknown }[] };
+    if (!jsonRes.ok) throw new Error();
+    const body = jsonRes.value as { parts?: { n?: unknown; etag?: unknown }[] };
     if (!Array.isArray(body?.parts) || body.parts.length === 0) throw new Error();
     parts = body.parts.map(p => {
       if (!Number.isInteger(p?.n) || typeof p?.etag !== 'string' || p.etag.length === 0 || p.etag.length > 256) {
@@ -206,35 +345,30 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
     return jsonError(400, 'parts must be 1..partCount in order');
   }
 
-  const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
   if (!rec || rec.uploadId !== claims.uploadId) return jsonError(404, 'not found');
   if (rec.status === 'complete') return Response.json({ id, expiresAt: rec.expiresAt });
 
   let completedNow = false;
-  const initial = await r2Head(env.R2_BUCKET, rec.r2Key);
-  if (!initial.ok) return unavailable('could not complete upload, try again');
-  let obj = initial.obj;
-  if (!obj) {
-    try {
-      obj = await env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).complete(parts);
-      completedNow = true;
-    } catch (err) {
-      const raced = await r2Head(env.R2_BUCKET, rec.r2Key);
-      obj = raced.ok ? raced.obj : null;
-      if (!obj) {
-        const latest = await env.KV_METADATA.get<FileRecord>(id, 'json').catch(() => undefined);
-        if (latest === null || (latest !== undefined && latest.uploadId !== claims.uploadId)) {
-          return jsonError(404, 'not found');
-        }
-        if (latest !== undefined && latest.status === 'complete') {
-          return Response.json({ id, expiresAt: latest.expiresAt });
-        }
-        if (!raced.ok) return unavailable('could not complete upload, try again');
-        const code = r2ErrorCode(err);
-        if (code === 10024) return jsonError(404, 'not found');
-        if (code !== null && R2_CLIENT_ERRORS.has(code)) return jsonError(400, 'could not complete upload');
-        return unavailable('could not complete upload, try again');
+  let obj: R2Object | null = null;
+  try {
+    obj = await env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).complete(parts);
+    completedNow = true;
+  } catch (err) {
+    const raced = await r2Head(env.R2_BUCKET, rec.r2Key);
+    obj = raced.ok ? raced.obj : null;
+    if (!obj) {
+      const latest = await env.KV_METADATA.get<FileRecord>(id, 'json').catch(() => undefined);
+      if (latest === null || (latest !== undefined && latest.uploadId !== claims.uploadId)) {
+        return jsonError(404, 'not found');
       }
+      if (latest !== undefined && latest.status === 'complete') {
+        return Response.json({ id, expiresAt: latest.expiresAt });
+      }
+      if (!raced.ok) return unavailable('could not complete upload, try again');
+      const code = r2ErrorCode(err);
+      if (code === 10024) return jsonError(404, 'not found');
+      if (code !== null && R2_CLIENT_ERRORS.has(code)) return jsonError(400, 'could not complete upload');
+      return unavailable('could not complete upload, try again');
     }
   }
   if (obj.size !== rec.ctSize) {
@@ -272,9 +406,13 @@ export async function handleDelete(req: Request, env: Env, id: string): Promise<
   if (!(await secretMatches(bearer(req), rec.ownerHash))) return jsonError(403, 'invalid owner secret');
 
   if (rec.status === 'uploading') {
-    await env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).abort().catch(() => {});
+    await Promise.all([
+      env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).abort().catch(() => {}),
+      env.R2_BUCKET.delete(rec.r2Key),
+    ]);
+  } else {
+    await env.R2_BUCKET.delete(rec.r2Key);
   }
-  await env.R2_BUCKET.delete(rec.r2Key);
   await env.KV_METADATA.delete(id);
   return new Response(null, { status: 204 });
 }

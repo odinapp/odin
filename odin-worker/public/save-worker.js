@@ -10,7 +10,19 @@
 //
 // Messages in:  {probe: true} | {id, key, ctSize, plainSize, file}
 // Messages out: {ready: bool} | {done: bytes} | {saved: true} | {error, name, status?}
-import { decryptStream } from './odin-v3.js';
+import { decryptStream, PARALLEL_MIN_BYTES, PARALLEL_STREAMS, planRanges } from './odin-v3.js';
+
+const PROGRESS_MS = 60;
+
+function nowMs() {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function rangeMatches(res, r, ctSize) {
+  if (res.status !== 206) return false;
+  const cr = res.headers?.get?.('Content-Range');
+  return !cr || cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
+}
 
 onmessage = async ({ data }) => {
   if (data.probe) {
@@ -28,29 +40,139 @@ onmessage = async ({ data }) => {
     const handle = await dir.getFileHandle(data.file, { create: true });
     access = await handle.createSyncAccessHandle();
     await access.truncate(0);
-    let res;
-    try {
-      res = await fetch(`/api/v3/files/${data.id}/payload`, { cache: 'no-store' });
-    } catch {
-      throw Object.assign(new Error('network'), { name: 'NetworkError' });
-    }
-    if (!res.ok || !res.body) {
-      await res.body?.cancel().catch(() => {});
-      postMessage({ error: 'http', status: res.status });
-      return;
-    }
-    let at = 0;
-    await res.body.pipeThrough(decryptStream({ payload: data.key }, { ctSize: data.ctSize, plainSize: data.plainSize })).pipeTo(
-      new WritableStream({
-        async write(chunk) {
+
+    let totalDone = 0;
+    let lastReportAt = -Infinity;
+    let lastReportDone = -1;
+    const reportProgress = (force = false) => {
+      const now = nowMs();
+      if (force || now - lastReportAt >= PROGRESS_MS || totalDone >= data.plainSize) {
+        if (totalDone !== lastReportDone) {
+          lastReportAt = now;
+          lastReportDone = totalDone;
+          postMessage({ done: totalDone });
+        }
+      }
+    };
+
+    const runSingle = async (initialRes) => {
+      let res = initialRes;
+      if (!res) {
+        try {
+          res = await fetch(`/api/v3/files/${data.id}/payload`, { cache: 'no-store' });
+        } catch {
+          throw Object.assign(new Error('network'), { name: 'NetworkError' });
+        }
+      }
+      if (!res.ok || !res.body) {
+        await res.body?.cancel().catch(() => {});
+        postMessage({ error: 'http', status: res.status });
+        return false;
+      }
+      let at = 0;
+      await res.body.pipeThrough(decryptStream({ payload: data.key }, { ctSize: data.ctSize, plainSize: data.plainSize })).pipeTo(
+        new WritableStream({
+          async write(chunk) {
+            const n = await access.write(chunk, { at });
+            // A full disk can write part of a chunk without throwing. Going on would save a damaged file.
+            if (n !== chunk.byteLength) throw Object.assign(new Error('short write'), { name: 'QuotaExceededError' });
+            at += n;
+            totalDone = at;
+            reportProgress();
+          },
+        }),
+      );
+      reportProgress(true);
+      return true;
+    };
+
+    const runParallel = async () => {
+      const ranges = planRanges(data.ctSize, data.plainSize, PARALLEL_STREAMS);
+      const ac = new AbortController();
+      const settled = await Promise.allSettled(
+        ranges.map((r) =>
+          fetch(`/api/v3/files/${data.id}/payload`, {
+            cache: 'no-store',
+            headers: { Range: `bytes=${r.byteStart}-${r.byteEnd}` },
+            signal: ac.signal,
+          }),
+        ),
+      );
+      const responses = [];
+      for (const s of settled) {
+        if (s.status === 'fulfilled') responses.push(s.value);
+      }
+      if (responses.length !== ranges.length) {
+        ac.abort();
+        await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+        throw Object.assign(new Error('network'), { name: 'NetworkError' });
+      }
+      const failed = responses.find((res) => !res.ok || !res.body);
+      if (failed) {
+        ac.abort();
+        await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+        postMessage({ error: 'http', status: failed.status });
+        return false;
+      }
+      if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], data.ctSize))) {
+        if (responses[0].status === 200 && responses[0].body) {
+          await Promise.all(responses.slice(1).map((res) => res.body?.cancel().catch(() => {})));
+          return runSingle(responses[0]);
+        }
+        ac.abort();
+        await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+        return runSingle(null);
+      }
+
+      // Serialize handle writes (Safari < 16.4 has async access handles) while fetches and WebCrypto run concurrently.
+      let writeChain = Promise.resolve();
+      const writeAt = (chunk, at) => {
+        const job = writeChain.then(async () => {
+          if (ac.signal.aborted) return;
           const n = await access.write(chunk, { at });
-          // A full disk can write part of a chunk without throwing. Going on would save a damaged file.
           if (n !== chunk.byteLength) throw Object.assign(new Error('short write'), { name: 'QuotaExceededError' });
-          at += n;
-          postMessage({ done: at });
-        },
-      }),
-    );
+          totalDone += n;
+          reportProgress();
+        });
+        writeChain = job.catch(() => {});
+        return job;
+      };
+
+      try {
+        await Promise.all(
+          ranges.map((r, idx) => {
+            let offset = r.plainOffset;
+            return responses[idx].body
+              .pipeThrough(
+                decryptStream(
+                  { payload: data.key },
+                  { ctSize: data.ctSize, plainSize: data.plainSize, startChunk: r.startChunk, endChunk: r.endChunk },
+                ),
+              )
+              .pipeTo(
+                new WritableStream({
+                  write(chunk) {
+                    const at = offset;
+                    offset += chunk.byteLength;
+                    return writeAt(chunk, at);
+                  },
+                }),
+                { signal: ac.signal },
+              );
+          }),
+        );
+        await writeChain;
+        reportProgress(true);
+        return true;
+      } catch (e) {
+        ac.abort();
+        await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+        throw e;
+      }
+    };
+
+    const ok = data.ctSize >= PARALLEL_MIN_BYTES ? await runParallel() : await runSingle(null);
+    if (!ok) return;
     await access.flush();
     // Close before reporting: the page reads the file next, and terminates this worker.
     await access.close();

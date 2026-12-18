@@ -6,6 +6,7 @@ import {
   PART_SIZE,
   MANIFEST_CT_MAX,
   ctLen,
+  planRanges,
   parseShareCode,
   deriveKeys,
   openManifest,
@@ -51,7 +52,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-type Opts = { ctSize: number; plainSize: number; startChunk?: number };
+type Opts = { ctSize: number; plainSize: number; startChunk?: number; endChunk?: number; concurrency?: number };
 
 // Feeds `ct` in uneven pieces and returns the emitted chunks (rejects on stream error).
 async function run(k: typeof keys, ct: Uint8Array, opts: Opts, sizes = [7, CHUNK_CT + 3]) {
@@ -241,5 +242,77 @@ describe('startChunk resume', { timeout: 30000 }, () => {
 
   it('rejects an out-of-range startChunk', () => {
     expect(() => decryptStream(keys, { ctSize: 16, plainSize: 0, startChunk: 1 })).toThrow();
+  });
+
+  it('supports bounded [startChunk, endChunk) ranges and planRanges for 4-way parallel decrypt', async () => {
+    const size = 16 * CHUNK_PT + 1234; // 17 chunks (last chunk short)
+    const plain = plaintext(size);
+    const ct = await encrypt(keys.payload, plain);
+    const ranges = planRanges(ct.length, size, 4);
+    expect(ranges).toHaveLength(4);
+    expect(ranges[0].byteStart).toBe(0);
+    expect(ranges.at(-1)!.byteEnd).toBe(ct.length - 1);
+    for (let r = 1; r < ranges.length; r++) {
+      expect(ranges[r].startChunk).toBe(ranges[r - 1].endChunk);
+      expect(ranges[r].byteStart).toBe(ranges[r - 1].byteEnd + 1);
+    }
+
+    const decryptedParts = await Promise.all(
+      ranges.map((r) =>
+        run(keys, ct.subarray(r.byteStart, r.byteEnd + 1), {
+          ctSize: ct.length,
+          plainSize: size,
+          startChunk: r.startChunk,
+          endChunk: r.endChunk,
+        }),
+      ),
+    );
+    expect(await sha256(concat(decryptedParts.flat()))).toBe(await sha256(plain));
+
+    // Trailing byte or truncation inside a bounded range fails cleanly.
+    const r0 = ranges[0];
+    const r0Ct = ct.subarray(r0.byteStart, r0.byteEnd + 1);
+    await expect(
+      run(keys, concat([r0Ct, new Uint8Array(1)]), {
+        ctSize: ct.length,
+        plainSize: size,
+        startChunk: r0.startChunk,
+        endChunk: r0.endChunk,
+      }),
+    ).rejects.toThrow(/Trailing/);
+    await expect(
+      run(keys, r0Ct.subarray(0, r0Ct.length - 1), {
+        ctSize: ct.length,
+        plainSize: size,
+        startChunk: r0.startChunk,
+        endChunk: r0.endChunk,
+      }),
+    ).rejects.toThrow(/truncated/);
+    expect(() => decryptStream(keys, { ctSize: ct.length, plainSize: size, startChunk: 4, endChunk: 4 })).toThrow(RangeError);
+    expect(() => decryptStream(keys, { ctSize: ct.length, plainSize: size, startChunk: 0, endChunk: 18 })).toThrow(RangeError);
+  });
+
+  it('pipelined decryptStream (>6 chunks) preserves exact chunk ordering and auth failure cutoff', async () => {
+    const size = 14 * CHUNK_PT + 77; // 15 chunks
+    const plain = plaintext(size);
+    const ct = await encrypt(keys.payload, plain);
+    const ok = await run(keys, ct, { ctSize: ct.length, plainSize: size }, [65536]);
+    expect(await sha256(concat(ok))).toBe(await sha256(plain));
+
+    // Swapped chunks 0 and 1 emit 0 chunks even when 6 chunks are pipelined in flight.
+    const swapped = ct.slice();
+    const c0 = swapped.slice(0, CHUNK_CT);
+    swapped.copyWithin(0, CHUNK_CT, 2 * CHUNK_CT);
+    swapped.set(c0, CHUNK_CT);
+    const err0 = await run(keys, swapped, { ctSize: ct.length, plainSize: size }, [CHUNK_CT]).catch((e) => e);
+    expect(err0.message).toMatch(/authentication/);
+    expect(err0.emitted).toBe(0);
+
+    // Flipped tag on chunk 10 emits chunks 0..9 and stops before chunk 10.
+    const bad10 = ct.slice();
+    bad10[11 * CHUNK_CT - 1] ^= 1;
+    const err10 = await run(keys, bad10, { ctSize: ct.length, plainSize: size }, [CHUNK_CT]).catch((e) => e);
+    expect(err10.message).toMatch(/authentication/);
+    expect(err10.emitted).toBe(10);
   });
 });

@@ -9,5 +9,11 @@ export function minAppVersion(env: Env): string | null {
 }
 
 export function handleConfig(env: Env): Response {
-  return Response.json({ tiers: TIERS, chunkSize: CHUNK_PT, partSize: PART_SIZE, minAppVersion: minAppVersion(env) });
+  return Response.json({
+    tiers: TIERS,
+    chunkSize: CHUNK_PT,
+    partSize: PART_SIZE,
+    singleUploadMaxBytes: PART_SIZE,
+    minAppVersion: minAppVersion(env),
+  });
 }
