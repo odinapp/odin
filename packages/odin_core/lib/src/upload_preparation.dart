@@ -5,6 +5,9 @@ import 'package:archive/archive_io.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:path/path.dart' as p;
 
+import 'crypto_pool.dart';
+import 'virtual_zip.dart';
+
 /// Prefix for per-upload private temp directories created by [prepareSource].
 const tempZipDirPrefix = 'odin-upload-';
 
@@ -46,18 +49,38 @@ typedef PreparedSource = ({
   String summary,
 });
 
-/// A single file is used in place. Several inputs, or any folder, are zipped
-/// with STORE (no compression) into [tempDirectory]: the content is streamed,
-/// never buffered whole.
-///
-/// [cancelToken] is checked between files; a cancel throws its error and
-/// removes the partial zip. ponytail: one huge file inside a folder is zipped
-/// to the end before the cancel lands.
-Future<PreparedSource> prepareSource(
-  List<String> inputPaths, {
-  Directory? tempDirectory,
+/// A prepared upload source backed either by a single file in place
+/// (`virtualZip == null`) or by a zero-copy [VirtualZipLayout] for multi-file
+/// and folder uploads (`virtualZip != null`, zero temp disk writes).
+typedef PreparedVirtualSource = ({
+  String path,
+  VirtualZipLayout? virtualZip,
+  int size,
+  int mtimeMs,
+  Map<String, Object?> manifest,
+  String summary,
+});
+
+const int _statBatchSize = 64;
+
+typedef _CollectedEntry = ({
+  File file,
+  String archiveName,
+  int size,
+  int mtimeMs,
+});
+
+typedef _CollectedInputs = ({
+  List<_CollectedEntry> entries,
+  List<Map<String, Object?>> files,
+  bool single,
+  String summary,
+});
+
+Future<_CollectedInputs> _collectInputs(
+  List<String> inputPaths,
   CancelToken? cancelToken,
-}) async {
+) async {
   if (inputPaths.isEmpty) {
     throw ArgumentError.value(inputPaths, 'inputPaths', 'Must not be empty.');
   }
@@ -65,10 +88,12 @@ Future<PreparedSource> prepareSource(
     if (cancelToken?.cancelError case final e?) throw e;
   }
 
-  final entries = <(File, String)>[];
+  final rawEntries = <(File, String)>[];
   void checkCount() {
     checkCancel();
-    if (entries.length > maxShareEntries) throw const TooManyFilesException();
+    if (rawEntries.length > maxShareEntries) {
+      throw const TooManyFilesException();
+    }
   }
 
   final usedTop = <String>{};
@@ -81,7 +106,7 @@ Future<PreparedSource> prepareSource(
         final name = inputPaths.length > 1
             ? _uniqueName(base, usedTop, isDirectory: false)
             : base;
-        entries.add((File(path), name));
+        rawEntries.add((File(path), name));
         checkCount();
       case FileSystemEntityType.directory:
         single = false;
@@ -95,7 +120,7 @@ Future<PreparedSource> prepareSource(
         ).list(recursive: true, followLinks: false)) {
           if (e is! File) continue;
           final rel = p.split(p.relative(e.path, from: path));
-          entries.add((e, p.posix.joinAll([...root, ...rel])));
+          rawEntries.add((e, p.posix.joinAll([...root, ...rel])));
           checkCount();
         }
       case FileSystemEntityType.notFound:
@@ -104,33 +129,68 @@ Future<PreparedSource> prepareSource(
         throw FileSystemException('Unsupported input path type', path);
     }
   }
-  if (entries.isEmpty) throw const EmptyFolderException();
+  if (rawEntries.isEmpty) throw const EmptyFolderException();
 
+  final entries = <_CollectedEntry>[];
   final files = <Map<String, Object?>>[];
-  FileStat? singleStat;
-  for (final (f, name) in entries) {
-    final stat = await f.stat();
-    if (stat.type != FileSystemEntityType.file) {
-      throw FileSystemException('Input path not found', f.path);
+  for (var start = 0; start < rawEntries.length; start += _statBatchSize) {
+    checkCancel();
+    final end = min(start + _statBatchSize, rawEntries.length);
+    final stats = await Future.wait<FileStat>(<Future<FileStat>>[
+      for (var i = start; i < end; i++) rawEntries[i].$1.stat(),
+    ]);
+    for (var i = 0; i < stats.length; i++) {
+      final (f, name) = rawEntries[start + i];
+      final stat = stats[i];
+      if (stat.type != FileSystemEntityType.file) {
+        throw FileSystemException('Input path not found', f.path);
+      }
+      entries.add((
+        file: f,
+        archiveName: name,
+        size: stat.size,
+        mtimeMs: stat.modified.millisecondsSinceEpoch,
+      ));
+      files.add({'path': name, 'size': stat.size});
     }
-    if (single) singleStat = stat;
-    files.add({'path': name, 'size': stat.size});
   }
+
   final summary = inputPaths.length == 1
       ? _inputName(inputPaths.first)
       : '${inputPaths.length} files';
 
+  return (entries: entries, files: files, single: single, summary: summary);
+}
+
+/// A single file is used in place. Several inputs, or any folder, are zipped
+/// with STORE (no compression) into [tempDirectory]: the content is streamed,
+/// never buffered whole.
+///
+/// [cancelToken] is checked between files; a cancel throws its error and
+/// removes the partial zip. ponytail: one huge file inside a folder is zipped
+/// to the end before the cancel lands.
+Future<PreparedSource> prepareSource(
+  List<String> inputPaths, {
+  Directory? tempDirectory,
+  CancelToken? cancelToken,
+}) async {
+  void checkCancel() {
+    if (cancelToken?.cancelError case final e?) throw e;
+  }
+
+  final collected = await _collectInputs(inputPaths, cancelToken);
+  final (:entries, :files, :single, :summary) = collected;
+
   if (single) {
-    final (file, name) = entries.single;
-    final stat = singleStat!;
+    final entry = entries.single;
     return (
-      path: file.path,
+      path: entry.file.path,
       isTempZip: false,
-      size: stat.size,
-      mtimeMs: stat.modified.millisecondsSinceEpoch,
+      size: entry.size,
+      mtimeMs: entry.mtimeMs,
       manifest: {
-        'name': name,
-        'size': stat.size,
+        'name': entry.archiveName,
+        'size': entry.size,
         'zipped': false,
         'fileCount': 1,
         'files': files,
@@ -153,15 +213,14 @@ Future<PreparedSource> prepareSource(
   try {
     output = OutputFileStream(zipPath);
     final encoder = ZipFileEncoder()..createWithStream(output);
-    for (final (file, name) in entries) {
+    for (final entry in entries) {
       checkCancel();
-      final input = InputFileStream(file.path);
+      final input = InputFileStream(entry.file.path);
       try {
         encoder.addArchiveFile(
-          ArchiveFile.stream(name, input)
+          ArchiveFile.stream(entry.archiveName, input)
             ..compression = CompressionType.none
-            ..lastModTime =
-                (await file.lastModified()).millisecondsSinceEpoch ~/ 1000,
+            ..lastModTime = entry.mtimeMs ~/ 1000,
         );
       } finally {
         await input.close();
@@ -188,6 +247,68 @@ Future<PreparedSource> prepareSource(
     manifest: {
       'name': onlyDir ? '$summary.zip' : 'Odin files.zip',
       'size': zipStat.size,
+      'zipped': true,
+      'fileCount': files.length,
+      'files': files,
+    },
+    summary: summary,
+  );
+}
+
+/// Zero-copy counterpart to [prepareSource].
+///
+/// A single file is used in place (`virtualZip == null`). Several inputs, or
+/// any folder, are described as a deterministic STORE [VirtualZipLayout] via
+/// [buildVirtualZip] with zero temporary disk writes.
+Future<PreparedVirtualSource> prepareVirtualSource(
+  List<String> inputPaths, {
+  CryptoPool? pool,
+  CancelToken? cancelToken,
+}) async {
+  final collected = await _collectInputs(inputPaths, cancelToken);
+  final (:entries, :files, :single, :summary) = collected;
+
+  if (single) {
+    final entry = entries.single;
+    return (
+      path: entry.file.path,
+      virtualZip: null,
+      size: entry.size,
+      mtimeMs: entry.mtimeMs,
+      manifest: {
+        'name': entry.archiveName,
+        'size': entry.size,
+        'zipped': false,
+        'fileCount': 1,
+        'files': files,
+      },
+      summary: summary,
+    );
+  }
+
+  final layout = await buildVirtualZip(
+    <({String sourcePath, String archiveName, int size, int mtimeMs})>[
+      for (final e in entries)
+        (
+          sourcePath: p.normalize(p.absolute(e.file.path)),
+          archiveName: e.archiveName,
+          size: e.size,
+          mtimeMs: e.mtimeMs,
+        ),
+    ],
+    pool: pool,
+    cancelToken: cancelToken,
+  );
+
+  final onlyDir = inputPaths.length == 1;
+  return (
+    path: '',
+    virtualZip: layout,
+    size: layout.totalSize,
+    mtimeMs: 0,
+    manifest: {
+      'name': onlyDir ? '$summary.zip' : 'Odin files.zip',
+      'size': layout.totalSize,
       'zipped': true,
       'fileCount': files.length,
       'files': files,
