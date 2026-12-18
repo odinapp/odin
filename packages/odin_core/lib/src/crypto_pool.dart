@@ -55,7 +55,7 @@ final class _PendingOp {
 /// [close] when the owning repository or transfer session finishes so no
 /// `ReceivePort` keeps the Dart event loop alive on exit.
 final class CryptoPool {
-  CryptoPool({int? workers})
+  CryptoPool({int? workers, this.idleTimeout = const Duration(seconds: 45)})
     : workerCount = _clampWorkers(workers ?? _defaultWorkers());
 
   static int _defaultWorkers() {
@@ -71,14 +71,59 @@ final class CryptoPool {
   /// Maximum number of persistent worker isolates in this pool.
   final int workerCount;
 
+  /// How long idle worker isolates stay alive before spinning down to reclaim
+  /// RAM (re-spawning lazily on the next request). `null` disables auto-spindown.
+  final Duration? idleTimeout;
+
   ReceivePort? _receivePort;
   final List<_WorkerSlot> _workers = <_WorkerSlot>[];
   final List<Future<_WorkerSlot?>> _spawning = <Future<_WorkerSlot?>>[];
   final Map<int, _PendingOp> _pending = <int, _PendingOp>{};
+  Timer? _idleTimer;
+  int _activeOps = 0;
   int _nextId = 1;
   bool _closed = false;
 
   bool get isClosed => _closed;
+
+  /// Current number of live worker isolates in the pool.
+  int get activeWorkerCount => _workers.length;
+
+  void _cancelIdleTimer() {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+  }
+
+  void _maybeScheduleIdleSpindown() {
+    if (_closed ||
+        _activeOps > 0 ||
+        _pending.isNotEmpty ||
+        _spawning.isNotEmpty ||
+        _workers.isEmpty) {
+      return;
+    }
+    final timeout = idleTimeout;
+    if (timeout == null) return;
+    _idleTimer?.cancel();
+    _idleTimer = Timer(timeout, _spinDownIdleWorkers);
+  }
+
+  void _spinDownIdleWorkers() {
+    _idleTimer = null;
+    if (_closed ||
+        _activeOps > 0 ||
+        _pending.isNotEmpty ||
+        _spawning.isNotEmpty ||
+        _workers.isEmpty) {
+      return;
+    }
+    for (final w in _workers) {
+      w.sendPort.send(null);
+    }
+    _workers.clear();
+    _receivePort?.close();
+    _receivePort = null;
+  }
 
   void _ensureOpen() {
     if (_closed) {
@@ -188,14 +233,22 @@ final class CryptoPool {
   }
 
   Future<Object?> _dispatch(List<Object?> Function(int id) buildRequest) async {
-    final slot = await _acquireWorker();
     _ensureOpen();
-    final id = _nextId++;
-    final completer = Completer<Object?>();
-    slot.inFlight++;
-    _pending[id] = _PendingOp(completer, slot);
-    slot.sendPort.send(buildRequest(id));
-    return completer.future;
+    _cancelIdleTimer();
+    _activeOps++;
+    try {
+      final slot = await _acquireWorker();
+      _ensureOpen();
+      final id = _nextId++;
+      final completer = Completer<Object?>();
+      slot.inFlight++;
+      _pending[id] = _PendingOp(completer, slot);
+      slot.sendPort.send(buildRequest(id));
+      return await completer.future;
+    } finally {
+      _activeOps--;
+      _maybeScheduleIdleSpindown();
+    }
   }
 
   /// Seals a single Odin v3 chunk (`chunkIndex`, `isLast`), returning
@@ -385,6 +438,7 @@ final class CryptoPool {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _cancelIdleTimer();
 
     for (final w in _workers) {
       w.sendPort.send(null);
@@ -468,7 +522,14 @@ void _workerMain(List<Object> init) {
           final nonce = _buildNonce(chunkIndex, isLast);
           final Uint8List plain;
           if (isNativeCryptoAvailable) {
-            plain = nativeOpenChunk(key, nonce, ct, chunkIndex: chunkIndex);
+            nativeOpenChunkInto(
+              key,
+              nonce,
+              ct,
+              ct.length,
+              chunkIndex: chunkIndex,
+            );
+            plain = Uint8List.sublistView(ct, 0, ct.length - _tagLen);
           } else {
             if (ct.length < _tagLen) {
               throw V3AuthException('chunk $chunkIndex failed authentication');

@@ -279,6 +279,81 @@ void main() {
     });
 
     test(
+      'retries transient 503 on /single up to 3 attempts with backoff',
+      () async {
+        final content = _patternBytes(48 * 1024, 15);
+        final src = await writeFile('single_503.bin', content);
+
+        // Two 503s -> 3rd attempt succeeds.
+        sleeps.clear();
+        worker.log.clear();
+        worker.failSingle503Count = 2;
+        final up = _ok(
+          await repo.runUpload(_ok(await repo.prepareUpload([src.path]))),
+        );
+        expect(
+          worker.log.where((l) => l == 'POST /api/v3/uploads/single'),
+          hasLength(3),
+        );
+        expect(sleeps, hasLength(2));
+        final down = _ok(await repo.download(up.code, outDir('single_503')));
+        expect(File(down.path).readAsBytesSync(), content);
+
+        // Three consecutive 503s -> exhausts 3 attempts and returns Failure.
+        sleeps.clear();
+        worker.log.clear();
+        worker.failSingle503Count = 3;
+        final failRes = _err(
+          await repo.runUpload(_ok(await repo.prepareUpload([src.path]))),
+        );
+        expect(failRes.statusCode, 503);
+        expect(
+          worker.log.where((l) => l == 'POST /api/v3/uploads/single'),
+          hasLength(3),
+        );
+        expect(sleeps, hasLength(2));
+      },
+    );
+
+    test(
+      'multi-chunk VirtualZipLayout single-shot upload encrypts in parallel and extracts intact',
+      () async {
+        final aBytes = _patternBytes(1200 * 1024, 3);
+        final bBytes = _patternBytes(1300 * 1024, 7);
+        final cBytes = _patternBytes(900 * 1024, 11);
+        final fA = await writeFile('vzip_single/a.bin', aBytes);
+        final fB = await writeFile('vzip_single/b.bin', bBytes);
+        final fC = await writeFile('vzip_single/c.bin', cBytes);
+
+        final job = _ok(await repo.prepareUpload([fA.path, fB.path, fC.path]));
+        expect(job.virtualZip, isNotNull);
+        expect(job.partCount, 1);
+        expect(job.sourceSize, greaterThan(chunkPt));
+
+        final up = _ok(await repo.runUpload(job));
+        expect(
+          worker.log.where((l) => l == 'POST /api/v3/uploads/single'),
+          hasLength(1),
+        );
+
+        final down = _ok(await repo.download(up.code, outDir('vzip_single')));
+        expect(down.extracted, isTrue);
+        expect(
+          File(p.join(down.path, 'a.bin')).readAsBytesSync(),
+          equals(aBytes),
+        );
+        expect(
+          File(p.join(down.path, 'b.bin')).readAsBytesSync(),
+          equals(bBytes),
+        );
+        expect(
+          File(p.join(down.path, 'c.bin')).readAsBytesSync(),
+          equals(cBytes),
+        );
+      },
+    );
+
+    test(
       'injected custom Dio returning 404 on /single falls back cleanly',
       () async {
         final paths = <String>[];
@@ -372,6 +447,42 @@ void main() {
         expect(worker.log, contains('DELETE /api/v3/uploads/${job.id}'));
         expect(worker.log.where((l) => l.endsWith('/complete')), isEmpty);
         expect(worker.records, isEmpty);
+      },
+    );
+
+    test(
+      'in-place same-length mtime change before part retry aborts instead of re-encrypting',
+      () async {
+        final content = _patternBytes(16 * _mib, 43);
+        final src = await writeFile('mut_same_len.bin', content);
+        final job = _ok(await repo.prepareUpload([src.path]));
+        expect(job.partCount, 2);
+
+        worker.failPart503Count = 1;
+        // Mutate same length + bump mtime while backoff sleeps before retry.
+        final origMtime = src.lastModifiedSync();
+        var touched = false;
+        final retryRepo = OdinRepositoryImpl(
+          config: configFor(worker.baseUri),
+          sleep: (d) async {
+            sleeps.add(d);
+            if (!touched) {
+              touched = true;
+              final mutated = Uint8List.fromList(content);
+              mutated[0] ^= 0xff;
+              src.writeAsBytesSync(mutated);
+              src.setLastModifiedSync(
+                origMtime.add(const Duration(seconds: 5)),
+              );
+            }
+          },
+        );
+        addTearDown(retryRepo.close);
+
+        final f = _err(await retryRepo.runUpload(job));
+        expect(f.reason, OdinFailureReason.sourceChanged);
+        expect(worker.log, contains('DELETE /api/v3/uploads/${job.id}'));
+        expect(worker.log.where((l) => l.endsWith('/complete')), isEmpty);
       },
     );
   });
@@ -550,6 +661,114 @@ void main() {
       repo.close();
       await repo.prewarmConnection(); // safe no-op after close()
     });
+
+    test(
+      'gzipped JSON responses (Cloudflare Edge / wrangler dev) succeed for config, single-shot, multipart, and download',
+      () async {
+        worker.gzipJson = true;
+
+        // 1. GET /api/v3/config
+        worker.minAppVersion = '1.0.0';
+        final cfg = _ok(await repo.getConfig());
+        expect(cfg.minAppVersion, '1.0.0');
+
+        // 2. Single-shot upload (<= 8 MiB) + fetchInfo + download
+        final smallBytes = _patternBytes(128 * 1024, 101);
+        final smallFile = await writeFile('gz_small.bin', smallBytes);
+        final smallUp = _ok(
+          await repo.runUpload(_ok(await repo.prepareUpload([smallFile.path]))),
+        );
+        expect(
+          worker.log.where((l) => l == 'POST /api/v3/uploads/single'),
+          hasLength(1),
+        );
+        final smallInfo = _ok(await repo.fetchInfo(smallUp.code));
+        expect(smallInfo.name, 'gz_small.bin');
+        final smallDown = _ok(
+          await repo.download(smallUp.code, outDir('gz_small')),
+        );
+        expect(File(smallDown.path).readAsBytesSync(), equals(smallBytes));
+
+        // 3. Multipart upload (> 8 MiB) + parallel download
+        final bigBytes = _patternBytes(16 * _mib + 7, 103);
+        final bigFile = await writeFile('gz_big.bin', bigBytes);
+        final bigUp = _ok(
+          await repo.runUpload(_ok(await repo.prepareUpload([bigFile.path]))),
+        );
+        expect(worker.partsPut(bigUp.code.id).toSet(), {1, 2, 3});
+        final bigDown = _ok(await repo.download(bigUp.code, outDir('gz_big')));
+        expect(File(bigDown.path).readAsBytesSync(), equals(bigBytes));
+
+        // 4. Delete
+        _ok(await repo.delete(smallUp.code.id, smallUp.ownerSecret));
+      },
+    );
+
+    test(
+      'corrupt or .tmp-only .odin-part.map resets to 0 instead of trusting sparse partLen',
+      () async {
+        final content = _patternBytes(24 * _mib, 111);
+        final src = await writeFile('corrupt_map.bin', content);
+        final up = _ok(
+          await repo.runUpload(_ok(await repo.prepareUpload([src.path]))),
+        );
+
+        // Case 1: corrupt .odin-part.map + 20 MiB zero-filled sparse .odin-part
+        final save1 = outDir('corrupt_map_1');
+        Directory(save1).createSync(recursive: true);
+        final part1 = File(
+          p.join(save1, 'corrupt_map.bin.${up.code.id}.odin-part'),
+        );
+        final map1 = File('${part1.path}.map');
+        // Write sparse/zero-filled file of 20 MiB (simulating crash after an
+        // out-of-order range wrote near offset 20 MiB).
+        part1.writeAsBytesSync(Uint8List(20 * _mib));
+        map1.writeAsBytesSync([0x4F, 0x44, 0x4D]); // truncated corrupt map
+
+        worker.ranges.clear();
+        final down1 = _ok(await repo.download(up.code, save1));
+        expect(
+          File(down1.path).readAsBytesSync(),
+          equals(content),
+          reason: 'corrupt map must never trust zero-filled sparse prefix',
+        );
+        // Must have requested chunk 0 (offset 0) and full ciphertext bytes.
+        var reqBytes1 = 0;
+        for (final r in worker.ranges) {
+          final m = RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(r ?? '')!;
+          final start = int.parse(m[1]!);
+          final end = m[2]!.isEmpty
+              ? ctLen(content.length) - 1
+              : int.parse(m[2]!);
+          reqBytes1 += end - start + 1;
+        }
+        expect(reqBytes1, ctLen(content.length));
+        expect(Directory(save1).listSync().map((e) => p.basename(e.path)), [
+          'corrupt_map.bin',
+        ]);
+
+        // Case 2: stray .odin-part.map.tmp without .map + 20 MiB zero-filled .odin-part
+        final save2 = outDir('corrupt_map_2');
+        Directory(save2).createSync(recursive: true);
+        final part2 = File(
+          p.join(save2, 'corrupt_map.bin.${up.code.id}.odin-part'),
+        );
+        final mapTmp2 = File('${part2.path}.map.tmp');
+        part2.writeAsBytesSync(Uint8List(20 * _mib));
+        mapTmp2.writeAsBytesSync([1, 2, 3, 4]);
+
+        worker.ranges.clear();
+        final down2 = _ok(await repo.download(up.code, save2));
+        expect(
+          File(down2.path).readAsBytesSync(),
+          equals(content),
+          reason: 'stray .map.tmp without .map must reset to 0',
+        );
+        expect(Directory(save2).listSync().map((e) => p.basename(e.path)), [
+          'corrupt_map.bin',
+        ]);
+      },
+    );
   });
 }
 

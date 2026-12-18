@@ -219,6 +219,13 @@ void _extractZipSync(String zipPath, String outDir, int maxBytes) {
       final cdNameBytes = Uint8List.sublistView(src, nameStart, nameEnd);
       final cdFilename = _decodeFilename(cdNameBytes);
 
+      final needUncomp64 = uncompSize == 0xffffffff;
+      final needComp64 = compSize == 0xffffffff;
+      final needLfh64 = lfhOffset == 0xffffffff;
+      var gotUncomp64 = !needUncomp64;
+      var gotComp64 = !needComp64;
+      var gotLfh64 = !needLfh64;
+
       // Parse ZIP64 extra field if present.
       if (extraLen >= 4) {
         var ep = nameEnd;
@@ -230,21 +237,30 @@ void _extractZipSync(String zipPath, String outDir, int maxBytes) {
           final blockEnd = min(ep + sz, extraEnd);
           if (id == _zip64ExtraTag) {
             var p64 = ep;
-            if (uncompSize == 0xffffffff && p64 + 8 <= blockEnd) {
+            if (needUncomp64) {
+              if (p64 + 8 > blockEnd) throw _badArchive();
               uncompSize = bd.getUint64(p64, Endian.little);
               p64 += 8;
+              gotUncomp64 = true;
             }
-            if (compSize == 0xffffffff && p64 + 8 <= blockEnd) {
+            if (needComp64) {
+              if (p64 + 8 > blockEnd) throw _badArchive();
               compSize = bd.getUint64(p64, Endian.little);
               p64 += 8;
+              gotComp64 = true;
             }
-            if (lfhOffset == 0xffffffff && p64 + 8 <= blockEnd) {
+            if (needLfh64) {
+              if (p64 + 8 > blockEnd) throw _badArchive();
               lfhOffset = bd.getUint64(p64, Endian.little);
               p64 += 8;
+              gotLfh64 = true;
             }
           }
           ep += sz;
         }
+      }
+      if (!gotUncomp64 || !gotComp64 || !gotLfh64) {
+        throw _badArchive();
       }
 
       if ((flags & 0x1) != 0) {

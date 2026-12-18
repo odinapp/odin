@@ -682,7 +682,7 @@ function makeProgress(onProgress, plainSize) {
 function rangeMatches(res, r, ctSize) {
   if (res.status !== 206) return false;
   const cr = res.headers?.get?.('Content-Range');
-  return !cr || cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
+  return cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
 }
 
 async function fetchRanges(id, ranges, ctSize, signal) {
@@ -720,14 +720,14 @@ async function fetchRanges(id, ranges, ctSize, signal) {
     throw userError(httpError(failed.status) ?? httpError(500));
   }
   if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], ctSize))) {
-    cleanup();
     if (responses[0].status === 200 && responses[0].body) {
       await Promise.all(responses.slice(1).map((res) => res.body?.cancel().catch(() => {})));
-      return { fallback: responses[0] };
+      return { fallback: responses[0], cleanup };
     }
     localCtrl.abort();
+    cleanup();
     await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
-    return { fallback: null };
+    return { fallback: null, cleanup };
   }
   return { responses, localCtrl, cleanup };
 }
@@ -774,7 +774,11 @@ export async function saveToBlob(s, onProgress, signal) {
     const fetched = await fetchRanges(s.id, ranges, s.info.ctSize, signal);
     if ('fallback' in fetched) {
       const parts = [];
-      await pipeSingleDecrypted(s, onProgress, signal, new WritableStream({ write: (c) => void parts.push(c) }), fetched.fallback);
+      try {
+        await pipeSingleDecrypted(s, onProgress, signal, new WritableStream({ write: (c) => void parts.push(c) }), fetched.fallback);
+      } finally {
+        fetched.cleanup();
+      }
       if (typeof document !== 'undefined') setStatus('Preparing your file…');
       return new Blob(parts, { type: 'application/octet-stream' });
     }
@@ -830,7 +834,11 @@ export async function pipeDecrypted(s, onProgress, signal, sink) {
   const ranges = planRanges(s.info.ctSize, s.manifest.size, PARALLEL_STREAMS);
   const fetched = await fetchRanges(s.id, ranges, s.info.ctSize, signal);
   if ('fallback' in fetched) {
-    return pipeSingleDecrypted(s, onProgress, signal, sink, fetched.fallback);
+    try {
+      return await pipeSingleDecrypted(s, onProgress, signal, sink, fetched.fallback);
+    } finally {
+      fetched.cleanup();
+    }
   }
   const { responses, localCtrl, cleanup } = fetched;
   const progress = makeProgress(onProgress, s.manifest.size);

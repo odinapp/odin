@@ -2370,6 +2370,7 @@ void main() {
             ),
           ),
           stallTimeout: const Duration(milliseconds: 300),
+          sleep: fakeSleep,
         );
         addTearDown(fastRepo.close);
 

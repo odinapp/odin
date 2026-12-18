@@ -272,7 +272,12 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
     createdAt: new Date().toISOString(),
     expiresAt: new Date(expiration * 1000).toISOString(),
   };
-  await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
+  try {
+    await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
+  } catch (err) {
+    await env.R2_BUCKET.delete(r2Key).catch(() => {});
+    throw err;
+  }
   return Response.json({ id, ownerSecret, expiresAt: done.expiresAt });
 }
 

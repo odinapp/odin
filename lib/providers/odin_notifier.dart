@@ -1404,7 +1404,7 @@ class OdinNotifier with ChangeNotifier {
       await sweepOldFiles(
         Directory(await getSaveDirectory()),
         recursive: false,
-        where: (f) => f.path.endsWith('.odin-part'),
+        where: _isPartSidecarFile,
       );
     } on Object catch (e) {
       logger.d('[OdinNotifier]: cache sweep failed: $e');
@@ -1624,10 +1624,22 @@ class OdinNotifier with ChangeNotifier {
   static int _spaceNeeded(core.FileInfo info) =>
       info.size * (info.zipped || (!kIsWeb && Platform.isAndroid) ? 2 : 1);
 
+  static bool _isPartSidecarFile(File f) {
+    final path = f.path;
+    return path.endsWith('.odin-part') ||
+        path.endsWith('.odin-part.map') ||
+        path.endsWith('.odin-part.map.tmp');
+  }
+
+  static bool _isPartSidecarForId(String path, String id) =>
+      path.endsWith('.$id.odin-part') ||
+      path.endsWith('.$id.odin-part.map') ||
+      path.endsWith('.$id.odin-part.map.tmp');
+
   static Future<void> _deletePartFiles(String saveDir, String id) async {
     try {
       await for (final e in Directory(saveDir).list(followLinks: false)) {
-        if (e is File && e.path.endsWith('.$id.odin-part')) {
+        if (e is File && _isPartSidecarForId(e.path, id)) {
           await e.delete().catchError((Object _) => e);
         }
       }

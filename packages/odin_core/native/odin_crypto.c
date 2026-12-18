@@ -1,11 +1,16 @@
+#define __STDC_WANT_LIB_EXT1__ 1
+
 #include "odin_crypto.h"
 
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #if defined(_MSC_VER)
 #include <intrin.h>
-#include <windows.h>
 #else
 #include <stdatomic.h>
 #endif
@@ -132,12 +137,38 @@ static inline uint32_t bswap32(uint32_t x) {
 }
 #endif
 
+/* NIST SP 800-38D max plaintext length for 96-bit IV: (2^32 - 2) * 16 bytes. */
+#define ODIN_AES_GCM_MAX_PLAIN_LEN 0xFFFFFFFE0ULL
+
+static inline int odin_gcm_plain_len_valid(size_t len) {
+  if (len > SIZE_MAX - 16u) return 0;
+#if SIZE_MAX > 0xFFFFFFFFULL
+  if ((uint64_t)len > ODIN_AES_GCM_MAX_PLAIN_LEN) return 0;
+#endif
+  return 1;
+}
+
 static void odin_secure_zero(void *ptr, size_t len) {
   if (ptr == NULL || len == 0) return;
 #if defined(_WIN32)
   SecureZeroMemory(ptr, len);
+#elif defined(__APPLE__)
+  (void)memset_s(ptr, len, 0, len);
+#elif defined(__GNUC__) || defined(__clang__)
+  memset(ptr, 0, len);
+  __asm__ __volatile__("" : : "r"(ptr) : "memory");
 #else
   volatile uint8_t *p = (volatile uint8_t *)ptr;
+  while (len > 0 && (((uintptr_t)p) & (sizeof(uint64_t) - 1u)) != 0) {
+    *p++ = 0;
+    len--;
+  }
+  volatile uint64_t *w = (volatile uint64_t *)p;
+  while (len >= sizeof(uint64_t)) {
+    *w++ = 0;
+    len -= sizeof(uint64_t);
+  }
+  p = (volatile uint8_t *)w;
   while (len--) {
     *p++ = 0;
   }
@@ -658,7 +689,7 @@ static void gcm_portable_core(
   }
 
   size_t off = 0;
-  while (off + 64 <= len) {
+  while (len - off >= 64) {
     for (unsigned int b = 0; b < 4; b++) {
       store_be32(ctr_blks[b] + 12, ctr++);
     }
@@ -688,7 +719,7 @@ static void gcm_portable_core(
     }
     aes_bs_encrypt4(rk_bs, ctr_blks, ks);
     unsigned int b = 0;
-    while (off + 16 <= len) {
+    while (len - off >= 16) {
       uint8_t ct_blk[16];
       const uint8_t *src = in + off;
       uint8_t *dst = out + off;
@@ -749,7 +780,8 @@ ODIN_EXPORT int32_t odin_aes256_gcm_seal_portable(
     const uint8_t *plain,
     size_t len,
     uint8_t *out) {
-  if (key == NULL || nonce == NULL || out == NULL || (len > 0 && plain == NULL)) {
+  if (key == NULL || nonce == NULL || out == NULL ||
+      (len > 0 && plain == NULL) || !odin_gcm_plain_len_valid(len)) {
     return -1;
   }
   uint8_t tag[16];
@@ -769,7 +801,8 @@ ODIN_EXPORT int32_t odin_aes256_gcm_open_portable(
     return -1;
   }
   size_t plain_len = ct_len - 16;
-  if (plain_len > 0 && plain_out == NULL) {
+  if ((plain_len > 0 && plain_out == NULL) ||
+      !odin_gcm_plain_len_valid(plain_len)) {
     return -1;
   }
   uint8_t expected_tag[16];
@@ -797,6 +830,9 @@ ODIN_EXPORT int32_t odin_aes256_gcm_open_portable(
 #if defined(_MSC_VER)
 #define ODIN_TARGET_ARM64_CRYPTO
 #define ODIN_TARGET_ARM64_CRC
+#elif defined(__GNUC__) && !defined(__clang__)
+#define ODIN_TARGET_ARM64_CRYPTO __attribute__((target("+crypto")))
+#define ODIN_TARGET_ARM64_CRC    __attribute__((target("+crc")))
 #else
 #define ODIN_TARGET_ARM64_CRYPTO __attribute__((target("crypto")))
 #define ODIN_TARGET_ARM64_CRC    __attribute__((target("crc")))
@@ -927,7 +963,7 @@ static void gcm_arm64_core(
   size_t off = 0;
 
   /* 4-way stitched AES-256-CTR + 4-way Karatsuba PMULL GHASH. */
-  while (off + 64 <= len) {
+  while (len - off >= 64) {
     uint8x16_t b0 = vreinterpretq_u8_u32(vsetq_lane_u32(bswap32(ctr), ctr_base, 3));
     uint8x16_t b1 = vreinterpretq_u8_u32(vsetq_lane_u32(bswap32(ctr + 1u), ctr_base, 3));
     uint8x16_t b2 = vreinterpretq_u8_u32(vsetq_lane_u32(bswap32(ctr + 2u), ctr_base, 3));
@@ -988,7 +1024,7 @@ static void gcm_arm64_core(
   }
 
   /* Remaining full 16-byte blocks. */
-  while (off + 16 <= len) {
+  while (len - off >= 16) {
     uint8x16_t ks = arm64_aes_encrypt_block(
         vreinterpretq_u8_u32(vsetq_lane_u32(bswap32(ctr++), ctr_base, 3)), rk);
     uint8x16_t in0 = vld1q_u8(in + off);
@@ -1153,7 +1189,7 @@ static void gcm_x64_core(
   uint32_t ctr = 2u;
   size_t off = 0;
 
-  while (off + 64 <= len) {
+  while (len - off >= 64) {
     __m128i b0 = _mm_insert_epi32(ctr_base, (int)bswap32(ctr), 3);
     __m128i b1 = _mm_insert_epi32(ctr_base, (int)bswap32(ctr + 1u), 3);
     __m128i b2 = _mm_insert_epi32(ctr_base, (int)bswap32(ctr + 2u), 3);
@@ -1218,7 +1254,7 @@ static void gcm_x64_core(
     off += 64;
   }
 
-  while (off + 16 <= len) {
+  while (len - off >= 16) {
     __m128i ks = x64_aes_encrypt_block(_mm_insert_epi32(ctr_base, (int)bswap32(ctr++), 3), rk);
     __m128i in0 = _mm_loadu_si128((const __m128i *)(in + off));
     __m128i out0 = _mm_xor_si128(in0, ks);
@@ -1270,7 +1306,8 @@ ODIN_EXPORT int32_t odin_aes256_gcm_seal(
     const uint8_t *plain,
     size_t len,
     uint8_t *out) {
-  if (key == NULL || nonce == NULL || out == NULL || (len > 0 && plain == NULL)) {
+  if (key == NULL || nonce == NULL || out == NULL ||
+      (len > 0 && plain == NULL) || !odin_gcm_plain_len_valid(len)) {
     return -1;
   }
   uint8_t tag[16];
@@ -1304,7 +1341,8 @@ ODIN_EXPORT int32_t odin_aes256_gcm_open(
     return -1;
   }
   size_t plain_len = ct_len - 16;
-  if (plain_len > 0 && plain_out == NULL) {
+  if ((plain_len > 0 && plain_out == NULL) ||
+      !odin_gcm_plain_len_valid(plain_len)) {
     return -1;
   }
   uint8_t expected_tag[16];
@@ -1643,7 +1681,8 @@ ODIN_EXPORT int32_t odin_argon2id(
     uint32_t parallelism,
     uint8_t *out,
     size_t out_len) {
-  if (out == NULL || out_len < 4 || out_len > 0xFFFFFFFFu) return -1;
+  if (out == NULL || out_len < 4 || (uint64_t)out_len > 0xFFFFFFFFULL) return -1;
+  if ((uint64_t)pwd_len > 0xFFFFFFFFULL || (uint64_t)salt_len > 0xFFFFFFFFULL) return -1;
   if (pwd_len > 0 && pwd == NULL) return -1;
   if (salt_len > 0 && salt == NULL) return -1;
   if (t_cost < 1 || parallelism < 1 || parallelism > 0xFFFFFFu) return -1;

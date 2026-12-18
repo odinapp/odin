@@ -193,6 +193,7 @@ class OdinRepositoryImpl implements OdinRepository {
   static void clearSingleUploadSupportCache() =>
       _singleUploadUnsupportedOrigins.clear();
 
+  static const _singleAttempts = 3;
   static const _partAttempts = 5;
   static const _downloadAttempts = 4;
   static const _progressThrottleMs = 50;
@@ -588,25 +589,37 @@ class OdinRepositoryImpl implements OdinRepository {
         try {
           final totalChunks = max(1, (job.sourceSize + chunkPt - 1) ~/ chunkPt);
           final keyBytes = Uint8List.fromList(keys.payload.bytes);
-          final usePool = job.sourceSize > chunkPt;
-          final builder = BytesBuilder(copy: false);
-          for (var c = 0; c < totalChunks; c++) {
-            final offset = c * chunkPt;
-            final len = min(chunkPt, job.sourceSize - offset);
-            final plain = len > 0
-                ? await reader.readRange(offset, len)
+          if (job.sourceSize > chunkPt) {
+            final futures = <Future<Uint8List>>[];
+            try {
+              for (var c = 0; c < totalChunks; c++) {
+                final offset = c * chunkPt;
+                final len = min(chunkPt, job.sourceSize - offset);
+                final plain = len > 0
+                    ? await reader.readRange(offset, len)
+                    : Uint8List(0);
+                futures.add(
+                  _pool().sealChunk(keyBytes, plain, c, c == totalChunks - 1),
+                );
+              }
+            } on Object {
+              for (final f in futures) {
+                unawaited(f.then<void>((_) {}, onError: (_) {}));
+              }
+              rethrow;
+            }
+            final encrypted = await Future.wait(futures);
+            final builder = BytesBuilder(copy: false);
+            for (final ct in encrypted) {
+              builder.add(ct);
+            }
+            ctBytes = builder.takeBytes();
+          } else {
+            final plain = job.sourceSize > 0
+                ? await reader.readRange(0, job.sourceSize)
                 : Uint8List(0);
-            final ct = usePool
-                ? await _pool().sealChunk(
-                    keyBytes,
-                    plain,
-                    c,
-                    c == totalChunks - 1,
-                  )
-                : await sealChunk(keys, plain, c, c == totalChunks - 1);
-            builder.add(ct);
+            ctBytes = await sealChunk(keys, plain, 0, true);
           }
-          ctBytes = builder.takeBytes();
         } finally {
           await reader.close();
         }
@@ -666,6 +679,9 @@ class OdinRepositoryImpl implements OdinRepository {
       onProgress(min(sent, job.ctSize), job.ctSize);
     }
 
+    void Function()? activeAbort;
+    cancelToken?.whenCancel.then((_) => activeAbort?.call());
+
     Future<_HttpRawResponse> sendOnce() async {
       if (cancelToken?.cancelError case final e?) throw e;
       emitProgress(0, force: true);
@@ -673,34 +689,38 @@ class OdinRepositoryImpl implements OdinRepository {
         final uri = Uri.parse(
           _config.baseUrl,
         ).resolve(OdinEndPoint.singleUpload);
-        final req = await _client().postUrl(uri);
+        final activeReq = await _client().postUrl(uri);
+        HttpClientRequest? req = activeReq;
         var reqDone = false;
         var stalled = false;
         void abortReq() {
           if (reqDone) return;
           reqDone = true;
+          final current = req;
+          req = null;
           try {
-            req.abort();
+            current?.abort();
           } on Object {
             // Already closed or aborted.
           }
         }
 
+        activeAbort = abortReq;
         if (cancelToken?.cancelError case final e?) {
           abortReq();
+          activeAbort = null;
           throw e;
         }
-        cancelToken?.whenCancel.then((_) => abortReq());
 
-        req.contentLength = job.ctSize;
-        req.headers.set('X-Odin-Meta', metaHeader);
-        req.headers.set(
+        activeReq.contentLength = job.ctSize;
+        activeReq.headers.set('X-Odin-Meta', metaHeader);
+        activeReq.headers.set(
           HttpHeaders.contentTypeHeader,
           'application/octet-stream',
         );
-        req.headers.set('X-App-Version', _config.appVersion);
+        activeReq.headers.set('X-App-Version', _config.appVersion);
         if (customerId != null) {
-          req.headers.set('X-Odin-Customer', customerId);
+          activeReq.headers.set('X-Odin-Customer', customerId);
         }
 
         Timer? stallTimer;
@@ -722,21 +742,22 @@ class OdinRepositoryImpl implements OdinRepository {
               throw cancelToken!.cancelError!;
             }
             final end = min(off + _directSliceBytes, ctBytes.length);
-            req.add(
+            activeReq.add(
               off == 0 && end == ctBytes.length
                   ? ctBytes
                   : Uint8List.sublistView(ctBytes, off, end),
             );
             if (end < ctBytes.length) {
-              await req.flush();
+              await activeReq.flush();
             }
             sent = end;
             armTimer(_stallTimeout);
             emitProgress(sent);
           }
           armTimer(receiveBudget);
-          final resp = await req.close();
+          final resp = await activeReq.close();
           reqDone = true;
+          req = null;
           stallTimer?.cancel();
           stallTimer = null;
           if (cancelToken?.isCancelled ?? false) {
@@ -759,6 +780,8 @@ class OdinRepositoryImpl implements OdinRepository {
           rethrow;
         } finally {
           reqDone = true;
+          req = null;
+          if (identical(activeAbort, abortReq)) activeAbort = null;
           stallTimer?.cancel();
         }
       }
@@ -769,10 +792,10 @@ class OdinRepositoryImpl implements OdinRepository {
         if (!partCancel.isCancelled) partCancel.cancel(reason);
       }
 
+      void onOuterCancel() => cancelPart(cancelToken?.cancelError?.error);
+      activeAbort = onOuterCancel;
       if (cancelToken?.isCancelled ?? false) {
         cancelPart(cancelToken?.cancelError?.error);
-      } else {
-        cancelToken?.whenCancel.then((e) => cancelPart(e.error));
       }
 
       var stalled = false;
@@ -828,85 +851,101 @@ class OdinRepositoryImpl implements OdinRepository {
         rethrow;
       } finally {
         partDone = true;
+        if (identical(activeAbort, onOuterCancel)) activeAbort = null;
         stallTimer?.cancel();
       }
     }
 
-    try {
-      var res = await sendOnce();
-      if (res.statusCode == 429 || res.statusCode == 503) {
-        final wait = _statusFailure(
-          res.statusCode,
-          body: res.body,
-          retryAfterHeader: res.retryAfterHeader,
-        ).retryAfter;
-        if (wait != null && wait <= _maxRetryWait) {
-          if (!await _pause(wait, cancelToken)) {
-            return const Failure(_cancelled);
-          }
-          res = await sendOnce();
+    for (var attempt = 1; ; attempt++) {
+      _HttpRawResponse? res;
+      OdinFailure? attemptFailure;
+      try {
+        res = await sendOnce();
+      } on _UploadStalledException {
+        attemptFailure = const OdinFailure(
+          OdinFailureReason.unknown,
+          message: 'The upload timed out.',
+        );
+      } on Object catch (e) {
+        attemptFailure = _failureFrom(e, cancelToken);
+      }
+
+      if (res != null) {
+        if (res.statusCode == 404 || res.statusCode == 405) {
+          _rememberSingleUploadUnsupported();
+          return null;
         }
-      }
-      if (res.statusCode == 404 || res.statusCode == 405) {
-        _rememberSingleUploadUnsupported();
-        return null;
-      }
-      if (res.statusCode != 200) {
-        return Failure(
-          _statusFailure(
+        if (res.statusCode == 200) {
+          try {
+            final body = _decodeJsonMap(res.body);
+            final id = body['id'];
+            final ownerSecret = body['ownerSecret'];
+            final rawExpiresAt = body['expiresAt'];
+            if (id is! String ||
+                ownerSecret is! String ||
+                ownerSecret.isEmpty ||
+                rawExpiresAt is! String) {
+              throw const _BadResponse();
+            }
+            final DateTime expiresAt;
+            try {
+              expiresAt = DateTime.parse(rawExpiresAt);
+              ShareCode(id, job.secret);
+            } on Object {
+              throw const _BadResponse();
+            }
+            if (wordsId != null && id != wordsId) throw const _BadResponse();
+
+            job
+              ..id = id
+              ..ownerSecret = ownerSecret
+              ..createdAt = DateTime.now()
+              ..abortedOnServer = false
+              ..skipNotFoundRetry = false
+              ..etags[1] = 'single'
+              ..completedExpiresAt = expiresAt;
+            onProgress?.call(job.ctSize, job.ctSize);
+            await jobChanged();
+            if (job.isTempZip) await deleteTempZip(job.sourcePath);
+            return Success(
+              UploadResult(
+                code: ShareCode(id, job.secret),
+                ownerSecret: ownerSecret,
+                expiresAt: expiresAt,
+              ),
+            );
+          } on Object catch (e) {
+            attemptFailure = _failureFrom(e, cancelToken);
+          }
+        } else {
+          attemptFailure = _statusFailure(
             res.statusCode,
             body: res.body,
             retryAfterHeader: res.retryAfterHeader,
-          ),
-        );
+          );
+        }
       }
 
-      final body = _decodeJsonMap(res.body);
-      final id = body['id'];
-      final ownerSecret = body['ownerSecret'];
-      final rawExpiresAt = body['expiresAt'];
-      if (id is! String ||
-          ownerSecret is! String ||
-          ownerSecret.isEmpty ||
-          rawExpiresAt is! String) {
-        throw const _BadResponse();
+      final f = attemptFailure!;
+      if (cancelToken?.isCancelled ?? false) {
+        return const Failure(_cancelled);
       }
-      final DateTime expiresAt;
-      try {
-        expiresAt = DateTime.parse(rawExpiresAt);
-        ShareCode(id, job.secret);
-      } on Object {
-        throw const _BadResponse();
+      // Match multipart init: `billing_unavailable` with Retry-After waits once.
+      if (f.reason == OdinFailureReason.billingUnavailable) {
+        final wait = f.retryAfter;
+        if (attempt == 1 && wait != null && wait <= _maxRetryWait) {
+          if (!await _pause(wait, cancelToken)) {
+            return const Failure(_cancelled);
+          }
+          continue;
+        }
+        return Failure(f);
       }
-      if (wordsId != null && id != wordsId) throw const _BadResponse();
-
-      job
-        ..id = id
-        ..ownerSecret = ownerSecret
-        ..createdAt = DateTime.now()
-        ..abortedOnServer = false
-        ..skipNotFoundRetry = false
-        ..etags[1] = 'single'
-        ..completedExpiresAt = expiresAt;
-      onProgress?.call(job.ctSize, job.ctSize);
-      await jobChanged();
-      if (job.isTempZip) await deleteTempZip(job.sourcePath);
-      return Success(
-        UploadResult(
-          code: ShareCode(id, job.secret),
-          ownerSecret: ownerSecret,
-          expiresAt: expiresAt,
-        ),
-      );
-    } on _UploadStalledException {
-      return const Failure(
-        OdinFailure(
-          OdinFailureReason.unknown,
-          message: 'The upload timed out.',
-        ),
-      );
-    } on Object catch (e) {
-      return Failure(_failureFrom(e, cancelToken));
+      if (attempt >= _singleAttempts ||
+          !_retryable(f) ||
+          !await _backoff(attempt, f.retryAfter, cancelToken)) {
+        return Failure((cancelToken?.isCancelled ?? false) ? _cancelled : f);
+      }
     }
   }
 
@@ -958,10 +997,19 @@ class OdinRepositoryImpl implements OdinRepository {
 
     report(force: true);
 
-    // One failure stops the other parts too.
+    // One failure stops the other parts too. Register a single cancellation
+    // listener and track active part aborts in a bounded set so 640-part
+    // uploads never accumulate per-part closures on `inner.whenCancel`.
     final inner = CancelToken();
     cancelToken?.whenCancel.then((e) {
       if (!inner.isCancelled) inner.cancel(e.error);
+    });
+    final activeAborts = <void Function()>{};
+    inner.whenCancel.then((_) {
+      for (final cb in List<void Function()>.of(activeAborts)) {
+        cb();
+      }
+      activeAborts.clear();
     });
     OdinFailure? failure;
 
@@ -1006,8 +1054,10 @@ class OdinRepositoryImpl implements OdinRepository {
       void abortReq() {
         if (reqDone) return;
         reqDone = true;
+        final current = req;
+        req = null;
         try {
-          req?.abort();
+          current?.abort();
         } on Object {
           // Already closed or aborted.
         }
@@ -1016,7 +1066,7 @@ class OdinRepositoryImpl implements OdinRepository {
       if (inner.isCancelled) {
         return _cancelled;
       }
-      inner.whenCancel.then((_) => abortReq());
+      activeAborts.add(abortReq);
 
       final watch = _StallWatch(
         lastActivityMs: clock.elapsedMilliseconds,
@@ -1073,21 +1123,22 @@ class OdinRepositoryImpl implements OdinRepository {
         final uri = Uri.parse(
           _config.baseUrl,
         ).resolve(OdinEndPoint.part(job.id!, n));
-        req = await _client().putUrl(uri);
+        final activeReq = await _client().putUrl(uri);
+        req = activeReq;
         if (inner.isCancelled) {
           abortReq();
           return _cancelled;
         }
-        req.contentLength = len;
-        req.headers.set(
+        activeReq.contentLength = len;
+        activeReq.headers.set(
           HttpHeaders.contentTypeHeader,
           'application/octet-stream',
         );
-        req.headers.set(
+        activeReq.headers.set(
           HttpHeaders.authorizationHeader,
           'Bearer ${job.uploadToken}',
         );
-        req.headers.set('X-App-Version', _config.appVersion);
+        activeReq.headers.set('X-App-Version', _config.appVersion);
 
         var sent = 0;
         for (var c = startChunk; c < endChunk; c++) {
@@ -1114,9 +1165,9 @@ class OdinRepositoryImpl implements OdinRepository {
             }
             return _cancelled;
           }
-          req.add(ct);
+          activeReq.add(ct);
           if (c + 1 < endChunk) {
-            await req.flush();
+            await activeReq.flush();
           }
           sent += ct.length;
           inFlight[n] = sent;
@@ -1128,8 +1179,9 @@ class OdinRepositoryImpl implements OdinRepository {
         watch
           ..lastActivityMs = clock.elapsedMilliseconds
           ..timeoutMs = receiveBudgetMs;
-        final resp = await req.close();
+        final resp = await activeReq.close();
         reqDone = true;
+        req = null;
         watched.remove(n);
 
         if (cancelToken?.isCancelled ?? false) {
@@ -1166,6 +1218,8 @@ class OdinRepositoryImpl implements OdinRepository {
         return _failureFrom(e, cancelToken);
       } finally {
         reqDone = true;
+        req = null;
+        activeAborts.remove(abortReq);
         watched.remove(n);
         nextChunkFuture = null;
         inFlight.remove(n);
@@ -1204,10 +1258,11 @@ class OdinRepositoryImpl implements OdinRepository {
         if (!partCancel.isCancelled) partCancel.cancel(reason);
       }
 
+      void onInnerCancel() => cancelPart(inner.cancelError?.error);
       if (inner.isCancelled) {
         cancelPart(inner.cancelError?.error);
       } else {
-        inner.whenCancel.then((e) => cancelPart(e.error));
+        activeAborts.add(onInnerCancel);
       }
 
       var stalled = false;
@@ -1275,6 +1330,7 @@ class OdinRepositoryImpl implements OdinRepository {
         }
         return _failureFrom(e, cancelToken);
       } finally {
+        activeAborts.remove(onInnerCancel);
         watched.remove(n);
         inFlight.remove(n);
         if (!(cancelToken?.isCancelled ?? false)) report();
@@ -1311,6 +1367,12 @@ class OdinRepositoryImpl implements OdinRepository {
           // A dropped connection or a busy server costs this part a retry, not
           // the whole upload.
           for (var attempt = 1; ; attempt++) {
+            if (attempt > 1) {
+              if (await _sourceProblem(job) case final problem?) {
+                failure ??= problem;
+                break;
+              }
+            }
             final f = (raf != null || vzipReader != null)
                 ? await putPartDirect(n, raf: raf, vzipReader: vzipReader)
                 : await putPartDio(n);
@@ -1626,13 +1688,16 @@ class OdinRepositoryImpl implements OdinRepository {
   }) async {
     if (cancelToken?.cancelError case final e?) throw e;
     final uri = Uri.parse(_config.baseUrl).resolve(OdinEndPoint.payload(id));
-    final req = await _client().getUrl(uri);
+    final activeReq = await _client().getUrl(uri);
+    HttpClientRequest? req = activeReq;
     var done = false;
     void abortReq() {
       if (done) return;
       done = true;
+      final current = req;
+      req = null;
       try {
-        req.abort();
+        current?.abort();
       } on Object {
         // Already closed or aborted.
       }
@@ -1643,23 +1708,31 @@ class OdinRepositoryImpl implements OdinRepository {
       throw e;
     }
     cancelToken?.whenCancel.then((_) => abortReq());
-    req.headers.set('X-App-Version', _config.appVersion);
+    activeReq.headers.set('X-App-Version', _config.appVersion);
     // Ciphertext is incompressible; never negotiate content-encoding on payload
     // streams so Range byte offsets stay exact and no CPU is wasted.
-    req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    activeReq.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
     if (rangeStart != null && rangeEnd != null) {
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-$rangeEnd');
+      activeReq.headers.set(
+        HttpHeaders.rangeHeader,
+        'bytes=$rangeStart-$rangeEnd',
+      );
     } else if (rangeStart != null && rangeStart > 0) {
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
+      activeReq.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
     }
-    final resp = await req.close().timeout(
-      _stallTimeout,
-      onTimeout: () {
-        abortReq();
-        throw TimeoutException('The server stopped responding.');
-      },
-    );
-    done = true;
+    final HttpClientResponse resp;
+    try {
+      resp = await activeReq.close().timeout(
+        _stallTimeout,
+        onTimeout: () {
+          abortReq();
+          throw TimeoutException('The server stopped responding.');
+        },
+      );
+    } finally {
+      done = true;
+      req = null;
+    }
     if (cancelToken?.cancelError case final e?) {
       final s = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
       await s.cancel().catchError((_) {});
@@ -1667,6 +1740,7 @@ class OdinRepositoryImpl implements OdinRepository {
     }
 
     var respClosed = false;
+    HttpClientResponse? activeResp = resp;
     StreamSubscription<List<int>>? sub;
     late final StreamController<List<int>> controller;
 
@@ -1675,10 +1749,12 @@ class OdinRepositoryImpl implements OdinRepository {
       respClosed = true;
       final active = sub;
       sub = null;
+      final r = activeResp;
+      activeResp = null;
       if (active != null) {
         unawaited(active.cancel().catchError((_) {}));
-      } else {
-        final s = resp.listen((_) {}, onError: (_) {}, cancelOnError: true);
+      } else if (r != null) {
+        final s = r.listen((_) {}, onError: (_) {}, cancelOnError: true);
         unawaited(s.cancel().catchError((_) {}));
       }
       if (!controller.isClosed) {
@@ -1689,8 +1765,9 @@ class OdinRepositoryImpl implements OdinRepository {
 
     controller = StreamController<List<int>>(
       onListen: () {
-        if (respClosed) return;
-        sub = resp.listen(
+        final r = activeResp;
+        if (respClosed || r == null) return;
+        sub = r.listen(
           controller.add,
           onError: (Object error, StackTrace st) {
             if (!controller.isClosed) controller.addError(error, st);
@@ -1698,6 +1775,7 @@ class OdinRepositoryImpl implements OdinRepository {
           onDone: () {
             respClosed = true;
             sub = null;
+            activeResp = null;
             if (!controller.isClosed) unawaited(controller.close());
           },
         );
@@ -1708,6 +1786,7 @@ class OdinRepositoryImpl implements OdinRepository {
         respClosed = true;
         final active = sub;
         sub = null;
+        activeResp = null;
         return active?.cancel().catchError((_) {});
       },
     );
@@ -1720,7 +1799,11 @@ class OdinRepositoryImpl implements OdinRepository {
       contentRange: resp.headers.value(HttpHeaders.contentRangeHeader),
       retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
       abort: () => abortResp(),
-      onDone: () => respClosed = true,
+      onDone: () {
+        respClosed = true;
+        sub = null;
+        activeResp = null;
+      },
     );
   }
 
@@ -1777,8 +1860,14 @@ class OdinRepositoryImpl implements OdinRepository {
         mapFile.path,
         followLinks: false,
       );
-      if (mapType != FileSystemEntityType.notFound &&
-          mapType != FileSystemEntityType.file) {
+      final mapTmpType = await FileSystemEntity.type(
+        '${mapFile.path}.tmp',
+        followLinks: false,
+      );
+      if ((mapType != FileSystemEntityType.notFound &&
+              mapType != FileSystemEntityType.file) ||
+          (mapTmpType != FileSystemEntityType.notFound &&
+              mapTmpType != FileSystemEntityType.file)) {
         return const Failure(
           OdinFailure(
             OdinFailureReason.corrupted,
@@ -1814,7 +1903,7 @@ class OdinRepositoryImpl implements OdinRepository {
           return Failure((cancelToken?.isCancelled ?? false) ? _cancelled : f);
         }
       }
-      await _deleteQuietly(mapFile.path);
+      await _deleteMapFiles(mapFile);
 
       if (!(info.zipped && autoExtract)) {
         final dest = await _freePath(p.join(saveDir, name));
@@ -1905,7 +1994,7 @@ class OdinRepositoryImpl implements OdinRepository {
       ctSize: info.ctSize,
     );
     if (bitmap.isComplete) {
-      await _deleteQuietly(mapFile.path);
+      await _deleteMapFiles(mapFile);
       onProgress?.call(info.ctSize, info.ctSize);
       return null;
     }
@@ -2109,14 +2198,14 @@ class OdinRepositoryImpl implements OdinRepository {
         } finally {
           out = null;
           await _deleteQuietly(partFile.path);
-          await _deleteQuietly(mapFile.path);
+          await _deleteMapFiles(mapFile);
         }
         return OdinFailure(OdinFailureReason.corrupted, message: e.message);
       }
       await out.flush();
       await out.close();
       out = null;
-      await _deleteQuietly(mapFile.path);
+      await _deleteMapFiles(mapFile);
       emitProgress(info.ctSize, force: true);
       return null;
     } finally {
@@ -2153,13 +2242,16 @@ class OdinRepositoryImpl implements OdinRepository {
       targetStreams: targetStreams,
     );
     if (workRanges.isEmpty) {
-      await _deleteQuietly(mapFile.path);
+      await _deleteMapFiles(mapFile);
       onProgress?.call(info.ctSize, info.ctSize);
       return null;
     }
 
-    // Ensure partFile exists without truncating previously verified chunks.
+    // Ensure partFile exists without truncating previously verified chunks,
+    // and atomically persist the initial bitmap BEFORE spawning any range
+    // worker so a crash never mistakes sparse holes for a verified prefix.
     await (await partFile.open(mode: FileMode.append)).close();
+    await _writeFileAtomic(mapFile, bitmap.encode());
 
     final clock = Stopwatch()..start();
     var lastProgressMs = -_progressThrottleMs;
@@ -2188,9 +2280,7 @@ class OdinRepositoryImpl implements OdinRepository {
       final snapshot = bitmap.encode();
       bitmapSaving = bitmapSaving
           .catchError((_) {})
-          .then((_) async {
-            await mapFile.writeAsBytes(snapshot, flush: true);
-          })
+          .then((_) => _writeFileAtomic(mapFile, snapshot))
           .catchError((_) {});
       return bitmapSaving;
     }
@@ -2383,7 +2473,15 @@ class OdinRepositoryImpl implements OdinRepository {
 
     // If the server ignored Range and returned 200, reuse that stream directly!
     if (fallback200Stream != null) {
-      await _deleteQuietly(mapFile.path);
+      if (cancelToken?.isCancelled ?? false) {
+        await _discardPayload(fallback200Stream!);
+        if (bitmap.completedCount > 0) {
+          bitmapDirty = true;
+          await flushBitmap();
+        }
+        return _cancelled;
+      }
+      await _deleteMapFiles(mapFile);
       return _consumeSingleStream(
         keys,
         info,
@@ -2396,7 +2494,14 @@ class OdinRepositoryImpl implements OdinRepository {
       );
     }
     if (fallbackNeededWithoutStream) {
-      await _deleteQuietly(mapFile.path);
+      if (cancelToken?.isCancelled ?? false) {
+        if (bitmap.completedCount > 0) {
+          bitmapDirty = true;
+          await flushBitmap();
+        }
+        return _cancelled;
+      }
+      await _deleteMapFiles(mapFile);
       return _receiveSingleStream(
         id,
         keys,
@@ -2411,7 +2516,7 @@ class OdinRepositoryImpl implements OdinRepository {
 
     if (authFailed) {
       await _deleteQuietly(partFile.path);
-      await _deleteQuietly(mapFile.path);
+      await _deleteMapFiles(mapFile);
       return failure ??
           const OdinFailure(
             OdinFailureReason.corrupted,
@@ -2437,7 +2542,7 @@ class OdinRepositoryImpl implements OdinRepository {
     }
 
     // All chunks verified and written. Remove sidecar map and ensure exact size.
-    await _deleteQuietly(mapFile.path);
+    await _deleteMapFiles(mapFile);
     final finalRaf = await partFile.open(mode: FileMode.append);
     try {
       if (await finalRaf.length() != info.size) {
@@ -2904,61 +3009,88 @@ final class _ChunkBitmap {
     final bitBytes = (totalChunks + 7) >> 3;
     final partExists = await partFile.exists();
     final partLen = partExists ? await partFile.length() : 0;
+    final mapExists = await mapFile.exists();
+    final mapTmpFile = File('${mapFile.path}.tmp');
+    final mapTmpExists = await mapTmpFile.exists();
 
-    if (partExists && await mapFile.exists()) {
-      try {
-        final raw = await mapFile.readAsBytes();
-        if (raw.length == _headerBytes + bitBytes) {
-          final bd = ByteData.sublistView(raw);
-          if (bd.getUint32(0, Endian.big) == _magic &&
-              bd.getUint32(4, Endian.big) == _version &&
-              bd.getUint32(8, Endian.big) == totalChunks) {
-            final bits = Uint8List.fromList(raw.sublist(_headerBytes));
-            // Verify partFile is at least large enough to cover every marked chunk.
-            var valid = true;
-            var count = 0;
-            var doneCt = 0;
-            final lastCtLen = ctSize - (totalChunks - 1) * chunkCt;
-            for (var i = 0; i < totalChunks; i++) {
-              if ((bits[i >> 3] & (1 << (i & 7))) != 0) {
-                final endOff = i == totalChunks - 1
-                    ? plainSize
-                    : (i + 1) * chunkPt;
-                if (endOff > partLen) {
-                  valid = false;
-                  break;
-                }
-                count++;
-                doneCt += i == totalChunks - 1 ? lastCtLen : chunkCt;
-              }
-            }
-            if (valid) {
-              return _ChunkBitmap._(
-                totalChunks: totalChunks,
-                ctSize: ctSize,
-                bits: bits,
-                completedCount: count,
-                completedCtBytes: doneCt,
-              );
-            }
-          }
-        }
-      } on Object {
-        // Corrupt or unreadable map: delete and fall back to prefix resume.
-      }
-      await _deleteQuietly(mapFile.path);
-    }
-
-    // Backward-compatible prefix resume from existing `.odin-part` file.
-    final prefix = partExists ? min(partLen ~/ chunkPt, totalChunks - 1) : 0;
-    final bits = Uint8List(bitBytes);
-    final bmp = _ChunkBitmap._(
+    _ChunkBitmap emptyBitmap() => _ChunkBitmap._(
       totalChunks: totalChunks,
       ctSize: ctSize,
-      bits: bits,
+      bits: Uint8List(bitBytes),
       completedCount: 0,
       completedCtBytes: 0,
     );
+
+    if (mapExists) {
+      if (partExists) {
+        try {
+          final raw = await mapFile.readAsBytes();
+          if (raw.length == _headerBytes + bitBytes) {
+            final bd = ByteData.sublistView(raw);
+            if (bd.getUint32(0, Endian.big) == _magic &&
+                bd.getUint32(4, Endian.big) == _version &&
+                bd.getUint32(8, Endian.big) == totalChunks) {
+              final bits = Uint8List.fromList(raw.sublist(_headerBytes));
+              // Verify partFile is at least large enough to cover every marked chunk.
+              var valid = true;
+              var count = 0;
+              var doneCt = 0;
+              final lastCtLen = ctSize - (totalChunks - 1) * chunkCt;
+              for (var i = 0; i < totalChunks; i++) {
+                if ((bits[i >> 3] & (1 << (i & 7))) != 0) {
+                  final endOff = i == totalChunks - 1
+                      ? plainSize
+                      : (i + 1) * chunkPt;
+                  if (endOff > partLen) {
+                    valid = false;
+                    break;
+                  }
+                  count++;
+                  doneCt += i == totalChunks - 1 ? lastCtLen : chunkCt;
+                }
+              }
+              if (valid) {
+                if (mapTmpExists) {
+                  await _deleteQuietly(mapTmpFile.path);
+                }
+                return _ChunkBitmap._(
+                  totalChunks: totalChunks,
+                  ctSize: ctSize,
+                  bits: bits,
+                  completedCount: count,
+                  completedCtBytes: doneCt,
+                );
+              }
+            }
+          }
+        } on Object {
+          // Corrupt or unreadable map: fall through to fresh reset below.
+        }
+      }
+      // A parallel-download map existed but failed validation (or partFile was
+      // missing). Never trust `partLen ~/ chunkPt` because partFile may hold
+      // unverified sparse holes from out-of-order range writes; start fresh.
+      await _deleteMapFiles(mapFile);
+      if (partExists) {
+        await (await partFile.open(mode: FileMode.write)).close();
+      }
+      return emptyBitmap();
+    }
+
+    if (mapTmpExists) {
+      // A stray `.map.tmp` without a valid `.map` indicates a crash during
+      // parallel map persistence. Reset to 0 rather than trusting `partLen`.
+      await _deleteQuietly(mapTmpFile.path);
+      if (partExists) {
+        await (await partFile.open(mode: FileMode.write)).close();
+      }
+      return emptyBitmap();
+    }
+
+    // Backward-compatible sequential prefix resume from an existing `.odin-part`
+    // file (no parallel sidecar map present).
+    final prefix = partExists ? min(partLen ~/ chunkPt, totalChunks - 1) : 0;
+    final bmp = emptyBitmap();
     for (var i = 0; i < prefix; i++) {
       bmp.markDone(i);
     }
@@ -3437,6 +3569,17 @@ OdinFailure _failureFrom(Object e, CancelToken? cancelToken) {
     OdinFailureReason.unknown,
     message: _sanitizeMessage('$e'),
   );
+}
+
+Future<void> _writeFileAtomic(File target, Uint8List bytes) async {
+  final tmp = File('${target.path}.tmp');
+  await tmp.writeAsBytes(bytes, flush: true);
+  await tmp.rename(target.path);
+}
+
+Future<void> _deleteMapFiles(File mapFile) async {
+  await _deleteQuietly(mapFile.path);
+  await _deleteQuietly('${mapFile.path}.tmp');
 }
 
 Future<void> _deleteQuietly(String path) async {
