@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dart_tui/dart_tui.dart';
@@ -1185,11 +1186,17 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
               OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
             );
           } else {
+            final progressClock = Stopwatch()..start();
+            var lastProgressMs = -50;
             final runResult = await repo.runUpload(
               value,
               cancelToken: token,
-              onProgress: (sent, total) =>
-                  send(_UploadProgressMsg(opId, sent, total)),
+              onProgress: (sent, total) {
+                final nowMs = progressClock.elapsedMilliseconds;
+                if (sent < total && nowMs - lastProgressMs < 50) return;
+                lastProgressMs = nowMs;
+                send(_UploadProgressMsg(opId, sent, total));
+              },
             );
             if (runResult is Failure) {
               try {
@@ -1209,6 +1216,9 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   void _startFetchMetadata(String token, int opId) {
     Future<void>(() async {
+      if (repo case final OdinRepositoryImpl impl) {
+        unawaited(impl.prewarmConnection());
+      }
       final code = await ShareCode.parse(token);
       send(_MetadataCompletedMsg(opId, await repo.fetchInfo(code)));
     });
@@ -1233,12 +1243,18 @@ final class OdinTuiModel extends TeaModel implements OutcomeModel<int> {
 
   void _startDownload(String dir, CancelToken token, int opId) {
     Future<void>(() async {
+      final progressClock = Stopwatch()..start();
+      var lastProgressMs = -50;
       final result = await repo.download(
         await ShareCode.parse(downloadToken),
         dir,
         cancelToken: token,
-        onProgress: (received, total) =>
-            send(_DownloadProgressMsg(opId, received, total)),
+        onProgress: (received, total) {
+          final nowMs = progressClock.elapsedMilliseconds;
+          if (received < total && nowMs - lastProgressMs < 50) return;
+          lastProgressMs = nowMs;
+          send(_DownloadProgressMsg(opId, received, total));
+        },
       );
       send(_DownloadCompletedMsg(opId, result));
     });

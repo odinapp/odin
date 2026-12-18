@@ -21,6 +21,7 @@ final class UploadJob {
     this.id,
     this.ownerSecret,
     this.uploadToken,
+    this.completedExpiresAt,
     Map<int, String>? etags,
   }) : etags = etags ?? <int, String>{};
 
@@ -45,10 +46,14 @@ final class UploadJob {
   /// saved before this field existed.
   DateTime? createdAt;
 
-  // Set after init.
+  // Set after init (or single-shot upload).
   String? id;
   String? ownerSecret;
   String? uploadToken;
+
+  /// Set when a single-shot upload already completed on the server, so
+  /// re-running a persisted job returns the result without calling `/complete`.
+  DateTime? completedExpiresAt;
 
   bool abortedOnServer = false;
   bool skipNotFoundRetry = false;
@@ -72,6 +77,7 @@ final class UploadJob {
     'id': ?id,
     'ownerSecret': ?ownerSecret,
     'uploadToken': ?uploadToken,
+    'completedExpiresAt': ?completedExpiresAt?.millisecondsSinceEpoch,
     'etags': {for (final e in etags.entries) '${e.key}': e.value},
   };
 
@@ -94,6 +100,10 @@ final class UploadJob {
     id: j['id'] as String?,
     ownerSecret: j['ownerSecret'] as String?,
     uploadToken: j['uploadToken'] as String?,
+    completedExpiresAt: switch (j['completedExpiresAt']) {
+      final int ms => DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true),
+      _ => null,
+    },
     etags: {
       for (final e in (j['etags'] as Map? ?? const {}).entries)
         int.parse(e.key as String): e.value as String,
