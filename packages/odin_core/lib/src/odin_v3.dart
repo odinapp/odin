@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -5,6 +7,8 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import 'crypto_pool.dart';
+import 'native_crypto.dart';
 import 'share_code.dart';
 
 const int chunkPt = 1 << 20;
@@ -61,9 +65,12 @@ final class V3Keys {
 
 final _aes = AesGcm.with256bits();
 
+Uint8List _asUint8List(List<int> bytes) =>
+    bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+
 // STREAM nonce: 11-byte big-endian chunk counter, then a flag byte that is 1
 // only on the final chunk. The flag is what makes truncation detectable.
-List<int> _nonce(int counter, bool last) {
+Uint8List _nonce(int counter, bool last) {
   final n = Uint8List(12);
   for (var i = 10, c = counter; i >= 0 && c > 0; i--, c >>= 8) {
     n[i] = c & 0xff;
@@ -72,33 +79,89 @@ List<int> _nonce(int counter, bool last) {
   return n;
 }
 
-Future<List<int>> _seal(
-  SecretKey key,
+Future<Uint8List> _sealKey(
+  SecretKeyData key,
   List<int> plain,
   int i,
-  bool last,
-) async {
-  final box = await _aes.encrypt(plain, secretKey: key, nonce: _nonce(i, last));
-  return Uint8List(plain.length + _tagLen)
+  bool last, {
+  CryptoPool? pool,
+}) async {
+  final plainBytes = _asUint8List(plain);
+  if (pool != null) {
+    return pool.sealChunk(_asUint8List(key.bytes), plainBytes, i, last);
+  }
+  if (isNativeCryptoAvailable) {
+    return nativeSealChunk(
+      _asUint8List(key.bytes),
+      _nonce(i, last),
+      plainBytes,
+    );
+  }
+  final box = await _aes.encrypt(
+    plainBytes,
+    secretKey: key,
+    nonce: _nonce(i, last),
+  );
+  return Uint8List(plainBytes.length + _tagLen)
     ..setAll(0, box.cipherText)
-    ..setAll(plain.length, box.mac.bytes);
+    ..setAll(plainBytes.length, box.mac.bytes);
 }
 
-Future<List<int>> _open(SecretKey key, List<int> ct, int i, bool last) async {
-  final split = ct.length - _tagLen;
+Future<Uint8List> _openKey(
+  SecretKeyData key,
+  List<int> ct,
+  int i,
+  bool last, {
+  CryptoPool? pool,
+}) async {
+  final ctBytes = _asUint8List(ct);
+  if (pool != null) {
+    return pool.openChunk(_asUint8List(key.bytes), ctBytes, i, last);
+  }
+  if (isNativeCryptoAvailable) {
+    return nativeOpenChunk(
+      _asUint8List(key.bytes),
+      _nonce(i, last),
+      ctBytes,
+      chunkIndex: i,
+    );
+  }
+  if (ctBytes.length < _tagLen) {
+    throw V3AuthException('chunk $i failed authentication');
+  }
+  final split = ctBytes.length - _tagLen;
   try {
-    return await _aes.decrypt(
+    final plain = await _aes.decrypt(
       SecretBox(
-        ct.sublist(0, split),
+        ctBytes.sublist(0, split),
         nonce: _nonce(i, last),
-        mac: Mac(ct.sublist(split)),
+        mac: Mac(ctBytes.sublist(split)),
       ),
       secretKey: key,
     );
+    return _asUint8List(plain);
   } on SecretBoxAuthenticationError {
     throw V3AuthException('chunk $i failed authentication');
   }
 }
+
+/// Seals a single payload chunk [i] using [k.payload].
+Future<Uint8List> sealChunk(
+  V3Keys k,
+  Uint8List plain,
+  int i,
+  bool last, {
+  CryptoPool? pool,
+}) => _sealKey(k.payload, plain, i, last, pool: pool);
+
+/// Opens a single payload chunk [i] (`ciphertext || tag(16)`) using [k.payload].
+Future<Uint8List> openChunk(
+  V3Keys k,
+  Uint8List ct,
+  int i,
+  bool last, {
+  CryptoPool? pool,
+}) => _openKey(k.payload, ct, i, last, pool: pool);
 
 /// Encrypts the 1-based [part] of a [plainLen]-byte source. Every call yields
 /// the same bytes, so a failed part upload can be retried safely. Each call
@@ -108,8 +171,9 @@ Stream<List<int>> encryptPart(
   V3Keys k,
   File source,
   int plainLen,
-  int part,
-) async* {
+  int part, {
+  CryptoPool? pool,
+}) async* {
   final chunks = _chunkCount(plainLen);
   RangeError.checkValueInInterval(
     part,
@@ -117,21 +181,90 @@ Stream<List<int>> encryptPart(
     partCountFor(ctLen(plainLen)),
     'part',
   );
+  final start = (part - 1) * partChunks;
+  final end = min(part * partChunks, chunks);
+  final keyBytes = _asUint8List(k.payload.bytes);
+
+  if (pool != null) {
+    final pending = Queue<Future<Uint8List>>();
+    final maxInFlight = pool.workerCount;
+    var nextChunk = start;
+    try {
+      while (nextChunk < end && pending.length < maxInFlight) {
+        final offset = nextChunk * chunkPt;
+        final len = min(chunkPt, plainLen - offset);
+        pending.add(
+          pool.encryptFileChunk(
+            keyBytes,
+            source.path,
+            offset: offset,
+            length: len,
+            expectedFileLen: plainLen,
+            chunkIndex: nextChunk,
+            isLast: nextChunk == chunks - 1,
+          ),
+        );
+        nextChunk++;
+      }
+      while (pending.isNotEmpty) {
+        final ct = await pending.removeFirst();
+        if (nextChunk < end) {
+          final offset = nextChunk * chunkPt;
+          final len = min(chunkPt, plainLen - offset);
+          pending.add(
+            pool.encryptFileChunk(
+              keyBytes,
+              source.path,
+              offset: offset,
+              length: len,
+              expectedFileLen: plainLen,
+              chunkIndex: nextChunk,
+              isLast: nextChunk == chunks - 1,
+            ),
+          );
+          nextChunk++;
+        }
+        yield ct;
+      }
+    } finally {
+      for (final f in pending) {
+        unawaited(f.catchError((_) => Uint8List(0)));
+      }
+    }
+    return;
+  }
+
   final src = await source.open();
   try {
     if (await src.length() != plainLen) {
       throw StateError('Source file is no longer $plainLen bytes.');
     }
-    final end = min(part * partChunks, chunks);
-    for (var i = (part - 1) * partChunks; i < end; i++) {
+    for (var i = start; i < end; i++) {
       final offset = i * chunkPt;
       final len = min(chunkPt, plainLen - offset);
-      await src.setPosition(offset);
-      final plain = await src.read(len);
-      if (plain.length != len) {
-        throw StateError('Source file is no longer $plainLen bytes.');
+      if (isNativeCryptoAvailable) {
+        final buf = Uint8List(len + _tagLen);
+        if (len > 0) {
+          await src.setPosition(offset);
+          var got = 0;
+          while (got < len) {
+            final n = await src.readInto(buf, got, len);
+            if (n <= 0) {
+              throw StateError('Source file is no longer $plainLen bytes.');
+            }
+            got += n;
+          }
+        }
+        nativeSealChunkInto(keyBytes, _nonce(i, i == chunks - 1), buf, len);
+        yield buf;
+      } else {
+        await src.setPosition(offset);
+        final plain = await src.read(len);
+        if (plain.length != len) {
+          throw StateError('Source file is no longer $plainLen bytes.');
+        }
+        yield await _sealKey(k.payload, plain, i, i == chunks - 1);
       }
-      yield await _seal(k.payload, plain, i, i == chunks - 1);
     }
   } finally {
     await src.close();
@@ -148,6 +281,7 @@ Stream<List<int>> decryptPayload(
   required int ctSize,
   required int plainSize,
   int startChunk = 0,
+  CryptoPool? pool,
 }) async* {
   if (plainSize < 0 || ctSize != ctLen(plainSize)) {
     throw const V3AuthException('ciphertext size does not match the manifest');
@@ -155,6 +289,60 @@ Stream<List<int>> decryptPayload(
   final chunks = _chunkCount(plainSize);
   RangeError.checkValueInInterval(startChunk, 0, chunks - 1, 'startChunk');
   final lastLen = ctSize - (chunks - 1) * chunkCt;
+  final keyBytes = _asUint8List(k.payload.bytes);
+
+  if (pool != null) {
+    final maxInFlight = pool.workerCount;
+    final pending = Queue<Future<Uint8List>>();
+    var i = startChunk;
+    var chunkSize = i == chunks - 1 ? lastLen : chunkCt;
+    var buf = Uint8List(chunkSize);
+    var fill = 0;
+    try {
+      await for (final piece in body) {
+        var at = 0;
+        while (at < piece.length) {
+          if (i == chunks) {
+            throw const V3AuthException('trailing bytes after the final chunk');
+          }
+          final want = chunkSize - fill;
+          final take = min(want, piece.length - at);
+          buf.setRange(fill, fill + take, piece, at);
+          fill += take;
+          at += take;
+          if (take == want) {
+            final chunkIndex = i;
+            final isLast = i == chunks - 1;
+            final completedBuf = buf;
+            pending.add(
+              pool.openChunk(keyBytes, completedBuf, chunkIndex, isLast),
+            );
+            i++;
+            fill = 0;
+            if (i < chunks) {
+              chunkSize = i == chunks - 1 ? lastLen : chunkCt;
+              buf = Uint8List(chunkSize);
+            }
+            if (pending.length >= maxInFlight) {
+              yield await pending.removeFirst();
+            }
+          }
+        }
+      }
+      if (i != chunks) {
+        throw const V3AuthException('payload is truncated');
+      }
+      while (pending.isNotEmpty) {
+        yield await pending.removeFirst();
+      }
+    } finally {
+      for (final f in pending) {
+        unawaited(f.catchError((_) => Uint8List(0)));
+      }
+    }
+    return;
+  }
+
   final buf = Uint8List(chunkCt);
   var fill = 0;
   var i = startChunk;
@@ -170,12 +358,22 @@ Stream<List<int>> decryptPayload(
       fill += take;
       at += take;
       if (take == want) {
-        yield await _open(
-          k.payload,
-          Uint8List.sublistView(buf, 0, fill),
-          i,
-          i == chunks - 1,
-        );
+        if (isNativeCryptoAvailable) {
+          yield nativeOpenChunkRange(
+            keyBytes,
+            _nonce(i, i == chunks - 1),
+            buf,
+            fill,
+            chunkIndex: i,
+          );
+        } else {
+          yield await _openKey(
+            k.payload,
+            Uint8List.sublistView(buf, 0, fill),
+            i,
+            i == chunks - 1,
+          );
+        }
         fill = 0;
         i++;
       }
@@ -210,14 +408,14 @@ Future<List<int>> sealManifest(V3Keys k, Map<String, Object?> manifest) async {
   if (bytes.length + _tagLen > manifestCtMax) {
     throw ArgumentError('Manifest does not fit in $manifestCtMax bytes.');
   }
-  return _seal(k.manifest, bytes, 0, true);
+  return _sealKey(k.manifest, bytes, 0, true);
 }
 
 Future<Map<String, dynamic>> openManifest(V3Keys k, List<int> sealed) async {
   if (sealed.length < _tagLen || sealed.length > manifestCtMax) {
     throw const V3AuthException('manifest has an invalid size');
   }
-  final plain = await _open(k.manifest, sealed, 0, true);
+  final plain = await _openKey(k.manifest, sealed, 0, true);
   try {
     return jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
   } on Object {

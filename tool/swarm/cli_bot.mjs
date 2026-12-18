@@ -18,10 +18,12 @@ if (host !== '127.0.0.1' && host !== 'localhost') {
   process.exit(2);
 }
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const BIN = path.join(ROOT, 'tool/swarm/out/odin');
+const BUNDLE_OUT = path.join(ROOT, 'tool/swarm/out/odin');
+const BIN = path.join(BUNDLE_OUT, 'bundle/bin/odin');
 if (!fs.existsSync(BIN) || argv.rebuild) {
-  fs.mkdirSync(path.dirname(BIN), { recursive: true });
-  const r = spawnSync('fvm', ['dart', 'compile', 'exe', 'packages/odin_cli/bin/odin.dart', '-o', BIN], { cwd: ROOT, stdio: 'inherit' });
+  fs.rmSync(BUNDLE_OUT, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(BUNDLE_OUT), { recursive: true });
+  const r = spawnSync('fvm', ['dart', 'build', 'cli', '-t', 'bin/odin.dart', '-o', BUNDLE_OUT], { cwd: path.join(ROOT, 'packages/odin_cli'), stdio: 'inherit' });
   if (r.status !== 0) process.exit(3);
 }
 

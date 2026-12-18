@@ -16,6 +16,10 @@ Terminal client for Odin uploads and downloads.
 ```bash
 cd packages/odin_cli
 fvm dart pub get
+
+# Optional: build a standalone CLI bundle (executable + native crypto library)
+fvm dart build cli -t bin/odin.dart -o build/odin
+./build/odin/bundle/bin/odin --version
 ```
 
 ## Usage
