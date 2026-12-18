@@ -751,4 +751,83 @@ void main() {
       expect(closes, 2);
     });
   });
+
+  group('.odin-part sidecar cleanup', () {
+    test(
+      'sweepCaches removes old .odin-part, .odin-part.map, and .odin-part.map.tmp sidecars',
+      () async {
+        final saveDir = Directory.systemTemp.createTempSync(
+          'odin_sweep_sidecar_',
+        );
+        final sysTmp = Directory.systemTemp.createTempSync('odin_sweep_tmp_');
+        addTearDown(() {
+          saveDir.deleteSync(recursive: true);
+          sysTmp.deleteSync(recursive: true);
+        });
+
+        final oldTime = DateTime.now().subtract(const Duration(days: 3));
+        File make(String name, {bool old = true}) {
+          final f = File('${saveDir.path}/$name')..writeAsBytesSync([1, 2, 3]);
+          if (old) f.setLastModifiedSync(oldTime);
+          return f;
+        }
+
+        final oldPart = make('clip.mp4.$_id.odin-part');
+        final oldMap = make('clip.mp4.$_id.odin-part.map');
+        final oldTmp = make('clip.mp4.$_id.odin-part.map.tmp');
+        final freshMap = make('fresh.mp4.$_id.odin-part.map', old: false);
+        final keepUserFile = make('notes.txt');
+
+        final notifier = OdinNotifier(
+          saveDirProvider: () async => saveDir.path,
+          repositoryFactory: (_) => _CountingRepo(),
+        );
+        addTearDown(notifier.dispose);
+
+        await notifier.sweepCaches(systemTemp: sysTmp);
+
+        expect(oldPart.existsSync(), isFalse);
+        expect(oldMap.existsSync(), isFalse);
+        expect(oldTmp.existsSync(), isFalse);
+        expect(freshMap.existsSync(), isTrue);
+        expect(keepUserFile.existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'disk-full download failure cleans up .odin-part, .odin-part.map, and .odin-part.map.tmp for that share id',
+      () async {
+        final saveDir = Directory.systemTemp.createTempSync('odin_diskfull_');
+        addTearDown(() => saveDir.deleteSync(recursive: true));
+
+        final part = File('${saveDir.path}/a.bin.$_id.odin-part')
+          ..writeAsBytesSync([1]);
+        final map = File('${saveDir.path}/a.bin.$_id.odin-part.map')
+          ..writeAsBytesSync([2]);
+        final mapTmp = File('${saveDir.path}/a.bin.$_id.odin-part.map.tmp')
+          ..writeAsBytesSync([3]);
+        final otherMap = File(
+          '${saveDir.path}/other.bin.OTHERID1.odin-part.map',
+        )..writeAsBytesSync([4]);
+
+        final notifier = OdinNotifier(
+          saveDirProvider: () async => saveDir.path,
+          repositoryFactory: (_) => _CountingRepo(
+            onDownload: (_, _, _, _) async => const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.diskFull),
+            ),
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        await notifier.lookUp(_link);
+        await notifier.download();
+
+        expect(part.existsSync(), isFalse);
+        expect(map.existsSync(), isFalse);
+        expect(mapTmp.existsSync(), isFalse);
+        expect(otherMap.existsSync(), isTrue);
+      },
+    );
+  });
 }

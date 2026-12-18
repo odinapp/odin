@@ -34,9 +34,14 @@ final class FakeWorker {
 
   int failCompleteNotFoundCount = 0;
 
-  /// Next N part PUTs / completes answer 503 with `Retry-After: 2`.
+  /// Next N part PUTs / completes / single-shot uploads answer 503 with `Retry-After: 2`.
   int failPart503Count = 0;
   int failComplete503Count = 0;
+  int failSingle503Count = 0;
+
+  /// When true, all JSON responses are sent with `Content-Encoding: gzip`
+  /// (mirroring real Cloudflare Edge / `wrangler dev` behavior).
+  bool gzipJson = false;
 
   /// Next N part PUTs lose their connection before any response.
   int dropPartCount = 0;
@@ -142,16 +147,10 @@ final class FakeWorker {
         if (minAppVersion != null &&
             isVersionBelow(req.headers.value('X-App-Version'), minAppVersion)) {
           await req.drain<void>();
-          res.statusCode = 426;
-          res.headers.contentType = ContentType.json;
-          res.write(
-            jsonEncode({
-              'error': 'update_required',
-              'minAppVersion': minAppVersion,
-            }),
-          );
-          await res.close();
-          return;
+          return _json(res, 426, {
+            'error': 'update_required',
+            'minAppVersion': minAppVersion,
+          });
         }
         return await _single(req);
       }
@@ -159,16 +158,10 @@ final class FakeWorker {
         if (minAppVersion != null &&
             isVersionBelow(req.headers.value('X-App-Version'), minAppVersion)) {
           await req.drain<void>();
-          res.statusCode = 426;
-          res.headers.contentType = ContentType.json;
-          res.write(
-            jsonEncode({
-              'error': 'update_required',
-              'minAppVersion': minAppVersion,
-            }),
-          );
-          await res.close();
-          return;
+          return _json(res, 426, {
+            'error': 'update_required',
+            'minAppVersion': minAppVersion,
+          });
         }
         return await _init(req);
       }
@@ -413,6 +406,10 @@ final class FakeWorker {
     final builder = BytesBuilder(copy: false);
     await req.forEach(builder.add);
     final bytes = builder.takeBytes();
+    if (failSingle503Count > 0) {
+      failSingle503Count--;
+      return _unavailable(req.response);
+    }
     if (bytes.length != ctSize) {
       return _error(
         req.response,
@@ -629,11 +626,20 @@ final class FakeWorker {
   }
 
   void _json(HttpResponse res, int status, Object body) {
+    final encoded = utf8.encode(jsonEncode(body));
     res
       ..statusCode = status
-      ..headers.contentType = ContentType.json
-      ..write(jsonEncode(body))
-      ..close();
+      ..headers.contentType = ContentType.json;
+    if (gzipJson) {
+      final gz = gzip.encode(encoded);
+      res.headers.set(HttpHeaders.contentEncodingHeader, 'gzip');
+      res.contentLength = gz.length;
+      res.add(gz);
+    } else {
+      res.contentLength = encoded.length;
+      res.add(encoded);
+    }
+    res.close();
   }
 
   void _unavailable(HttpResponse res) {

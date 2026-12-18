@@ -324,7 +324,25 @@ final class VirtualZipReader {
       return _raf!;
     }
     await _closeCurrent();
-    final raf = await File(entry.sourcePath).open(mode: FileMode.read);
+    final file = File(entry.sourcePath);
+    final stat = await file.stat();
+    if (stat.type == FileSystemEntityType.notFound) {
+      throw FileSystemException(
+        'Source file is no longer present',
+        entry.sourcePath,
+      );
+    }
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size != entry.size ||
+        stat.modified.millisecondsSinceEpoch != entry.mtimeMs) {
+      throw StateError(
+        'Source file ${entry.sourcePath} changed during read '
+        '(expected ${entry.size} bytes @ ${entry.mtimeMs}ms, '
+        'found ${stat.size} bytes @ '
+        '${stat.modified.millisecondsSinceEpoch}ms).',
+      );
+    }
+    final raf = await file.open(mode: FileMode.read);
     try {
       final actualLen = await raf.length();
       if (actualLen != entry.size) {

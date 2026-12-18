@@ -375,6 +375,33 @@ void main() {
     );
 
     test(
+      'VirtualZipReader throws StateError on same-length mtime modification',
+      () async {
+        final f = File(p.join(tempDir.path, 'same_len.bin'))
+          ..writeAsBytesSync(_patternBytes(2048, 5));
+        final f2 = File(p.join(tempDir.path, 'other.bin'))
+          ..writeAsBytesSync(_patternBytes(512, 6));
+        final src = await prepareVirtualSource([f.path, f2.path]);
+        final layout = src.virtualZip!;
+
+        // Rewrite exact same byte length with different contents and bumped mtime.
+        final origMtime = f.lastModifiedSync();
+        f.writeAsBytesSync(_patternBytes(2048, 99));
+        f.setLastModifiedSync(origMtime.add(const Duration(seconds: 5)));
+
+        final reader = layout.openReader();
+        try {
+          await expectLater(
+            reader.readRange(layout.entries[0].dataOffset, 100),
+            throwsA(isA<StateError>()),
+          );
+        } finally {
+          await reader.close();
+        }
+      },
+    );
+
+    test(
       'toJson/fromJson round-trip produces bit-for-bit identical ZIP',
       () async {
         final f1 = File(p.join(tempDir.path, 'one.txt'))
@@ -882,6 +909,47 @@ void main() {
         );
         await expectLater(
           fastExtractZip(negZip.path, outDir('neg_out'), maxBytes: 100),
+          throwsA(isA<ArchiveException>()),
+        );
+
+        // Missing ZIP64 extra field when 32-bit sentinel 0xffffffff is set
+        final missingZip64 = writeFile(
+          'zip64_missing.zip',
+          _buildRawZip([
+            _RawZipEntry(
+              'missing64.bin',
+              Uint8List(10),
+              uncompressedSizeOverride: 0xffffffff,
+            ),
+          ]),
+        );
+        await expectLater(
+          fastExtractZip(missingZip64.path, outDir('missing64_out')),
+          throwsA(isA<ArchiveException>()),
+        );
+
+        // Truncated ZIP64 extra field (only 8 bytes when both uncomp + comp need 16)
+        final truncZip64Extra =
+            (OutputMemoryStream()
+                  ..writeUint16(0x0001)
+                  ..writeUint16(8)
+                  ..writeUint64(10))
+                .getBytes();
+        final truncZip64 = writeFile(
+          'zip64_trunc.zip',
+          _buildRawZip([
+            _RawZipEntry(
+              'trunc64.bin',
+              Uint8List(10),
+              compressedSizeOverride: 0xffffffff,
+              uncompressedSizeOverride: 0xffffffff,
+              cdExtra: truncZip64Extra,
+              localExtra: truncZip64Extra,
+            ),
+          ]),
+        );
+        await expectLater(
+          fastExtractZip(truncZip64.path, outDir('trunc64_out')),
           throwsA(isA<ArchiveException>()),
         );
 

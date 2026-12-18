@@ -21,7 +21,7 @@ function nowMs() {
 function rangeMatches(res, r, ctSize) {
   if (res.status !== 206) return false;
   const cr = res.headers?.get?.('Content-Range');
-  return !cr || cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
+  return cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
 }
 
 onmessage = async ({ data }) => {

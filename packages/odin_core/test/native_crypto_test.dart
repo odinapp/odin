@@ -396,5 +396,36 @@ void main() {
         );
       },
     );
+
+    test(
+      'idle worker isolates spin down after idleTimeout and lazily respawn',
+      () async {
+        final pool = CryptoPool(
+          workers: 2,
+          idleTimeout: const Duration(milliseconds: 80),
+        );
+        try {
+          expect(pool.activeWorkerCount, 0);
+
+          final keyBytes = Uint8List.fromList(keys.payload.bytes);
+          final plain = _pattern(128 * 1024, 7);
+          final ct1 = await pool.sealChunk(keyBytes, plain, 0, true);
+          expect(pool.activeWorkerCount, greaterThan(0));
+
+          // Wait past idleTimeout -> workers must spin down to 0.
+          await Future<void>.delayed(const Duration(milliseconds: 180));
+          expect(pool.activeWorkerCount, 0);
+          expect(pool.isClosed, isFalse);
+
+          // Next operation lazily respawns a worker and decrypts in-place cleanly.
+          final opened = await pool.openChunk(keyBytes, ct1, 0, true);
+          expect(opened, equals(plain));
+          expect(pool.activeWorkerCount, greaterThan(0));
+        } finally {
+          await pool.close();
+        }
+        expect(pool.activeWorkerCount, 0);
+      },
+    );
   });
 }
