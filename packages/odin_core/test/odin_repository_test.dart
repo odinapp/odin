@@ -116,11 +116,11 @@ void main() {
       final extra = await writeFile('notes.txt', utf8.encode('notes'));
 
       final job = ok(await repo.prepareUpload([dir.path, extra.path]));
-      expect(job.isTempZip, isTrue);
+      expect(job.isTempZip, isFalse);
+      expect(job.virtualZip, isNotNull);
       expect(job.manifest['zipped'], isTrue);
       expect(job.manifest['fileCount'], 3);
       final up = ok(await repo.runUpload(job));
-      expect(File(job.sourcePath).existsSync(), isFalse, reason: 'temp zip');
 
       final info = ok(await repo.fetchInfo(up.code));
       expect(info.name, 'Odin files.zip');

@@ -5,7 +5,6 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:archive/archive_io.dart';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:path/path.dart' as p;
@@ -20,6 +19,8 @@ import 'responses.dart';
 import 'result.dart';
 import 'share_code.dart';
 import 'upload_preparation.dart';
+import 'virtual_zip.dart';
+import 'zip_extract.dart';
 
 typedef OdinProgress = void Function(int done, int total);
 
@@ -277,16 +278,40 @@ class OdinRepositoryImpl implements OdinRepository {
       // stat/zipping so key stretching overlaps with upload preparation.
       final secret = ShareCode.newWords();
       ShareCode.prewarmWords(secret);
-      final src = await prepareSource(
+      if (tempDirectory != null) {
+        final src = await prepareSource(
+          inputPaths,
+          tempDirectory: tempDirectory,
+          cancelToken: cancelToken,
+        );
+        final ctSize = ctLen(src.size);
+        return Success(
+          UploadJob(
+            sourcePath: src.path,
+            isTempZip: src.isTempZip,
+            sourceSize: src.size,
+            sourceMtimeMs: src.mtimeMs,
+            secret: secret,
+            salt: _randomBytes(16),
+            expiryDays: expiryDays,
+            ctSize: ctSize,
+            partCount: partCountFor(ctSize),
+            manifest: src.manifest,
+            fileSummary: src.summary,
+            createdAt: DateTime.now(),
+          ),
+        );
+      }
+      final src = await prepareVirtualSource(
         inputPaths,
-        tempDirectory: tempDirectory,
+        pool: _pool(),
         cancelToken: cancelToken,
       );
       final ctSize = ctLen(src.size);
       return Success(
         UploadJob(
           sourcePath: src.path,
-          isTempZip: src.isTempZip,
+          isTempZip: false,
           sourceSize: src.size,
           sourceMtimeMs: src.mtimeMs,
           secret: secret,
@@ -297,6 +322,7 @@ class OdinRepositoryImpl implements OdinRepository {
           manifest: src.manifest,
           fileSummary: src.summary,
           createdAt: DateTime.now(),
+          virtualZip: src.virtualZip,
         ),
       );
     } on TooManyFilesException catch (e) {
@@ -558,7 +584,34 @@ class OdinRepositoryImpl implements OdinRepository {
     // isolate; for multi-chunk parts (2..8 MiB), encrypt chunks in parallel.
     final Uint8List ctBytes;
     try {
-      if (job.sourceSize <= chunkPt) {
+      if (job.virtualZip case final vzip?) {
+        final reader = vzip.openReader();
+        try {
+          final totalChunks = max(1, (job.sourceSize + chunkPt - 1) ~/ chunkPt);
+          final keyBytes = Uint8List.fromList(keys.payload.bytes);
+          final usePool = job.sourceSize > chunkPt;
+          final builder = BytesBuilder(copy: false);
+          for (var c = 0; c < totalChunks; c++) {
+            final offset = c * chunkPt;
+            final len = min(chunkPt, job.sourceSize - offset);
+            final plain = len > 0
+                ? await reader.readRange(offset, len)
+                : Uint8List(0);
+            final ct = usePool
+                ? await _pool().sealChunk(
+                    keyBytes,
+                    plain,
+                    c,
+                    c == totalChunks - 1,
+                  )
+                : await sealChunk(keys, plain, c, c == totalChunks - 1);
+            builder.add(ct);
+          }
+          ctBytes = builder.takeBytes();
+        } finally {
+          await reader.close();
+        }
+      } else if (job.sourceSize <= chunkPt) {
         final builder = BytesBuilder(copy: false);
         await for (final chunk in encryptPart(
           keys,
@@ -932,9 +985,14 @@ class OdinRepositoryImpl implements OdinRepository {
     final totalChunks = max(1, (job.sourceSize + chunkPt - 1) ~/ chunkPt);
     final keyBytes = Uint8List.fromList(keys.payload.bytes);
 
-    /// Direct `HttpClient` streaming PUT using the worker's persistent
-    /// [RandomAccessFile] and pipelined native AES-GCM via `CryptoPool`.
-    Future<OdinFailure?> putPartDirect(int n, RandomAccessFile raf) async {
+    /// Direct `HttpClient` streaming PUT using the worker's persistent source
+    /// reader (`RandomAccessFile` or [VirtualZipReader]) and pipelined native
+    /// AES-GCM via `CryptoPool`.
+    Future<OdinFailure?> putPartDirect(
+      int n, {
+      RandomAccessFile? raf,
+      VirtualZipReader? vzipReader,
+    }) async {
       final len = _partLength(job, n);
       final receiveBudgetMs = max(
         _stallTimeout.inMilliseconds,
@@ -971,30 +1029,43 @@ class OdinRepositoryImpl implements OdinRepository {
       );
       watched[n] = watch;
 
-      Future<Uint8List>? nextChunkFuture;
+      Future<({Uint8List? ok, Object? err, StackTrace? st})>? nextChunkFuture;
       try {
-        Future<Uint8List> startEncryptChunk(int chunkIdx) async {
+        Future<({Uint8List? ok, Object? err, StackTrace? st})>
+        startEncryptChunk(int chunkIdx) {
           final offset = chunkIdx * chunkPt;
           final plainLen = min(chunkPt, job.sourceSize - offset);
-          final plain = Uint8List(plainLen);
-          if (plainLen > 0) {
-            await raf.setPosition(offset);
-            var got = 0;
-            while (got < plainLen) {
-              final r = await raf.readInto(plain, got, plainLen);
-              if (r <= 0) {
-                throw StateError(
-                  'Source file is no longer ${job.sourceSize} bytes.',
-                );
+          return () async {
+            final Uint8List plain;
+            if (vzipReader != null) {
+              plain = plainLen > 0
+                  ? await vzipReader.readRange(offset, plainLen)
+                  : Uint8List(0);
+            } else {
+              plain = Uint8List(plainLen);
+              if (plainLen > 0) {
+                await raf!.setPosition(offset);
+                var got = 0;
+                while (got < plainLen) {
+                  final r = await raf.readInto(plain, got, plainLen);
+                  if (r <= 0) {
+                    throw StateError(
+                      'Source file is no longer ${job.sourceSize} bytes.',
+                    );
+                  }
+                  got += r;
+                }
               }
-              got += r;
             }
-          }
-          return _pool().sealChunk(
-            keyBytes,
-            plain,
-            chunkIdx,
-            chunkIdx == totalChunks - 1,
+            return _pool().sealChunk(
+              keyBytes,
+              plain,
+              chunkIdx,
+              chunkIdx == totalChunks - 1,
+            );
+          }().then(
+            (v) => (ok: v, err: null, st: null),
+            onError: (Object e, StackTrace st) => (ok: null, err: e, st: st),
           );
         }
 
@@ -1023,38 +1094,35 @@ class OdinRepositoryImpl implements OdinRepository {
         for (var c = startChunk; c < endChunk; c++) {
           final currentFuture = nextChunkFuture!;
           nextChunkFuture = null;
-          final ct = await currentFuture;
+          final chunkRes = await currentFuture;
+          if (chunkRes.err != null) {
+            Error.throwWithStackTrace(chunkRes.err!, chunkRes.st!);
+          }
+          final ct = chunkRes.ok!;
           // Overlap encrypting chunk c+1 on a worker isolate while chunk c
           // streams into the TCP socket.
           if (c + 1 < endChunk && !inner.isCancelled && !stalled) {
             nextChunkFuture = startEncryptChunk(c + 1);
           }
 
-          for (var off = 0; off < ct.length; off += _directSliceBytes) {
-            if (inner.isCancelled || stalled) {
-              abortReq();
-              if (stalled && !(cancelToken?.isCancelled ?? false)) {
-                return const OdinFailure(
-                  OdinFailureReason.unknown,
-                  message: 'The upload timed out.',
-                );
-              }
-              return _cancelled;
+          if (inner.isCancelled || stalled) {
+            abortReq();
+            if (stalled && !(cancelToken?.isCancelled ?? false)) {
+              return const OdinFailure(
+                OdinFailureReason.unknown,
+                message: 'The upload timed out.',
+              );
             }
-            final end = min(off + _directSliceBytes, ct.length);
-            req.add(
-              off == 0 && end == ct.length
-                  ? ct
-                  : Uint8List.sublistView(ct, off, end),
-            );
-            if (end < ct.length || c + 1 < endChunk) {
-              await req.flush();
-            }
-            sent += end - off;
-            inFlight[n] = sent;
-            watch.lastActivityMs = clock.elapsedMilliseconds;
-            report();
+            return _cancelled;
           }
+          req.add(ct);
+          if (c + 1 < endChunk) {
+            await req.flush();
+          }
+          sent += ct.length;
+          inFlight[n] = sent;
+          watch.lastActivityMs = clock.elapsedMilliseconds;
+          report();
         }
 
         // All bytes handed off; switch watchdog budget to response drain time.
@@ -1100,11 +1168,32 @@ class OdinRepositoryImpl implements OdinRepository {
       } finally {
         reqDone = true;
         watched.remove(n);
-        if (nextChunkFuture != null) {
-          unawaited(nextChunkFuture.catchError((_) => Uint8List(0)));
-        }
+        nextChunkFuture = null;
         inFlight.remove(n);
         if (!(cancelToken?.isCancelled ?? false)) report();
+      }
+    }
+
+    Stream<List<int>> encryptPartForJob(int n) async* {
+      final vzip = job.virtualZip;
+      if (vzip == null) {
+        yield* encryptPart(keys, File(job.sourcePath), job.sourceSize, n);
+        return;
+      }
+      final reader = vzip.openReader();
+      try {
+        final start = (n - 1) * partChunks;
+        final end = min(n * partChunks, totalChunks);
+        for (var i = start; i < end; i++) {
+          final offset = i * chunkPt;
+          final len = min(chunkPt, job.sourceSize - offset);
+          final plain = len > 0
+              ? await reader.readRange(offset, len)
+              : Uint8List(0);
+          yield await sealChunk(keys, plain, i, i == totalChunks - 1);
+        }
+      } finally {
+        await reader.close();
       }
     }
 
@@ -1136,9 +1225,7 @@ class OdinRepositoryImpl implements OdinRepository {
       try {
         final r = await _dio.put<dynamic>(
           OdinEndPoint.part(job.id!, n),
-          data: _sliceStream(
-            encryptPart(keys, File(job.sourcePath), job.sourceSize, n),
-          ),
+          data: _sliceStream(encryptPartForJob(n)),
           options: Options(
             contentType: 'application/octet-stream',
             responseType: ResponseType.plain,
@@ -1197,18 +1284,24 @@ class OdinRepositoryImpl implements OdinRepository {
 
     Future<void> worker() async {
       RandomAccessFile? raf;
+      VirtualZipReader? vzipReader;
       if (_ownsDio) {
-        try {
-          raf = await File(job.sourcePath).open();
-          if (await raf.length() != job.sourceSize) {
-            failure ??= _sourceChanged;
+        if (job.virtualZip case final vzip?) {
+          vzipReader = vzip.openReader();
+        } else {
+          try {
+            raf = await File(job.sourcePath).open();
+            if (await raf.length() != job.sourceSize) {
+              failure ??= _sourceChanged;
+              if (!inner.isCancelled) inner.cancel();
+              return;
+            }
+          } on Object catch (e) {
+            failure ??=
+                await _sourceProblem(job) ?? _failureFrom(e, cancelToken);
             if (!inner.isCancelled) inner.cancel();
             return;
           }
-        } on Object catch (e) {
-          failure ??= await _sourceProblem(job) ?? _failureFrom(e, cancelToken);
-          if (!inner.isCancelled) inner.cancel();
-          return;
         }
       }
       try {
@@ -1219,8 +1312,8 @@ class OdinRepositoryImpl implements OdinRepository {
           // A dropped connection or a busy server costs this part a retry, not
           // the whole upload.
           for (var attempt = 1; ; attempt++) {
-            final f = raf != null
-                ? await putPartDirect(n, raf)
+            final f = (raf != null || vzipReader != null)
+                ? await putPartDirect(n, raf: raf, vzipReader: vzipReader)
                 : await putPartDio(n);
             if (f == null) {
               unawaited(jobChanged());
@@ -1238,6 +1331,7 @@ class OdinRepositoryImpl implements OdinRepository {
         }
       } finally {
         await raf?.close().catchError((_) {});
+        await vzipReader?.close().catchError((_) {});
       }
     }
 
@@ -1357,6 +1451,13 @@ class OdinRepositoryImpl implements OdinRepository {
   /// [_sourceMissing] or [_sourceChanged] when the bytes to send are not the
   /// ones the job was made from; null when they are.
   Future<OdinFailure?> _sourceProblem(UploadJob job) async {
+    if (job.virtualZip case final vzip?) {
+      return switch (await vzip.verifySources()) {
+        VirtualZipSourceStatus.ok => null,
+        VirtualZipSourceStatus.missing => _sourceMissing,
+        VirtualZipSourceStatus.changed => _sourceChanged,
+      };
+    }
     final stat = await File(job.sourcePath).stat();
     if (stat.type == FileSystemEntityType.notFound) return _sourceMissing;
     if (stat.type != FileSystemEntityType.file ||
@@ -3040,446 +3141,23 @@ String _withZipExt(String name) =>
 
 /// Throws unless the zip at [zipPath] holds at most [maxShareEntries] entries.
 ///
-/// It finds the central directory the way `ZipDirectory.read` will and counts
-/// its headers without building them, so a forged count, a spoofed EOCD or a
-/// stray ZIP64 locator can't make the two disagree. Odin writes no archive
-/// comment, so the EOCD must be the file's last 22 bytes.
-Future<void> checkZipEntryCount(String zipPath) async {
-  final raf = File(zipPath).openSync();
-  try {
-    final size = raf.lengthSync();
-    ArchiveException bad() =>
-        ArchiveException('Invalid or truncated zip archive');
-    ArchiveException tooMany() =>
-        ArchiveException('The archive holds more than $maxShareEntries files');
-    ByteData at(int pos, int len) {
-      raf.setPositionSync(pos);
-      final b = raf.readSync(len);
-      if (b.length != len) throw bad();
-      return ByteData.sublistView(b);
-    }
+/// Delegates to [fastCheckZipEntryCount] (single-syscall Central Directory
+/// validation off the caller isolate).
+Future<void> checkZipEntryCount(String zipPath) =>
+    fastCheckZipEntryCount(zipPath);
 
-    if (size < 22) throw bad();
-    final eocdAbs = size - 22;
-    final eocd = at(eocdAbs, 22);
-    // ZipDirectory takes the last signature starting 8 or more bytes before
-    // the end, so ours must be the only one there.
-    for (var i = 0; i <= 14; i++) {
-      if ((eocd.getUint32(i, Endian.little) == 0x06054b50) != (i == 0)) {
-        throw bad();
-      }
-    }
-    if (eocd.getUint16(20, Endian.little) != 0) throw bad();
-    var count = eocd.getUint16(10, Endian.little);
-    var cdSize = eocd.getUint32(12, Endian.little);
-    var cdOffset = eocd.getUint32(16, Endian.little);
-    // Like ZipDirectory, a locator before the EOCD wins, sentinels or not.
-    if (eocdAbs >= 20) {
-      final loc = at(eocdAbs - 20, 20);
-      if (loc.getUint32(0, Endian.little) == 0x07064b50) {
-        final off = loc.getUint64(8, Endian.little);
-        if (off < 0 || off > eocdAbs - 20 - 56) throw bad();
-        final z = at(off, 56);
-        if (z.getUint32(0, Endian.little) != 0x06064b50) throw bad();
-        // getUint64 is signed, so a value past 2^63 reads as negative.
-        count = z.getUint64(32, Endian.little);
-        cdSize = z.getUint64(40, Endian.little);
-        cdOffset = z.getUint64(48, Endian.little);
-      }
-    }
-    if (count > maxShareEntries) throw tooMany();
-    if (count < 0 ||
-        cdOffset < 0 ||
-        cdSize < 0 ||
-        cdOffset > size ||
-        cdSize > size - cdOffset) {
-      throw bad();
-    }
-    // ZipDirectory reads headers until the directory ends or a signature
-    // doesn't match; the declared count doesn't stop it.
-    var n = 0;
-    for (var pos = cdOffset; pos < cdOffset + cdSize;) {
-      raf.setPositionSync(pos);
-      final h = raf.readSync(46);
-      if (h.length < 4) break;
-      final hd = ByteData.sublistView(h);
-      if (hd.getUint32(0, Endian.little) != 0x02014b50) break;
-      if (h.length < 46) throw bad();
-      if (++n > maxShareEntries) throw tooMany();
-      pos +=
-          46 +
-          hd.getUint16(28, Endian.little) +
-          hd.getUint16(30, Endian.little) +
-          hd.getUint16(32, Endian.little);
-    }
-    if (n != count) throw bad();
-  } finally {
-    raf.closeSync();
-  }
-}
-
-/// Extracts the zip at [zipPath] into [outDir], streaming from the file.
-/// Every entry is checked before anything is written: one that would land
-/// outside [outDir] (`..`, an absolute path) or is a symlink fails the whole
-/// archive.
+/// Extracts the zip at [zipPath] into [outDir] off the main isolate.
 ///
-/// The bytes actually written (not the sizes the headers claim) are capped at
-/// [maxBytes], 5 GiB by default; past it, the extraction stops and throws.
+/// Delegates to [fastExtractZip], preserving every security check and atomic
+/// staging invariant while streaming STORE entries with a 1 MiB reusable buffer.
 Future<void> extractZip(
   String zipPath,
   String outDir, {
   int maxBytes = maxExtractedBytes,
-}) async {
-  if (maxBytes < 0) {
-    throw ArchiveException('The archive expands to more than $maxBytes bytes');
-  }
-  var written = 0;
-  await checkZipEntryCount(zipPath);
-  final zipSize = await File(zipPath).length();
-  final input = InputFileStream(zipPath);
-  try {
-    final dir = ZipDirectory()..read(input);
-    if (dir.filePosition < 0 ||
-        dir.filePosition > zipSize - 22 ||
-        dir.centralDirectoryOffset < 0 ||
-        dir.centralDirectorySize < 0 ||
-        dir.centralDirectoryOffset > dir.filePosition ||
-        dir.centralDirectorySize >
-            dir.filePosition - dir.centralDirectoryOffset ||
-        dir.fileHeaders.length != dir.totalCentralDirectoryEntries) {
-      throw ArchiveException('Invalid or truncated zip archive');
-    }
-    final root = p.normalize(p.absolute(outDir));
-    final dirs = <String>[];
-    final targets = <(ZipFile, String)>[];
-    for (final zfh in dir.fileHeaders) {
-      final zf = zfh.file;
-      if (zf == null) {
-        throw ArchiveException('Invalid zip entry');
-      }
-      if ((zfh.generalPurposeBitFlag & 0x1) != 0 || (zf.flags & 0x1) != 0) {
-        throw ArchiveException('Encrypted zip entries are not supported');
-      }
-      if (zfh.compressedSize < 0 ||
-          zfh.uncompressedSize < 0 ||
-          zfh.localHeaderOffset < 0 ||
-          zfh.compressedSize > zipSize ||
-          zfh.localHeaderOffset > zipSize) {
-        throw ArchiveException('Invalid size in zip entry: ${zfh.filename}');
-      }
-      if (zf.filename != zfh.filename) {
-        throw ArchiveException('Invalid zip entry header: ${zfh.filename}');
-      }
-      final entryMode = zfh.externalFileAttributes >> 16;
-      if ((entryMode & 0xf000) == 0xa000) {
-        throw ArchiveException('Unsafe path in archive: ${zf.filename}');
-      }
-      final expectedCompression = switch (zfh.compressionMethod) {
-        ZipFile.zipCompressionStore => CompressionType.none,
-        ZipFile.zipCompressionDeflate => CompressionType.deflate,
-        ZipFile.zipCompressionBZip2 => CompressionType.bzip2,
-        _ => null,
-      };
-      if (expectedCompression == null ||
-          zf.compressionMethod != expectedCompression) {
-        throw ArchiveException(
-          'Unsupported compression method: ${zfh.compressionMethod}',
-        );
-      }
-      final isDir = zf.filename.endsWith('/') || zf.filename.endsWith('\\');
-      final name = zf.filename.replaceAll('\\', '/');
-      if (isDir && (name.isEmpty || name == '.' || name == './')) {
-        continue;
-      }
-      final norm = p.posix.normalize(name);
-      if (name.contains('\x00') ||
-          name.startsWith('/') ||
-          RegExp(r'^[A-Za-z]:/').hasMatch(name) ||
-          p.isAbsolute(name) ||
-          norm == '.' ||
-          norm == '..' ||
-          norm.startsWith('../')) {
-        throw ArchiveException('Unsafe path in archive: ${zf.filename}');
-      }
-      // A name legal where it was zipped (`a:b.txt` on Linux, `aux.c` on
-      // macOS) is mapped to one every OS can create, instead of failing the
-      // whole archive for every recipient. Mapping before the join also keeps
-      // a drive-relative `C:x` from re-rooting it on Windows.
-      final rel = p.joinAll(norm.split('/').map(_safeSegment));
-      if (!p.isWithin(root, p.normalize(p.join(root, rel)))) {
-        throw ArchiveException('Unsafe path in archive: ${zf.filename}');
-      }
-      if (isDir) {
-        dirs.add(rel);
-      } else {
-        targets.add((zf, rel));
-      }
-    }
-
-    Future<void> writeEntry(ZipFile zf, String dest) async {
-      final raf = await File(dest).open(mode: FileMode.write);
-      try {
-        void writeChunk(List<int> bytes, [int start = 0, int? end]) {
-          final stop = end ?? bytes.length;
-          final len = stop - start;
-          if (start < 0 || stop > bytes.length || len < 0) {
-            throw ArchiveException('Invalid write length');
-          }
-          if (len == 0) return;
-          if (len > maxBytes - written) {
-            throw ArchiveException(
-              'The archive expands to more than $maxBytes bytes',
-            );
-          }
-          written += len;
-          raf.writeFromSync(bytes, start, stop);
-        }
-
-        final raw = zf.getStream(decompress: false);
-        switch (zf.compressionMethod) {
-          case CompressionType.none:
-            while (!raw.isEOS) {
-              final take = min(65536, raw.length);
-              if (take <= 0) break;
-              writeChunk(raw.readBytes(take).toUint8List());
-            }
-          case CompressionType.deflate:
-            final inSink = ZLibCodec(
-              raw: true,
-            ).decoder.startChunkedConversion(_CappedByteSink(writeChunk));
-            while (!raw.isEOS) {
-              final take = min(16384, raw.length);
-              if (take <= 0) break;
-              inSink.add(raw.readBytes(take).toUint8List());
-            }
-            inSink.close();
-          case CompressionType.bzip2:
-            final outStream = _CappedOutputStream(
-              writeChunk,
-              () => written,
-              maxBytes,
-            );
-            final ok = BZip2Decoder().decodeStream(raw, outStream);
-            outStream.flush();
-            if (!ok) {
-              throw ArchiveException('Invalid bzip2 data in archive');
-            }
-        }
-      } finally {
-        await raf.close();
-      }
-    }
-
-    final rootType = await FileSystemEntity.type(root, followLinks: false);
-    if (rootType != FileSystemEntityType.notFound &&
-        rootType != FileSystemEntityType.directory) {
-      throw ArchiveException('Output path is not a directory: $outDir');
-    }
-
-    if (rootType == FileSystemEntityType.notFound) {
-      final parent = Directory(p.dirname(root));
-      await parent.create(recursive: true);
-      final staging = await parent.createTemp('.odin-extract-');
-      try {
-        for (final rel in dirs) {
-          await Directory(p.join(staging.path, rel)).create(recursive: true);
-        }
-        final createdParents = <String>{};
-        for (final (_, rel) in targets) {
-          final parentRel = p.dirname(rel);
-          if (parentRel != '.' &&
-              parentRel.isNotEmpty &&
-              createdParents.add(parentRel)) {
-            await Directory(
-              p.join(staging.path, parentRel),
-            ).create(recursive: true);
-          }
-        }
-        final nextIndex = <String, int>{};
-        for (final (zf, rel) in targets) {
-          // Duplicate entries, or names that differ only in case or Unicode
-          // normalization on this file system, must not overwrite each other.
-          final dest = await _freePath(
-            p.join(staging.path, rel),
-            nextIndex: nextIndex,
-          );
-          await writeEntry(zf, dest);
-        }
-        await staging.rename(root);
-      } on Object {
-        await _deleteQuietly(staging.path);
-        rethrow;
-      }
-    } else {
-      final createdFiles = <String>[];
-      final createdDirs = <String>[];
-
-      Future<void> ensureDir(String dirPath) async {
-        final normDir = p.normalize(dirPath);
-        if (normDir == root || !p.isWithin(root, normDir)) return;
-        var cur = root;
-        for (final part in p.split(p.relative(normDir, from: root))) {
-          cur = p.join(cur, part);
-          final type = await FileSystemEntity.type(cur, followLinks: false);
-          if (type == FileSystemEntityType.notFound) {
-            await Directory(cur).create();
-            createdDirs.add(cur);
-          } else if (type != FileSystemEntityType.directory) {
-            throw ArchiveException(
-              'Cannot overwrite non-directory with directory: $cur',
-            );
-          }
-        }
-      }
-
-      try {
-        for (final rel in dirs) {
-          await ensureDir(p.join(root, rel));
-        }
-        for (final (zf, rel) in targets) {
-          final dest = p.join(root, rel);
-          await ensureDir(p.dirname(dest));
-          final existingType = await FileSystemEntity.type(
-            dest,
-            followLinks: false,
-          );
-          if (existingType != FileSystemEntityType.notFound &&
-              existingType != FileSystemEntityType.file) {
-            throw ArchiveException('Unsafe path in archive: $rel');
-          }
-          if (existingType == FileSystemEntityType.notFound) {
-            createdFiles.add(dest);
-          }
-          await writeEntry(zf, dest);
-        }
-      } on Object {
-        for (final path in createdFiles) {
-          try {
-            await File(path).delete();
-          } on FileSystemException {
-            // Already gone.
-          }
-        }
-        for (final path in createdDirs.reversed) {
-          try {
-            await Directory(path).delete();
-          } on FileSystemException {
-            // Non-empty or already gone.
-          }
-        }
-        rethrow;
-      }
-    }
-  } finally {
-    await input.close();
-  }
-}
+}) => fastExtractZip(zipPath, outDir, maxBytes: maxBytes);
 
 /// The most an archive may write when extracted: the largest tier.
 const maxExtractedBytes = 5 * 1024 * 1024 * 1024;
-
-final class _CappedByteSink extends ByteConversionSinkBase {
-  _CappedByteSink(this._write);
-
-  final void Function(List<int> bytes, [int start, int? end]) _write;
-
-  @override
-  void add(List<int> chunk) => _write(chunk);
-
-  @override
-  void addSlice(List<int> chunk, int start, int end, bool isLast) {
-    _write(chunk, start, end);
-    if (isLast) close();
-  }
-
-  @override
-  void close() {}
-}
-
-final class _CappedOutputStream extends OutputStream {
-  _CappedOutputStream(this._writeChunk, this._getWritten, this._maxBytes)
-    : super(byteOrder: ByteOrder.littleEndian);
-
-  final void Function(List<int> bytes, [int start, int? end]) _writeChunk;
-  final int Function() _getWritten;
-  final int _maxBytes;
-  final _buf = Uint8List(16384);
-  var _buffered = 0;
-  var _length = 0;
-
-  void _checkCap(int n) {
-    if (n < 0) {
-      throw ArchiveException('Invalid write length');
-    }
-    if (n > (_maxBytes - _getWritten()) - _buffered) {
-      throw ArchiveException(
-        'The archive expands to more than $_maxBytes bytes',
-      );
-    }
-  }
-
-  @override
-  int get length => _length;
-
-  @override
-  void clear() {
-    _buffered = 0;
-  }
-
-  @override
-  void flush() {
-    if (_buffered == 0) return;
-    final n = _buffered;
-    _buffered = 0;
-    _writeChunk(_buf, 0, n);
-  }
-
-  @override
-  void writeByte(int value) {
-    _checkCap(1);
-    _buf[_buffered++] = value;
-    _length++;
-    if (_buffered == _buf.length) flush();
-  }
-
-  @override
-  void writeBytes(List<int> bytes, {int? length}) {
-    final n = length ?? bytes.length;
-    if (n < 0 || n > bytes.length) {
-      throw ArchiveException('Invalid write length');
-    }
-    if (n == 0) return;
-    _checkCap(n);
-    if (n <= _buf.length - _buffered) {
-      _buf.setRange(_buffered, _buffered + n, bytes);
-      _buffered += n;
-      _length += n;
-      if (_buffered == _buf.length) flush();
-    } else {
-      flush();
-      _writeChunk(bytes, 0, n);
-      _length += n;
-    }
-  }
-
-  @override
-  void writeStream(InputStream stream) {
-    while (!stream.isEOS) {
-      final available = stream.length;
-      if (available < 0) {
-        throw ArchiveException('Invalid stream length');
-      }
-      if (available == 0) break;
-      final take = min(_buf.length, available);
-      _checkCap(take);
-      writeBytes(stream.readBytes(take).toUint8List());
-    }
-  }
-
-  @override
-  Uint8List subset(int start, [int? end]) =>
-      throw UnsupportedError('subset is not supported');
-}
 
 final _unsafeNameChars = RegExp(
   r'[\x00-\x1f\x7f-\x9f<>:"|?*\u202A-\u202E\u2066-\u2069]',
@@ -3488,16 +3166,6 @@ final _windowsReserved = RegExp(
   r'^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)',
   caseSensitive: false,
 );
-
-/// One path segment inside an archive, made creatable on every OS.
-String _safeSegment(String segment) {
-  var s = segment
-      .replaceAll(_unsafeNameChars, '_')
-      .replaceAll(RegExp(r'[. ]+$'), '');
-  if (s.isEmpty) return '_';
-  if (_windowsReserved.hasMatch(s)) s = '_$s';
-  return _truncateUtf8(s, 200, stripLeadingDots: false, fallback: '_');
-}
 
 /// The sender's name reduced to one safe file name.
 String safeFileName(String raw) {

@@ -17,4 +17,6 @@ export 'src/storage.dart';
 export 'src/upload_preparation.dart';
 export 'src/utils/byte_formatter.dart';
 export 'src/utils/transfer_rate.dart';
+export 'src/virtual_zip.dart';
 export 'src/words.dart';
+export 'src/zip_extract.dart';

@@ -186,7 +186,14 @@ Stream<List<int>> encryptPart(
   final keyBytes = _asUint8List(k.payload.bytes);
 
   if (pool != null) {
-    final pending = Queue<Future<Uint8List>>();
+    final pending =
+        Queue<Future<({Uint8List? ok, Object? err, StackTrace? st})>>();
+    Future<({Uint8List? ok, Object? err, StackTrace? st})> capture(
+      Future<Uint8List> future,
+    ) => future.then(
+      (v) => (ok: v, err: null, st: null),
+      onError: (Object e, StackTrace st) => (ok: null, err: e, st: st),
+    );
     final maxInFlight = pool.workerCount;
     var nextChunk = start;
     try {
@@ -194,24 +201,7 @@ Stream<List<int>> encryptPart(
         final offset = nextChunk * chunkPt;
         final len = min(chunkPt, plainLen - offset);
         pending.add(
-          pool.encryptFileChunk(
-            keyBytes,
-            source.path,
-            offset: offset,
-            length: len,
-            expectedFileLen: plainLen,
-            chunkIndex: nextChunk,
-            isLast: nextChunk == chunks - 1,
-          ),
-        );
-        nextChunk++;
-      }
-      while (pending.isNotEmpty) {
-        final ct = await pending.removeFirst();
-        if (nextChunk < end) {
-          final offset = nextChunk * chunkPt;
-          final len = min(chunkPt, plainLen - offset);
-          pending.add(
+          capture(
             pool.encryptFileChunk(
               keyBytes,
               source.path,
@@ -221,15 +211,37 @@ Stream<List<int>> encryptPart(
               chunkIndex: nextChunk,
               isLast: nextChunk == chunks - 1,
             ),
+          ),
+        );
+        nextChunk++;
+      }
+      while (pending.isNotEmpty) {
+        final res = await pending.removeFirst();
+        if (res.err != null) {
+          Error.throwWithStackTrace(res.err!, res.st!);
+        }
+        if (nextChunk < end) {
+          final offset = nextChunk * chunkPt;
+          final len = min(chunkPt, plainLen - offset);
+          pending.add(
+            capture(
+              pool.encryptFileChunk(
+                keyBytes,
+                source.path,
+                offset: offset,
+                length: len,
+                expectedFileLen: plainLen,
+                chunkIndex: nextChunk,
+                isLast: nextChunk == chunks - 1,
+              ),
+            ),
           );
           nextChunk++;
         }
-        yield ct;
+        yield res.ok!;
       }
     } finally {
-      for (final f in pending) {
-        unawaited(f.catchError((_) => Uint8List(0)));
-      }
+      pending.clear();
     }
     return;
   }
@@ -293,7 +305,14 @@ Stream<List<int>> decryptPayload(
 
   if (pool != null) {
     final maxInFlight = pool.workerCount;
-    final pending = Queue<Future<Uint8List>>();
+    final pending =
+        Queue<Future<({Uint8List? ok, Object? err, StackTrace? st})>>();
+    Future<({Uint8List? ok, Object? err, StackTrace? st})> capture(
+      Future<Uint8List> future,
+    ) => future.then(
+      (v) => (ok: v, err: null, st: null),
+      onError: (Object e, StackTrace st) => (ok: null, err: e, st: st),
+    );
     var i = startChunk;
     var chunkSize = i == chunks - 1 ? lastLen : chunkCt;
     var buf = Uint8List(chunkSize);
@@ -315,7 +334,9 @@ Stream<List<int>> decryptPayload(
             final isLast = i == chunks - 1;
             final completedBuf = buf;
             pending.add(
-              pool.openChunk(keyBytes, completedBuf, chunkIndex, isLast),
+              capture(
+                pool.openChunk(keyBytes, completedBuf, chunkIndex, isLast),
+              ),
             );
             i++;
             fill = 0;
@@ -324,7 +345,11 @@ Stream<List<int>> decryptPayload(
               buf = Uint8List(chunkSize);
             }
             if (pending.length >= maxInFlight) {
-              yield await pending.removeFirst();
+              final res = await pending.removeFirst();
+              if (res.err != null) {
+                Error.throwWithStackTrace(res.err!, res.st!);
+              }
+              yield res.ok!;
             }
           }
         }
@@ -333,12 +358,14 @@ Stream<List<int>> decryptPayload(
         throw const V3AuthException('payload is truncated');
       }
       while (pending.isNotEmpty) {
-        yield await pending.removeFirst();
+        final res = await pending.removeFirst();
+        if (res.err != null) {
+          Error.throwWithStackTrace(res.err!, res.st!);
+        }
+        yield res.ok!;
       }
     } finally {
-      for (final f in pending) {
-        unawaited(f.catchError((_) => Uint8List(0)));
-      }
+      pending.clear();
     }
     return;
   }

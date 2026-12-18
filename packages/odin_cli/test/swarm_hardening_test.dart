@@ -508,11 +508,11 @@ void main() {
         // A 5xx part is retried (5 tries in all) before the upload gives up.
         expect(putCalls, 5);
         expect(deleteCalls, 1);
-        expect(existedDuringInit, isTrue);
-        expect(capturedZip, isNotNull);
-        expect(capturedDir, isNotNull);
-        expect(capturedZip!.existsSync(), isFalse);
-        expect(capturedDir!.existsSync(), isFalse);
+        // Multi-file uploads use a zero-copy virtual STORE ZIP, so no temp zip
+        // file or private dir is written to systemTemp at all.
+        expect(existedDuringInit, isFalse);
+        expect(capturedZip, isNull);
+        expect(capturedDir, isNull);
       },
     );
 

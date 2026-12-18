@@ -953,6 +953,7 @@ class OdinNotifier with ChangeNotifier {
   /// network, to log the cipher speed alone. A temp zip is already deleted.
   Future<void> _logEncryptThroughput(core.UploadJob job) async {
     try {
+      if (job.sourcePath.isEmpty || job.virtualZip != null) return;
       final source = File(job.sourcePath);
       if (!await source.exists() || job.sourceSize == 0) return;
       final random = Random.secure();
@@ -1133,7 +1134,10 @@ class OdinNotifier with ChangeNotifier {
         return value;
       }
       if (!job.isTempZip) {
-        unawaited(_dropCachedCopies([File(job.sourcePath)]));
+        final paths = job.referencedSourcePaths;
+        if (paths.isNotEmpty) {
+          unawaited(_dropCachedCopies([for (final path in paths) File(path)]));
+        }
       }
       outcome = TransferOutcome.done;
       return null;
@@ -1299,10 +1303,10 @@ class OdinNotifier with ChangeNotifier {
       await _ensurePendingLoaded();
     }
     final raw = <String>[
-      for (final u in _pendingItems) ?u.job?.sourcePath,
+      for (final u in _pendingItems) ...?u.job?.referencedSourcePaths,
       for (final fg in [?_foregroundUpload, ..._leftUploads]) ...[
         for (final f in fg.files) f.path,
-        ?fg.job?.sourcePath,
+        ...?fg.job?.referencedSourcePaths,
       ],
       for (final f in _queuedShares) f.path,
     ];
@@ -2006,7 +2010,10 @@ class OdinNotifier with ChangeNotifier {
       _deletedIds.remove(upload.id);
       notifyListeners();
       if (job != null && !job.isTempZip) {
-        unawaited(_dropCachedCopies([File(job.sourcePath)]));
+        final paths = job.referencedSourcePaths;
+        if (paths.isNotEmpty) {
+          unawaited(_dropCachedCopies([for (final path in paths) File(path)]));
+        }
       }
       return true;
     } on Object catch (e) {

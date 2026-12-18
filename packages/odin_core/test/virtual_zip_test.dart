@@ -6,8 +6,6 @@ import 'dart:typed_data';
 import 'package:archive/archive_io.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:odin_core/odin_core.dart';
-import 'package:odin_core/src/virtual_zip.dart';
-import 'package:odin_core/src/zip_extract.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
