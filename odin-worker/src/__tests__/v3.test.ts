@@ -5,7 +5,7 @@ import { signUploadToken, verifyUploadToken } from '../lib/upload_token';
 import { fromB64url, b64url } from '../lib/code';
 import { clientKey } from '../lib/ratelimit';
 import { parseRange } from '../handlers/files';
-import { handleComplete, handleDelete, handlePart } from '../handlers/uploads';
+import { handleComplete, handleDelete, handlePart, handleSingleUpload } from '../handlers/uploads';
 import worker from '../index';
 import { TIERS } from '../lib/tier';
 import lifecycle from '../../r2-lifecycle.json';
@@ -99,12 +99,13 @@ describe('constants', () => {
 });
 
 describe('GET /api/v3/config', () => {
-  it('returns only tiers, chunk and part size and minAppVersion', async () => {
+  it('returns tiers, chunk, part, singleUploadMaxBytes and minAppVersion', async () => {
     const body = (await (await SELF.fetch(`${BASE}/api/v3/config`)).json()) as Record<string, any>;
-    expect(Object.keys(body).sort()).toEqual(['chunkSize', 'minAppVersion', 'partSize', 'tiers']);
+    expect(Object.keys(body).sort()).toEqual(['chunkSize', 'minAppVersion', 'partSize', 'singleUploadMaxBytes', 'tiers']);
     expect(body.tiers.free).toEqual({ maxBytes: 100 * 1024 * 1024, expiryDays: [1] });
     expect(body.chunkSize).toBe(1048576);
     expect(body.partSize).toBe(PART_SIZE);
+    expect(body.singleUploadMaxBytes).toBe(PART_SIZE);
   });
 
   it('unknown routes return 404', async () => {
@@ -309,17 +310,21 @@ describe('round trip', () => {
     const { u, parts } = await uploadAll(bytes(500));
     const claims = (await verifyUploadToken(u.uploadToken, env.UPLOAD_TOKEN_KEY))!;
     const bucket = env.R2_BUCKET;
-    let heads = 0;
-    // The first head() misses, then the other request's R2 complete lands before ours.
+    // Another request's R2 complete lands right before ours calls mp.complete, forcing ours into catch -> head recovery.
     const racing = {
-      head: async (key: string) => {
-        if (heads++ > 0) return bucket.head(key);
-        await bucket
-          .resumeMultipartUpload(claims.r2Key, claims.uploadId)
-          .complete(parts.map(p => ({ partNumber: p.n, etag: p.etag })));
-        return null;
+      head: (key: string) => bucket.head(key),
+      resumeMultipartUpload: (key: string, id: string) => {
+        const mp = bucket.resumeMultipartUpload(key, id);
+        return {
+          abort: () => mp.abort(),
+          complete: async (ps: R2UploadedPart[]) => {
+            await bucket
+              .resumeMultipartUpload(claims.r2Key, claims.uploadId)
+              .complete(parts.map(p => ({ partNumber: p.n, etag: p.etag })));
+            return mp.complete(ps);
+          },
+        };
       },
-      resumeMultipartUpload: (key: string, id: string) => bucket.resumeMultipartUpload(key, id),
     } as unknown as R2Bucket;
     const json = JSON.stringify({ parts });
     const req = new Request(`${BASE}/api/v3/uploads/${u.id}/complete`, {
@@ -846,22 +851,26 @@ describe('swarm hardening', () => {
     });
 
     it('is a retryable 503 when head() throws at any stage of complete', async () => {
+      // Stage 1: head() throws in catch recovery after complete() throws.
       const { u: u1, parts: p1 } = await uploadAll(bytes(500));
-      const failInitialHead = {
+      const failCatchHead = {
         head: async () => {
           throw new Error('r2 head down');
         },
-        resumeMultipartUpload: (key: string, id: string) => env.R2_BUCKET.resumeMultipartUpload(key, id),
+        resumeMultipartUpload: () => ({
+          complete: async () => {
+            throw new Error('r2 transient');
+          },
+        }),
       } as unknown as R2Bucket;
-      const r1 = await handleComplete(completeReq(u1, p1), { ...env, R2_BUCKET: failInitialHead }, u1.id);
+      const r1 = await handleComplete(completeReq(u1, p1), { ...env, R2_BUCKET: failCatchHead }, u1.id);
       expect(r1.status).toBe(503);
       expect(r1.headers.get('Retry-After')).toBe('2');
 
+      // Stage 2: head() throws pre-KV-put (1st head call on happy path, right after complete() succeeds).
       const { u: u2, parts: p2 } = await uploadAll(bytes(500));
-      let h2 = 0;
       const failPrePutHead = {
-        head: async (key: string) => {
-          if (h2++ === 0) return env.R2_BUCKET.head(key);
+        head: async () => {
           throw new Error('r2 head down');
         },
         resumeMultipartUpload: (key: string, id: string) => env.R2_BUCKET.resumeMultipartUpload(key, id),
@@ -869,12 +878,14 @@ describe('swarm hardening', () => {
       const r2 = await handleComplete(completeReq(u2, p2), { ...env, R2_BUCKET: failPrePutHead }, u2.id);
       expect(r2.status).toBe(503);
       expect(r2.headers.get('Retry-After')).toBe('2');
+      expect((await env.KV_METADATA.get<FileRecord>(u2.id, 'json'))?.status).toBe('uploading');
 
+      // Stage 3: head() throws post-KV-put (2nd head call on happy path, right after KV_METADATA.put).
       const { u: u3, parts: p3 } = await uploadAll(bytes(500));
       let h3 = 0;
       const failPostPutHead = {
         head: async (key: string) => {
-          if (h3++ < 2) return env.R2_BUCKET.head(key);
+          if (h3++ === 0) return env.R2_BUCKET.head(key);
           throw new Error('r2 head down');
         },
         resumeMultipartUpload: (key: string, id: string) => env.R2_BUCKET.resumeMultipartUpload(key, id),
@@ -955,5 +966,212 @@ describe('swarm hardening', () => {
   it('parseRange treats the unit case-insensitively', () => {
     expect(parseRange('Bytes=0-9', 100)).toEqual({ offset: 0, length: 10 });
     expect(parseRange('BYTES=-10', 100)).toEqual({ offset: 90, length: 10 });
+  });
+
+  it('complete returns 400 cleanly on malformed JSON', async () => {
+    const u = await start(100);
+    const bad = '{not valid json';
+    const res = await SELF.fetch(`${BASE}/api/v3/uploads/${u.id}/complete`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Type': 'application/json', 'CF-Connecting-IP': freshIp() },
+      body: bad,
+    });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe('POST /api/v3/uploads/single', () => {
+  const encodeMeta = (meta: Record<string, unknown>) =>
+    b64url(new TextEncoder().encode(JSON.stringify({ salt: SALT, manifest: MANIFEST, expiryDays: 1, ...meta })));
+
+  function postSingle(
+    meta: Record<string, unknown> | string,
+    body: BodyInit | null,
+    headers: Record<string, string> = {},
+  ) {
+    const metaHeader = typeof meta === 'string' ? meta : encodeMeta(meta);
+    return SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'X-Odin-Meta': metaHeader,
+        'CF-Connecting-IP': freshIp(),
+        ...headers,
+      },
+      body,
+    });
+  }
+
+  it('uploads a file in 1 round trip, serves info + byte-identical payload, and supports DELETE', async () => {
+    const ct = bytes(4321, 11);
+    const res = await postSingle({ ctSize: ct.length }, ct);
+    expect(res.status).toBe(200);
+    const done = (await res.json()) as { id: string; ownerSecret: string; expiresAt: string };
+    expect(done.id).toMatch(/^[0-9A-HJKMNP-TV-Z]{8}$/);
+    expect(fromB64url(done.ownerSecret)).toHaveLength(32);
+    expect(Math.abs(Date.parse(done.expiresAt) - Date.now() - 86400_000)).toBeLessThan(10_000);
+
+    const rec = (await env.KV_METADATA.get<FileRecord>(done.id, 'json'))!;
+    expect(rec.status).toBe('complete');
+    expect(rec.partCount).toBe(1);
+    expect(rec.r2Key).toMatch(new RegExp(`^d1/${done.id}/[0-9a-f]{16}$`));
+    expect(JSON.stringify(rec)).not.toContain(done.ownerSecret);
+
+    const info = await get(`/api/v3/files/${done.id}`);
+    expect(info.status).toBe(200);
+    expect(await info.json()).toEqual({ v: 3, salt: SALT, manifest: MANIFEST, ctSize: ct.length, expiresAt: done.expiresAt });
+
+    const payload = await get(`/api/v3/files/${done.id}/payload`);
+    expect(payload.status).toBe(200);
+    expect(await sha(await payload.arrayBuffer())).toBe(await sha(ct));
+
+    // Owner can delete it immediately.
+    expect((await del(done.id, 'wrong')).status).toBe(403);
+    expect((await del(done.id, done.ownerSecret)).status).toBe(204);
+    expect((await get(`/api/v3/files/${done.id}`)).status).toBe(404);
+    expect(await env.R2_BUCKET.head(rec.r2Key)).toBeNull();
+  });
+
+  it('accepts minimum (16 B) and maximum (PART_SIZE) single uploads, and padded b64url X-Odin-Meta', async () => {
+    const minCt = bytes(16, 2);
+    const paddedMeta = btoa(JSON.stringify({ ctSize: 16, expiryDays: 1, salt: SALT, manifest: MANIFEST }))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_');
+    const rMin = await postSingle(paddedMeta, minCt);
+    expect(rMin.status).toBe(200);
+
+    const maxCt = bytes(PART_SIZE, 3);
+    const rMax = await postSingle({ ctSize: PART_SIZE }, maxCt);
+    expect(rMax.status).toBe(200);
+    const { id } = (await rMax.json()) as { id: string };
+    const got = await get(`/api/v3/files/${id}/payload`);
+    expect(got.status).toBe(200);
+    expect(await sha(await got.arrayBuffer())).toBe(await sha(maxCt));
+  });
+
+  it('handles words-code ids: 409 on complete (even same salt/manifest), retry replaces uploading multipart', async () => {
+    const id = 'X15TE2ZAVB6C688J';
+    // Start a multipart upload that "lost its reply".
+    const lost = await (await init({ ctSize: 200, id })).json<InitRes>();
+    // Different salt/manifest is rejected with 409.
+    expect((await postSingle({ ctSize: 200, id, salt: OTHER_SALT }, bytes(200))).status).toBe(409);
+    expect((await postSingle({ ctSize: 200, id, manifest: b64url(new Uint8Array(64).fill(5)) }, bytes(200))).status).toBe(409);
+
+    // Same client retrying via single-shot replaces the stale multipart upload and aborts it.
+    const ct = bytes(200, 9);
+    const ok = await postSingle({ ctSize: 200, id }, ct);
+    expect(ok.status).toBe(200);
+    expect(((await ok.json()) as { id: string }).id).toBe(id);
+    // Old multipart token can no longer upload or complete.
+    expect((await putPart(lost, 1, ct)).status).toBe(404);
+    expect((await complete(lost, [{ n: 1, etag: 'x' }])).status).toBe(404);
+    // File is complete and downloadable.
+    const got = await get(`/api/v3/files/${id}/payload`);
+    expect(got.status).toBe(200);
+    expect(await sha(await got.arrayBuffer())).toBe(await sha(ct));
+
+    // Once complete, even identical salt + manifest MUST be rejected with 409 (they are public now!).
+    expect((await postSingle({ ctSize: 200, id }, ct)).status).toBe(409);
+    expect((await init({ ctSize: 200, id })).status).toBe(409);
+  });
+
+  it('returns 413 when ctSize exceeds PART_SIZE', async () => {
+    const res = await postSingle({ ctSize: PART_SIZE + 1 }, bytes(16));
+    expect(res.status).toBe(413);
+  });
+
+  it('returns 411 when Content-Length is missing', async () => {
+    const stream = new ReadableStream({
+      start(c) {
+        c.enqueue(bytes(100));
+        c.close();
+      },
+    });
+    const res = await postSingle({ ctSize: 100 }, stream);
+    expect(res.status).toBe(411);
+  });
+
+  it('returns 400 on bad X-Odin-Meta, invalid fields, disallowed expiryDays, or Content-Length mismatch', async () => {
+    // Missing header
+    const noHeader = await SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp() },
+      body: bytes(100),
+    });
+    expect(noHeader.status).toBe(400);
+
+    // Oversized header (> 12 KiB)
+    expect((await postSingle('A'.repeat(12 * 1024 + 1), bytes(100))).status).toBe(400);
+    // Bad base64url / bad JSON / non-object JSON
+    expect((await postSingle('not!valid!b64', bytes(100))).status).toBe(400);
+    expect((await postSingle(b64url(new TextEncoder().encode('{bad json')), bytes(100))).status).toBe(400);
+    expect((await postSingle(b64url(new TextEncoder().encode('[]')), bytes(100))).status).toBe(400);
+    // Bad fields
+    expect((await postSingle({ ctSize: 15 }, bytes(15))).status).toBe(400);
+    expect((await postSingle({ ctSize: 100, id: 'BAD' }, bytes(100))).status).toBe(400);
+    expect((await postSingle({ ctSize: 100, salt: 'short' }, bytes(100))).status).toBe(400);
+    expect((await postSingle({ ctSize: 100, manifest: 'bad!' }, bytes(100))).status).toBe(400);
+    expect((await postSingle({ ctSize: 100, expiryDays: 7 }, bytes(100))).status).toBe(400);
+    // Content-Length mismatch
+    expect((await postSingle({ ctSize: 100 }, bytes(99))).status).toBe(400);
+    expect((await postSingle({ ctSize: 100 }, bytes(101))).status).toBe(400);
+  });
+
+  it('returns 422 and deletes the R2 object when stored size does not match ctSize (truncated body)', async () => {
+    const deleted: string[] = [];
+    const storedKeys: string[] = [];
+    const truncatedBucket = {
+      put: async (key: string) => {
+        storedKeys.push(key);
+        return { key, size: 50 } as R2Object;
+      },
+      delete: async (key: string) => {
+        deleted.push(key);
+      },
+    } as unknown as R2Bucket;
+    const id = 'X15TE2ZAVB6C688K';
+    const req = new Request(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'X-Odin-Meta': encodeMeta({ id, ctSize: 100 }),
+        'Content-Length': '100',
+        'CF-Connecting-IP': freshIp(),
+      },
+      body: bytes(100),
+    });
+    const res = await handleSingleUpload(req, { ...env, R2_BUCKET: truncatedBucket }, createExecutionContext());
+    expect(res.status).toBe(422);
+    expect(deleted).toEqual(storedKeys);
+    expect(await env.KV_METADATA.get(id)).toBeNull();
+  });
+
+  it('enforces MIN_APP_VERSION (426) just like handleInit', async () => {
+    const envWithMin = { ...env, MIN_APP_VERSION: '2.1.0' };
+    const makeReq = (ver?: string) =>
+      new Request(`${BASE}/api/v3/uploads/single`, {
+        method: 'POST',
+        headers: {
+          'X-Odin-Meta': encodeMeta({ ctSize: 100 }),
+          'Content-Length': '100',
+          'CF-Connecting-IP': freshIp(),
+          ...(ver ? { 'X-App-Version': ver } : {}),
+        },
+        body: bytes(100),
+      });
+    const oldRes = await handleSingleUpload(makeReq('2.0.9'), envWithMin, createExecutionContext());
+    expect(oldRes.status).toBe(426);
+    expect(await oldRes.json()).toEqual({ error: 'update_required', minAppVersion: '2.1.0' });
+
+    const okRes = await handleSingleUpload(makeReq('2.1.0'), envWithMin, createExecutionContext());
+    expect(okRes.status).toBe(200);
+  });
+
+  it('enforces RL_INIT rate limit (429 past 5 per minute per IP)', async () => {
+    const ip = '203.0.113.55';
+    for (let i = 0; i < 5; i++) {
+      expect((await postSingle({ ctSize: 100 }, bytes(100), { 'CF-Connecting-IP': ip })).status).toBe(200);
+    }
+    const limited = await postSingle({ ctSize: 100 }, bytes(100), { 'CF-Connecting-IP': ip });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('Retry-After')).toBe('60');
   });
 });

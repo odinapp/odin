@@ -192,6 +192,34 @@ describe('resolveTier', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('schedules the KV cache write via ctx.waitUntil without blocking the return', async () => {
+    const id = customer();
+    let releasePut!: () => void;
+    const putBlocker = new Promise<void>((resolve) => (releasePut = resolve));
+    const puts: { key: string; value: string; ttl?: number }[] = [];
+    const kv = {
+      get: (k: string) => env.KV_METADATA.get(k),
+      put: async (k: string, v: string, o?: KVNamespacePutOptions) => {
+        await putBlocker;
+        puts.push({ key: k, value: v, ttl: o?.expirationTtl });
+        return env.KV_METADATA.put(k, v, o);
+      },
+    } as unknown as KVNamespace;
+    const waited: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => void waited.push(p) };
+    entitlements({ entitlement_id: MONTH, expires_at: inDays(20) });
+
+    // Resolves immediately even though KV_METADATA.put is still blocked on putBlocker!
+    const res = await resolveTier(req(id), { ...RC_ENV, KV_METADATA: kv }, () => true, ctx);
+    expect(res).toEqual({ tier: 'month', unavailable: false });
+    expect(waited).toHaveLength(1);
+    expect(puts).toHaveLength(0);
+
+    releasePut();
+    await Promise.all(waited);
+    expect(puts).toEqual([{ key: `rc:${await sha256Hex(id)}`, value: 'month', ttl: 300 }]);
+  });
 });
 
 describe('handleInit with RevenueCat', () => {
