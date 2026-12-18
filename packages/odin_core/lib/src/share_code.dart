@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:cryptography/dart.dart';
 
+import 'native_crypto.dart';
 import 'words.dart';
 
 const _alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -106,6 +109,13 @@ final class ShareCode {
       info: utf8.encode('odin/words/id'),
     );
     return _base32(await out.extractBytes());
+  }
+
+  /// Starts Argon2id derivation for [words] in the background and caches the
+  /// result so subsequent [parse], [wordsIdFor], or [V3Keys.derive] calls hit
+  /// the memoized root immediately.
+  static void prewarmWords(String words) {
+    unawaited(wordsRoot(words).catchError((_) => const <int>[]));
   }
 
   static ShareCode _fromSymbols(String id, String secret) {
@@ -232,6 +242,16 @@ Future<List<int>> wordsRoot(String words) {
 }
 
 Future<List<int>> _argon2(String words) async {
+  if (isNativeCryptoAvailable) {
+    return nativeArgon2id(
+      Uint8List.fromList(utf8.encode(words)),
+      Uint8List.fromList(_argonSalt),
+      memoryKiB: _argonMemoryKiB,
+      iterations: _argonIterations,
+      parallelism: 1,
+      hashLength: 32,
+    );
+  }
   final key = await DartArgon2id(
     memory: _argonMemoryKiB,
     iterations: _argonIterations,
