@@ -838,6 +838,7 @@ void main() {
     test(
       'abortUpload preserves temp zip on server failure and deletes on success',
       () async {
+        worker.supportSingleUpload = false;
         final f1 = await writeFile('k1.txt', utf8.encode('1'));
         final f2 = await writeFile('k2.txt', utf8.encode('2'));
         final job = ok(
@@ -3034,6 +3035,7 @@ void main() {
     test(
       '404 on part PUT sets skipNotFoundRetry so abortUpload does not retry DELETE',
       () async {
+        worker.supportSingleUpload = false;
         final slow = OdinRepositoryImpl(
           config: testConfig(),
           completeRetryWindow: const Duration(seconds: 30),

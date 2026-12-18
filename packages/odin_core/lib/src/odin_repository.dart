@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -6,8 +7,10 @@ import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:path/path.dart' as p;
 
+import 'crypto_pool.dart';
 import 'end_points.dart';
 import 'environment.dart';
 import 'models/file_info.dart';
@@ -149,7 +152,11 @@ class OdinRepositoryImpl implements OdinRepository {
                responseType: ResponseType.plain,
                headers: {'X-App-Version': config.appVersion},
              ),
-           );
+           ) {
+    if (_ownsDio) {
+      _dio.httpClientAdapter = IOHttpClientAdapter(createHttpClient: _client);
+    }
+  }
 
   final OdinClientConfig _config;
   final bool _ownsDio;
@@ -164,10 +171,34 @@ class OdinRepositoryImpl implements OdinRepository {
   final Future<void> Function(Duration delay) _sleep;
   final Dio _dio;
   HttpClient? _httpClient;
+  CryptoPool? _cryptoPool;
+  bool _closed = false;
 
-  static const _parallelParts = 3;
+  /// Short-lived cache of `_open()` results so `fetchInfo()` followed by
+  /// `download()` avoids a duplicate `GET /api/v3/files/:id` + HKDF + manifest
+  /// decrypt.
+  final _openCache =
+      <ShareCode, ({V3Keys keys, FileInfo info, DateTime cachedAt})>{};
+
+  static const _openCacheTtl = Duration(seconds: 60);
+  static const _openCacheMaxEntries = 16;
+
+  /// Origins known to return 404/405 for `POST /api/v3/uploads/single`.
+  static final _singleUploadUnsupportedOrigins = <String>{};
+  static const _maxUnsupportedOrigins = 64;
+  static const _maxSingleMetaHeader = 12 * 1024;
+
+  /// Clears the cached single-upload capability probe table (intended for tests).
+  static void clearSingleUploadSupportCache() =>
+      _singleUploadUnsupportedOrigins.clear();
+
   static const _partAttempts = 5;
   static const _downloadAttempts = 4;
+  static const _progressThrottleMs = 50;
+  static const _directSliceBytes = 256 * 1024;
+
+  static int get _maxTransferConcurrency =>
+      (Platform.isIOS || Platform.isAndroid) ? 6 : 8;
 
   /// A longer `Retry-After` is not waited out; the failure is returned.
   static const _maxRetryWait = Duration(seconds: 60);
@@ -181,14 +212,57 @@ class OdinRepositoryImpl implements OdinRepository {
 
   HttpClient _client() => _httpClient ??= HttpClient()
     ..connectionTimeout = _config.connectTimeout
-    ..idleTimeout = const Duration(seconds: 3)
+    ..idleTimeout = const Duration(seconds: 30)
+    ..maxConnectionsPerHost = 16
     ..autoUncompress = false;
+
+  CryptoPool _pool() => _cryptoPool ??= CryptoPool();
+
+  String _originKey() {
+    final u = Uri.parse(_config.baseUrl);
+    return '${u.scheme}://${u.host}:${u.port}';
+  }
+
+  void _rememberSingleUploadUnsupported() {
+    if (!_ownsDio) return;
+    final key = _originKey();
+    _singleUploadUnsupportedOrigins.remove(key);
+    _singleUploadUnsupportedOrigins.add(key);
+    if (_singleUploadUnsupportedOrigins.length > _maxUnsupportedOrigins) {
+      _singleUploadUnsupportedOrigins.remove(
+        _singleUploadUnsupportedOrigins.first,
+      );
+    }
+  }
+
+  /// Initiates a lightweight background request to warm up DNS + TCP + TLS
+  /// connections in the shared [HttpClient] pool (for example while Argon2id
+  /// runs off-thread).
+  Future<void> prewarmConnection() async {
+    if (!_ownsDio || _closed) return;
+    try {
+      final uri = Uri.parse(_config.baseUrl).resolve(OdinEndPoint.config);
+      final req = await _client().openUrl('HEAD', uri);
+      req.headers.set('X-App-Version', _config.appVersion);
+      final resp = await req.close().timeout(_config.connectTimeout);
+      await resp.drain<void>();
+    } on Object {
+      // Best-effort warmup; ignore errors.
+    }
+  }
 
   @override
   void close() {
+    _closed = true;
+    _openCache.clear();
     if (_ownsDio) _dio.close(force: true);
     _httpClient?.close(force: true);
     _httpClient = null;
+    final pool = _cryptoPool;
+    _cryptoPool = null;
+    if (pool != null) {
+      unawaited(pool.close());
+    }
   }
 
   @override
@@ -199,6 +273,10 @@ class OdinRepositoryImpl implements OdinRepository {
     CancelToken? cancelToken,
   }) async {
     try {
+      // Generate the share words and kick off Argon2id off-thread BEFORE
+      // stat/zipping so key stretching overlaps with upload preparation.
+      final secret = ShareCode.newWords();
+      ShareCode.prewarmWords(secret);
       final src = await prepareSource(
         inputPaths,
         tempDirectory: tempDirectory,
@@ -211,7 +289,7 @@ class OdinRepositoryImpl implements OdinRepository {
           isTempZip: src.isTempZip,
           sourceSize: src.size,
           sourceMtimeMs: src.mtimeMs,
-          secret: ShareCode.newWords(),
+          secret: secret,
           salt: _randomBytes(16),
           expiryDays: expiryDays,
           ctSize: ctSize,
@@ -258,6 +336,22 @@ class OdinRepositoryImpl implements OdinRepository {
         .catchError((_) {});
 
     try {
+      // A single-shot upload that was already completed on the server before
+      // the caller crashed needs no network calls to finish.
+      if (job.id != null &&
+          job.ownerSecret != null &&
+          job.completedExpiresAt != null) {
+        onProgress?.call(job.ctSize, job.ctSize);
+        if (job.isTempZip) await deleteTempZip(job.sourcePath);
+        return Success(
+          UploadResult(
+            code: ShareCode(job.id!, job.secret),
+            ownerSecret: job.ownerSecret!,
+            expiresAt: job.completedExpiresAt!,
+          ),
+        );
+      }
+
       final needsParts = job.id == null || !_allPartsUploaded(job);
       if (needsParts) {
         // Never re-encrypt changed bytes under the old secret: the nonces would
@@ -273,6 +367,41 @@ class OdinRepositoryImpl implements OdinRepository {
               ? await ShareCode.wordsIdFor(job.secret)
               : null;
           final sealed = _b64(await sealManifest(keys, job.manifest));
+
+          // Fast path: 1-RTT single-shot upload for <= 8 MiB (1-part) files.
+          if (job.partCount == 1 && job.ctSize <= partSize) {
+            final metaHeader = _b64(
+              utf8.encode(
+                jsonEncode({
+                  'id': ?wordsId,
+                  'ctSize': job.ctSize,
+                  'expiryDays': job.expiryDays,
+                  'salt': _b64(job.salt),
+                  'manifest': sealed,
+                }),
+              ),
+            );
+            final singleAllowed =
+                metaHeader.length <= _maxSingleMetaHeader &&
+                (!_ownsDio ||
+                    !_singleUploadUnsupportedOrigins.contains(_originKey()));
+            if (singleAllowed) {
+              final singleResult = await _trySingleUpload(
+                job,
+                keys: keys,
+                wordsId: wordsId,
+                metaHeader: metaHeader,
+                customerId: customerId,
+                onProgress: onProgress,
+                cancelToken: cancelToken,
+                jobChanged: jobChanged,
+              );
+              if (singleResult != null) {
+                return singleResult;
+              }
+            }
+          }
+
           Future<Response<dynamic>> init() => _dio.post<dynamic>(
             OdinEndPoint.uploads,
             data: {
@@ -389,6 +518,10 @@ class OdinRepositoryImpl implements OdinRepository {
         if (await _sourceProblem(job) case final problem?) {
           return await _abortSource(job, problem, cancelToken);
         }
+        await updates.catchError((_) {});
+        if (cancelToken?.isCancelled ?? false) {
+          return const Failure(_cancelled);
+        }
       } else {
         onProgress?.call(job.ctSize, job.ctSize);
       }
@@ -405,56 +538,189 @@ class OdinRepositoryImpl implements OdinRepository {
     }
   }
 
-  Future<OdinFailure?> _putMissingParts(
+  /// Attempts the 1-RTT `POST /api/v3/uploads/single` fast path. Returns `null`
+  /// when the server answers 404 or 405 so the caller falls back transparently
+  /// to the 3-step multipart upload.
+  Future<Result<UploadResult, OdinFailure>?> _trySingleUpload(
     UploadJob job, {
     required V3Keys keys,
+    required String? wordsId,
+    required String metaHeader,
+    required String? customerId,
     required OdinProgress? onProgress,
     required CancelToken? cancelToken,
     required Future<void> Function() jobChanged,
   }) async {
-    if (cancelToken?.isCancelled ?? false) {
-      return const OdinFailure(
-        OdinFailureReason.cancelled,
-        message: 'Cancelled',
-      );
-    }
-    final queue = [
-      for (var n = 1; n <= job.partCount; n++)
-        if (!job.etags.containsKey(n)) n,
-    ];
-    var doneBytes = 0;
-    for (final n in job.etags.keys) {
-      if (n >= 1 && n <= job.partCount) {
-        doneBytes += _partLength(job, n);
+    if (cancelToken?.isCancelled ?? false) return const Failure(_cancelled);
+
+    // Encrypt the single part into a contiguous buffer (<= 8 MiB). For <= 1 MiB
+    // (1 chunk) encrypt inline via native C without spawning a CryptoPool
+    // isolate; for multi-chunk parts (2..8 MiB), encrypt chunks in parallel.
+    final Uint8List ctBytes;
+    try {
+      if (job.sourceSize <= chunkPt) {
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in encryptPart(
+          keys,
+          File(job.sourcePath),
+          job.sourceSize,
+          1,
+        )) {
+          builder.add(chunk);
+        }
+        ctBytes = builder.takeBytes();
+      } else {
+        ctBytes = await _pool().encryptFilePart(
+          Uint8List.fromList(keys.payload.bytes),
+          job.sourcePath,
+          job.sourceSize,
+          1,
+        );
       }
+      if (ctBytes.length != job.ctSize) {
+        throw StateError('Source file is no longer ${job.sourceSize} bytes.');
+      }
+    } on Object catch (e) {
+      if (await _sourceProblem(job) case final problem?) {
+        return await _abortSource(job, problem, cancelToken);
+      }
+      return Failure(_failureFrom(e, cancelToken));
     }
-    final inFlight = <int, int>{};
-    void report() => onProgress?.call(
-      doneBytes + inFlight.values.fold(0, (a, b) => a + b),
-      job.ctSize,
+
+    if (await _sourceProblem(job) case final problem?) {
+      return await _abortSource(job, problem, cancelToken);
+    }
+    if (cancelToken?.isCancelled ?? false) return const Failure(_cancelled);
+
+    final receiveBudget = Duration(
+      milliseconds: max(
+        _stallTimeout.inMilliseconds,
+        min(job.ctSize, 4 * 1024 * 1024) * 1000 ~/ _minDrainBytesPerSecond,
+      ),
     );
-    report();
+    final clock = Stopwatch()..start();
+    var lastProgressMs = -_progressThrottleMs;
+    var lastProgressBytes = -1;
+    void emitProgress(int sent, {bool force = false}) {
+      if (onProgress == null) return;
+      final nowMs = clock.elapsedMilliseconds;
+      if (!force &&
+          nowMs - lastProgressMs < _progressThrottleMs &&
+          sent - lastProgressBytes < 2 * chunkCt) {
+        return;
+      }
+      lastProgressMs = nowMs;
+      lastProgressBytes = sent;
+      onProgress(min(sent, job.ctSize), job.ctSize);
+    }
 
-    // One failure stops the other parts too.
-    final inner = CancelToken();
-    cancelToken?.whenCancel.then((e) {
-      if (!inner.isCancelled) inner.cancel(e.error);
-    });
-    OdinFailure? failure;
+    Future<_HttpRawResponse> sendOnce() async {
+      if (cancelToken?.cancelError case final e?) throw e;
+      emitProgress(0, force: true);
+      if (_ownsDio) {
+        final uri = Uri.parse(
+          _config.baseUrl,
+        ).resolve(OdinEndPoint.singleUpload);
+        final req = await _client().postUrl(uri);
+        var reqDone = false;
+        var stalled = false;
+        void abortReq() {
+          if (reqDone) return;
+          reqDone = true;
+          try {
+            req.abort();
+          } on Object {
+            // Already closed or aborted.
+          }
+        }
 
-    /// One try at part [n]: null once its etag is saved.
-    Future<OdinFailure?> putPart(int n) async {
-      if (await _sourceProblem(job) case final problem?) return problem;
-      final len = _partLength(job, n);
+        if (cancelToken?.cancelError case final e?) {
+          abortReq();
+          throw e;
+        }
+        cancelToken?.whenCancel.then((_) => abortReq());
+
+        req.contentLength = job.ctSize;
+        req.headers.set('X-Odin-Meta', metaHeader);
+        req.headers.set(
+          HttpHeaders.contentTypeHeader,
+          'application/octet-stream',
+        );
+        req.headers.set('X-App-Version', _config.appVersion);
+        if (customerId != null) {
+          req.headers.set('X-Odin-Customer', customerId);
+        }
+
+        Timer? stallTimer;
+        void armTimer(Duration d) {
+          stallTimer?.cancel();
+          if (reqDone || (cancelToken?.isCancelled ?? false)) return;
+          stallTimer = Timer(d, () {
+            stalled = true;
+            abortReq();
+          });
+        }
+
+        armTimer(_stallTimeout);
+        try {
+          var sent = 0;
+          for (var off = 0; off < ctBytes.length; off += _directSliceBytes) {
+            if (cancelToken?.isCancelled ?? false) {
+              abortReq();
+              throw cancelToken!.cancelError!;
+            }
+            final end = min(off + _directSliceBytes, ctBytes.length);
+            req.add(
+              off == 0 && end == ctBytes.length
+                  ? ctBytes
+                  : Uint8List.sublistView(ctBytes, off, end),
+            );
+            if (end < ctBytes.length) {
+              await req.flush();
+            }
+            sent = end;
+            armTimer(_stallTimeout);
+            emitProgress(sent);
+          }
+          armTimer(receiveBudget);
+          final resp = await req.close();
+          reqDone = true;
+          stallTimer?.cancel();
+          stallTimer = null;
+          if (cancelToken?.isCancelled ?? false) {
+            await resp.drain<void>().catchError((_) {});
+            throw cancelToken!.cancelError!;
+          }
+          final body = await _readHttpResponseText(
+            resp,
+            timeout: _stallTimeout,
+          );
+          return _HttpRawResponse(
+            statusCode: resp.statusCode,
+            body: body,
+            retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
+          );
+        } on Object {
+          if (stalled && !(cancelToken?.isCancelled ?? false)) {
+            throw const _UploadStalledException();
+          }
+          rethrow;
+        } finally {
+          reqDone = true;
+          stallTimer?.cancel();
+        }
+      }
+
+      // Custom injected Dio path (used by mock-Dio tests).
       final partCancel = CancelToken();
       void cancelPart([Object? reason]) {
         if (!partCancel.isCancelled) partCancel.cancel(reason);
       }
 
-      if (inner.isCancelled) {
-        cancelPart(inner.cancelError?.error);
+      if (cancelToken?.isCancelled ?? false) {
+        cancelPart(cancelToken?.cancelError?.error);
       } else {
-        inner.whenCancel.then((e) => cancelPart(e.error));
+        cancelToken?.whenCancel.then((e) => cancelPart(e.error));
       }
 
       var stalled = false;
@@ -470,6 +736,403 @@ class OdinRepositoryImpl implements OdinRepository {
       }
 
       armStallTimer();
+      try {
+        final r = await _dio.post<dynamic>(
+          OdinEndPoint.singleUpload,
+          data: _sliceBytesStream(ctBytes),
+          options: Options(
+            contentType: 'application/octet-stream',
+            responseType: ResponseType.plain,
+            receiveTimeout: receiveBudget,
+            headers: {
+              'X-Odin-Meta': metaHeader,
+              Headers.contentLengthHeader: '${job.ctSize}',
+              'X-Odin-Customer': ?customerId,
+            },
+          ),
+          cancelToken: partCancel,
+          onSendProgress: (sent, _) {
+            if ((cancelToken?.isCancelled ?? false) || partCancel.isCancelled) {
+              return;
+            }
+            if (sent >= job.ctSize) {
+              stallTimer?.cancel();
+              stallTimer = null;
+            } else {
+              armStallTimer();
+            }
+            emitProgress(sent);
+          },
+        );
+        return _HttpRawResponse(
+          statusCode: r.statusCode ?? 0,
+          body: r.data,
+          retryAfterHeader: r.headers.value(HttpHeaders.retryAfterHeader),
+        );
+      } on Object {
+        if (stalled && !(cancelToken?.isCancelled ?? false)) {
+          throw const _UploadStalledException();
+        }
+        rethrow;
+      } finally {
+        partDone = true;
+        stallTimer?.cancel();
+      }
+    }
+
+    try {
+      var res = await sendOnce();
+      if (res.statusCode == 429 || res.statusCode == 503) {
+        final wait = _statusFailure(
+          res.statusCode,
+          body: res.body,
+          retryAfterHeader: res.retryAfterHeader,
+        ).retryAfter;
+        if (wait != null && wait <= _maxRetryWait) {
+          if (!await _pause(wait, cancelToken)) {
+            return const Failure(_cancelled);
+          }
+          res = await sendOnce();
+        }
+      }
+      if (res.statusCode == 404 || res.statusCode == 405) {
+        _rememberSingleUploadUnsupported();
+        return null;
+      }
+      if (res.statusCode != 200) {
+        return Failure(
+          _statusFailure(
+            res.statusCode,
+            body: res.body,
+            retryAfterHeader: res.retryAfterHeader,
+          ),
+        );
+      }
+
+      final body = _decodeJsonMap(res.body);
+      final id = body['id'];
+      final ownerSecret = body['ownerSecret'];
+      final rawExpiresAt = body['expiresAt'];
+      if (id is! String ||
+          ownerSecret is! String ||
+          ownerSecret.isEmpty ||
+          rawExpiresAt is! String) {
+        throw const _BadResponse();
+      }
+      final DateTime expiresAt;
+      try {
+        expiresAt = DateTime.parse(rawExpiresAt);
+        ShareCode(id, job.secret);
+      } on Object {
+        throw const _BadResponse();
+      }
+      if (wordsId != null && id != wordsId) throw const _BadResponse();
+
+      job
+        ..id = id
+        ..ownerSecret = ownerSecret
+        ..createdAt = DateTime.now()
+        ..abortedOnServer = false
+        ..skipNotFoundRetry = false
+        ..etags[1] = 'single'
+        ..completedExpiresAt = expiresAt;
+      onProgress?.call(job.ctSize, job.ctSize);
+      await jobChanged();
+      if (job.isTempZip) await deleteTempZip(job.sourcePath);
+      return Success(
+        UploadResult(
+          code: ShareCode(id, job.secret),
+          ownerSecret: ownerSecret,
+          expiresAt: expiresAt,
+        ),
+      );
+    } on _UploadStalledException {
+      return const Failure(
+        OdinFailure(
+          OdinFailureReason.unknown,
+          message: 'The upload timed out.',
+        ),
+      );
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  Future<OdinFailure?> _putMissingParts(
+    UploadJob job, {
+    required V3Keys keys,
+    required OdinProgress? onProgress,
+    required CancelToken? cancelToken,
+    required Future<void> Function() jobChanged,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      return _cancelled;
+    }
+    final queue = [
+      for (var n = 1; n <= job.partCount; n++)
+        if (!job.etags.containsKey(n)) n,
+    ];
+    var doneBytes = 0;
+    for (final n in job.etags.keys) {
+      if (n >= 1 && n <= job.partCount) {
+        doneBytes += _partLength(job, n);
+      }
+    }
+    if (queue.isEmpty) {
+      onProgress?.call(job.ctSize, job.ctSize);
+      return null;
+    }
+
+    final clock = Stopwatch()..start();
+    var lastProgressMs = -_progressThrottleMs;
+    var lastProgressBytes = -1;
+    final inFlight = <int, int>{};
+    void report({bool force = false}) {
+      if (onProgress == null) return;
+      final nowMs = clock.elapsedMilliseconds;
+      final total = min(
+        doneBytes + inFlight.values.fold<int>(0, (a, b) => a + b),
+        job.ctSize,
+      );
+      if (!force &&
+          nowMs - lastProgressMs < _progressThrottleMs &&
+          total - lastProgressBytes < 2 * chunkCt) {
+        return;
+      }
+      lastProgressMs = nowMs;
+      lastProgressBytes = total;
+      onProgress(total, job.ctSize);
+    }
+
+    report(force: true);
+
+    // One failure stops the other parts too.
+    final inner = CancelToken();
+    cancelToken?.whenCancel.then((e) {
+      if (!inner.isCancelled) inner.cancel(e.error);
+    });
+    OdinFailure? failure;
+
+    // Single shared periodic stall watchdog across all in-flight parts.
+    final watched = <int, _StallWatch>{};
+    final watchdogTick = _stallTimeout < const Duration(seconds: 1)
+        ? Duration(milliseconds: max(50, _stallTimeout.inMilliseconds ~/ 4))
+        : const Duration(seconds: 1);
+    final watchdog = Timer.periodic(watchdogTick, (_) {
+      final nowMs = clock.elapsedMilliseconds;
+      for (final entry in watched.entries.toList()) {
+        final w = entry.value;
+        if (nowMs - w.lastActivityMs >= w.timeoutMs) {
+          watched.remove(entry.key);
+          w.onStall();
+        }
+      }
+    });
+
+    final totalChunks = max(1, (job.sourceSize + chunkPt - 1) ~/ chunkPt);
+    final keyBytes = Uint8List.fromList(keys.payload.bytes);
+
+    /// Direct `HttpClient` streaming PUT using the worker's persistent
+    /// [RandomAccessFile] and pipelined native AES-GCM via `CryptoPool`.
+    Future<OdinFailure?> putPartDirect(int n, RandomAccessFile raf) async {
+      final len = _partLength(job, n);
+      final receiveBudgetMs = max(
+        _stallTimeout.inMilliseconds,
+        min(len, 4 * 1024 * 1024) * 1000 ~/ _minDrainBytesPerSecond,
+      );
+      final startChunk = (n - 1) * partChunks;
+      final endChunk = min(n * partChunks, totalChunks);
+
+      HttpClientRequest? req;
+      var reqDone = false;
+      var stalled = false;
+      void abortReq() {
+        if (reqDone) return;
+        reqDone = true;
+        try {
+          req?.abort();
+        } on Object {
+          // Already closed or aborted.
+        }
+      }
+
+      if (inner.isCancelled) {
+        return _cancelled;
+      }
+      inner.whenCancel.then((_) => abortReq());
+
+      final watch = _StallWatch(
+        lastActivityMs: clock.elapsedMilliseconds,
+        timeoutMs: _stallTimeout.inMilliseconds,
+        onStall: () {
+          stalled = true;
+          abortReq();
+        },
+      );
+      watched[n] = watch;
+
+      Future<Uint8List>? nextChunkFuture;
+      try {
+        Future<Uint8List> startEncryptChunk(int chunkIdx) async {
+          final offset = chunkIdx * chunkPt;
+          final plainLen = min(chunkPt, job.sourceSize - offset);
+          final plain = Uint8List(plainLen);
+          if (plainLen > 0) {
+            await raf.setPosition(offset);
+            var got = 0;
+            while (got < plainLen) {
+              final r = await raf.readInto(plain, got, plainLen);
+              if (r <= 0) {
+                throw StateError(
+                  'Source file is no longer ${job.sourceSize} bytes.',
+                );
+              }
+              got += r;
+            }
+          }
+          return _pool().sealChunk(
+            keyBytes,
+            plain,
+            chunkIdx,
+            chunkIdx == totalChunks - 1,
+          );
+        }
+
+        // Kick off chunk 0 encryption before opening/writing the HTTP request.
+        nextChunkFuture = startEncryptChunk(startChunk);
+        final uri = Uri.parse(
+          _config.baseUrl,
+        ).resolve(OdinEndPoint.part(job.id!, n));
+        req = await _client().putUrl(uri);
+        if (inner.isCancelled) {
+          abortReq();
+          return _cancelled;
+        }
+        req.contentLength = len;
+        req.headers.set(
+          HttpHeaders.contentTypeHeader,
+          'application/octet-stream',
+        );
+        req.headers.set(
+          HttpHeaders.authorizationHeader,
+          'Bearer ${job.uploadToken}',
+        );
+        req.headers.set('X-App-Version', _config.appVersion);
+
+        var sent = 0;
+        for (var c = startChunk; c < endChunk; c++) {
+          final currentFuture = nextChunkFuture!;
+          nextChunkFuture = null;
+          final ct = await currentFuture;
+          // Overlap encrypting chunk c+1 on a worker isolate while chunk c
+          // streams into the TCP socket.
+          if (c + 1 < endChunk && !inner.isCancelled && !stalled) {
+            nextChunkFuture = startEncryptChunk(c + 1);
+          }
+
+          for (var off = 0; off < ct.length; off += _directSliceBytes) {
+            if (inner.isCancelled || stalled) {
+              abortReq();
+              if (stalled && !(cancelToken?.isCancelled ?? false)) {
+                return const OdinFailure(
+                  OdinFailureReason.unknown,
+                  message: 'The upload timed out.',
+                );
+              }
+              return _cancelled;
+            }
+            final end = min(off + _directSliceBytes, ct.length);
+            req.add(
+              off == 0 && end == ct.length
+                  ? ct
+                  : Uint8List.sublistView(ct, off, end),
+            );
+            if (end < ct.length || c + 1 < endChunk) {
+              await req.flush();
+            }
+            sent += end - off;
+            inFlight[n] = sent;
+            watch.lastActivityMs = clock.elapsedMilliseconds;
+            report();
+          }
+        }
+
+        // All bytes handed off; switch watchdog budget to response drain time.
+        watch
+          ..lastActivityMs = clock.elapsedMilliseconds
+          ..timeoutMs = receiveBudgetMs;
+        final resp = await req.close();
+        reqDone = true;
+        watched.remove(n);
+
+        if (cancelToken?.isCancelled ?? false) {
+          await resp.drain<void>().catchError((_) {});
+          return _cancelled;
+        }
+        final bodyText = await _readHttpResponseText(
+          resp,
+          timeout: _stallTimeout,
+        );
+        if (cancelToken?.isCancelled ?? false) return _cancelled;
+        if (resp.statusCode != 200) {
+          if (resp.statusCode == 401 || resp.statusCode == 404) {
+            job.skipNotFoundRetry = true;
+          }
+          return _statusFailure(
+            resp.statusCode,
+            body: bodyText,
+            retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
+          );
+        }
+        final etag = _decodeJsonMap(bodyText)['etag'];
+        if (etag is! String || etag.isEmpty) throw const _BadResponse();
+        job.etags[n] = etag;
+        doneBytes += len;
+        return null;
+      } on Object catch (e) {
+        if (stalled && !(cancelToken?.isCancelled ?? false)) {
+          return const OdinFailure(
+            OdinFailureReason.unknown,
+            message: 'The upload timed out.',
+          );
+        }
+        return _failureFrom(e, cancelToken);
+      } finally {
+        reqDone = true;
+        watched.remove(n);
+        if (nextChunkFuture != null) {
+          unawaited(nextChunkFuture.catchError((_) => Uint8List(0)));
+        }
+        inFlight.remove(n);
+        if (!(cancelToken?.isCancelled ?? false)) report();
+      }
+    }
+
+    /// Dio fallback path for custom injected `Dio` instances (unit tests).
+    Future<OdinFailure?> putPartDio(int n) async {
+      final len = _partLength(job, n);
+      final partCancel = CancelToken();
+      void cancelPart([Object? reason]) {
+        if (!partCancel.isCancelled) partCancel.cancel(reason);
+      }
+
+      if (inner.isCancelled) {
+        cancelPart(inner.cancelError?.error);
+      } else {
+        inner.whenCancel.then((e) => cancelPart(e.error));
+      }
+
+      var stalled = false;
+      final watch = _StallWatch(
+        lastActivityMs: clock.elapsedMilliseconds,
+        timeoutMs: _stallTimeout.inMilliseconds,
+        onStall: () {
+          stalled = true;
+          cancelPart('upload stalled');
+        },
+      );
+      watched[n] = watch;
+
       try {
         final r = await _dio.put<dynamic>(
           OdinEndPoint.part(job.id!, n),
@@ -496,10 +1159,9 @@ class OdinRepositoryImpl implements OdinRepository {
               return;
             }
             if (sent >= len) {
-              stallTimer?.cancel();
-              stallTimer = null;
+              watched.remove(n);
             } else {
-              armStallTimer();
+              watch.lastActivityMs = clock.elapsedMilliseconds;
             }
             inFlight[n] = sent;
             report();
@@ -512,7 +1174,6 @@ class OdinRepositoryImpl implements OdinRepository {
           }
           return _httpFailure(r);
         }
-        if (await _sourceProblem(job) case final problem?) return problem;
         if (cancelToken?.isCancelled ?? false) return _cancelled;
         final etag = _map(r)['etag'];
         if (etag is! String || etag.isEmpty) throw const _BadResponse();
@@ -528,44 +1189,69 @@ class OdinRepositoryImpl implements OdinRepository {
         }
         return _failureFrom(e, cancelToken);
       } finally {
-        partDone = true;
-        stallTimer?.cancel();
+        watched.remove(n);
         inFlight.remove(n);
         if (!(cancelToken?.isCancelled ?? false)) report();
       }
     }
 
     Future<void> worker() async {
-      while (queue.isNotEmpty &&
-          failure == null &&
-          !(cancelToken?.isCancelled ?? false)) {
-        final n = queue.removeAt(0);
-        // A dropped connection or a busy server costs this part a retry, not
-        // the whole upload.
-        for (var attempt = 1; ; attempt++) {
-          final f = await putPart(n);
-          if (f == null) {
-            await jobChanged();
-            break;
+      RandomAccessFile? raf;
+      if (_ownsDio) {
+        try {
+          raf = await File(job.sourcePath).open();
+          if (await raf.length() != job.sourceSize) {
+            failure ??= _sourceChanged;
+            if (!inner.isCancelled) inner.cancel();
+            return;
           }
-          if (inner.isCancelled ||
-              attempt >= _partAttempts ||
-              !_retryable(f) ||
-              !await _backoff(attempt, f.retryAfter, inner)) {
-            failure ??= (cancelToken?.isCancelled ?? false) ? _cancelled : f;
-            break;
-          }
+        } on Object catch (e) {
+          failure ??= await _sourceProblem(job) ?? _failureFrom(e, cancelToken);
+          if (!inner.isCancelled) inner.cancel();
+          return;
         }
-        if (failure != null && !inner.isCancelled) inner.cancel();
+      }
+      try {
+        while (queue.isNotEmpty &&
+            failure == null &&
+            !(cancelToken?.isCancelled ?? false)) {
+          final n = queue.removeAt(0);
+          // A dropped connection or a busy server costs this part a retry, not
+          // the whole upload.
+          for (var attempt = 1; ; attempt++) {
+            final f = raf != null
+                ? await putPartDirect(n, raf)
+                : await putPartDio(n);
+            if (f == null) {
+              unawaited(jobChanged());
+              break;
+            }
+            if (inner.isCancelled ||
+                attempt >= _partAttempts ||
+                !_retryable(f) ||
+                !await _backoff(attempt, f.retryAfter, inner)) {
+              failure ??= (cancelToken?.isCancelled ?? false) ? _cancelled : f;
+              break;
+            }
+          }
+          if (failure != null && !inner.isCancelled) inner.cancel();
+        }
+      } finally {
+        await raf?.close().catchError((_) {});
       }
     }
 
-    await Future.wait([for (var i = 0; i < _parallelParts; i++) worker()]);
+    final workerCount = min(queue.length, _maxTransferConcurrency);
+    try {
+      await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+    } finally {
+      watchdog.cancel();
+    }
     if (failure == null && (cancelToken?.isCancelled ?? false)) {
-      return const OdinFailure(
-        OdinFailureReason.cancelled,
-        message: 'Cancelled',
-      );
+      return _cancelled;
+    }
+    if (failure == null) {
+      report(force: true);
     }
     return failure;
   }
@@ -731,6 +1417,19 @@ class OdinRepositoryImpl implements OdinRepository {
     ShareCode code,
     CancelToken? cancelToken,
   ) async {
+    final cached = _openCache[code];
+    if (cached != null) {
+      final now = DateTime.now();
+      if (now.difference(cached.cachedAt) < _openCacheTtl &&
+          cached.info.expiresAt.isAfter(now.toUtc())) {
+        // Refresh LRU order.
+        _openCache.remove(code);
+        _openCache[code] = cached;
+        return Success((cached.keys, cached.info));
+      }
+      _openCache.remove(code);
+    }
+
     final r = await _dio.get<dynamic>(
       OdinEndPoint.info(code.id),
       options: Options(
@@ -811,12 +1510,18 @@ class OdinRepositoryImpl implements OdinRepository {
         ),
       );
     }
+    _openCache.remove(code);
+    _openCache[code] = (keys: keys, info: info, cachedAt: DateTime.now());
+    if (_openCache.length > _openCacheMaxEntries) {
+      _openCache.remove(_openCache.keys.first);
+    }
     return Success((keys, info));
   }
 
   Future<_PayloadStream> _openPayloadStream(
     String id, {
     int? rangeStart,
+    int? rangeEnd,
     CancelToken? cancelToken,
   }) async {
     if (cancelToken?.cancelError case final e?) throw e;
@@ -839,7 +1544,9 @@ class OdinRepositoryImpl implements OdinRepository {
     }
     cancelToken?.whenCancel.then((_) => abortReq());
     req.headers.set('X-App-Version', _config.appVersion);
-    if (rangeStart != null && rangeStart > 0) {
+    if (rangeStart != null && rangeEnd != null) {
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-$rangeEnd');
+    } else if (rangeStart != null && rangeStart > 0) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
     }
     final resp = await req.close().timeout(
@@ -923,6 +1630,7 @@ class OdinRepositoryImpl implements OdinRepository {
     bool autoExtract = true,
   }) async {
     File? partFile;
+    File? mapFile;
     try {
       final V3Keys keys;
       final FileInfo info;
@@ -938,7 +1646,9 @@ class OdinRepositoryImpl implements OdinRepository {
       await Directory(saveDir).create(recursive: true);
       // The id is in the name so a resume never splices another share's bytes.
       partFile = File(p.join(saveDir, '$name.${code.id}.odin-part'));
-      if (!p.isWithin(saveRoot, p.normalize(p.absolute(partFile.path)))) {
+      mapFile = File('${partFile.path}.map');
+      if (!p.isWithin(saveRoot, p.normalize(p.absolute(partFile.path))) ||
+          !p.isWithin(saveRoot, p.normalize(p.absolute(mapFile.path)))) {
         return const Failure(
           OdinFailure(
             OdinFailureReason.corrupted,
@@ -960,6 +1670,19 @@ class OdinRepositoryImpl implements OdinRepository {
           ),
         );
       }
+      final mapType = await FileSystemEntity.type(
+        mapFile.path,
+        followLinks: false,
+      );
+      if (mapType != FileSystemEntityType.notFound &&
+          mapType != FileSystemEntityType.file) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'The partial download map is not a regular file.',
+          ),
+        );
+      }
       for (var attempt = 1; ; attempt++) {
         OdinFailure? f;
         try {
@@ -968,6 +1691,7 @@ class OdinRepositoryImpl implements OdinRepository {
             keys,
             info,
             partFile,
+            mapFile,
             onProgress: onProgress,
             cancelToken: cancelToken,
           );
@@ -975,6 +1699,11 @@ class OdinRepositoryImpl implements OdinRepository {
           f = _failureFrom(e, cancelToken);
         }
         if (f == null) break;
+        if (f.reason == OdinFailureReason.notFound ||
+            f.reason == OdinFailureReason.wrongCode ||
+            f.reason == OdinFailureReason.corrupted) {
+          _openCache.remove(code);
+        }
         // A dropped or cut-short stream resumes from the last verified chunk.
         if (attempt >= _downloadAttempts ||
             !_retryable(f) ||
@@ -982,6 +1711,7 @@ class OdinRepositoryImpl implements OdinRepository {
           return Failure((cancelToken?.isCancelled ?? false) ? _cancelled : f);
         }
       }
+      await _deleteQuietly(mapFile.path);
 
       if (!(info.zipped && autoExtract)) {
         final dest = await _freePath(p.join(saveDir, name));
@@ -1044,27 +1774,85 @@ class OdinRepositoryImpl implements OdinRepository {
       await _deleteQuietly(partFile.path);
       return Success(DownloadResult(path: outDir, extracted: true, info: info));
     } on Object catch (e) {
-      // The .odin-part file stays: the next call resumes from it.
+      // The .odin-part (and .map) stay: the next call resumes from them.
       return Failure(_failureFrom(e, cancelToken));
     }
   }
 
-  /// One pass at the payload: resumes [partFile] from its last whole chunk
-  /// and appends verified plaintext. Null once every chunk is written. A
-  /// chunk that fails authentication deletes [partFile]; any other failure
-  /// keeps it for the next pass.
+  /// One pass at the payload: chooses parallel chunk-aligned range streams for
+  /// large remaining payloads (>= 16 MiB, minimum 8 MiB per stream) or a
+  /// pipelined single stream for smaller payloads. Null once every chunk is
+  /// verified and written. A chunk that fails authentication deletes both
+  /// [partFile] and [mapFile].
   Future<OdinFailure?> _receive(
     String id,
     V3Keys keys,
     FileInfo info,
-    File partFile, {
+    File partFile,
+    File mapFile, {
     required OdinProgress? onProgress,
     required CancelToken? cancelToken,
   }) async {
-    final have = await partFile.exists() ? await partFile.length() : 0;
     final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
-    var startChunk = min(have ~/ chunkPt, chunks - 1);
+    final bitmap = await _ChunkBitmap.load(
+      mapFile: mapFile,
+      partFile: partFile,
+      totalChunks: chunks,
+      plainSize: info.size,
+      ctSize: info.ctSize,
+    );
+    if (bitmap.isComplete) {
+      await _deleteQuietly(mapFile.path);
+      onProgress?.call(info.ctSize, info.ctSize);
+      return null;
+    }
 
+    final remainingChunks = chunks - bitmap.completedCount;
+    final parallelStreams = min(
+      _maxTransferConcurrency,
+      remainingChunks ~/ partChunks,
+    );
+    final hasGaps = !bitmap.isPrefixContiguous;
+    if (parallelStreams >= 2 || hasGaps) {
+      return _receiveParallel(
+        id,
+        keys,
+        info,
+        partFile,
+        mapFile,
+        bitmap: bitmap,
+        targetStreams: max(parallelStreams, 1),
+        onProgress: onProgress,
+        cancelToken: cancelToken,
+      );
+    }
+
+    return _receiveSingleStream(
+      id,
+      keys,
+      info,
+      partFile,
+      mapFile,
+      startChunk: bitmap.prefixCompletedChunks,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+  }
+
+  /// Single-stream payload download (<= 15 MiB remaining, or fallback when the
+  /// server ignores Range headers). Decryption is pipelined in native C off
+  /// the main isolate via `CryptoPool` for multi-chunk payloads.
+  Future<OdinFailure?> _receiveSingleStream(
+    String id,
+    V3Keys keys,
+    FileInfo info,
+    File partFile,
+    File mapFile, {
+    required int startChunk,
+    required OdinProgress? onProgress,
+    required CancelToken? cancelToken,
+  }) async {
+    var effectiveStart = startChunk;
     final deadline = DateTime.now().add(_completeRetryWindow);
     var wait = _completeRetryInitialWait;
     var retriedFull = false;
@@ -1073,17 +1861,17 @@ class OdinRepositoryImpl implements OdinRepository {
       if (cancelToken?.isCancelled ?? false) return _cancelled;
       final resp = await _openPayloadStream(
         id,
-        rangeStart: startChunk > 0 ? startChunk * chunkCt : null,
+        rangeStart: effectiveStart > 0 ? effectiveStart * chunkCt : null,
         cancelToken: cancelToken,
       );
       if (resp.statusCode == 200) {
-        startChunk = 0; // The server returned the full payload.
+        effectiveStart = 0; // The server returned the full payload.
         payload = resp;
         break;
       }
-      if (resp.statusCode == 206 && startChunk > 0) {
+      if (resp.statusCode == 206 && effectiveStart > 0) {
         final expected =
-            'bytes ${startChunk * chunkCt}-${info.ctSize - 1}/${info.ctSize}';
+            'bytes ${effectiveStart * chunkCt}-${info.ctSize - 1}/${info.ctSize}';
         if (resp.contentRange?.trim() == expected) {
           payload = resp;
           break;
@@ -1091,7 +1879,7 @@ class OdinRepositoryImpl implements OdinRepository {
         await _discardPayload(resp);
         if (!retriedFull) {
           retriedFull = true;
-          startChunk = 0;
+          effectiveStart = 0;
           continue;
         }
         return const OdinFailure(
@@ -1099,10 +1887,10 @@ class OdinRepositoryImpl implements OdinRepository {
           message: 'The server returned an invalid Content-Range.',
         );
       }
-      if (resp.statusCode == 416 && startChunk > 0 && !retriedFull) {
+      if (resp.statusCode == 416 && effectiveStart > 0 && !retriedFull) {
         await _discardPayload(resp);
         retriedFull = true;
-        startChunk = 0;
+        effectiveStart = 0;
         continue;
       }
       if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
@@ -1129,6 +1917,51 @@ class OdinRepositoryImpl implements OdinRepository {
       );
     }
 
+    return _consumeSingleStream(
+      keys,
+      info,
+      partFile,
+      mapFile,
+      payload: payload,
+      startChunk: effectiveStart,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+  }
+
+  Future<OdinFailure?> _consumeSingleStream(
+    V3Keys keys,
+    FileInfo info,
+    File partFile,
+    File mapFile, {
+    required _PayloadStream payload,
+    required int startChunk,
+    required OdinProgress? onProgress,
+    required CancelToken? cancelToken,
+  }) async {
+    final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
+    final keyBytes = Uint8List.fromList(keys.payload.bytes);
+    final usePool = chunks > 1;
+    final clock = Stopwatch()..start();
+    var lastProgressMs = -_progressThrottleMs;
+    var lastProgressBytes = -1;
+    var writtenCt = startChunk * chunkCt;
+    var emittedFirstBytes = false;
+
+    void emitProgress(int bytes, {bool force = false}) {
+      if (onProgress == null) return;
+      final nowMs = clock.elapsedMilliseconds;
+      final clamped = min(bytes, info.ctSize);
+      if (!force &&
+          nowMs - lastProgressMs < _progressThrottleMs &&
+          clamped - lastProgressBytes < 2 * chunkCt) {
+        return;
+      }
+      lastProgressMs = nowMs;
+      lastProgressBytes = clamped;
+      onProgress(clamped, info.ctSize);
+    }
+
     var streamDone = false;
     RandomAccessFile? out;
     try {
@@ -1136,56 +1969,52 @@ class OdinRepositoryImpl implements OdinRepository {
       await out.truncate(startChunk * chunkPt);
       await out.setPosition(startChunk * chunkPt);
 
-      var received = startChunk * chunkCt;
-      var bodyEnded = false;
-      final body = payload.stream
-          .timeout(_stallTimeout)
-          .map((b) {
-            if (cancelToken?.cancelError case final e?) throw e;
-            received += b.length;
-            onProgress?.call(received, info.ctSize);
-            return b;
-          })
-          .transform(
-            StreamTransformer<List<int>, List<int>>.fromHandlers(
-              handleDone: (sink) {
-                bodyEnded = true;
-                sink.close();
-              },
-            ),
-          );
       try {
-        await for (final plain in decryptPayload(
-          keys,
-          body,
+        await _streamRangeToFile(
+          keys: keys,
+          keyBytes: keyBytes,
+          payload: payload,
+          out: out,
           ctSize: info.ctSize,
           plainSize: info.size,
           startChunk: startChunk,
-        )) {
-          await out.writeFrom(plain);
-        }
+          endChunk: chunks,
+          usePool: usePool,
+          maxInFlight: usePool ? _pool().workerCount : 1,
+          cancelToken: cancelToken,
+          onFirstBytes: (firstTotal) {
+            if (!emittedFirstBytes && writtenCt == startChunk * chunkCt) {
+              emittedFirstBytes = true;
+              emitProgress(startChunk * chunkCt + firstTotal, force: true);
+            }
+          },
+          onChunkWritten: (_, chunkBytes) {
+            writtenCt += chunkBytes;
+            emitProgress(writtenCt);
+          },
+        );
         streamDone = true;
+      } on _TruncatedStreamException {
+        return const OdinFailure(
+          OdinFailureReason.unknown,
+          message: 'The download was cut off.',
+        );
       } on V3AuthException catch (e) {
-        // A body that closed cleanly but short is a dropped connection, not
-        // tampering: every chunk already written passed its tag.
-        if (bodyEnded && received < info.ctSize) {
-          return const OdinFailure(
-            OdinFailureReason.unknown,
-            message: 'The download was cut off.',
-          );
-        }
         payload.abort();
         try {
           await out.close();
         } finally {
           out = null;
           await _deleteQuietly(partFile.path);
+          await _deleteQuietly(mapFile.path);
         }
         return OdinFailure(OdinFailureReason.corrupted, message: e.message);
       }
       await out.flush();
       await out.close();
       out = null;
+      await _deleteQuietly(mapFile.path);
+      emitProgress(info.ctSize, force: true);
       return null;
     } finally {
       await out?.close().catchError((_) {});
@@ -1195,6 +2024,520 @@ class OdinRepositoryImpl implements OdinRepository {
         payload.abort();
       }
     }
+  }
+
+  /// Parallel chunk-aligned range download. Splits missing chunks across up to
+  /// `6` (mobile) / `8` (desktop) concurrent `Range` streams, overlapping HTTP
+  /// reads with multi-core native decryption in `CryptoPool` and tracking
+  /// completed chunks in [mapFile].
+  Future<OdinFailure?> _receiveParallel(
+    String id,
+    V3Keys keys,
+    FileInfo info,
+    File partFile,
+    File mapFile, {
+    required _ChunkBitmap bitmap,
+    required int targetStreams,
+    required OdinProgress? onProgress,
+    required CancelToken? cancelToken,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) return _cancelled;
+
+    final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
+    final keyBytes = Uint8List.fromList(keys.payload.bytes);
+    final workRanges = _partitionMissingRanges(
+      bitmap.missingRuns(),
+      targetStreams: targetStreams,
+    );
+    if (workRanges.isEmpty) {
+      await _deleteQuietly(mapFile.path);
+      onProgress?.call(info.ctSize, info.ctSize);
+      return null;
+    }
+
+    // Ensure partFile exists without truncating previously verified chunks.
+    await (await partFile.open(mode: FileMode.append)).close();
+
+    final clock = Stopwatch()..start();
+    var lastProgressMs = -_progressThrottleMs;
+    var lastProgressBytes = -1;
+    var completedCt = bitmap.completedCtBytes;
+    var bitmapDirty = false;
+    var bitmapSaving = Future<void>.value();
+
+    void emitProgress({bool force = false}) {
+      if (onProgress == null) return;
+      final nowMs = clock.elapsedMilliseconds;
+      final clamped = min(completedCt, info.ctSize);
+      if (!force &&
+          nowMs - lastProgressMs < _progressThrottleMs &&
+          clamped - lastProgressBytes < 2 * chunkCt) {
+        return;
+      }
+      lastProgressMs = nowMs;
+      lastProgressBytes = clamped;
+      onProgress(clamped, info.ctSize);
+    }
+
+    Future<void> flushBitmap() {
+      if (!bitmapDirty) return bitmapSaving;
+      bitmapDirty = false;
+      final snapshot = bitmap.encode();
+      bitmapSaving = bitmapSaving
+          .catchError((_) {})
+          .then((_) async {
+            await mapFile.writeAsBytes(snapshot, flush: true);
+          })
+          .catchError((_) {});
+      return bitmapSaving;
+    }
+
+    final flushTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (bitmapDirty) unawaited(flushBitmap());
+    });
+
+    final inner = CancelToken();
+    cancelToken?.whenCancel.then((e) {
+      if (!inner.isCancelled) inner.cancel(e.error);
+    });
+
+    OdinFailure? failure;
+    var authFailed = false;
+    _PayloadStream? fallback200Stream;
+    CancelToken? fallbackOwnerCancel;
+    var fallbackNeededWithoutStream = false;
+
+    Future<void> rangeWorker(int startChunk, int endChunk) async {
+      final workerCancel = CancelToken();
+      void cancelWorker([Object? reason]) {
+        if (!workerCancel.isCancelled) workerCancel.cancel(reason);
+      }
+
+      if (cancelToken?.isCancelled ?? false) {
+        cancelWorker(cancelToken?.cancelError?.error);
+      } else {
+        cancelToken?.whenCancel.then((e) => cancelWorker(e.error));
+      }
+      if (inner.isCancelled) {
+        cancelWorker(inner.cancelError?.error);
+      } else {
+        inner.whenCancel.then((e) {
+          if (!identical(workerCancel, fallbackOwnerCancel)) {
+            cancelWorker(e.error);
+          }
+        });
+      }
+
+      final startByte = startChunk * chunkCt;
+      final endByte = endChunk == chunks
+          ? info.ctSize - 1
+          : endChunk * chunkCt - 1;
+      final expectedRange = 'bytes $startByte-$endByte/${info.ctSize}';
+
+      final deadline = DateTime.now().add(_completeRetryWindow);
+      var wait = _completeRetryInitialWait;
+      _PayloadStream? payload;
+      while (true) {
+        if (workerCancel.isCancelled ||
+            inner.isCancelled ||
+            (cancelToken?.isCancelled ?? false)) {
+          return;
+        }
+        final resp = await _openPayloadStream(
+          id,
+          rangeStart: startByte,
+          rangeEnd: endByte,
+          cancelToken: workerCancel,
+        );
+        if (resp.statusCode == 200) {
+          // Server ignored Range: keep this stream if we're first to claim
+          // single-stream fallback, and abort all other range workers.
+          if (fallback200Stream == null &&
+              !fallbackNeededWithoutStream &&
+              failure == null &&
+              !(cancelToken?.isCancelled ?? false)) {
+            fallbackOwnerCancel = workerCancel;
+            fallback200Stream = resp;
+            if (!inner.isCancelled) inner.cancel('fallback_200');
+          } else {
+            await _discardPayload(resp);
+          }
+          return;
+        }
+        if (resp.statusCode == 206) {
+          if (resp.contentRange?.trim() == expectedRange) {
+            payload = resp;
+            break;
+          }
+          await _discardPayload(resp);
+          // Bad Content-Range: fall back cleanly to single-stream download.
+          if (fallback200Stream == null && !fallbackNeededWithoutStream) {
+            fallbackNeededWithoutStream = true;
+            if (!inner.isCancelled) inner.cancel('fallback_bad_range');
+          }
+          return;
+        }
+        if (resp.statusCode == 416) {
+          await _discardPayload(resp);
+          if (fallback200Stream == null && !fallbackNeededWithoutStream) {
+            fallbackNeededWithoutStream = true;
+            if (!inner.isCancelled) inner.cancel('fallback_416');
+          }
+          return;
+        }
+        if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
+          await _discardPayload(resp);
+          final remaining = deadline.difference(DateTime.now());
+          final sleep = wait < remaining ? wait : remaining;
+          if (sleep > Duration.zero &&
+              !await _delayOrCancel(sleep, workerCancel)) {
+            return;
+          }
+          wait = Duration(
+            microseconds: min(
+              wait.inMicroseconds * 2,
+              const Duration(seconds: 10).inMicroseconds,
+            ),
+          );
+          continue;
+        }
+        final errBody = await _readErrorBody(resp, timeout: _stallTimeout);
+        failure ??= _statusFailure(
+          resp.statusCode,
+          body: errBody,
+          retryAfterHeader: resp.retryAfterHeader,
+        );
+        if (!inner.isCancelled) inner.cancel();
+        return;
+      }
+
+      var streamDone = false;
+      RandomAccessFile? out;
+      try {
+        out = await partFile.open(mode: FileMode.append);
+        await _streamRangeToFile(
+          keys: keys,
+          keyBytes: keyBytes,
+          payload: payload,
+          out: out,
+          ctSize: info.ctSize,
+          plainSize: info.size,
+          startChunk: startChunk,
+          endChunk: endChunk,
+          usePool: true,
+          maxInFlight: 2,
+          cancelToken: workerCancel,
+          onChunkWritten: (chunkIdx, chunkBytes) {
+            if (bitmap.markDone(chunkIdx)) {
+              completedCt += chunkBytes;
+              bitmapDirty = true;
+            }
+            emitProgress();
+          },
+        );
+        streamDone = true;
+        await out.flush();
+      } on _TruncatedStreamException {
+        failure ??= const OdinFailure(
+          OdinFailureReason.unknown,
+          message: 'The download was cut off.',
+        );
+        if (!inner.isCancelled) inner.cancel();
+      } on V3AuthException catch (e) {
+        authFailed = true;
+        failure = OdinFailure(OdinFailureReason.corrupted, message: e.message);
+        payload.abort();
+        if (!inner.isCancelled) inner.cancel();
+      } on Object catch (e) {
+        if (fallback200Stream == null && !fallbackNeededWithoutStream) {
+          failure ??= _failureFrom(e, cancelToken);
+          if (!inner.isCancelled) inner.cancel();
+        }
+      } finally {
+        await out?.close().catchError((_) {});
+        if (streamDone) {
+          payload.onDone();
+        } else {
+          payload.abort();
+        }
+      }
+    }
+
+    try {
+      await Future.wait([
+        for (final (s, e) in workRanges)
+          rangeWorker(s, e).catchError((Object err) {
+            if (fallback200Stream == null && !fallbackNeededWithoutStream) {
+              failure ??= _failureFrom(err, cancelToken);
+              if (!inner.isCancelled) inner.cancel();
+            }
+          }),
+      ]);
+    } finally {
+      flushTimer.cancel();
+      await bitmapSaving.catchError((_) {});
+    }
+
+    // If the server ignored Range and returned 200, reuse that stream directly!
+    if (fallback200Stream != null) {
+      await _deleteQuietly(mapFile.path);
+      return _consumeSingleStream(
+        keys,
+        info,
+        partFile,
+        mapFile,
+        payload: fallback200Stream!,
+        startChunk: 0,
+        onProgress: onProgress,
+        cancelToken: cancelToken,
+      );
+    }
+    if (fallbackNeededWithoutStream) {
+      await _deleteQuietly(mapFile.path);
+      return _receiveSingleStream(
+        id,
+        keys,
+        info,
+        partFile,
+        mapFile,
+        startChunk: 0,
+        onProgress: onProgress,
+        cancelToken: cancelToken,
+      );
+    }
+
+    if (authFailed) {
+      await _deleteQuietly(partFile.path);
+      await _deleteQuietly(mapFile.path);
+      return failure ??
+          const OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'Payload authentication failed.',
+          );
+    }
+
+    if (failure != null || (cancelToken?.isCancelled ?? false)) {
+      if (bitmap.completedCount > 0) {
+        bitmapDirty = true;
+        await flushBitmap();
+      }
+      return (cancelToken?.isCancelled ?? false) ? _cancelled : failure;
+    }
+
+    if (!bitmap.isComplete) {
+      bitmapDirty = true;
+      await flushBitmap();
+      return const OdinFailure(
+        OdinFailureReason.unknown,
+        message: 'The download was cut off.',
+      );
+    }
+
+    // All chunks verified and written. Remove sidecar map and ensure exact size.
+    await _deleteQuietly(mapFile.path);
+    final finalRaf = await partFile.open(mode: FileMode.append);
+    try {
+      if (await finalRaf.length() != info.size) {
+        await finalRaf.truncate(info.size);
+      }
+      await finalRaf.flush();
+    } finally {
+      await finalRaf.close();
+    }
+    emitProgress(force: true);
+    return null;
+  }
+
+  /// Streams ciphertext chunks for `[startChunk, endChunk)` from [payload],
+  /// overlapping network reads with multi-core native decryption (`CryptoPool`)
+  /// and writing verified plaintext to [out] at `chunkIndex * chunkPt`.
+  Future<void> _streamRangeToFile({
+    required V3Keys keys,
+    required Uint8List keyBytes,
+    required _PayloadStream payload,
+    required RandomAccessFile out,
+    required int ctSize,
+    required int plainSize,
+    required int startChunk,
+    required int endChunk,
+    required bool usePool,
+    required int maxInFlight,
+    required CancelToken? cancelToken,
+    void Function(int firstTotalBytes)? onFirstBytes,
+    required void Function(int chunkIndex, int chunkCtBytes) onChunkWritten,
+  }) async {
+    if (plainSize < 0 || ctSize != ctLen(plainSize)) {
+      throw const V3AuthException(
+        'ciphertext size does not match the manifest',
+      );
+    }
+    final totalChunks = max(1, (plainSize + chunkPt - 1) ~/ chunkPt);
+    final lastLen = ctSize - (totalChunks - 1) * chunkCt;
+    final pending = Queue<(int, int, Future<(Uint8List?, Object?)>)>();
+
+    var readerDone = false;
+    var writerAborted = false;
+    var nextChunk = startChunk;
+    V3AuthException? authError;
+    Object? readError;
+    Object? writeError;
+    Completer<void>? writerWake;
+    Completer<void>? slotFreed;
+
+    void wakeWriter() {
+      final w = writerWake;
+      writerWake = null;
+      if (w != null && !w.isCompleted) w.complete();
+    }
+
+    void wakeReader() {
+      final s = slotFreed;
+      slotFreed = null;
+      if (s != null && !s.isCompleted) s.complete();
+    }
+
+    cancelToken?.whenCancel.then((_) {
+      writerAborted = true;
+      wakeReader();
+      wakeWriter();
+    });
+
+    Future<void> reader() async {
+      final iter = StreamIterator<List<int>>(
+        payload.stream.timeout(_stallTimeout),
+      );
+      var chunkSize = nextChunk == totalChunks - 1 ? lastLen : chunkCt;
+      var buf = Uint8List(chunkSize);
+      var fill = 0;
+      var readTotal = 0;
+      try {
+        while (!writerAborted && !(cancelToken?.isCancelled ?? false)) {
+          final hasNext = await iter.moveNext();
+          if (!hasNext) break;
+          if (writerAborted || (cancelToken?.isCancelled ?? false)) break;
+          final piece = iter.current;
+          if (piece.isEmpty) continue;
+          readTotal += piece.length;
+          onFirstBytes?.call(readTotal);
+
+          var at = 0;
+          while (at < piece.length) {
+            if (nextChunk >= endChunk) {
+              authError ??= const V3AuthException(
+                'trailing bytes after the final chunk',
+              );
+              payload.abort();
+              return;
+            }
+            final want = chunkSize - fill;
+            final take = min(want, piece.length - at);
+            buf.setRange(fill, fill + take, piece, at);
+            fill += take;
+            at += take;
+            if (take == want) {
+              while (pending.length >= maxInFlight &&
+                  !writerAborted &&
+                  !(cancelToken?.isCancelled ?? false)) {
+                slotFreed ??= Completer<void>();
+                await slotFreed!.future;
+              }
+              if (writerAborted || (cancelToken?.isCancelled ?? false)) return;
+              final chunkIdx = nextChunk;
+              final isLast = chunkIdx == totalChunks - 1;
+              final completedBuf = buf;
+              final completedLen = chunkSize;
+              // Catch errors into a value tuple immediately so a chunk that
+              // fails auth before writer awaits it never becomes an unhandled
+              // zone error.
+              final rawFuture = usePool
+                  ? _pool().openChunk(keyBytes, completedBuf, chunkIdx, isLast)
+                  : openChunk(keys, completedBuf, chunkIdx, isLast);
+              final safeFuture = rawFuture.then<(Uint8List?, Object?)>(
+                (plain) => (plain, null),
+                onError: (Object err) => (null, err),
+              );
+              pending.add((chunkIdx, completedLen, safeFuture));
+              wakeWriter();
+
+              nextChunk++;
+              fill = 0;
+              if (nextChunk < endChunk) {
+                chunkSize = nextChunk == totalChunks - 1 ? lastLen : chunkCt;
+                buf = Uint8List(chunkSize);
+              }
+            }
+          }
+        }
+      } on Object catch (e) {
+        if (!writerAborted && authError == null) {
+          readError = e;
+        }
+      } finally {
+        readerDone = true;
+        wakeWriter();
+        await iter.cancel().catchError((_) {});
+      }
+    }
+
+    Future<void> writer() async {
+      try {
+        while (true) {
+          if (authError != null ||
+              writeError != null ||
+              (cancelToken?.isCancelled ?? false)) {
+            break;
+          }
+          if (pending.isEmpty) {
+            if (readerDone) break;
+            writerWake ??= Completer<void>();
+            await writerWake!.future;
+            continue;
+          }
+          final (chunkIdx, chunkCtLen, future) = pending.removeFirst();
+          wakeReader();
+          final (plain, err) = await future;
+          if (err != null) {
+            if (err is V3AuthException) {
+              authError ??= err;
+            } else {
+              writeError ??= err;
+            }
+            writerAborted = true;
+            payload.abort();
+            wakeReader();
+            break;
+          }
+          if (cancelToken?.isCancelled ?? false) {
+            writerAborted = true;
+            payload.abort();
+            wakeReader();
+            break;
+          }
+          await out.setPosition(chunkIdx * chunkPt);
+          await out.writeFrom(plain!);
+          onChunkWritten(chunkIdx, chunkCtLen);
+        }
+      } on Object catch (e) {
+        writeError ??= e;
+        writerAborted = true;
+        payload.abort();
+      } finally {
+        writerAborted = true;
+        wakeReader();
+      }
+    }
+
+    try {
+      await Future.wait([reader(), writer()]);
+    } finally {
+      pending.clear();
+    }
+
+    if (cancelToken?.cancelError case final ce?) throw ce;
+    if (authError != null) throw authError!;
+    if (writeError != null) throw writeError!;
+    if (readError != null) throw readError!;
+    if (nextChunk != endChunk) throw const _TruncatedStreamException();
   }
 
   @override
@@ -1277,11 +2620,15 @@ class OdinRepositoryImpl implements OdinRepository {
           ),
           cancelToken: cancelToken,
         );
-        if (r.statusCode == 204) return const Success(null);
+        if (r.statusCode == 204) {
+          _openCache.removeWhere((code, _) => code.id == id);
+          return const Success(null);
+        }
         if (r.statusCode != 404) return Failure(_httpFailure(r));
         // A 404 on a fresh upload may be KV lag, not "already gone".
         final remaining = _completeRetryWindow - elapsed.elapsed;
         if (!fresh || remaining <= Duration.zero) {
+          _openCache.removeWhere((code, _) => code.id == id);
           return const Success(null);
         }
         final sleep = wait < remaining ? wait : remaining;
@@ -1322,6 +2669,288 @@ final class _PayloadStream {
   final String? retryAfterHeader;
   final void Function() abort;
   final void Function() onDone;
+}
+
+final class _HttpRawResponse {
+  const _HttpRawResponse({
+    required this.statusCode,
+    required this.body,
+    required this.retryAfterHeader,
+  });
+
+  final int statusCode;
+  final Object? body;
+  final String? retryAfterHeader;
+}
+
+final class _StallWatch {
+  _StallWatch({
+    required this.lastActivityMs,
+    required this.timeoutMs,
+    required this.onStall,
+  });
+
+  int lastActivityMs;
+  int timeoutMs;
+  final void Function() onStall;
+}
+
+final class _UploadStalledException implements Exception {
+  const _UploadStalledException();
+}
+
+final class _TruncatedStreamException implements Exception {
+  const _TruncatedStreamException();
+}
+
+/// Compact sidecar bitmap (`<partFile>.map`) recording which 1 MiB chunks have
+/// passed AEAD authentication and been written to the `.odin-part` file.
+///
+/// Format (big-endian):
+/// - 4 bytes magic `ODMP`
+/// - 4 bytes uint32 version (`1`)
+/// - 4 bytes uint32 `totalChunks`
+/// - `ceil(totalChunks / 8)` bytes bitset (bit `i & 7` of byte `i >> 3`)
+final class _ChunkBitmap {
+  _ChunkBitmap._({
+    required this.totalChunks,
+    required this.ctSize,
+    required this.bits,
+    required int completedCount,
+    required int completedCtBytes,
+  }) : _completedCount = completedCount,
+       _completedCtBytes = completedCtBytes;
+
+  static const _magic = 0x4F444D50; // 'ODMP'
+  static const _version = 1;
+  static const _headerBytes = 12;
+
+  final int totalChunks;
+  final int ctSize;
+  final Uint8List bits;
+  int _completedCount;
+  int _completedCtBytes;
+
+  int get completedCount => _completedCount;
+  int get completedCtBytes => _completedCtBytes;
+  bool get isComplete => _completedCount == totalChunks;
+
+  int _ctLenForChunk(int i) =>
+      i == totalChunks - 1 ? ctSize - (totalChunks - 1) * chunkCt : chunkCt;
+
+  bool isDone(int i) => (bits[i >> 3] & (1 << (i & 7))) != 0;
+
+  /// Marks chunk [i] done. Returns true if it transitioned from not-done to done.
+  bool markDone(int i) {
+    final mask = 1 << (i & 7);
+    final idx = i >> 3;
+    if ((bits[idx] & mask) != 0) return false;
+    bits[idx] |= mask;
+    _completedCount++;
+    _completedCtBytes += _ctLenForChunk(i);
+    return true;
+  }
+
+  /// Number of contiguous completed chunks starting at index 0.
+  int get prefixCompletedChunks {
+    var i = 0;
+    while (i < totalChunks && isDone(i)) {
+      i++;
+    }
+    return i;
+  }
+
+  /// True when every completed chunk forms a single prefix `[0, prefixCompletedChunks)`.
+  bool get isPrefixContiguous => prefixCompletedChunks == _completedCount;
+
+  /// Contiguous maximal `[start, end)` intervals of chunks not yet completed.
+  List<(int, int)> missingRuns() {
+    final runs = <(int, int)>[];
+    var i = 0;
+    while (i < totalChunks) {
+      while (i < totalChunks && isDone(i)) {
+        i++;
+      }
+      if (i >= totalChunks) break;
+      final start = i;
+      while (i < totalChunks && !isDone(i)) {
+        i++;
+      }
+      runs.add((start, i));
+    }
+    return runs;
+  }
+
+  Uint8List encode() {
+    final out = Uint8List(_headerBytes + bits.length);
+    final bd = ByteData.sublistView(out);
+    bd.setUint32(0, _magic, Endian.big);
+    bd.setUint32(4, _version, Endian.big);
+    bd.setUint32(8, totalChunks, Endian.big);
+    out.setRange(_headerBytes, out.length, bits);
+    return out;
+  }
+
+  static Future<_ChunkBitmap> load({
+    required File mapFile,
+    required File partFile,
+    required int totalChunks,
+    required int plainSize,
+    required int ctSize,
+  }) async {
+    final bitBytes = (totalChunks + 7) >> 3;
+    final partExists = await partFile.exists();
+    final partLen = partExists ? await partFile.length() : 0;
+
+    if (partExists && await mapFile.exists()) {
+      try {
+        final raw = await mapFile.readAsBytes();
+        if (raw.length == _headerBytes + bitBytes) {
+          final bd = ByteData.sublistView(raw);
+          if (bd.getUint32(0, Endian.big) == _magic &&
+              bd.getUint32(4, Endian.big) == _version &&
+              bd.getUint32(8, Endian.big) == totalChunks) {
+            final bits = Uint8List.fromList(raw.sublist(_headerBytes));
+            // Verify partFile is at least large enough to cover every marked chunk.
+            var valid = true;
+            var count = 0;
+            var doneCt = 0;
+            final lastCtLen = ctSize - (totalChunks - 1) * chunkCt;
+            for (var i = 0; i < totalChunks; i++) {
+              if ((bits[i >> 3] & (1 << (i & 7))) != 0) {
+                final endOff = i == totalChunks - 1
+                    ? plainSize
+                    : (i + 1) * chunkPt;
+                if (endOff > partLen) {
+                  valid = false;
+                  break;
+                }
+                count++;
+                doneCt += i == totalChunks - 1 ? lastCtLen : chunkCt;
+              }
+            }
+            if (valid) {
+              return _ChunkBitmap._(
+                totalChunks: totalChunks,
+                ctSize: ctSize,
+                bits: bits,
+                completedCount: count,
+                completedCtBytes: doneCt,
+              );
+            }
+          }
+        }
+      } on Object {
+        // Corrupt or unreadable map: delete and fall back to prefix resume.
+      }
+      await _deleteQuietly(mapFile.path);
+    }
+
+    // Backward-compatible prefix resume from existing `.odin-part` file.
+    final prefix = partExists ? min(partLen ~/ chunkPt, totalChunks - 1) : 0;
+    final bits = Uint8List(bitBytes);
+    final bmp = _ChunkBitmap._(
+      totalChunks: totalChunks,
+      ctSize: ctSize,
+      bits: bits,
+      completedCount: 0,
+      completedCtBytes: 0,
+    );
+    for (var i = 0; i < prefix; i++) {
+      bmp.markDone(i);
+    }
+    return bmp;
+  }
+}
+
+/// Splits contiguous missing chunk runs into balanced chunk-aligned ranges
+/// (up to [targetStreams] ranges, keeping each split >= [partChunks]).
+List<(int, int)> _partitionMissingRanges(
+  List<(int, int)> runs, {
+  required int targetStreams,
+}) {
+  if (runs.isEmpty) return const [];
+  final maxStreams = max(1, targetStreams);
+  if (runs.length == 1) {
+    final (start, end) = runs.single;
+    final len = end - start;
+    final k = min(maxStreams, max(1, len ~/ partChunks));
+    if (k <= 1) return runs;
+    final base = len ~/ k;
+    final rem = len % k;
+    final out = <(int, int)>[];
+    var cur = start;
+    for (var i = 0; i < k; i++) {
+      final sliceLen = base + (i < rem ? 1 : 0);
+      out.add((cur, cur + sliceLen));
+      cur += sliceLen;
+    }
+    return out;
+  }
+
+  // Multiple runs (resuming a partial parallel download): split any large run
+  // while keeping total ranges <= maxStreams.
+  final out = List<(int, int)>.of(runs);
+  while (out.length < maxStreams) {
+    var bestIdx = -1;
+    var bestLen = 0;
+    for (var i = 0; i < out.length; i++) {
+      final len = out[i].$2 - out[i].$1;
+      if (len >= 2 * partChunks && len > bestLen) {
+        bestLen = len;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) break;
+    final (s, e) = out.removeAt(bestIdx);
+    final mid = s + (e - s) ~/ 2;
+    out.insert(bestIdx, (mid, e));
+    out.insert(bestIdx, (s, mid));
+  }
+  return out;
+}
+
+Future<String?> _readHttpResponseText(
+  HttpClientResponse resp, {
+  Duration timeout = const Duration(seconds: 60),
+}) async {
+  const limit = 64 * 1024;
+  final buf = BytesBuilder(copy: false);
+  await for (final chunk in resp.timeout(timeout)) {
+    final take = min(chunk.length, limit - buf.length);
+    if (take > 0) {
+      buf.add(take == chunk.length ? chunk : chunk.sublist(0, take));
+    }
+    if (buf.length >= limit) break;
+  }
+  if (buf.isEmpty) return null;
+  return utf8.decode(buf.takeBytes(), allowMalformed: true);
+}
+
+Stream<List<int>> _sliceBytesStream(
+  Uint8List bytes, [
+  int chunkSize = 65536,
+]) async* {
+  if (bytes.length <= chunkSize) {
+    yield bytes;
+    return;
+  }
+  for (var off = 0; off < bytes.length; off += chunkSize) {
+    yield Uint8List.sublistView(bytes, off, min(off + chunkSize, bytes.length));
+  }
+}
+
+Map<String, dynamic> _decodeJsonMap(Object? data) {
+  if (data is Map) return data.cast<String, dynamic>();
+  if (data is String) {
+    try {
+      final decoded = jsonDecode(data);
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+    } on FormatException {
+      // Falls through.
+    }
+  }
+  throw const _BadResponse();
 }
 
 bool _allPartsUploaded(UploadJob job) {

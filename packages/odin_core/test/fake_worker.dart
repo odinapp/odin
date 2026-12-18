@@ -47,6 +47,7 @@ final class FakeWorker {
   int truncatePayloadAt = 0;
   int failDeleteNotFoundCount = 0;
   int failPayloadNotFoundCount = 0;
+  bool supportSingleUpload = true;
   bool ignoreRange = false;
   bool force416 = false;
   String? overrideContentRange;
@@ -62,6 +63,15 @@ final class FakeWorker {
   int lastPayloadBytesSent = 0;
 
   static const _maxManifestB64 = 87382;
+  static const _maxSingleMetaHeader = 12 * 1024;
+
+  bool get _multipartFaultHookActive =>
+      failPart503Count > 0 ||
+      dropPartCount > 0 ||
+      failCompleteNotFoundCount > 0 ||
+      failComplete503Count > 0 ||
+      overrideInitPartSize != null ||
+      onPartComplete != null;
 
   Uri get baseUri => Uri.parse('http://127.0.0.1:${_server.port}/');
 
@@ -122,6 +132,28 @@ final class FakeWorker {
       }
       if (path == '/api/v3/reports' && req.method == 'POST') {
         return await _report(req);
+      }
+      if (path == '/api/v3/uploads/single' && req.method == 'POST') {
+        if (!supportSingleUpload || _multipartFaultHookActive) {
+          await req.drain<void>();
+          return _error(res, 404, 'not found');
+        }
+        initCustomers.add(req.headers.value('X-Odin-Customer'));
+        if (minAppVersion != null &&
+            isVersionBelow(req.headers.value('X-App-Version'), minAppVersion)) {
+          await req.drain<void>();
+          res.statusCode = 426;
+          res.headers.contentType = ContentType.json;
+          res.write(
+            jsonEncode({
+              'error': 'update_required',
+              'minAppVersion': minAppVersion,
+            }),
+          );
+          await res.close();
+          return;
+        }
+        return await _single(req);
       }
       if (path == '/api/v3/uploads' && req.method == 'POST') {
         if (minAppVersion != null &&
@@ -292,6 +324,123 @@ final class FakeWorker {
     });
   }
 
+  Future<void> _single(HttpRequest req) async {
+    final metaHeader = req.headers.value('X-Odin-Meta');
+    if (metaHeader == null ||
+        metaHeader.isEmpty ||
+        metaHeader.length > _maxSingleMetaHeader ||
+        !RegExp(r'^[A-Za-z0-9_-]+={0,2}$').hasMatch(metaHeader)) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'invalid X-Odin-Meta');
+    }
+    final Map<String, dynamic> body;
+    try {
+      final decoded = utf8.decode(
+        base64Url.decode(base64Url.normalize(metaHeader)),
+      );
+      final parsed = jsonDecode(decoded);
+      if (parsed is! Map<String, dynamic>) {
+        await req.drain<void>();
+        return _error(req.response, 400, 'invalid X-Odin-Meta');
+      }
+      body = parsed;
+    } on Object {
+      await req.drain<void>();
+      return _error(req.response, 400, 'invalid X-Odin-Meta');
+    }
+
+    final ctSize = body['ctSize'];
+    final salt = body['salt'];
+    final manifest = body['manifest'];
+    final b64 = RegExp(r'^[A-Za-z0-9_-]+$');
+    if (ctSize is! int || ctSize < 16) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'invalid ctSize');
+    }
+    if (ctSize > partSize) {
+      await req.drain<void>();
+      return _error(
+        req.response,
+        413,
+        'single upload exceeds maximum part size',
+      );
+    }
+    if (salt is! String || salt.length != 22 || !b64.hasMatch(salt)) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'invalid salt');
+    }
+    if (manifest is! String ||
+        manifest.length > _maxManifestB64 ||
+        !b64.hasMatch(manifest)) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'invalid manifest');
+    }
+    if (ctSize > ctLen(100 * 1024 * 1024)) {
+      await req.drain<void>();
+      return _error(req.response, 413, 'file too large for tier');
+    }
+    if (body['expiryDays'] != 1) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'expiryDays not allowed for tier');
+    }
+    final asked = body['id'];
+    if (asked != null &&
+        (asked is! String || !RegExp(r'^[0-9A-Z]{16}$').hasMatch(asked))) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'invalid id');
+    }
+    if (req.contentLength < 0) {
+      await req.drain<void>();
+      return _error(req.response, 411, 'Content-Length required');
+    }
+    if (req.contentLength != ctSize) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'body must be exactly $ctSize bytes');
+    }
+    if (asked != null) {
+      final taken = records[asked];
+      final sameClient =
+          taken != null &&
+          taken.expiresAt == null &&
+          taken.salt == salt &&
+          taken.manifest == manifest;
+      if (taken != null && !sameClient) {
+        await req.drain<void>();
+        return _error(req.response, 409, 'id taken');
+      }
+    }
+
+    final builder = BytesBuilder(copy: false);
+    await req.forEach(builder.add);
+    final bytes = builder.takeBytes();
+    if (bytes.length != ctSize) {
+      return _error(
+        req.response,
+        422,
+        'stored ${bytes.length} bytes, expected $ctSize',
+      );
+    }
+
+    final id = asked as String? ?? _token(8);
+    final rec = records[id] =
+        _Record(
+            ctSize: ctSize,
+            partCount: 1,
+            salt: salt,
+            manifest: manifest,
+            ownerSecret: _token(43),
+            uploadToken: '',
+            expiryDays: 1,
+          )
+          ..blob = bytes
+          ..expiresAt = DateTime.now().toUtc().add(const Duration(days: 1));
+    _json(req.response, 200, {
+      'id': id,
+      'ownerSecret': rec.ownerSecret,
+      'expiresAt': rec.expiresAt!.toIso8601String(),
+    });
+  }
+
   Future<void> _part(HttpRequest req, String id, int n) async {
     final token = _issuedTokens[id];
     if (token == null ||
@@ -429,32 +578,37 @@ final class FakeWorker {
       ..headers.contentType = ContentType.binary
       ..headers.set('Accept-Ranges', 'bytes');
     var start = 0;
+    var rangeStop = blob.length;
     final m = ignoreRange || range == null
         ? null
-        : RegExp(r'^bytes=(\d+)-$').firstMatch(range);
+        : RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(range);
     if (m != null) {
       start = int.parse(m[1]!);
-      if (force416 || start >= blob.length) {
+      final endRaw = m[2]!;
+      final end = endRaw.isEmpty
+          ? blob.length - 1
+          : min(int.parse(endRaw), blob.length - 1);
+      if (force416 || start >= blob.length || end < start) {
         res
           ..statusCode = 416
           ..headers.set('Content-Range', 'bytes */${blob.length}');
         return res.close();
       }
+      rangeStop = end + 1;
       res.statusCode = 206;
       if (!omitContentRange) {
         res.headers.set(
           'Content-Range',
-          overrideContentRange ??
-              'bytes $start-${blob.length - 1}/${blob.length}',
+          overrideContentRange ?? 'bytes $start-$end/${blob.length}',
         );
       }
     }
-    var stop = blob.length;
+    var stop = rangeStop;
     if (truncatePayloadCount > 0) {
       truncatePayloadCount--;
-      stop = min(start + truncatePayloadAt, blob.length);
+      stop = min(start + truncatePayloadAt, rangeStop);
     } else {
-      res.contentLength = blob.length - start;
+      res.contentLength = rangeStop - start;
     }
     lastPayloadAborted = false;
     lastPayloadBytesSent = 0;

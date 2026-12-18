@@ -3,6 +3,7 @@ abstract final class OdinEndPoint {
   static const String config = 'config';
   static const String reports = 'reports';
   static const String uploads = 'uploads';
+  static const String singleUpload = 'uploads/single';
   static String part(String id, int n) => 'uploads/$id/parts/$n';
   static String complete(String id) => 'uploads/$id/complete';
   static String upload(String id) => 'uploads/$id';

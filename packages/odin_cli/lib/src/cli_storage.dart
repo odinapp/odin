@@ -1,9 +1,57 @@
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:odin_core/odin_core.dart';
 import 'package:path/path.dart' as p;
+
+typedef _ChmodDarwinNative = Int32 Function(Pointer<Uint8> path, Uint16 mode);
+typedef _ChmodLinuxNative = Int32 Function(Pointer<Uint8> path, Uint32 mode);
+typedef _ChmodDart = int Function(Pointer<Uint8> path, int mode);
+typedef _MallocNative = Pointer<Uint8> Function(Size size);
+typedef _MallocDart = Pointer<Uint8> Function(int size);
+typedef _FreeNative = Void Function(Pointer<Uint8> ptr);
+typedef _FreeDart = void Function(Pointer<Uint8> ptr);
+
+final _PosixChmod? _posixChmod = _PosixChmod.tryLoad();
+
+final class _PosixChmod {
+  _PosixChmod(this._chmod, this._malloc, this._free);
+
+  final _ChmodDart _chmod;
+  final _MallocDart _malloc;
+  final _FreeDart _free;
+
+  static _PosixChmod? tryLoad() {
+    if (!Platform.isMacOS && !Platform.isLinux) return null;
+    try {
+      final libc = DynamicLibrary.process();
+      final chmod = Platform.isMacOS
+          ? libc.lookupFunction<_ChmodDarwinNative, _ChmodDart>('chmod')
+          : libc.lookupFunction<_ChmodLinuxNative, _ChmodDart>('chmod');
+      final malloc = libc.lookupFunction<_MallocNative, _MallocDart>('malloc');
+      final free = libc.lookupFunction<_FreeNative, _FreeDart>('free');
+      return _PosixChmod(chmod, malloc, free);
+    } on Object {
+      return null;
+    }
+  }
+
+  bool call(String path, int mode) {
+    final bytes = utf8.encode(path);
+    final ptr = _malloc(bytes.length + 1);
+    if (ptr == nullptr) return false;
+    try {
+      final buf = ptr.asTypedList(bytes.length + 1);
+      buf.setAll(0, bytes);
+      buf[bytes.length] = 0;
+      return _chmod(ptr, mode) == 0;
+    } finally {
+      _free(ptr);
+    }
+  }
+}
 
 /// Adds a finished upload to the front of the pending list, drops expired
 /// ones, and returns the live list.
@@ -51,12 +99,28 @@ final class CliOdinStorage implements OdinStorage {
     return null;
   }
 
-  void _chmod(String path, String mode) {
+  void _chmod(String path, int mode) {
     if (Platform.isWindows) return;
+    final ffi = _posixChmod;
+    if (ffi != null) {
+      ffi(path, mode);
+      return;
+    }
     try {
-      Process.runSync('chmod', <String>[mode, path]);
+      Process.runSync('chmod', <String>[mode.toRadixString(8), path]);
     } on ProcessException {
       // Best-effort on platforms where chmod is unavailable.
+    }
+  }
+
+  void _ensurePrivateDir(Directory dir) {
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+      _chmod(dir.path, 0x1c0);
+      return;
+    }
+    if (!Platform.isWindows && (dir.statSync().mode & 0x1ff) != 0x1c0) {
+      _chmod(dir.path, 0x1c0);
     }
   }
 
@@ -68,10 +132,7 @@ final class CliOdinStorage implements OdinStorage {
       );
     }
     final dir = Directory(p.join(home, '.odin'));
-    if (!dir.existsSync()) {
-      dir.createSync(recursive: true);
-    }
-    _chmod(dir.path, '700');
+    _ensurePrivateDir(dir);
     return File(p.join(dir.path, 'pending_uploads.json'));
   }
 
@@ -113,14 +174,14 @@ final class CliOdinStorage implements OdinStorage {
     final target = _file!;
     if (!target.parent.existsSync()) {
       target.parent.createSync(recursive: true);
-      _chmod(target.parent.path, '700');
+      _chmod(target.parent.path, 0x1c0);
     }
     final rand = Random.secure().nextInt(1 << 32).toRadixString(16);
     final tmp = File('${target.path}.$pid.$rand.tmp');
     final payload = jsonEncode(list.map((e) => e.toJson()).toList());
     try {
       await tmp.create(exclusive: true);
-      _chmod(tmp.path, '600');
+      _chmod(tmp.path, 0x180);
       await tmp.writeAsString(payload, flush: true);
       await tmp.rename(target.path);
     } catch (_) {
