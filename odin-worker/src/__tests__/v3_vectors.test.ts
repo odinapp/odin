@@ -315,4 +315,106 @@ describe('startChunk resume', { timeout: 30000 }, () => {
     expect(err10.message).toMatch(/authentication/);
     expect(err10.emitted).toBe(10);
   });
+
+  it('pipeThrough().pipeTo() aborts the sink and rejects on auth failure, trailing bytes, truncation and cancel', async () => {
+    const size = 8 * CHUNK_PT + 100; // 9 chunks (> concurrency=6)
+    const ct = await encrypt(keys.payload, plaintext(size));
+    const opts = { ctSize: ct.length, plainSize: size };
+
+    const pipe = async (
+      bytes: Uint8Array,
+      pieceSize: number,
+      { signal, onWrite }: { signal?: AbortSignal; onWrite?: (n: number) => void } = {},
+    ) => {
+      let at = 0;
+      const src = new ReadableStream<Uint8Array>({
+        pull(c) {
+          if (at >= bytes.length) return c.close();
+          c.enqueue(bytes.subarray(at, at + pieceSize));
+          at += pieceSize;
+        },
+      });
+      let written = 0;
+      let closed = false;
+      let aborted: unknown = null;
+      const sink = new WritableStream<Uint8Array>({
+        write() {
+          written++;
+          onWrite?.(written);
+        },
+        close() {
+          closed = true;
+        },
+        abort(reason) {
+          aborted = reason;
+        },
+      });
+      const err = await src
+        .pipeThrough(decryptStream(keys, opts))
+        .pipeTo(sink, signal ? { signal } : undefined)
+        .then(
+          () => null,
+          (e) => e,
+        );
+      return { err, written, closed, aborted };
+    };
+
+    // Auth failure in transform (chunk 2 of 9): only chunks 0..1 reach the sink.
+    const bad2 = ct.slice();
+    bad2[3 * CHUNK_CT - 1] ^= 1;
+    const r2 = await pipe(bad2, CHUNK_CT);
+    expect(r2.err).toBeInstanceOf(Error);
+    expect((r2.err as Error).message).toMatch(/authentication/);
+    expect(r2.written).toBe(2);
+    expect(r2.closed).toBe(false);
+    expect(r2.aborted).toBe(r2.err);
+
+    // Auth failure in flush (final chunk 8): chunk 8 is never emitted and the sink is aborted.
+    const badLast = ct.slice();
+    badLast[badLast.length - 1] ^= 1;
+    const rLast = await pipe(badLast, CHUNK_CT);
+    expect((rLast.err as Error).message).toMatch(/authentication/);
+    expect(rLast.written).toBeLessThanOrEqual(8);
+    expect(rLast.closed).toBe(false);
+    expect(rLast.aborted).toBe(rLast.err);
+
+    // Trailing byte (separate piece) and truncation both reject pipeTo and abort the sink.
+    const rTrail = await pipe(concat([ct, new Uint8Array(1)]), CHUNK_CT);
+    expect((rTrail.err as Error).message).toMatch(/Trailing/);
+    expect(rTrail.closed).toBe(false);
+
+    const rTrunc = await pipe(ct.subarray(0, ct.length - 1), CHUNK_CT);
+    expect((rTrunc.err as Error).message).toMatch(/truncated/);
+    expect(rTrunc.closed).toBe(false);
+
+    // Aborting mid-stream after chunk 0 (while chunks 1..6 are pipelined, including corrupted tags)
+    // rejects with AbortError without unhandled rejections from the in-flight decrypts.
+    const ac = new AbortController();
+    const badLater = ct.slice();
+    badLater[3 * CHUNK_CT - 1] ^= 1;
+    badLater[4 * CHUNK_CT - 1] ^= 1;
+    const rAbort = await pipe(badLater, CHUNK_CT, {
+      signal: ac.signal,
+      onWrite: (n) => {
+        if (n === 1) ac.abort(new DOMException('Cancelled', 'AbortError'));
+      },
+    });
+    expect((rAbort.err as Error).name).toBe('AbortError');
+    expect(rAbort.written).toBe(1);
+    expect(rAbort.closed).toBe(false);
+  });
+
+  it('direct writable writer.write() rejects on a transform failure (WHATWG Streams contract)', async () => {
+    const plain = new TextEncoder().encode('hello');
+    const ct = await encrypt(keys.payload, plain);
+    const ts = decryptStream(keys, { ctSize: ct.length, plainSize: plain.length });
+    const reader = ts.readable.getReader();
+    const readP = reader.read().catch((e) => e);
+    const writer = ts.writable.getWriter();
+
+    // Trailing byte triggers a transform error on the first write; writer.write() itself must reject.
+    await expect(writer.write(concat([ct, new Uint8Array(1)]))).rejects.toThrow(/Trailing/);
+    expect(await readP).toBeInstanceOf(Error);
+    expect((await readP).message).toMatch(/Trailing/);
+  });
 });

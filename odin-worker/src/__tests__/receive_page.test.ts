@@ -385,6 +385,25 @@ describe('static files and baseline headers', () => {
       await run({ data: job });
       expect(posted).toEqual([{ error: 'short write', name: 'QuotaExceededError' }]);
       expect(downloadError(posted[0])).toContain("isn't enough free space");
+
+      short = false;
+      const badTag = ct.slice();
+      badTag[badTag.length - 1] ^= 1;
+      for (const [label, body, pattern] of [
+        ['bad auth tag', badTag, /authentication/],
+        ['trailing byte', new Uint8Array([...ct, 0]), /Trailing/],
+        ['truncated', ct.subarray(0, ct.length - 1), /truncated/],
+      ] as const) {
+        posted.length = 0;
+        g.fetch = async () => new Response(body);
+        await run({ data: job });
+        expect(posted.some((m) => m.saved), label).toBe(false);
+        const msg = posted.at(-1)!;
+        expect(String(msg.error), label).toMatch(pattern);
+        expect(downloadError(Object.assign(new Error(String(msg.error)), { name: String(msg.name) })), label).toMatch(
+          /damaged or incomplete/,
+        );
+      }
     } finally {
       g.fetch = realFetch;
       delete g.postMessage;
@@ -548,6 +567,78 @@ describe('static files and baseline headers', () => {
         new WritableStream<Uint8Array>({ write: (c) => void fbFirstBytes.push(c[0]) }),
       );
       expect(fbFirstBytes).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+      // 7. Parallel callers must stop and reject on an auth failure in one range (never save/close).
+      force200 = false;
+      const badCt = ct.slice();
+      badCt[10 * CHUNK_PT + 10 * 16 + 100] ^= 1; // corrupt chunk 10 (range 2)
+      const origCt = ct;
+      g.fetch = async (_input: unknown, init?: RequestInit) => {
+        const range = new Headers(init?.headers).get('Range')!;
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = badCt.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            'Content-Range': `bytes ${start}-${end}/${origCt.length}`,
+            'Content-Length': String(slice.length),
+          },
+        });
+      };
+
+      // 7a. save-worker.js parallel path
+      posted.length = 0;
+      await runWorker({ data: job });
+      expect(posted.some((m) => m.saved)).toBe(false);
+      const parallelErr = posted.at(-1)!;
+      expect(String(parallelErr.error)).toMatch(/authentication/);
+      expect(
+        downloadError(Object.assign(new Error(String(parallelErr.error)), { name: String(parallelErr.name) })),
+      ).toMatch(/damaged or incomplete/);
+
+      // 7b. saveToBlob parallel path
+      await expect(saveToBlob(shareObj, () => {}, new AbortController().signal)).rejects.toThrow(/authentication/);
+
+      // 7c. pipeDecrypted parallel seekable path
+      let seekBadClosed = false;
+      let seekBadAborted = false;
+      const seekBadSink = Object.assign(
+        new WritableStream({
+          write() {},
+          close() {
+            seekBadClosed = true;
+          },
+          abort() {
+            seekBadAborted = true;
+          },
+        }),
+        { seek: async () => {} },
+      );
+      await expect(pipeDecrypted(shareObj, () => {}, new AbortController().signal, seekBadSink)).rejects.toThrow(
+        /authentication/,
+      );
+      expect(seekBadClosed).toBe(false);
+      expect(seekBadAborted).toBe(true);
+
+      // 7d. pipeDecrypted parallel sequential path
+      let seqBadClosed = false;
+      let seqBadAborted = false;
+      const seqBadSink = new WritableStream({
+        write() {},
+        close() {
+          seqBadClosed = true;
+        },
+        abort() {
+          seqBadAborted = true;
+        },
+      });
+      await expect(pipeDecrypted(shareObj, () => {}, new AbortController().signal, seqBadSink)).rejects.toThrow(
+        /authentication/,
+      );
+      expect(seqBadClosed).toBe(false);
+      expect(seqBadAborted).toBe(true);
     } finally {
       g.fetch = realFetch;
       delete g.postMessage;
@@ -555,6 +646,54 @@ describe('static files and baseline headers', () => {
       delete (g.navigator as Record<string, unknown>).storage;
     }
   }, 20_000);
+
+  it('save worker and receive.js single-stream callers reject bad auth, trailing bytes and truncation', async () => {
+    const plain = new TextEncoder().encode('hello odin');
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16).fill(5));
+    const iv = new Uint8Array(12);
+    iv[11] = 1;
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, keys.payload, plain));
+    const badTag = ct.slice();
+    badTag[badTag.length - 1] ^= 1;
+    const trailing = new Uint8Array([...ct, 0]);
+    const truncated = ct.subarray(0, ct.length - 1);
+
+    const g = globalThis as Record<string, unknown>;
+    const realFetch = g.fetch;
+    const shareObj = { id: 'K7QM3XPA', info: { ctSize: ct.length }, keys, manifest: { size: plain.length } };
+    try {
+      for (const [label, body, pattern] of [
+        ['bad auth tag', badTag, /authentication/],
+        ['trailing byte', trailing, /Trailing/],
+        ['truncated', truncated, /truncated/],
+      ] as const) {
+        g.fetch = async () => new Response(body);
+        await expect(saveToBlob(shareObj, () => {}, new AbortController().signal), `saveToBlob ${label}`).rejects.toThrow(
+          pattern,
+        );
+
+        let closed = false;
+        let aborted = false;
+        const sink = new WritableStream({
+          write() {},
+          close() {
+            closed = true;
+          },
+          abort() {
+            aborted = true;
+          },
+        });
+        await expect(
+          pipeDecrypted(shareObj, () => {}, new AbortController().signal, sink),
+          `pipeDecrypted ${label}`,
+        ).rejects.toThrow(pattern);
+        expect(closed, `pipeDecrypted ${label} closed`).toBe(false);
+        expect(aborted, `pipeDecrypted ${label} aborted`).toBe(true);
+      }
+    } finally {
+      g.fetch = realFetch;
+    }
+  });
 
   it('keeps only the last few words roots in memory', async () => {
     const g = globalThis as Record<string, unknown>;

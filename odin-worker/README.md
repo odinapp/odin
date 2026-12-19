@@ -91,4 +91,4 @@ npx wrangler deploy
 - `lifecycle set` replaces every rule on the bucket, including R2's default multipart abort rule, and deletes anything older than 31 days. Use a bucket that holds only Odin files.
 - `wrangler.toml.example` serves the worker on the custom domain `odin.prismwalls.com`. The zone must be on the same Cloudflare account.
 - Rate-limit bindings need Workers Paid.
-- Tests use a fixed `UPLOAD_TOKEN_KEY` from `vitest.config.ts`. Never reuse it in production.
+- Tests use a fixed `UPLOAD_TOKEN_KEY` from `vitest.config.mts`. Never reuse it in production.
