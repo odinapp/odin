@@ -1714,7 +1714,11 @@ class OdinRepositoryImpl implements OdinRepository {
     try {
       final r = await _dio.get<dynamic>(
         OdinEndPoint.info(id),
-        options: Options(responseType: ResponseType.plain),
+        options: Options(
+          responseType: ResponseType.plain,
+          receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
+          validateStatus: (_) => true,
+        ),
         cancelToken: cancelToken,
       );
       return r.statusCode == 404;
@@ -2088,7 +2092,7 @@ class OdinRepositoryImpl implements OdinRepository {
     required CancelToken? cancelToken,
   }) async {
     var effectiveStart = startChunk;
-    var deadline = DateTime.now().add(_completeRetryWindow);
+    final deadline = DateTime.now().add(_completeRetryWindow);
     var wait = _completeRetryInitialWait;
     var retriedFull = false;
     var checkedGone = false;
@@ -2129,27 +2133,48 @@ class OdinRepositoryImpl implements OdinRepository {
         effectiveStart = 0;
         continue;
       }
-      if (resp.statusCode == 404 && !checkedGone) {
-        checkedGone = true;
-        if (await _isGone(id, cancelToken)) deadline = DateTime.now();
-      }
-      if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
-        await _discardPayload(resp);
-        final remaining = deadline.difference(DateTime.now());
-        final sleep = wait < remaining ? wait : remaining;
-        if (sleep > Duration.zero &&
-            !await _delayOrCancel(sleep, cancelToken)) {
-          return _cancelled;
+      if (resp.statusCode == 404) {
+        String? errBody;
+        var consumed = false;
+        var gone = false;
+        if (!checkedGone && DateTime.now().isBefore(deadline)) {
+          checkedGone = true;
+          errBody = await _readErrorBody(resp, timeout: _stallTimeout);
+          consumed = true;
+          if (cancelToken?.isCancelled ?? false) return _cancelled;
+          gone = await _isGone(id, cancelToken);
+          if (cancelToken?.isCancelled ?? false) return _cancelled;
         }
-        wait = Duration(
-          microseconds: min(
-            wait.inMicroseconds * 2,
-            const Duration(seconds: 10).inMicroseconds,
-          ),
+        final remaining = gone
+            ? Duration.zero
+            : deadline.difference(DateTime.now());
+        if (remaining > Duration.zero) {
+          if (!consumed) await _discardPayload(resp);
+          final sleep = wait < remaining ? wait : remaining;
+          if (sleep > Duration.zero &&
+              !await _delayOrCancel(sleep, cancelToken)) {
+            return _cancelled;
+          }
+          wait = Duration(
+            microseconds: min(
+              wait.inMicroseconds * 2,
+              const Duration(seconds: 10).inMicroseconds,
+            ),
+          );
+          continue;
+        }
+        if (!consumed) {
+          errBody = await _readErrorBody(resp, timeout: _stallTimeout);
+          if (cancelToken?.isCancelled ?? false) return _cancelled;
+        }
+        return _statusFailure(
+          resp.statusCode,
+          body: errBody,
+          retryAfterHeader: resp.retryAfterHeader,
         );
-        continue;
       }
       final errBody = await _readErrorBody(resp, timeout: _stallTimeout);
+      if (cancelToken?.isCancelled ?? false) return _cancelled;
       return _statusFailure(
         resp.statusCode,
         body: errBody,
@@ -2349,6 +2374,7 @@ class OdinRepositoryImpl implements OdinRepository {
     _PayloadStream? fallback200Stream;
     CancelToken? fallbackOwnerCancel;
     var fallbackNeededWithoutStream = false;
+    Future<bool>? goneCheck;
 
     Future<void> rangeWorker(int startChunk, int endChunk) async {
       final workerCancel = CancelToken();
@@ -2377,7 +2403,7 @@ class OdinRepositoryImpl implements OdinRepository {
           : endChunk * chunkCt - 1;
       final expectedRange = 'bytes $startByte-$endByte/${info.ctSize}';
 
-      var deadline = DateTime.now().add(_completeRetryWindow);
+      final deadline = DateTime.now().add(_completeRetryWindow);
       var wait = _completeRetryInitialWait;
       var checkedGone = false;
       _PayloadStream? payload;
@@ -2429,27 +2455,66 @@ class OdinRepositoryImpl implements OdinRepository {
           }
           return;
         }
-        if (resp.statusCode == 404 && !checkedGone) {
-          checkedGone = true;
-          if (await _isGone(id, workerCancel)) deadline = DateTime.now();
-        }
-        if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
-          await _discardPayload(resp);
-          final remaining = deadline.difference(DateTime.now());
-          final sleep = wait < remaining ? wait : remaining;
-          if (sleep > Duration.zero &&
-              !await _delayOrCancel(sleep, workerCancel)) {
-            return;
+        if (resp.statusCode == 404) {
+          String? errBody;
+          var consumed = false;
+          var gone = false;
+          if (!checkedGone && DateTime.now().isBefore(deadline)) {
+            checkedGone = true;
+            errBody = await _readErrorBody(resp, timeout: _stallTimeout);
+            consumed = true;
+            if (workerCancel.isCancelled ||
+                inner.isCancelled ||
+                (cancelToken?.isCancelled ?? false)) {
+              return;
+            }
+            gone = await (goneCheck ??= _isGone(id, inner));
+            if (workerCancel.isCancelled ||
+                inner.isCancelled ||
+                (cancelToken?.isCancelled ?? false)) {
+              return;
+            }
           }
-          wait = Duration(
-            microseconds: min(
-              wait.inMicroseconds * 2,
-              const Duration(seconds: 10).inMicroseconds,
-            ),
+          final remaining = gone
+              ? Duration.zero
+              : deadline.difference(DateTime.now());
+          if (remaining > Duration.zero) {
+            if (!consumed) await _discardPayload(resp);
+            final sleep = wait < remaining ? wait : remaining;
+            if (sleep > Duration.zero &&
+                !await _delayOrCancel(sleep, workerCancel)) {
+              return;
+            }
+            wait = Duration(
+              microseconds: min(
+                wait.inMicroseconds * 2,
+                const Duration(seconds: 10).inMicroseconds,
+              ),
+            );
+            continue;
+          }
+          if (!consumed) {
+            errBody = await _readErrorBody(resp, timeout: _stallTimeout);
+            if (workerCancel.isCancelled ||
+                inner.isCancelled ||
+                (cancelToken?.isCancelled ?? false)) {
+              return;
+            }
+          }
+          failure ??= _statusFailure(
+            resp.statusCode,
+            body: errBody,
+            retryAfterHeader: resp.retryAfterHeader,
           );
-          continue;
+          if (!inner.isCancelled) inner.cancel();
+          return;
         }
         final errBody = await _readErrorBody(resp, timeout: _stallTimeout);
+        if (workerCancel.isCancelled ||
+            inner.isCancelled ||
+            (cancelToken?.isCancelled ?? false)) {
+          return;
+        }
         failure ??= _statusFailure(
           resp.statusCode,
           body: errBody,
