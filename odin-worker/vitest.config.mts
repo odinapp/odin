@@ -2,18 +2,14 @@ import { cloudflareTest } from '@cloudflare/vitest-plugin';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
-  test: {
-    // workerd reports a rejected WritableStream sink write as unhandled even though pipeTo()
-    // rejects with it and the caller handles it. The save-worker test makes exactly one on
-    // purpose (a short disk write); ignore only that one.
-    onUnhandledError: (e) => !(e.name === 'QuotaExceededError' && e.message === 'short write'),
-  },
   plugins: [
     cloudflareTest({
       main: './src/index.ts',
       miniflare: {
         compatibilityDate: '2025-03-24',
-        compatibilityFlags: ['nodejs_compat'],
+        // Defer unhandledrejection until the microtask checkpoint finishes (default on from 2026-03-03),
+        // matching browsers and Node so handled stream/pipeTo rejections aren't reported prematurely.
+        compatibilityFlags: ['nodejs_compat', 'unhandled_rejection_after_microtask_checkpoint'],
         kvNamespaces: ['KV_METADATA'],
         r2Buckets: ['R2_BUCKET'],
         ratelimits: {
