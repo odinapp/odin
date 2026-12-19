@@ -1433,6 +1433,538 @@ void main() {
       },
     );
 
+    for (final (label, size) in [
+      ('single stream', 1024),
+      ('parallel', 17 * mib),
+    ]) {
+      test(
+        'a file deleted after the preview fails fast with notFound ($label)',
+        () async {
+          final up = await upload([
+            (await writeFile('gone-$size.bin', bytes(size))).path,
+          ]);
+          // The receive page shows the file first, which caches /info.
+          ok(await repo.fetchInfo(up.code));
+          worker.records.remove(up.code.id);
+
+          final clock = Stopwatch()..start();
+          final f = err(await repo.download(up.code, outDir('gone-$size')));
+          expect(f.reason, OdinFailureReason.notFound);
+          expect(f.message, 'not found');
+          // Not the 90 s window that a fresh upload's 404 gets.
+          expect(clock.elapsed, lessThan(const Duration(seconds: 5)));
+
+          // notFound evicted _openCache, so a follow-up fetchInfo hits /info.
+          final infoBefore = worker.log
+              .where((l) => l == 'GET /api/v3/files/${up.code.id}')
+              .length;
+          final f2 = err(await repo.fetchInfo(up.code));
+          expect(f2.reason, OdinFailureReason.notFound);
+          expect(
+            worker.log
+                .where((l) => l == 'GET /api/v3/files/${up.code.id}')
+                .length,
+            infoBefore + 1,
+          );
+        },
+        timeout: const Timeout(Duration(seconds: 30)),
+      );
+    }
+
+    test(
+      'parallel deleted file coalesces _isGone to one /info request',
+      () async {
+        final up = await upload([
+          (await writeFile('gone-coalesce.bin', bytes(17 * mib))).path,
+        ]);
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final infoReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+        );
+        final infoJson = await utf8.decodeStream(await infoReq.close());
+
+        var infoCalls = 0;
+        var payloadCalls = 0;
+        final bothPayloadsSeen = Completer<void>();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((req) async {
+          await req.drain<void>();
+          final res = req.response;
+          if (req.uri.path == '/api/v3/files/${up.code.id}') {
+            infoCalls++;
+            if (infoCalls == 1) {
+              res
+                ..statusCode = 200
+                ..headers.contentType = ContentType.json
+                ..write(infoJson);
+              await res.close();
+              return;
+            }
+            // Wait until both range workers have seen 404 so uncoalesced
+            // workers both issue /info concurrently.
+            await bothPayloadsSeen.future.timeout(
+              const Duration(seconds: 2),
+              onTimeout: () {},
+            );
+            res
+              ..statusCode = 404
+              ..headers.contentType = ContentType.json
+              ..write('{"error":"not found"}');
+            await res.close();
+            return;
+          }
+          payloadCalls++;
+          if (payloadCalls >= 2 && !bothPayloadsSeen.isCompleted) {
+            bothPayloadsSeen.complete();
+          }
+          res
+            ..statusCode = 404
+            ..headers.contentType = ContentType.json
+            ..write('{"error":"not found"}');
+          await res.close();
+        });
+
+        final testRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${server.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+          sleep: fakeSleep,
+        );
+        addTearDown(testRepo.close);
+
+        ok(await testRepo.fetchInfo(up.code));
+        final f = err(
+          await testRepo.download(up.code, outDir('gone-coalesce')),
+        );
+        expect(f.reason, OdinFailureReason.notFound);
+        expect(f.message, 'not found');
+        expect(payloadCalls, 2);
+        // 1 from fetchInfo + 1 shared _isGone probe (not 1 per worker).
+        expect(infoCalls, 2);
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    test(
+      '404 payload response is drained before _isGone reuses the connection',
+      () async {
+        final up = await upload([
+          (await writeFile('gone-reuse.bin', bytes(1024))).path,
+        ]);
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final infoReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+        );
+        final infoJson = await utf8.decodeStream(await infoReq.close());
+
+        var infoCalls = 0;
+        int? payloadPort;
+        int? gonePort;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((req) async {
+          await req.drain<void>();
+          final res = req.response;
+          final port = req.connectionInfo?.remotePort;
+          if (req.uri.path == '/api/v3/files/${up.code.id}') {
+            infoCalls++;
+            if (infoCalls == 1) {
+              res
+                ..statusCode = 200
+                ..headers.contentType = ContentType.json
+                ..write(infoJson);
+              await res.close();
+              return;
+            }
+            gonePort = port;
+            res
+              ..statusCode = 404
+              ..headers.contentType = ContentType.json
+              ..write('{"error":"not found"}');
+            await res.close();
+            return;
+          }
+          payloadPort = port;
+          res
+            ..statusCode = 404
+            ..headers.contentType = ContentType.json
+            ..write('{"error":"not found"}');
+          await res.close();
+        });
+
+        final testRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: 'http://127.0.0.1:${server.port}/',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+          sleep: fakeSleep,
+        );
+        addTearDown(testRepo.close);
+
+        ok(await testRepo.fetchInfo(up.code));
+        final f = err(await testRepo.download(up.code, outDir('gone-reuse')));
+        expect(f.reason, OdinFailureReason.notFound);
+        expect(f.message, 'not found');
+        expect(payloadPort, isNotNull);
+        expect(gonePort, payloadPort);
+      },
+    );
+
+    for (final (label, size) in [
+      ('single stream', 1024),
+      ('parallel', 17 * mib),
+    ]) {
+      test(
+        'cancelling during _isGone returns cancelled and keeps _openCache ($label)',
+        () async {
+          final up = await upload([
+            (await writeFile('gone-cancel-$size.bin', bytes(size))).path,
+          ]);
+          final client = HttpClient();
+          addTearDown(() => client.close(force: true));
+          final infoReq = await client.getUrl(
+            worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+          );
+          final infoJson = await utf8.decodeStream(await infoReq.close());
+
+          var infoCalls = 0;
+          var hangInfo = false;
+          final inGoneCheck = Completer<void>();
+          final releaseGone = Completer<void>();
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() {
+            if (!releaseGone.isCompleted) releaseGone.complete();
+            return server.close(force: true);
+          });
+          server.listen((req) async {
+            await req.drain<void>();
+            final res = req.response;
+            if (req.uri.path == '/api/v3/files/${up.code.id}') {
+              infoCalls++;
+              if (!hangInfo) {
+                res
+                  ..statusCode = 200
+                  ..headers.contentType = ContentType.json
+                  ..write(infoJson);
+                await res.close();
+                return;
+              }
+              if (!inGoneCheck.isCompleted) inGoneCheck.complete();
+              await releaseGone.future;
+              try {
+                res
+                  ..statusCode = 404
+                  ..headers.contentType = ContentType.json
+                  ..write('{"error":"not found"}');
+                await res.close();
+              } on Object {
+                // Client cancelled.
+              }
+              return;
+            }
+            res
+              ..statusCode = 404
+              ..headers.contentType = ContentType.json
+              ..write('{"error":"not found"}');
+            await res.close();
+          });
+
+          final fastRepo = OdinRepositoryImpl(
+            config: OdinClientConfig(
+              environment: OdinEnvironment(
+                apiUrl: 'http://127.0.0.1:${server.port}/',
+                apiVersion: 'v3',
+                successfulStatusCode: 200,
+              ),
+            ),
+            completeRetryWindow: const Duration(milliseconds: 50),
+            completeRetryInitialWait: const Duration(milliseconds: 20),
+            sleep: fakeSleep,
+          );
+          addTearDown(fastRepo.close);
+
+          ok(await fastRepo.fetchInfo(up.code));
+          expect(infoCalls, 1);
+
+          hangInfo = true;
+          final cancel = CancelToken();
+          final clock = Stopwatch()..start();
+          final dl = fastRepo.download(
+            up.code,
+            outDir('gone-cancel-$size'),
+            cancelToken: cancel,
+          );
+          await inGoneCheck.future;
+          // Let completeRetryWindow elapse while _isGone is still in flight.
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+          cancel.cancel();
+
+          final f = err(await dl);
+          expect(f.reason, OdinFailureReason.cancelled);
+          expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+
+          // Cancel must not evict _openCache, so fetchInfo hits cache without
+          // issuing another /info request.
+          hangInfo = false;
+          final infoCallsAfterCancel = infoCalls;
+          ok(await fastRepo.fetchInfo(up.code));
+          expect(infoCalls, infoCallsAfterCancel);
+        },
+        timeout: const Timeout(Duration(seconds: 30)),
+      );
+    }
+
+    test(
+      '_isGone handles 404 with injected Dio using default validateStatus',
+      () async {
+        final content = utf8.encode('injected dio 404');
+        final up = await upload([
+          (await writeFile('injected-gone-404.txt', content)).path,
+        ]);
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final infoReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+        );
+        final infoJson = await utf8.decodeStream(await infoReq.close());
+
+        var deleted = false;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((req) async {
+          await req.drain<void>();
+          final res = req.response;
+          if (req.uri.path == '/api/v3/files/${up.code.id}' && !deleted) {
+            res
+              ..statusCode = 200
+              ..headers.contentType = ContentType.json
+              ..write(infoJson);
+            await res.close();
+            return;
+          }
+          res
+            ..statusCode = 404
+            ..headers.contentType = ContentType.json
+            ..write('{"error":"not found"}');
+          await res.close();
+        });
+
+        final config = OdinClientConfig(
+          environment: OdinEnvironment(
+            apiUrl: 'http://127.0.0.1:${server.port}/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        );
+        final dio = Dio(BaseOptions(baseUrl: config.baseUrl));
+        addTearDown(() => dio.close(force: true));
+        final injectedRepo = OdinRepositoryImpl(
+          config: config,
+          dio: dio,
+          completeRetryWindow: const Duration(seconds: 3),
+          completeRetryInitialWait: const Duration(milliseconds: 200),
+          sleep: fakeSleep,
+        );
+        addTearDown(injectedRepo.close);
+
+        ok(await injectedRepo.fetchInfo(up.code));
+        deleted = true;
+        final clock = Stopwatch()..start();
+        final f = err(
+          await injectedRepo.download(up.code, outDir('injected-404')),
+        );
+        expect(f.reason, OdinFailureReason.notFound);
+        expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
+      },
+      timeout: const Timeout(Duration(seconds: 10)),
+    );
+
+    test(
+      '_isGone respects stallTimeout when injected Dio has no receiveTimeout',
+      () async {
+        final content = utf8.encode('injected dio stall');
+        final up = await upload([
+          (await writeFile('injected-gone-stall.txt', content)).path,
+        ]);
+        final ctBytes = worker.records[up.code.id]!.blob!;
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+        final infoReq = await client.getUrl(
+          worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+        );
+        final infoJson = await utf8.decodeStream(await infoReq.close());
+
+        var infoCalls = 0;
+        var payloadCalls = 0;
+        final hang = Completer<void>();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() {
+          if (!hang.isCompleted) hang.complete();
+          return server.close(force: true);
+        });
+        server.listen((req) async {
+          await req.drain<void>();
+          final res = req.response;
+          if (req.uri.path == '/api/v3/files/${up.code.id}') {
+            infoCalls++;
+            if (infoCalls == 1) {
+              res
+                ..statusCode = 200
+                ..headers.contentType = ContentType.json
+                ..write(infoJson);
+              await res.close();
+              return;
+            }
+            await hang.future;
+            try {
+              await res.close();
+            } on Object {
+              // Client timed out.
+            }
+            return;
+          }
+          payloadCalls++;
+          if (payloadCalls == 1) {
+            res
+              ..statusCode = 404
+              ..headers.contentType = ContentType.json
+              ..write('{"error":"not found"}');
+            await res.close();
+            return;
+          }
+          res
+            ..statusCode = 200
+            ..headers.contentType = ContentType.binary
+            ..contentLength = ctBytes.length
+            ..add(ctBytes);
+          await res.close();
+        });
+
+        final config = OdinClientConfig(
+          environment: OdinEnvironment(
+            apiUrl: 'http://127.0.0.1:${server.port}/',
+            apiVersion: 'v3',
+            successfulStatusCode: 200,
+          ),
+        );
+        final dio = Dio(
+          BaseOptions(baseUrl: config.baseUrl, validateStatus: (_) => true),
+        );
+        addTearDown(() => dio.close(force: true));
+        final injectedRepo = OdinRepositoryImpl(
+          config: config,
+          dio: dio,
+          stallTimeout: const Duration(milliseconds: 250),
+          completeRetryWindow: const Duration(seconds: 5),
+          completeRetryInitialWait: const Duration(milliseconds: 20),
+          sleep: fakeSleep,
+        );
+        addTearDown(injectedRepo.close);
+
+        ok(await injectedRepo.fetchInfo(up.code));
+        final clock = Stopwatch()..start();
+        final down = ok(
+          await injectedRepo.download(up.code, outDir('injected-stall')),
+        );
+        expect(File(down.path).readAsBytesSync(), content);
+        expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+      },
+      timeout: const Timeout(Duration(seconds: 5)),
+    );
+
+    for (final status in [429, 401]) {
+      test(
+        'HTTP $status from /info during _isGone is treated as not-gone',
+        () async {
+          final content = utf8.encode('status-$status-not-gone');
+          final up = await upload([
+            (await writeFile('status-$status.txt', content)).path,
+          ]);
+          final ctBytes = worker.records[up.code.id]!.blob!;
+          final client = HttpClient();
+          addTearDown(() => client.close(force: true));
+          final infoReq = await client.getUrl(
+            worker.baseUri.resolve('api/v3/files/${up.code.id}'),
+          );
+          final infoJson = await utf8.decodeStream(await infoReq.close());
+
+          var infoCalls = 0;
+          var payloadCalls = 0;
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => server.close(force: true));
+          server.listen((req) async {
+            await req.drain<void>();
+            final res = req.response;
+            if (req.uri.path == '/api/v3/files/${up.code.id}') {
+              infoCalls++;
+              if (infoCalls == 1) {
+                res
+                  ..statusCode = 200
+                  ..headers.contentType = ContentType.json
+                  ..write(infoJson);
+                await res.close();
+                return;
+              }
+              if (status == 429) res.headers.set('Retry-After', '60');
+              res
+                ..statusCode = status
+                ..headers.contentType = ContentType.json
+                ..write('{"error":"temporary"}');
+              await res.close();
+              return;
+            }
+            payloadCalls++;
+            if (payloadCalls == 1) {
+              res
+                ..statusCode = 404
+                ..headers.contentType = ContentType.json
+                ..write('{"error":"not found"}');
+              await res.close();
+              return;
+            }
+            res
+              ..statusCode = 200
+              ..headers.contentType = ContentType.binary
+              ..contentLength = ctBytes.length
+              ..add(ctBytes);
+            await res.close();
+          });
+
+          final fastRepo = OdinRepositoryImpl(
+            config: OdinClientConfig(
+              environment: OdinEnvironment(
+                apiUrl: 'http://127.0.0.1:${server.port}/',
+                apiVersion: 'v3',
+                successfulStatusCode: 200,
+              ),
+            ),
+            completeRetryWindow: const Duration(seconds: 5),
+            completeRetryInitialWait: const Duration(milliseconds: 20),
+            sleep: fakeSleep,
+          );
+          addTearDown(fastRepo.close);
+
+          ok(await fastRepo.fetchInfo(up.code));
+          final down = ok(
+            await fastRepo.download(up.code, outDir('status-$status')),
+          );
+          expect(File(down.path).readAsBytesSync(), content);
+          expect(infoCalls, 2);
+          expect(payloadCalls, 2);
+        },
+      );
+    }
+
     test('download retries 404 on /payload after /info succeeded', () async {
       final fastRepo = OdinRepositoryImpl(
         config: testConfig(),
