@@ -50,7 +50,7 @@ metadata/            Store listing copy and screenshots (play/, app-store/)
 - `REVENUECAT_SECRET_KEY` is optional; without it every upload is free. See "Paid tiers" below.
 - `UPLOAD_TOKEN_KEY` is the only required secret. Set it with `npx wrangler secret put UPLOAD_TOKEN_KEY`. Never commit it or put it in `wrangler.toml` (use gitignored `.dev.vars` for local `wrangler dev`).
 - `odin-worker/wrangler.toml` is gitignored and not tracked. Copy `wrangler.toml.example` to create it.
-- Tests: `cd odin-worker && npm test` (configured directly in `vitest.config.ts`; does not require `wrangler.toml`).
+- Tests: `cd odin-worker && npm test` (configured directly in `vitest.config.mts`; does not require `wrangler.toml`).
 
 ## Encryption (v3, end-to-end)
 

@@ -142,7 +142,9 @@ describe('resolveTier', () => {
       expect(JSON.stringify(logged.mock.calls)).not.toContain(id);
       vi.restoreAllMocks();
     }
-    mockRc(() => Promise.reject(new TypeError('network down')));
+    mockRc(() => {
+      throw new TypeError('network down');
+    });
     expect(await resolveTier(req(customer()), RC_ENV)).toEqual({ tier: 'free', unavailable: true });
   });
 
@@ -266,7 +268,9 @@ describe('handleInit with RevenueCat', () => {
 
   for (const [name, fail] of [
     ['a RevenueCat 500', () => mockRc(() => new Response('', { status: 500 }))],
-    ['a network error', () => mockRc(() => Promise.reject(new TypeError('down')))],
+    ['a network error', () => mockRc(() => {
+      throw new TypeError('down');
+    })],
   ] as const) {
     it(`${name}: 503 billing_unavailable only when the request needs a paid tier`, async () => {
       fail();

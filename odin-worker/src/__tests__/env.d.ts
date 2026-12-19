@@ -1,5 +1,7 @@
-import type { Env } from '../types';
+import type { Env as OdinEnv } from '../types';
 
-declare module 'cloudflare:test' {
-  interface ProvidedEnv extends Env {}
+declare global {
+  namespace Cloudflare {
+    interface Env extends OdinEnv {}
+  }
 }

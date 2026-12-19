@@ -370,7 +370,7 @@ export function decryptStream(
     pending.push(p);
   };
 
-  return new TransformStream({
+  const steps = {
     async transform(piece, controller) {
       for (let at = 0; at < piece.length; ) {
         if (i === limit) throw new Error('Trailing bytes after the final chunk.');
@@ -406,5 +406,12 @@ export function decryptStream(
       }
       if (i !== limit) throw new Error('The download is truncated.');
     },
+  };
+  // A failure errors the stream through its controller instead of rejecting the step's promise:
+  // workerd reports that rejection as unhandled even though the reader gets the error.
+  const fail = (controller) => (e) => controller.error(e);
+  return new TransformStream({
+    transform: (piece, controller) => steps.transform(piece, controller).catch(fail(controller)),
+    flush: (controller) => steps.flush(controller).catch(fail(controller)),
   });
 }
