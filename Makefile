@@ -14,7 +14,7 @@ ifneq (,$(filter cli-run,$(MAKECMDGOALS)))
   endif
 endif
 
-.PHONY: help get analyze analyze-strict test check build-ipa-release release-preflight release-notes-commits release-worktree release-smoke release-selftest
+.PHONY: help get format fmt format-check analyze analyze-strict fix test check cli-get cli-analyze cli-test cli-run cli-compile build-ipa-release release-preflight release-notes-commits release-worktree release-smoke release-selftest
 .DEFAULT_GOAL := help
 
 help: ## Show this help
@@ -46,12 +46,12 @@ doctor: ## Flutter doctor (SDK from FVM)
 
 # --- Quality ---
 
-format: ## Format Dart code (`lib/`, `test/`)
+format: get ## Format Dart code (`lib/`, `test/`)
 	$(DART) format lib test
 
 fmt: format ## Alias for `format`
 
-format-check: ## Fail if Dart code is not formatted
+format-check: get ## Fail if Dart code is not formatted
 	$(DART) format --output=none --set-exit-if-changed lib test
 
 analyze: get cli-get ## Analyze the app and packages/ (infos non-fatal; matches README verify)
@@ -60,7 +60,7 @@ analyze: get cli-get ## Analyze the app and packages/ (infos non-fatal; matches 
 analyze-strict: get cli-get ## Analyze with default analyzer severity (infos fatal)
 	$(FLUTTER) analyze
 
-fix: ## Apply automated fixes (`dart fix --apply`)
+fix: get cli-get ## Apply automated fixes (`dart fix --apply`)
 	$(DART) fix --apply
 
 # --- Tests ---
