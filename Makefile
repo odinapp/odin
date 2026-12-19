@@ -54,10 +54,10 @@ fmt: format ## Alias for `format`
 format-check: ## Fail if Dart code is not formatted
 	$(DART) format --output=none --set-exit-if-changed lib test
 
-analyze: get ## Analyze (infos non-fatal; matches README verify)
+analyze: get cli-get ## Analyze the app and packages/ (infos non-fatal; matches README verify)
 	$(FLUTTER) analyze --no-fatal-infos
 
-analyze-strict: get ## Analyze with default analyzer severity (infos fatal)
+analyze-strict: get cli-get ## Analyze with default analyzer severity (infos fatal)
 	$(FLUTTER) analyze
 
 fix: ## Apply automated fixes (`dart fix --apply`)
