@@ -43,6 +43,7 @@ export async function resolveTier(
   req: Request,
   env: Env,
   enough: (tier: TierName) => boolean = () => true,
+  ctx?: Pick<ExecutionContext, 'waitUntil'>,
 ): Promise<TierResolution> {
   const customerId = req.headers.get('X-Odin-Customer');
   const key = env.REVENUECAT_SECRET_KEY;
@@ -96,7 +97,9 @@ export async function resolveTier(
 
   const ttl = best.expiresAt === null ? MAX_CACHE_S : Math.min(MAX_CACHE_S, Math.floor((best.expiresAt - now) / 1000));
   if (ttl >= MIN_KV_TTL_S) {
-    await env.KV_METADATA.put(kvKey, best.tier, { expirationTtl: ttl }).catch(() => {});
+    const write = env.KV_METADATA.put(kvKey, best.tier, { expirationTtl: ttl }).catch(() => {});
+    if (ctx) ctx.waitUntil(write);
+    else await write;
   }
   return { tier: best.tier, unavailable: false };
 }

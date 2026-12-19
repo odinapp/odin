@@ -20,7 +20,7 @@ $W dev --local -c wrangler.real.toml --port 8788 --ip 127.0.0.1 --persist-to .st
 
 | Part | Command | What it does |
 |---|---|---|
-| Honest volume | `cd dart && fvm dart pub get && fvm dart compile exe bin/honest.dart -o ../out/honest && cd .. && for s in 0 1 2; do out/honest --shard $s/3 --conc 6 --work /tmp/odin-swarm-$s & done; wait` | About 10,800 files in 1,774 uploads through the real `odin_core` client: size boundaries (0, 1, chunk ±1, part ±1, multi-part, the 100 MiB tier edge and +1), odd names, multi-file uploads and nested folders. Every download is checked by sha256. |
+| Honest volume | `cd dart && fvm dart pub get && fvm dart build cli -t bin/honest.dart -o ../out/honest && cd .. && for s in 0 1 2; do out/honest/bundle/bin/honest --shard $s/3 --conc 6 --work /tmp/odin-swarm-$s & done; wait` | About 10,800 files in 1,774 uploads through the real `odin_core` client: size boundaries (0, 1, chunk ±1, part ±1, multi-part, the 100 MiB tier edge and +1), odd names, multi-file uploads and nested folders. Every download is checked by sha256. |
 | Hostile HTTP | `node hostile.mjs` | Raw-HTTP attacks: floods, races on one upload id, malformed parts and completes, tier abuse, Range abuse, id enumeration, rate-limit spoofing, slowloris. |
 | Hostile shares | `cd dart && fvm dart run bin/hostile_receiver.dart` | A sender who knows the secret seals hostile manifests, tampered payloads and hostile zips, then the real receiver downloads them into a sandbox, which is checked for escapes and overwrites. |
 | CLI | `node cli_bot.mjs --n 300 --rebuild 1` | 300 transfers through the compiled `odin` CLI, plus hostile CLI input. |

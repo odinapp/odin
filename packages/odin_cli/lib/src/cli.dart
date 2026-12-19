@@ -317,23 +317,22 @@ final class CliProgress {
     _rate.add(done);
     final pct = (total <= 0 ? 100 : done * 100 ~/ total).clamp(0, 100);
     final finished = done >= total || pct == 100;
-    final text = line(_label, done, total, _rate.describe(total));
+    final now = _clock();
     if (!tty) {
-      final now = _clock();
       if (now.difference(_lastPlain) >= plainEvery) {
         _lastPlain = now;
-        _err.writeln(text);
+        _err.writeln(line(_label, done, total, _rate.describe(total)));
       }
       if (finished) _ended = true;
       return;
     }
     // Redraw when the percent moves, or once a second so the speed stays fresh.
-    final now = _clock();
     final stale = now.difference(_lastDraw) >= const Duration(seconds: 1);
     if (pct == _last && !stale && !finished) return;
     _last = pct;
     _lastDraw = now;
     _wrote = true;
+    final text = line(_label, done, total, _rate.describe(total));
     // Pad so a shorter line leaves nothing of the longer one behind.
     final pad = _lineLen > text.length ? ' ' * (_lineLen - text.length) : '';
     _lineLen = text.length;
@@ -417,6 +416,9 @@ Future<int> _runUpload(
     hasTerminalErr: hasTerminalErr,
   );
   try {
+    if (repo is OdinRepositoryImpl) {
+      unawaited(repo.prewarmConnection());
+    }
     if (!isJson &&
         (paths.length > 1 || paths.any(FileSystemEntity.isDirectorySync))) {
       err.writeln('Preparing (zipping)…');
@@ -526,9 +528,16 @@ Future<int> _runDownload(
       err: err,
     );
   }
+  final rawCode = command.rest.join(' ');
   final ShareCode code;
   try {
-    code = await ShareCode.parse(command.rest.join(' '));
+    final checked = ShareCode.check(rawCode);
+    if (checked.id == null && repo is OdinRepositoryImpl) {
+      unawaited(repo.prewarmConnection());
+    }
+    code = checked.id != null
+        ? ShareCode(checked.id!, checked.secret)
+        : ShareCode(await ShareCode.wordsIdFor(checked.secret), checked.secret);
   } on FormatException catch (e) {
     return _invalidArgument(e.message, isJson: isJson, err: err);
   }

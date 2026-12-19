@@ -1,6 +1,18 @@
 // Odin receive page. Plain ES module, no build step. The secret is read from
 // location.hash, removed from the address bar once the file opens, and only ever used here.
-import { ctLen, parseShareCode, deriveKeys, openManifest, decryptStream, wordsId } from './odin-v3.js';
+import {
+  CHUNK_PT,
+  PARALLEL_MIN_BYTES,
+  PARALLEL_STREAMS,
+  ctLen,
+  decryptStream,
+  deriveKeys,
+  openManifest,
+  parseShareCode,
+  planRanges,
+  wordsId,
+  wordsRoot,
+} from './odin-v3.js';
 import { WORDS } from './words.js';
 
 /** Largest file the in-memory Blob fallback saves (no showSaveFilePicker and no OPFS). */
@@ -639,44 +651,329 @@ async function saveToOpfs({ id, info, keys, manifest }, onProgress, signal) {
   }
 }
 
-/** Fetches and decrypts in this page, keeping every chunk in memory. */
-async function saveToBlob(s, onProgress, signal) {
-  const parts = [];
-  await pipeDecrypted(s, onProgress, signal, new WritableStream({ write: (c) => void parts.push(c) }));
-  setStatus('Preparing your file…');
-  return new Blob(parts, { type: 'application/octet-stream' });
+const PROGRESS_MS = 60;
+const MAX_SEQUENTIAL_BUFFER_CHUNKS = 24;
+
+function makeProgress(onProgress, plainSize) {
+  let done = 0;
+  let lastAt = -Infinity;
+  let lastReported = -1;
+  return {
+    add(n) {
+      done += n;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - lastAt >= PROGRESS_MS || done >= plainSize) {
+        if (done !== lastReported) {
+          lastAt = now;
+          lastReported = done;
+          onProgress(done);
+        }
+      }
+    },
+    flush() {
+      if (done !== lastReported) {
+        lastReported = done;
+        onProgress(done);
+      }
+    },
+  };
 }
 
-async function pipeDecrypted({ id, info, keys, manifest }, onProgress, signal, sink) {
-  let res;
-  try {
-    res = await fetch(`/api/v3/files/${id}/payload`, { cache: 'no-store', signal });
-  } catch (e) {
-    if (e.name === 'AbortError') throw e;
+function rangeMatches(res, r, ctSize) {
+  if (res.status !== 206) return false;
+  const cr = res.headers?.get?.('Content-Range');
+  return cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
+}
+
+async function fetchRanges(id, ranges, ctSize, signal) {
+  const localCtrl = new AbortController();
+  const onAbort = () => localCtrl.abort(signal.reason);
+  if (signal?.aborted) localCtrl.abort(signal.reason);
+  else signal?.addEventListener('abort', onAbort, { once: true });
+  const cleanup = () => signal?.removeEventListener('abort', onAbort);
+
+  const settled = await Promise.allSettled(
+    ranges.map((r) =>
+      fetch(`/api/v3/files/${id}/payload`, {
+        cache: 'no-store',
+        headers: { Range: `bytes=${r.byteStart}-${r.byteEnd}` },
+        signal: localCtrl.signal,
+      }),
+    ),
+  );
+  const responses = [];
+  for (const s of settled) {
+    if (s.status === 'fulfilled') responses.push(s.value);
+  }
+  if (responses.length !== ranges.length) {
+    localCtrl.abort();
+    cleanup();
+    await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     throw userError('The connection dropped. Keep this page open and tap Download to try again.');
+  }
+  const failed = responses.find((res) => httpError(res.status) || !res.body);
+  if (failed) {
+    localCtrl.abort();
+    cleanup();
+    await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+    throw userError(httpError(failed.status) ?? httpError(500));
+  }
+  if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], ctSize))) {
+    if (responses[0].status === 200 && responses[0].body) {
+      await Promise.all(responses.slice(1).map((res) => res.body?.cancel().catch(() => {})));
+      return { fallback: responses[0], cleanup };
+    }
+    localCtrl.abort();
+    cleanup();
+    await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+    return { fallback: null, cleanup };
+  }
+  return { responses, localCtrl, cleanup };
+}
+
+async function pipeSingleDecrypted({ id, info, keys, manifest }, onProgress, signal, sink, initialRes = null) {
+  let res = initialRes;
+  if (!res) {
+    try {
+      res = await fetch(`/api/v3/files/${id}/payload`, { cache: 'no-store', signal });
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      throw userError('The connection dropped. Keep this page open and tap Download to try again.');
+    }
   }
   const err = httpError(res.status);
   if (err || !res.body) {
     await res.body?.cancel().catch(() => {});
     throw userError(err ?? httpError(500));
   }
-  let done = 0;
+  const progress = makeProgress(onProgress, manifest.size);
   try {
     await res.body
       .pipeThrough(decryptStream(keys, { ctSize: info.ctSize, plainSize: manifest.size }))
       .pipeThrough(
         new TransformStream({
           transform(chunk, c) {
-            done += chunk.length;
-            onProgress(done);
+            progress.add(chunk.length);
             c.enqueue(chunk);
           },
         }),
       )
       .pipeTo(sink, { signal });
+    progress.flush();
   } catch (e) {
     await res.body.cancel().catch(() => {});
     throw e;
+  }
+}
+
+/** Fetches and decrypts in this page, keeping every chunk in memory. */
+export async function saveToBlob(s, onProgress, signal) {
+  if (s.info.ctSize >= PARALLEL_MIN_BYTES) {
+    const ranges = planRanges(s.info.ctSize, s.manifest.size, PARALLEL_STREAMS);
+    const fetched = await fetchRanges(s.id, ranges, s.info.ctSize, signal);
+    if ('fallback' in fetched) {
+      const parts = [];
+      try {
+        await pipeSingleDecrypted(s, onProgress, signal, new WritableStream({ write: (c) => void parts.push(c) }), fetched.fallback);
+      } finally {
+        fetched.cleanup();
+      }
+      if (typeof document !== 'undefined') setStatus('Preparing your file…');
+      return new Blob(parts, { type: 'application/octet-stream' });
+    }
+    const { responses, localCtrl, cleanup } = fetched;
+    const totalChunks = Math.max(1, Math.ceil(s.manifest.size / CHUNK_PT));
+    const parts = new Array(totalChunks);
+    const progress = makeProgress(onProgress, s.manifest.size);
+    try {
+      await Promise.all(
+        ranges.map((r, idx) => {
+          let chunkIdx = r.startChunk;
+          return responses[idx].body
+            .pipeThrough(
+              decryptStream(s.keys, {
+                ctSize: s.info.ctSize,
+                plainSize: s.manifest.size,
+                startChunk: r.startChunk,
+                endChunk: r.endChunk,
+              }),
+            )
+            .pipeTo(
+              new WritableStream({
+                write(chunk) {
+                  parts[chunkIdx++] = chunk;
+                  progress.add(chunk.byteLength);
+                },
+              }),
+              { signal: localCtrl.signal },
+            );
+        }),
+      );
+      progress.flush();
+      if (typeof document !== 'undefined') setStatus('Preparing your file…');
+      return new Blob(parts, { type: 'application/octet-stream' });
+    } catch (e) {
+      localCtrl.abort();
+      await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+      throw e;
+    } finally {
+      cleanup();
+    }
+  }
+  const parts = [];
+  await pipeSingleDecrypted(s, onProgress, signal, new WritableStream({ write: (c) => void parts.push(c) }));
+  if (typeof document !== 'undefined') setStatus('Preparing your file…');
+  return new Blob(parts, { type: 'application/octet-stream' });
+}
+
+export async function pipeDecrypted(s, onProgress, signal, sink) {
+  if (s.info.ctSize < PARALLEL_MIN_BYTES) {
+    return pipeSingleDecrypted(s, onProgress, signal, sink);
+  }
+  const ranges = planRanges(s.info.ctSize, s.manifest.size, PARALLEL_STREAMS);
+  const fetched = await fetchRanges(s.id, ranges, s.info.ctSize, signal);
+  if ('fallback' in fetched) {
+    try {
+      return await pipeSingleDecrypted(s, onProgress, signal, sink, fetched.fallback);
+    } finally {
+      fetched.cleanup();
+    }
+  }
+  const { responses, localCtrl, cleanup } = fetched;
+  const progress = makeProgress(onProgress, s.manifest.size);
+  const writer = sink.getWriter();
+  const canSeek = typeof sink.seek === 'function';
+  try {
+    if (canSeek) {
+      // FileSystemWritableFileStream supports positioned writes directly into the swap file,
+      // unlocking full 4-way concurrency with O(1) RAM even on 5 GiB downloads.
+      let writeChain = Promise.resolve();
+      const writeAt = (chunk, position) => {
+        const job = writeChain.then(async () => {
+          if (localCtrl.signal.aborted) return;
+          await writer.write({ type: 'write', position, data: chunk });
+          progress.add(chunk.byteLength);
+        });
+        writeChain = job.catch(() => {});
+        return job;
+      };
+      await Promise.all(
+        ranges.map((r, idx) => {
+          let offset = r.plainOffset;
+          return responses[idx].body
+            .pipeThrough(
+              decryptStream(s.keys, {
+                ctSize: s.info.ctSize,
+                plainSize: s.manifest.size,
+                startChunk: r.startChunk,
+                endChunk: r.endChunk,
+              }),
+            )
+            .pipeTo(
+              new WritableStream({
+                write(chunk) {
+                  const at = offset;
+                  offset += chunk.byteLength;
+                  return writeAt(chunk, at);
+                },
+              }),
+              { signal: localCtrl.signal },
+            );
+        }),
+      );
+      await writeChain;
+    } else {
+      // Generic WritableStream: flush chunks in strict sequential order with a bounded buffer.
+      const buffer = new Map();
+      let nextToWrite = 0;
+      let draining = false;
+      let drainError = null;
+      let waiters = [];
+      let flushPromise = Promise.resolve();
+
+      const wakeWaiters = () => {
+        if (waiters.length === 0) return;
+        const list = waiters;
+        waiters = [];
+        for (const fn of list) fn();
+      };
+
+      const startDrain = () => {
+        if (draining) return;
+        draining = true;
+        flushPromise = (async () => {
+          try {
+            while (!localCtrl.signal.aborted && buffer.has(nextToWrite)) {
+              const chunk = buffer.get(nextToWrite);
+              buffer.delete(nextToWrite);
+              nextToWrite++;
+              wakeWaiters();
+              await writer.write(chunk);
+              progress.add(chunk.byteLength);
+            }
+          } catch (e) {
+            drainError = e;
+            localCtrl.abort();
+            wakeWaiters();
+          } finally {
+            draining = false;
+          }
+        })();
+      };
+
+      localCtrl.signal.addEventListener('abort', wakeWaiters, { once: true });
+
+      await Promise.all(
+        ranges.map((r, idx) => {
+          let chunkIdx = r.startChunk;
+          return responses[idx].body
+            .pipeThrough(
+              decryptStream(s.keys, {
+                ctSize: s.info.ctSize,
+                plainSize: s.manifest.size,
+                startChunk: r.startChunk,
+                endChunk: r.endChunk,
+              }),
+            )
+            .pipeTo(
+              new WritableStream({
+                async write(chunk) {
+                  const myIdx = chunkIdx++;
+                  while (
+                    !localCtrl.signal.aborted &&
+                    !drainError &&
+                    myIdx !== nextToWrite &&
+                    buffer.size >= MAX_SEQUENTIAL_BUFFER_CHUNKS
+                  ) {
+                    await new Promise((resolve) => waiters.push(resolve));
+                  }
+                  if (drainError) throw drainError;
+                  if (localCtrl.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+                  buffer.set(myIdx, chunk);
+                  startDrain();
+                },
+              }),
+              { signal: localCtrl.signal },
+            );
+        }),
+      );
+      while (!drainError && (draining || buffer.has(nextToWrite))) {
+        startDrain();
+        await flushPromise;
+      }
+      if (drainError) throw drainError;
+    }
+    progress.flush();
+    await writer.close();
+  } catch (e) {
+    localCtrl.abort();
+    await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
+    await writer.abort(e).catch(() => {});
+    throw e;
+  } finally {
+    writer.releaseLock();
+    cleanup();
   }
 }
 
@@ -825,8 +1122,21 @@ async function sendReport(ev) {
   }
 }
 
+let prewarmTimer = null;
+function prewarmWords(value) {
+  if (prewarmTimer !== null) clearTimeout(prewarmTimer);
+  prewarmTimer = setTimeout(() => {
+    prewarmTimer = null;
+    try {
+      const parsed = parseShareCode(extractShareInput(value));
+      if (parsed.id === null) wordsRoot(parsed.secret).catch(() => {});
+    } catch {}
+  }, 150);
+}
+
 function main() {
   cleanupOpfs();
+  if (typeof window !== 'undefined' && typeof window.showSaveFilePicker !== 'function') probeOpfs();
   // A link whose # became %23 (some apps encode it) still carries the secret, in the path.
   const linked = location.hash.length > 1 || /%23/i.test(location.pathname);
   const restored = linked ? null : restore();
@@ -847,7 +1157,10 @@ function main() {
     notice = "We couldn't find that page. If someone sent you files, paste the link below.";
   }
 
-  $('code').addEventListener('input', () => $('code').removeAttribute('aria-invalid'));
+  $('code').addEventListener('input', () => {
+    $('code').removeAttribute('aria-invalid');
+    prewarmWords($('code').value);
+  });
   $('code-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
     let typed;

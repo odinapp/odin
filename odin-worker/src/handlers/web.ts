@@ -6,11 +6,21 @@ export const PAGE_CSP =
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 // The only files in public/ that are served. Everything else (dotfiles, future additions) stays private.
-export const STATIC_FILES = new Set(['/receive.js', '/receive.css', '/odin-v3.js', '/words.js', '/argon2.js', '/save-worker.js']);
+export const STATIC_FILES = new Set([
+  '/receive.js',
+  '/receive.css',
+  '/odin-v3.js',
+  '/words.js',
+  '/argon2.js',
+  '/argon2-worker.js',
+  '/save-worker.js',
+]);
 
 // A worker runs under the CSP of its own script response, not the page's. The save worker fetches the
 // payload and imports odin-v3.js, so it needs these two; the baseline default-src 'none' would block both.
 export const WORKER_CSP = "default-src 'none'; script-src 'self'; connect-src 'self'";
+// The Argon2 worker imports /argon2.js and compiles its embedded WebAssembly; it makes no network requests.
+export const ARGON2_WORKER_CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'";
 
 const RAW_SHA256 = /^[0-9A-F]{64}$/;
 const COLON_SHA256 = /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/;
@@ -67,6 +77,7 @@ export async function handleStatic(req: Request, env: Env, path: string): Promis
     out.headers.set('X-Content-Type-Options', 'nosniff');
     out.headers.set('Cache-Control', 'no-cache'); // revalidate, so a fixed decrypter reaches browsers on the next load
     if (path === '/save-worker.js') out.headers.set('Content-Security-Policy', WORKER_CSP);
+    if (path === '/argon2-worker.js') out.headers.set('Content-Security-Policy', ARGON2_WORKER_CSP);
   }
   return out;
 }

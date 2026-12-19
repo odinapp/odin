@@ -248,11 +248,17 @@ void main() {
     });
 
     test('any other 503 stays unknown', () async {
-      worker
+      void r2Down() => worker
         ..forceNextStatus = 503
         ..forceNextError = 'R2 unavailable';
-      final f = fail_(await repo.runUpload(await job()));
-      expect(f.reason, OdinFailureReason.unknown);
+      r2Down();
+      onSleep = r2Down;
+      try {
+        final f = fail_(await repo.runUpload(await job()));
+        expect(f.reason, OdinFailureReason.unknown);
+      } finally {
+        onSleep = null;
+      }
     });
   });
 

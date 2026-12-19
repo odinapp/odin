@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../virtual_zip.dart';
+
 /// Everything needed to start or resume one upload. The caller persists
 /// [toJson] after every `onJobUpdate`, so a killed app can resume it.
 ///
@@ -21,6 +23,8 @@ final class UploadJob {
     this.id,
     this.ownerSecret,
     this.uploadToken,
+    this.completedExpiresAt,
+    this.virtualZip,
     Map<int, String>? etags,
   }) : etags = etags ?? <int, String>{};
 
@@ -29,6 +33,17 @@ final class UploadJob {
   final bool isTempZip;
   final int sourceSize;
   final int sourceMtimeMs;
+
+  /// Non-null for multi-file/folder uploads backed by a zero-copy virtual
+  /// STORE ZIP instead of a materialized temp `.zip` file on disk.
+  final VirtualZipLayout? virtualZip;
+
+  /// All on-disk source file paths referenced by this upload job.
+  List<String> get referencedSourcePaths => virtualZip != null
+      ? [for (final e in virtualZip!.entries) e.sourcePath]
+      : sourcePath.isEmpty
+      ? const <String>[]
+      : <String>[sourcePath];
 
   // Crypto.
   final String secret;
@@ -45,10 +60,14 @@ final class UploadJob {
   /// saved before this field existed.
   DateTime? createdAt;
 
-  // Set after init.
+  // Set after init (or single-shot upload).
   String? id;
   String? ownerSecret;
   String? uploadToken;
+
+  /// Set when a single-shot upload already completed on the server, so
+  /// re-running a persisted job returns the result without calling `/complete`.
+  DateTime? completedExpiresAt;
 
   bool abortedOnServer = false;
   bool skipNotFoundRetry = false;
@@ -72,6 +91,8 @@ final class UploadJob {
     'id': ?id,
     'ownerSecret': ?ownerSecret,
     'uploadToken': ?uploadToken,
+    'completedExpiresAt': ?completedExpiresAt?.millisecondsSinceEpoch,
+    'virtualZip': ?virtualZip?.toJson(),
     'etags': {for (final e in etags.entries) '${e.key}': e.value},
   };
 
@@ -94,6 +115,16 @@ final class UploadJob {
     id: j['id'] as String?,
     ownerSecret: j['ownerSecret'] as String?,
     uploadToken: j['uploadToken'] as String?,
+    completedExpiresAt: switch (j['completedExpiresAt']) {
+      final int ms => DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true),
+      _ => null,
+    },
+    virtualZip: switch (j['virtualZip']) {
+      final Map<dynamic, dynamic> vz => VirtualZipLayout.fromJson(
+        vz.cast<String, dynamic>(),
+      ),
+      _ => null,
+    },
     etags: {
       for (final e in (j['etags'] as Map? ?? const {}).entries)
         int.parse(e.key as String): e.value as String,

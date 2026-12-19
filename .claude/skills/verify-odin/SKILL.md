@@ -58,11 +58,12 @@ Compile to /tmp (`packages/odin_cli/build/` is not gitignored), and point `HOME`
 real `~/.odin/pending_uploads.json` is never touched:
 
 ```sh
-(cd packages/odin_cli && fvm dart pub get && fvm dart compile exe bin/odin.dart -o "$T/odin")
+(cd packages/odin_cli && fvm dart pub get && fvm dart build cli -t bin/odin.dart -o "$T/odin-cli")
+ODIN="$T/odin-cli/bundle/bin/odin"
 head -c 3000000 /dev/urandom > "$T/in.bin"
-HOME="$T/home" "$T/odin" --api-url http://127.0.0.1:8787/ upload "$T/in.bin" --json > "$T/up.json"
+HOME="$T/home" "$ODIN" --api-url http://127.0.0.1:8787/ upload "$T/in.bin" --json > "$T/up.json"
 LINK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["link"])' "$T/up.json")
-HOME="$T/home" "$T/odin" --api-url http://127.0.0.1:8787/ download "$LINK" -o "$T/out" --json
+HOME="$T/home" "$ODIN" --api-url http://127.0.0.1:8787/ download "$LINK" -o "$T/out" --json
 cmp "$T/in.bin" "$T/out/in.bin" && echo ROUNDTRIP_OK
 ```
 

@@ -16,8 +16,9 @@ class OdinStorageImpl implements core.OdinStorage {
 
   @override
   Future<List<core.PendingUpload>> loadPendingUploads() async {
-    await init();
-    final raw = _preferences!.getString(_pendingUploadsKey);
+    final prefs = _preferences ?? await SharedPreferences.getInstance();
+    _preferences = prefs;
+    final raw = prefs.getString(_pendingUploadsKey);
     if (raw == null || raw.isEmpty) return [];
     final Object? decoded;
     try {
@@ -42,8 +43,9 @@ class OdinStorageImpl implements core.OdinStorage {
 
   @override
   Future<void> savePendingUploads(List<core.PendingUpload> list) async {
-    await init();
-    await _preferences!.setString(
+    final prefs = _preferences ?? await SharedPreferences.getInstance();
+    _preferences = prefs;
+    await prefs.setString(
       _pendingUploadsKey,
       jsonEncode(list.map((e) => e.toJson()).toList()),
     );

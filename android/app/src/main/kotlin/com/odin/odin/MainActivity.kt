@@ -14,6 +14,8 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -23,6 +25,7 @@ class MainActivity : FlutterActivity() {
         private const val MAX_SHARE_BYTES = 5L shl 30
         private const val MAX_NAME_BYTES = 200
         private const val MAX_EXT_BYTES = 20
+        private const val COPY_BUFFER_BYTES = 1 shl 20
 
         private val copier = Executors.newSingleThreadExecutor()
         private val publisher = Executors.newSingleThreadExecutor()
@@ -70,6 +73,18 @@ class MainActivity : FlutterActivity() {
                 i += part.length
             }
             return stem.toString() + ext
+        }
+
+        private fun copyBounded(input: InputStream, out: OutputStream) {
+            val buffer = ByteArray(COPY_BUFFER_BYTES)
+            var total = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > MAX_SHARE_BYTES) throw ShareTooLargeException()
+                out.write(buffer, 0, read)
+            }
         }
 
         /** Streams [uri] into its own folder under the cache, keeping its name. */
@@ -122,17 +137,9 @@ class MainActivity : FlutterActivity() {
             return try {
                 dir.mkdirs()
                 val target = File(dir, name)
-                val buffer = ByteArray(1 shl 16)
-                var total = 0L
-                resolver.openInputStream(uri)!!.use { input ->
+                resolver.openInputStream(uri)!!.use { src ->
                     target.outputStream().use { out ->
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            total += read
-                            if (total > MAX_SHARE_BYTES) throw ShareTooLargeException()
-                            out.write(buffer, 0, read)
-                        }
+                        copyBounded(src, out)
                     }
                 }
                 mapOf("path" to target.path)
@@ -311,8 +318,8 @@ class MainActivity : FlutterActivity() {
         val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (savedInstanceState == null) {
             val appCacheDir = applicationContext.cacheDir
-            copier.execute { cleanOldShares(appCacheDir) }
             if (!fromHistory) receiveShare(intent)
+            copier.execute { cleanOldShares(appCacheDir) }
         }
     }
 
@@ -341,7 +348,6 @@ class MainActivity : FlutterActivity() {
         val pkg = packageName
         // Copy off the main thread: a shared video can be gigabytes.
         copier.execute {
-            cleanOldShares(appCacheDir)
             // Shared text has no file; an empty name tells Dart so.
             val results =
                 if (uris.isEmpty()) listOf(mapOf("error" to ""))
@@ -351,6 +357,7 @@ class MainActivity : FlutterActivity() {
                 pendingShares.addAll(results)
                 activeShareChannel?.invokeMethod("shared", null)
             }
+            cleanOldShares(appCacheDir)
         }
     }
 

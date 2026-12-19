@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:archive/archive.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:odin_core/odin_core.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -231,5 +232,136 @@ void main() {
       expect(src.manifest['size'], src.size);
       expect(src.mtimeMs, stat.modified.millisecondsSinceEpoch);
     });
+  });
+
+  group('prepareVirtualSource', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('odin_vprepare_test');
+    });
+
+    tearDown(() async {
+      await tempDir.delete(recursive: true);
+    });
+
+    test('uses a single file in place with virtualZip == null', () async {
+      final file = File(p.join(tempDir.path, 'a.txt'))..writeAsStringSync('ab');
+      final stat = file.statSync();
+
+      final src = await prepareVirtualSource([file.path]);
+
+      expect(src.path, file.path);
+      expect(src.virtualZip, isNull);
+      expect(src.size, 2);
+      expect(src.mtimeMs, stat.modified.millisecondsSinceEpoch);
+      expect(src.summary, 'a.txt');
+      expect(src.manifest, {
+        'name': 'a.txt',
+        'size': 2,
+        'zipped': false,
+        'fileCount': 1,
+        'files': [
+          {'path': 'a.txt', 'size': 2},
+        ],
+      });
+    });
+
+    test(
+      'builds virtual STORE ZIP for a folder with zero temp files',
+      () async {
+        final root = Directory(p.join(tempDir.path, 'folder'));
+        File(p.join(root.path, 'nested', 'file.txt'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('hello hello hello hello');
+
+        final src = await prepareVirtualSource([root.path]);
+
+        expect(src.path, isEmpty);
+        expect(src.virtualZip, isNotNull);
+        final layout = src.virtualZip!;
+        expect(src.size, layout.totalSize);
+        expect(src.mtimeMs, 0);
+        expect(src.summary, 'folder');
+        expect(src.manifest['name'], 'folder.zip');
+        expect(src.manifest['size'], layout.totalSize);
+        expect(src.manifest['zipped'], isTrue);
+        expect(src.manifest['fileCount'], 1);
+        expect(src.manifest['files'], [
+          {'path': 'nested/file.txt', 'size': 23},
+        ]);
+
+        final reader = layout.openReader();
+        try {
+          final zipBytes = await reader.readRange(0, layout.totalSize);
+          final archive = ZipDecoder().decodeBytes(zipBytes);
+          final entry = archive.files.single;
+          expect(entry.name, 'nested/file.txt');
+          expect(entry.compression, CompressionType.none);
+          expect(
+            String.fromCharCodes(entry.content),
+            'hello hello hello hello',
+          );
+        } finally {
+          await reader.close();
+        }
+      },
+    );
+
+    test('deduplicates inputs and ignores symlinks inside folder', () async {
+      final outside = File(p.join(tempDir.path, 'secret.txt'))
+        ..writeAsStringSync('secret');
+      final d1 = Directory(p.join(tempDir.path, 'x', 'docs'));
+      final d2 = Directory(p.join(tempDir.path, 'y', 'docs'));
+      File(p.join(d1.path, 'note.txt'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('from-x');
+      Link(p.join(d1.path, 'escape.txt')).createSync(outside.path);
+      File(p.join(d2.path, 'note.txt'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('from-y');
+
+      final pool = CryptoPool(workers: 2);
+      try {
+        final src = await prepareVirtualSource([d1.path, d2.path], pool: pool);
+        expect(src.manifest['name'], 'Odin files.zip');
+        expect(src.manifest['fileCount'], 2);
+        expect(src.summary, '2 files');
+        expect(src.virtualZip!.entries.map((e) => e.archiveName), [
+          'docs/note.txt',
+          'docs (1)/note.txt',
+        ]);
+      } finally {
+        await pool.close();
+      }
+    });
+
+    test(
+      'enforces EmptyFolderException, TooManyFilesException, and CancelToken',
+      () async {
+        final emptyDir = Directory(p.join(tempDir.path, 'empty'))..createSync();
+        await expectLater(
+          prepareVirtualSource([emptyDir.path]),
+          throwsA(isA<EmptyFolderException>()),
+        );
+
+        final manyDir = Directory(p.join(tempDir.path, 'many'))..createSync();
+        for (var i = 0; i <= maxShareEntries; i++) {
+          File(p.join(manyDir.path, 'f$i')).createSync();
+        }
+        await expectLater(
+          prepareVirtualSource([manyDir.path]),
+          throwsA(isA<TooManyFilesException>()),
+        );
+
+        final f1 = File(p.join(tempDir.path, 'c1.txt'))..writeAsStringSync('1');
+        final f2 = File(p.join(tempDir.path, 'c2.txt'))..writeAsStringSync('2');
+        final token = CancelToken()..cancel('stopped');
+        await expectLater(
+          prepareVirtualSource([f1.path, f2.path], cancelToken: token),
+          throwsA(isA<Object>()),
+        );
+      },
+    );
   });
 }

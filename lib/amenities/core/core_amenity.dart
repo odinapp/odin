@@ -16,10 +16,21 @@ abstract class CoreAmenity implements Amenity<void> {
   // TODO: Use dependency injection instead
   static final CoreAmenity instance = CoreAmenityImpl();
 
-  static final List<Amenity> amenities = UnmodifiableListView([
+  /// Amenities needed before [ConfigBooter] runs.
+  static final List<Amenity> criticalAmenities = UnmodifiableListView([
     ConnectivityAmenity.instance,
     AppInfoAmenity.instance,
+  ]);
+
+  /// Non-critical amenities booted in the background so cold start is not
+  /// delayed by keychain / device-info platform channels.
+  static final List<Amenity> deferredAmenities = UnmodifiableListView([
     DeviceInfoAmenity.instance,
     AuthAmenity.instance,
+  ]);
+
+  static final List<Amenity> amenities = UnmodifiableListView([
+    ...criticalAmenities,
+    ...deferredAmenities,
   ]);
 }

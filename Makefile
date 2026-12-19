@@ -180,5 +180,5 @@ cli-test: cli-get ## Run odin_core tests
 cli-run: cli-get ## Run odin CLI: `make cli-run upload ./f` or `make cli-run ARGS='upload ./f'`
 	cd packages/odin_cli && $(DART) run bin/odin.dart --env-file ../../.env $(CLI_RUN_POSITIONAL) $(ARGS)
 
-cli-compile: cli-get ## Compile odin CLI executable
-	cd packages/odin_cli && $(DART) compile exe bin/odin.dart -o build/odin
+cli-compile: cli-get ## Build odin CLI executable bundle (with native crypto lib)
+	cd packages/odin_cli && $(DART) build cli -t bin/odin.dart -o build/odin

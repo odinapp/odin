@@ -1,6 +1,6 @@
 import type { Env } from './types';
 import { handleConfig } from './handlers/config';
-import { handleComplete, handleDelete, handleInit, handlePart } from './handlers/uploads';
+import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUpload } from './handlers/uploads';
 import { handleReport } from './handlers/reports';
 import { handleInfo, handlePayload } from './handlers/files';
 import { handleAppleAppSiteAssociation, handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
@@ -23,9 +23,10 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   const method = req.method;
   let m: RegExpExecArray | null;
 
-  if (path === '/api/v3/config' && method === 'GET') return handleConfig(env);
+  if (path === '/api/v3/config' && (method === 'GET' || method === 'HEAD')) return handleConfig(env);
   if (path === '/api/v3/reports' && method === 'POST') return handleReport(req, env, ctx);
-  if (path === '/api/v3/uploads' && method === 'POST') return handleInit(req, env);
+  if (path === '/api/v3/uploads/single' && method === 'POST') return handleSingleUpload(req, env, ctx);
+  if (path === '/api/v3/uploads' && method === 'POST') return handleInit(req, env, ctx);
   if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/parts\/(\d+)$/.exec(path)) && method === 'PUT') {
     return handlePart(req, env, m[1], m[2]);
   }

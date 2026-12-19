@@ -638,6 +638,7 @@ void main() {
 
         final started = Completer<void>();
         var closes = 0;
+        var disposed = false;
         final notifier = OdinNotifier(
           repositoryFactory: (_) => _FakeOdinRepository(
             onPrepareUpload: (paths, _) async =>
@@ -656,7 +657,9 @@ void main() {
             onClose: () => closes++,
           ),
         );
-        addTearDown(notifier.dispose);
+        addTearDown(() {
+          if (!disposed) notifier.dispose();
+        });
 
         final uploadFuture = notifier.upload([file]);
         await started.future;
@@ -680,6 +683,9 @@ void main() {
         expect(notifier.pendingItems, hasLength(1));
         expect(notifier.pendingItems.first.id, _id1);
         expect(notifier.pendingItems.first.isFinished, isFalse);
+        expect(closes, 0);
+        disposed = true;
+        notifier.dispose();
         expect(closes, 1);
       },
     );
