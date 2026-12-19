@@ -52,6 +52,7 @@ final class FakeWorker {
   int truncatePayloadAt = 0;
   int failDeleteNotFoundCount = 0;
   int failPayloadNotFoundCount = 0;
+  int dropSingleReplyAfterCommitCount = 0;
   bool supportSingleUpload = true;
   bool ignoreRange = false;
   bool force416 = false;
@@ -382,6 +383,15 @@ final class FakeWorker {
       await req.drain<void>();
       return _error(req.response, 400, 'invalid id');
     }
+    final clientOwnerSecret = body['ownerSecret'];
+    if (clientOwnerSecret != null &&
+        (clientOwnerSecret is! String ||
+            clientOwnerSecret.length < 32 ||
+            clientOwnerSecret.length > 128 ||
+            !b64.hasMatch(clientOwnerSecret))) {
+      await req.drain<void>();
+      return _error(req.response, 400, 'invalid ownerSecret');
+    }
     if (req.contentLength < 0) {
       await req.drain<void>();
       return _error(req.response, 411, 'Content-Length required');
@@ -392,6 +402,21 @@ final class FakeWorker {
     }
     if (asked != null) {
       final taken = records[asked];
+      if (taken != null &&
+          taken.expiresAt != null &&
+          taken.expiresAt!.isAfter(DateTime.now().toUtc()) &&
+          taken.salt == salt &&
+          taken.manifest == manifest &&
+          taken.ctSize == ctSize &&
+          clientOwnerSecret is String &&
+          taken.ownerSecret == clientOwnerSecret) {
+        await req.drain<void>();
+        return _json(req.response, 200, {
+          'id': asked,
+          'ownerSecret': clientOwnerSecret,
+          'expiresAt': taken.expiresAt!.toIso8601String(),
+        });
+      }
       final sameClient =
           taken != null &&
           taken.expiresAt == null &&
@@ -425,12 +450,18 @@ final class FakeWorker {
             partCount: 1,
             salt: salt,
             manifest: manifest,
-            ownerSecret: _token(43),
+            ownerSecret: clientOwnerSecret as String? ?? _token(43),
             uploadToken: '',
             expiryDays: 1,
           )
           ..blob = bytes
           ..expiresAt = DateTime.now().toUtc().add(const Duration(days: 1));
+    if (dropSingleReplyAfterCommitCount > 0) {
+      dropSingleReplyAfterCommitCount--;
+      final socket = await req.response.detachSocket(writeHeaders: false);
+      socket.destroy();
+      return;
+    }
     _json(req.response, 200, {
       'id': id,
       'ownerSecret': rec.ownerSecret,

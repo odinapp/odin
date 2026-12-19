@@ -402,7 +402,7 @@ void main() {
       () async {
         final pool = CryptoPool(
           workers: 2,
-          idleTimeout: const Duration(milliseconds: 80),
+          idleTimeout: const Duration(milliseconds: 250),
         );
         try {
           expect(pool.activeWorkerCount, 0);
@@ -412,8 +412,12 @@ void main() {
           final ct1 = await pool.sealChunk(keyBytes, plain, 0, true);
           expect(pool.activeWorkerCount, greaterThan(0));
 
-          // Wait past idleTimeout -> workers must spin down to 0.
-          await Future<void>.delayed(const Duration(milliseconds: 180));
+          // Wait past idleTimeout (polling so heavy CI load cannot flake).
+          final deadline = DateTime.now().add(const Duration(seconds: 2));
+          while (pool.activeWorkerCount > 0 &&
+              DateTime.now().isBefore(deadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 25));
+          }
           expect(pool.activeWorkerCount, 0);
           expect(pool.isClosed, isFalse);
 

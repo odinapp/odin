@@ -21,6 +21,7 @@ interface ValidatedMeta {
   expiryDays: number;
   salt: string;
   manifest: string;
+  ownerSecret: string | undefined;
 }
 
 // Checked before req.json(), which would otherwise buffer up to the platform's 100 MB limit.
@@ -89,12 +90,13 @@ function validateMeta(
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { ok: false, res: jsonError(400, 'invalid JSON') };
   }
-  const { id: wantedId, ctSize, expiryDays, salt, manifest } = raw as {
+  const { id: wantedId, ctSize, expiryDays, salt, manifest, ownerSecret } = raw as {
     id?: unknown;
     ctSize?: unknown;
     expiryDays?: unknown;
     salt?: unknown;
     manifest?: unknown;
+    ownerSecret?: unknown;
   };
   // Words codes: the client derives the id from the words, so a receiver can find it from them alone.
   if (wantedId !== undefined && (typeof wantedId !== 'string' || !WORDS_ID.test(wantedId))) {
@@ -115,7 +117,22 @@ function validateMeta(
   if (typeof manifest !== 'string' || manifest.length > MAX_MANIFEST_B64 || !B64URL.test(manifest)) {
     return { ok: false, res: jsonError(400, 'invalid manifest') };
   }
-  return { ok: true, meta: { wantedId, ctSize, expiryDays, salt, manifest } };
+  if (
+    ownerSecret !== undefined &&
+    (typeof ownerSecret !== 'string' ||
+      ownerSecret.length < 32 ||
+      ownerSecret.length > 128 ||
+      !B64URL.test(ownerSecret))
+  ) {
+    return { ok: false, res: jsonError(400, 'invalid ownerSecret') };
+  }
+  return { ok: true, meta: { wantedId, ctSize, expiryDays, salt, manifest, ownerSecret } };
+}
+
+interface SingleReplay {
+  id: string;
+  ownerSecret: string;
+  expiresAt: string;
 }
 
 async function authorizeAndCheckId(
@@ -123,8 +140,9 @@ async function authorizeAndCheckId(
   env: Env,
   meta: ValidatedMeta,
   ctx?: ExecutionContext,
-): Promise<{ ok: true; tierName: TierName } | { ok: false; res: Response }> {
-  const { wantedId, ctSize, expiryDays, salt, manifest } = meta;
+  allowIdempotentComplete = false,
+): Promise<{ ok: true; tierName: TierName; replay?: SingleReplay } | { ok: false; res: Response }> {
+  const { wantedId, ctSize, expiryDays, salt, manifest, ownerSecret } = meta;
   const tooBigFor = (t: TierName) => ctSize > ctLen(TIERS[t].maxBytes);
   const badExpiryFor = (t: TierName) => !(TIERS[t].expiryDays as readonly number[]).includes(expiryDays);
 
@@ -145,6 +163,22 @@ async function authorizeAndCheckId(
   if (badExpiry) return { ok: false, res: jsonError(400, 'expiryDays not allowed for tier') };
 
   if (typeof wantedId === 'string') {
+    // Lost-reply replay of a single-shot upload that already committed: salt and manifest are
+    // public once complete, so we also require the client's ownerSecret to match ownerHash.
+    if (
+      allowIdempotentComplete &&
+      taken?.status === 'complete' &&
+      taken.salt === salt &&
+      taken.manifest === manifest &&
+      taken.ctSize === ctSize &&
+      taken.expiryDays === expiryDays &&
+      taken.expiresAt &&
+      Date.parse(taken.expiresAt) > Date.now() &&
+      typeof ownerSecret === 'string' &&
+      (await secretMatches(ownerSecret, taken.ownerHash))
+    ) {
+      return { ok: true, tierName, replay: { id: wantedId, ownerSecret, expiresAt: taken.expiresAt } };
+    }
     // The same client asking again after it never got the first reply: without this its job could never
     // start, because its words always give this id. Salt and manifest are not served while a file is still
     // uploading, so only the client that sent them can repeat them. The new record replaces the old one.
@@ -235,13 +269,17 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
     return jsonError(400, `body must be exactly ${ctSize} bytes`);
   }
 
-  const auth = await authorizeAndCheckId(req, env, validated.meta, ctx);
+  const auth = await authorizeAndCheckId(req, env, validated.meta, ctx, true);
   if (!auth.ok) return auth.res;
+  if (auth.replay) {
+    await req.body.cancel().catch(() => {});
+    return Response.json(auth.replay);
+  }
   const { tierName } = auth;
 
   const id = typeof wantedId === 'string' ? wantedId : await newId(env.KV_METADATA);
   const r2Key = `d${expiryDays}/${id}/${hex(randomBytes(8))}`;
-  const ownerSecret = newOwnerSecret();
+  const ownerSecret = validated.meta.ownerSecret ?? newOwnerSecret();
 
   let obj: R2Object | null;
   let ownerHash: string;

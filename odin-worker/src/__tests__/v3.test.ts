@@ -1069,9 +1069,38 @@ describe('POST /api/v3/uploads/single', () => {
     expect(got.status).toBe(200);
     expect(await sha(await got.arrayBuffer())).toBe(await sha(ct));
 
-    // Once complete, even identical salt + manifest MUST be rejected with 409 (they are public now!).
+    // Once complete, identical salt + manifest without a matching ownerSecret MUST be rejected with 409 (they are public now!).
     expect((await postSingle({ ctSize: 200, id }, ct)).status).toBe(409);
+    expect((await postSingle({ ctSize: 200, id, ownerSecret: 'wrong_owner_secret_0123456789abcdef01234567' }, ct)).status).toBe(409);
     expect((await init({ ctSize: 200, id })).status).toBe(409);
+  });
+
+  it('replays a completed single-shot upload idempotently when client ownerSecret matches', async () => {
+    const id = 'X15TE2ZAVB6C688K';
+    const clientOwner = b64url(new Uint8Array(32).fill(42));
+    const ct = bytes(200, 11);
+
+    const first = await postSingle({ ctSize: 200, id, ownerSecret: clientOwner }, ct);
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as { id: string; ownerSecret: string; expiresAt: string };
+    expect(firstBody.id).toBe(id);
+    expect(firstBody.ownerSecret).toBe(clientOwner);
+
+    // Lost-reply retry with the same ownerSecret returns 200 idempotently with identical expiresAt.
+    const replay = await postSingle({ ctSize: 200, id, ownerSecret: clientOwner }, ct);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(firstBody);
+
+    // Wrong or missing ownerSecret still gets 409.
+    expect((await postSingle({ ctSize: 200, id }, ct)).status).toBe(409);
+    expect((await postSingle({ ctSize: 200, id, ownerSecret: b64url(new Uint8Array(32).fill(99)) }, ct)).status).toBe(409);
+
+    // Owner can delete with the client-supplied ownerSecret.
+    const del = await SELF.fetch(`https://odin.test/api/v3/uploads/${id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${clientOwner}` },
+    });
+    expect(del.status).toBe(204);
   });
 
   it('returns 413 when ctSize exceeds PART_SIZE', async () => {

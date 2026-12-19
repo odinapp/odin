@@ -23,7 +23,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   const method = req.method;
   let m: RegExpExecArray | null;
 
-  if (path === '/api/v3/config' && method === 'GET') return handleConfig(env);
+  if (path === '/api/v3/config' && (method === 'GET' || method === 'HEAD')) return handleConfig(env);
   if (path === '/api/v3/reports' && method === 'POST') return handleReport(req, env, ctx);
   if (path === '/api/v3/uploads/single' && method === 'POST') return handleSingleUpload(req, env, ctx);
   if (path === '/api/v3/uploads' && method === 'POST') return handleInit(req, env, ctx);

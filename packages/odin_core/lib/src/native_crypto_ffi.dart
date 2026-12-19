@@ -115,14 +115,30 @@ external int _odinCryptoCpuFeatures();
 
 const int _tagLen = 16;
 
-/// Whether the native C hardware-accelerated crypto library is available on
-/// this platform.
-bool get isNativeCryptoAvailable => true;
+bool? _nativeAvailable;
+int _cachedCpuFeatures = 0;
+
+/// Whether the native C hardware-accelerated crypto library loaded and is
+/// available on this platform. Probes once and caches the result so missing
+/// native assets cleanly fall back to `package:cryptography`.
+bool get isNativeCryptoAvailable {
+  final cached = _nativeAvailable;
+  if (cached != null) return cached;
+  try {
+    _cachedCpuFeatures = _odinCryptoCpuFeatures();
+    _nativeAvailable = true;
+    return true;
+  } on Object {
+    _nativeAvailable = false;
+    return false;
+  }
+}
 
 /// Bitmask of hardware crypto features active on this CPU:
 /// bit 0 = HW AES-GCM (ARMv8 Crypto / x86 AES-NI+PCLMUL),
 /// bit 1 = HW CRC-32 (ARMv8 CRC32).
-int get nativeCryptoCpuFeatures => _odinCryptoCpuFeatures();
+int get nativeCryptoCpuFeatures =>
+    isNativeCryptoAvailable ? _cachedCpuFeatures : 0;
 
 void _checkKeyAndNonce(Uint8List key32, Uint8List nonce12) {
   if (key32.length != 32) {

@@ -5,7 +5,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.FileUtils
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
@@ -138,45 +137,9 @@ class MainActivity : FlutterActivity() {
             return try {
                 dir.mkdirs()
                 val target = File(dir, name)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val afd = runCatching { resolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
-                    if (afd != null) {
-                        val statSize = afd.parcelFileDescriptor?.statSize ?: -1L
-                        val useZeroCopy = afd.startOffset == 0L &&
-                            (afd.declaredLength < 0L || afd.declaredLength == statSize) &&
-                            statSize >= 0L
-                        if (useZeroCopy && statSize > MAX_SHARE_BYTES) {
-                            afd.close()
-                            throw ShareTooLargeException()
-                        }
-                        val input = try {
-                            afd.createInputStream()
-                        } catch (e: Exception) {
-                            runCatching { afd.close() }
-                            throw e
-                        }
-                        input.use { src ->
-                            target.outputStream().use { out ->
-                                if (useZeroCopy) {
-                                    val copied = FileUtils.copy(src, out)
-                                    if (copied > MAX_SHARE_BYTES) throw ShareTooLargeException()
-                                } else {
-                                    copyBounded(src, out)
-                                }
-                            }
-                        }
-                    } else {
-                        resolver.openInputStream(uri)!!.use { src ->
-                            target.outputStream().use { out ->
-                                copyBounded(src, out)
-                            }
-                        }
-                    }
-                } else {
-                    resolver.openInputStream(uri)!!.use { src ->
-                        target.outputStream().use { out ->
-                            copyBounded(src, out)
-                        }
+                resolver.openInputStream(uri)!!.use { src ->
+                    target.outputStream().use { out ->
+                        copyBounded(src, out)
                     }
                 }
                 mapOf("path" to target.path)

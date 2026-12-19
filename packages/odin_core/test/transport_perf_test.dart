@@ -769,6 +769,33 @@ void main() {
         ]);
       },
     );
+
+    test(
+      'single-shot upload recovers idempotently when reply drops after server commit',
+      () async {
+        final content = _patternBytes(64 * 1024, 33);
+        final src = await writeFile('lost_reply.bin', content);
+        final job = _ok(await repo.prepareUpload([src.path]));
+
+        worker.dropSingleReplyAfterCommitCount = 1;
+        final up = _ok(await repo.runUpload(job));
+
+        // First attempt committed then dropped TCP; second attempt replayed 200.
+        expect(
+          worker.log.where((l) => l == 'POST /api/v3/uploads/single').length,
+          2,
+        );
+        final down = _ok(await repo.download(up.code, outDir('lost_reply')));
+        expect(File(down.path).readAsBytesSync(), equals(content));
+
+        // Owner secret from idempotent replay can delete the share.
+        _ok(await repo.delete(up.code.id, up.ownerSecret));
+        expect(
+          _err(await repo.fetchInfo(up.code)).reason,
+          OdinFailureReason.notFound,
+        );
+      },
+    );
   });
 }
 

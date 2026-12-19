@@ -34,10 +34,21 @@ Uint8List _buildNonce(int counter, bool last) {
 }
 
 final class _WorkerSlot {
-  _WorkerSlot(this.sendPort);
+  _WorkerSlot(this.sendPort, {required this.exitPort, required this.errorPort});
 
   final SendPort sendPort;
+  final ReceivePort exitPort;
+  final ReceivePort errorPort;
   int inFlight = 0;
+  bool stopping = false;
+
+  void shutdown() {
+    if (stopping) return;
+    stopping = true;
+    exitPort.close();
+    errorPort.close();
+    sendPort.send(null);
+  }
 }
 
 final class _PendingOp {
@@ -118,11 +129,34 @@ final class CryptoPool {
       return;
     }
     for (final w in _workers) {
-      w.sendPort.send(null);
+      w.shutdown();
     }
     _workers.clear();
     _receivePort?.close();
     _receivePort = null;
+  }
+
+  void _onWorkerDied(_WorkerSlot slot, Object reason) {
+    if (slot.stopping) return;
+    slot.stopping = true;
+    slot.exitPort.close();
+    slot.errorPort.close();
+    _workers.remove(slot);
+    if (_pending.isEmpty) return;
+    final failedIds = <int>[];
+    for (final entry in _pending.entries) {
+      if (identical(entry.value.slot, slot)) {
+        failedIds.add(entry.key);
+      }
+    }
+    for (final id in failedIds) {
+      final op = _pending.remove(id);
+      if (op != null && !op.completer.isCompleted) {
+        op.completer.completeError(
+          StateError('CryptoPool worker terminated unexpectedly: $reason'),
+        );
+      }
+    }
   }
 
   void _ensureOpen() {
@@ -213,22 +247,40 @@ final class CryptoPool {
 
   Future<_WorkerSlot?> _spawnWorker() async {
     final handshake = ReceivePort();
+    final exitPort = ReceivePort();
+    final errorPort = ReceivePort();
     final replyPort = _ensureReceivePort().sendPort;
+    var handedOff = false;
     try {
-      await Isolate.spawn(_workerMain, <Object>[
-        handshake.sendPort,
-        replyPort,
-      ], debugName: 'odin_crypto_worker');
+      await Isolate.spawn(
+        _workerMain,
+        <Object>[handshake.sendPort, replyPort],
+        onExit: exitPort.sendPort,
+        onError: errorPort.sendPort,
+        errorsAreFatal: true,
+        debugName: 'odin_crypto_worker',
+      );
       final workerSendPort = (await handshake.first) as SendPort;
       if (_closed) {
         workerSendPort.send(null);
         return null;
       }
-      final slot = _WorkerSlot(workerSendPort);
+      final slot = _WorkerSlot(
+        workerSendPort,
+        exitPort: exitPort,
+        errorPort: errorPort,
+      );
+      handedOff = true;
+      exitPort.listen((_) => _onWorkerDied(slot, 'isolate exited'));
+      errorPort.listen((Object? err) => _onWorkerDied(slot, err ?? 'error'));
       _workers.add(slot);
       return slot;
     } finally {
       handshake.close();
+      if (!handedOff) {
+        exitPort.close();
+        errorPort.close();
+      }
     }
   }
 
@@ -441,7 +493,7 @@ final class CryptoPool {
     _cancelIdleTimer();
 
     for (final w in _workers) {
-      w.sendPort.send(null);
+      w.shutdown();
     }
     _workers.clear();
 

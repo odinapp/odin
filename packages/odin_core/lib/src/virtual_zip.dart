@@ -207,6 +207,47 @@ final class VirtualZipLayout {
     return VirtualZipSourceStatus.ok;
   }
 
+  /// Verifies that every backing source file overlapping the virtual byte range
+  /// `[rangeStart, rangeEnd)` still has matching size, mtime, AND IEEE CRC-32.
+  ///
+  /// Used before re-encrypting a retried part so even a same-size in-place edit
+  /// within FAT/exFAT 1–2 s mtime granularity cannot cause AES-GCM nonce reuse.
+  Future<VirtualZipSourceStatus> verifyRangeCrc32(
+    int rangeStart,
+    int rangeEnd, {
+    CryptoPool? pool,
+  }) async {
+    Uint8List? fallbackBuf;
+    for (final entry in entries) {
+      final entryEnd = entry.dataOffset + entry.size;
+      if (entryEnd <= rangeStart) continue;
+      if (entry.dataOffset >= rangeEnd) break;
+      final stat = await File(entry.sourcePath).stat();
+      if (stat.type == FileSystemEntityType.notFound) {
+        return VirtualZipSourceStatus.missing;
+      }
+      if (stat.type != FileSystemEntityType.file ||
+          stat.size != entry.size ||
+          stat.modified.millisecondsSinceEpoch != entry.mtimeMs) {
+        return VirtualZipSourceStatus.changed;
+      }
+      try {
+        final actualCrc = pool != null
+            ? await pool.crc32File(entry.sourcePath)
+            : await _crc32FileAsync(
+                entry.sourcePath,
+                fallbackBuf ??= Uint8List(1 << 20),
+              );
+        if (actualCrc != entry.crc32) {
+          return VirtualZipSourceStatus.changed;
+        }
+      } on FileSystemException {
+        return VirtualZipSourceStatus.missing;
+      }
+    }
+    return VirtualZipSourceStatus.ok;
+  }
+
   /// Opens a lightweight random-access reader holding at most one lazily opened
   /// [RandomAccessFile] handle at a time. Safe to open one reader per parallel
   /// upload worker.

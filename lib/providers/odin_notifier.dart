@@ -541,7 +541,17 @@ class OdinNotifier with ChangeNotifier {
     if (existing != null && _repositoryKey == key) {
       return existing;
     }
-    existing?.close();
+    // Never force-close a repository while active transfers or deletes may
+    // still be using its HttpClient/CryptoPool; only close it when idle.
+    final isIdle =
+        _activeOp == _ForegroundOp.none &&
+        _running.isEmpty &&
+        _leftUploads.isEmpty &&
+        _activeDownload == null &&
+        _deleteTokens.isEmpty;
+    if (isIdle) {
+      existing?.close();
+    }
     final config = core.OdinClientConfig(environment: env, appVersion: version);
     final created =
         _repositoryFactory?.call(config) ??

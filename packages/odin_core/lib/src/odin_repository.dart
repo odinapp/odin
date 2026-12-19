@@ -243,7 +243,7 @@ class OdinRepositoryImpl implements OdinRepository {
     if (!_ownsDio || _closed) return;
     try {
       final uri = Uri.parse(_config.baseUrl).resolve(OdinEndPoint.config);
-      final req = await _client().openUrl('HEAD', uri);
+      final req = await _client().getUrl(uri);
       req.headers.set('X-App-Version', _config.appVersion);
       final resp = await req.close().timeout(_config.connectTimeout);
       await resp.drain<void>();
@@ -396,6 +396,10 @@ class OdinRepositoryImpl implements OdinRepository {
 
           // Fast path: 1-RTT single-shot upload for <= 8 MiB (1-part) files.
           if (job.partCount == 1 && job.ctSize <= partSize) {
+            // Supply a client-generated ownerSecret so a lost-reply retry after
+            // commit replays idempotently instead of hitting 409 id taken,
+            // without mutating job.ownerSecret before the server accepts it.
+            final pendingOwnerSecret = _b64(_randomBytes(32));
             final metaHeader = _b64(
               utf8.encode(
                 jsonEncode({
@@ -404,6 +408,7 @@ class OdinRepositoryImpl implements OdinRepository {
                   'expiryDays': job.expiryDays,
                   'salt': _b64(job.salt),
                   'manifest': sealed,
+                  'ownerSecret': pendingOwnerSecret,
                 }),
               ),
             );
@@ -1372,6 +1377,21 @@ class OdinRepositoryImpl implements OdinRepository {
                 failure ??= problem;
                 break;
               }
+              if (job.virtualZip case final vzip?) {
+                final partStart = (n - 1) * partChunks * chunkPt;
+                final partEnd = min(job.sourceSize, n * partChunks * chunkPt);
+                final crcStatus = await vzip.verifyRangeCrc32(
+                  partStart,
+                  partEnd,
+                  pool: _pool(),
+                );
+                if (crcStatus != VirtualZipSourceStatus.ok) {
+                  failure ??= crcStatus == VirtualZipSourceStatus.missing
+                      ? _sourceMissing
+                      : _sourceChanged;
+                  break;
+                }
+              }
             }
             final f = (raf != null || vzipReader != null)
                 ? await putPartDirect(n, raf: raf, vzipReader: vzipReader)
@@ -2259,6 +2279,7 @@ class OdinRepositoryImpl implements OdinRepository {
     var completedCt = bitmap.completedCtBytes;
     var bitmapDirty = false;
     var bitmapSaving = Future<void>.value();
+    final activePartFiles = <RandomAccessFile>{};
 
     void emitProgress({bool force = false}) {
       if (onProgress == null) return;
@@ -2278,9 +2299,21 @@ class OdinRepositoryImpl implements OdinRepository {
       if (!bitmapDirty) return bitmapSaving;
       bitmapDirty = false;
       final snapshot = bitmap.encode();
+      final handles = List<RandomAccessFile>.of(activePartFiles);
       bitmapSaving = bitmapSaving
           .catchError((_) {})
-          .then((_) => _writeFileAtomic(mapFile, snapshot))
+          .then((_) async {
+            // Flush plaintext handles before persisting the map so a power
+            // loss cannot leave map bits claiming unflushed sparse holes.
+            for (final handle in handles) {
+              try {
+                await handle.flush();
+              } on Object {
+                // Handle may already be closing.
+              }
+            }
+            await _writeFileAtomic(mapFile, snapshot);
+          })
           .catchError((_) {});
       return bitmapSaving;
     }
@@ -2408,6 +2441,7 @@ class OdinRepositoryImpl implements OdinRepository {
       RandomAccessFile? out;
       try {
         out = await partFile.open(mode: FileMode.append);
+        activePartFiles.add(out);
         await _streamRangeToFile(
           keys: keys,
           keyBytes: keyBytes,
@@ -2447,7 +2481,15 @@ class OdinRepositoryImpl implements OdinRepository {
           if (!inner.isCancelled) inner.cancel();
         }
       } finally {
-        await out?.close().catchError((_) {});
+        if (out != null) {
+          activePartFiles.remove(out);
+          try {
+            await out.flush();
+          } on Object {
+            // Ignore flush error on teardown.
+          }
+          await out.close().catchError((_) {});
+        }
         if (streamDone) {
           payload.onDone();
         } else {
@@ -2471,6 +2513,19 @@ class OdinRepositoryImpl implements OdinRepository {
       await bitmapSaving.catchError((_) {});
     }
 
+    Future<void> resetSparsePartBeforeSingleFallback() async {
+      // Truncate the sparse parallel .odin-part file BEFORE removing the map so
+      // a crash in between can never let prefix resume trust sparse holes.
+      final handle = await partFile.open(mode: FileMode.writeOnly);
+      try {
+        await handle.truncate(0);
+        await handle.flush();
+      } finally {
+        await handle.close();
+      }
+      await _deleteMapFiles(mapFile);
+    }
+
     // If the server ignored Range and returned 200, reuse that stream directly!
     if (fallback200Stream != null) {
       if (cancelToken?.isCancelled ?? false) {
@@ -2481,7 +2536,7 @@ class OdinRepositoryImpl implements OdinRepository {
         }
         return _cancelled;
       }
-      await _deleteMapFiles(mapFile);
+      await resetSparsePartBeforeSingleFallback();
       return _consumeSingleStream(
         keys,
         info,
@@ -2501,7 +2556,7 @@ class OdinRepositoryImpl implements OdinRepository {
         }
         return _cancelled;
       }
-      await _deleteMapFiles(mapFile);
+      await resetSparsePartBeforeSingleFallback();
       return _receiveSingleStream(
         id,
         keys,
