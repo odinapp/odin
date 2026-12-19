@@ -1706,6 +1706,23 @@ class OdinRepositoryImpl implements OdinRepository {
     return Success((keys, info));
   }
 
+  /// A payload 404 just after /info found the file is usually KV catching up
+  /// at this location, so the download retries it for up to 90 s. When /info
+  /// now says 404 as well, the file was deleted or has expired: retrying would
+  /// only hold the download at "Starting" for those 90 s.
+  Future<bool> _isGone(String id, CancelToken? cancelToken) async {
+    try {
+      final r = await _dio.get<dynamic>(
+        OdinEndPoint.info(id),
+        options: Options(responseType: ResponseType.plain),
+        cancelToken: cancelToken,
+      );
+      return r.statusCode == 404;
+    } on Object {
+      return false;
+    }
+  }
+
   Future<_PayloadStream> _openPayloadStream(
     String id, {
     int? rangeStart,
@@ -2071,9 +2088,10 @@ class OdinRepositoryImpl implements OdinRepository {
     required CancelToken? cancelToken,
   }) async {
     var effectiveStart = startChunk;
-    final deadline = DateTime.now().add(_completeRetryWindow);
+    var deadline = DateTime.now().add(_completeRetryWindow);
     var wait = _completeRetryInitialWait;
     var retriedFull = false;
+    var checkedGone = false;
     late _PayloadStream payload;
     while (true) {
       if (cancelToken?.isCancelled ?? false) return _cancelled;
@@ -2110,6 +2128,10 @@ class OdinRepositoryImpl implements OdinRepository {
         retriedFull = true;
         effectiveStart = 0;
         continue;
+      }
+      if (resp.statusCode == 404 && !checkedGone) {
+        checkedGone = true;
+        if (await _isGone(id, cancelToken)) deadline = DateTime.now();
       }
       if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
         await _discardPayload(resp);
@@ -2355,8 +2377,9 @@ class OdinRepositoryImpl implements OdinRepository {
           : endChunk * chunkCt - 1;
       final expectedRange = 'bytes $startByte-$endByte/${info.ctSize}';
 
-      final deadline = DateTime.now().add(_completeRetryWindow);
+      var deadline = DateTime.now().add(_completeRetryWindow);
       var wait = _completeRetryInitialWait;
+      var checkedGone = false;
       _PayloadStream? payload;
       while (true) {
         if (workerCancel.isCancelled ||
@@ -2405,6 +2428,10 @@ class OdinRepositoryImpl implements OdinRepository {
             if (!inner.isCancelled) inner.cancel('fallback_416');
           }
           return;
+        }
+        if (resp.statusCode == 404 && !checkedGone) {
+          checkedGone = true;
+          if (await _isGone(id, workerCancel)) deadline = DateTime.now();
         }
         if (resp.statusCode == 404 && DateTime.now().isBefore(deadline)) {
           await _discardPayload(resp);

@@ -1433,6 +1433,30 @@ void main() {
       },
     );
 
+    for (final (label, size) in [
+      ('single stream', 1024),
+      ('parallel', 17 * mib),
+    ]) {
+      test(
+        'a file deleted after the preview fails fast with notFound ($label)',
+        () async {
+          final up = await upload([
+            (await writeFile('gone-$size.bin', bytes(size))).path,
+          ]);
+          // The receive page shows the file first, which caches /info.
+          ok(await repo.fetchInfo(up.code));
+          worker.records.remove(up.code.id);
+
+          final clock = Stopwatch()..start();
+          final f = err(await repo.download(up.code, outDir('gone-$size')));
+          expect(f.reason, OdinFailureReason.notFound);
+          // Not the 90 s window that a fresh upload's 404 gets.
+          expect(clock.elapsed, lessThan(const Duration(seconds: 5)));
+        },
+        timeout: const Timeout(Duration(seconds: 30)),
+      );
+    }
+
     test('download retries 404 on /payload after /info succeeded', () async {
       final fastRepo = OdinRepositoryImpl(
         config: testConfig(),

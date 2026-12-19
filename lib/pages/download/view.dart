@@ -58,7 +58,8 @@ String downloadFailureMessage(core.OdinFailure? failure, {int? neededBytes}) {
     core.OdinFailureReason.corrupted =>
       'The file failed its integrity check, so nothing was saved.',
     core.OdinFailureReason.notFound =>
-      'This file is no longer available. It may have expired.',
+      'This file is no longer available. It may have expired, or the sender '
+          'deleted it.',
     core.OdinFailureReason.rateLimited =>
       'Too many requests from this network. Wait a minute, then resume. '
           'Your progress is saved.',
