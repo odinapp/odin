@@ -135,9 +135,11 @@ class OdinRepositoryImpl implements OdinRepository {
     Duration completeRetryWindow = _defaultCompleteRetryWindow,
     Duration completeRetryInitialWait = const Duration(seconds: 1),
     Duration stallTimeout = const Duration(seconds: 60),
+    Duration parallelMapFlushInterval = const Duration(seconds: 2),
     Future<void> Function(Duration delay)? sleep,
   }) : _config = config,
        _stallTimeout = stallTimeout,
+       _parallelMapFlushInterval = parallelMapFlushInterval,
        _sleep = sleep ?? Future<void>.delayed,
        _ownsDio = dio == null,
        _completeRetryWindow = completeRetryWindow,
@@ -167,6 +169,10 @@ class OdinRepositoryImpl implements OdinRepository {
   /// How long a transfer may go without progress before it fails (and can be
   /// resumed). Without it a half-open connection hangs forever.
   final Duration _stallTimeout;
+
+  /// How often parallel range downloads flush written chunks and snapshot the
+  /// `.odin-part.map` bitmap to disk.
+  final Duration _parallelMapFlushInterval;
 
   /// Waits between retries. Tests pass a fake so nothing really sleeps.
   final Future<void> Function(Duration delay) _sleep;
@@ -2279,7 +2285,6 @@ class OdinRepositoryImpl implements OdinRepository {
     var completedCt = bitmap.completedCtBytes;
     var bitmapDirty = false;
     var bitmapSaving = Future<void>.value();
-    final activePartFiles = <RandomAccessFile>{};
 
     void emitProgress({bool force = false}) {
       if (onProgress == null) return;
@@ -2295,30 +2300,20 @@ class OdinRepositoryImpl implements OdinRepository {
       onProgress(clamped, info.ctSize);
     }
 
+    // Only chunks already flushed by their owning writer are marked in bitmap,
+    // so flushing the map never touches another worker's RandomAccessFile.
     Future<void> flushBitmap() {
       if (!bitmapDirty) return bitmapSaving;
       bitmapDirty = false;
       final snapshot = bitmap.encode();
-      final handles = List<RandomAccessFile>.of(activePartFiles);
       bitmapSaving = bitmapSaving
           .catchError((_) {})
-          .then((_) async {
-            // Flush plaintext handles before persisting the map so a power
-            // loss cannot leave map bits claiming unflushed sparse holes.
-            for (final handle in handles) {
-              try {
-                await handle.flush();
-              } on Object {
-                // Handle may already be closing.
-              }
-            }
-            await _writeFileAtomic(mapFile, snapshot);
-          })
+          .then((_) => _writeFileAtomic(mapFile, snapshot))
           .catchError((_) {});
       return bitmapSaving;
     }
 
-    final flushTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+    final flushTimer = Timer.periodic(_parallelMapFlushInterval, (_) {
       if (bitmapDirty) unawaited(flushBitmap());
     });
 
@@ -2441,7 +2436,6 @@ class OdinRepositoryImpl implements OdinRepository {
       RandomAccessFile? out;
       try {
         out = await partFile.open(mode: FileMode.append);
-        activePartFiles.add(out);
         await _streamRangeToFile(
           keys: keys,
           keyBytes: keyBytes,
@@ -2454,16 +2448,20 @@ class OdinRepositoryImpl implements OdinRepository {
           usePool: true,
           maxInFlight: 2,
           cancelToken: workerCancel,
-          onChunkWritten: (chunkIdx, chunkBytes) {
-            if (bitmap.markDone(chunkIdx)) {
-              completedCt += chunkBytes;
-              bitmapDirty = true;
-            }
+          flushInterval: _parallelMapFlushInterval,
+          onChunkWritten: (_, chunkBytes) {
+            completedCt += chunkBytes;
             emitProgress();
+          },
+          onChunksFlushed: (flushedChunks) {
+            for (final chunkIdx in flushedChunks) {
+              if (bitmap.markDone(chunkIdx)) {
+                bitmapDirty = true;
+              }
+            }
           },
         );
         streamDone = true;
-        await out.flush();
       } on _TruncatedStreamException {
         failure ??= const OdinFailure(
           OdinFailureReason.unknown,
@@ -2482,12 +2480,6 @@ class OdinRepositoryImpl implements OdinRepository {
         }
       } finally {
         if (out != null) {
-          activePartFiles.remove(out);
-          try {
-            await out.flush();
-          } on Object {
-            // Ignore flush error on teardown.
-          }
           await out.close().catchError((_) {});
         }
         if (streamDone) {
@@ -2626,8 +2618,10 @@ class OdinRepositoryImpl implements OdinRepository {
     required bool usePool,
     required int maxInFlight,
     required CancelToken? cancelToken,
+    Duration flushInterval = const Duration(seconds: 2),
     void Function(int firstTotalBytes)? onFirstBytes,
     required void Function(int chunkIndex, int chunkCtBytes) onChunkWritten,
+    void Function(List<int> flushedChunks)? onChunksFlushed,
   }) async {
     if (plainSize < 0 || ctSize != ctLen(plainSize)) {
       throw const V3AuthException(
@@ -2743,6 +2737,18 @@ class OdinRepositoryImpl implements OdinRepository {
     }
 
     Future<void> writer() async {
+      final unflushed = <int>[];
+      final flushClock = Stopwatch()..start();
+
+      Future<void> flushPending() async {
+        if (unflushed.isEmpty) return;
+        await out.flush();
+        final flushed = List<int>.of(unflushed);
+        unflushed.clear();
+        flushClock.reset();
+        onChunksFlushed?.call(flushed);
+      }
+
       try {
         while (true) {
           if (authError != null ||
@@ -2779,6 +2785,19 @@ class OdinRepositoryImpl implements OdinRepository {
           await out.setPosition(chunkIdx * chunkPt);
           await out.writeFrom(plain!);
           onChunkWritten(chunkIdx, chunkCtLen);
+          if (onChunksFlushed != null) {
+            unflushed.add(chunkIdx);
+            if (unflushed.length >= partChunks ||
+                flushClock.elapsed >= flushInterval) {
+              await flushPending();
+            }
+          }
+        }
+        if (onChunksFlushed != null &&
+            unflushed.isNotEmpty &&
+            authError == null &&
+            writeError == null) {
+          await flushPending();
         }
       } on Object catch (e) {
         writeError ??= e;

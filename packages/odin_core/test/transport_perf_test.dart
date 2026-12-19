@@ -796,6 +796,33 @@ void main() {
         );
       },
     );
+
+    test(
+      'parallel download spanning multiple periodic map flushes does not race RandomAccessFile',
+      () async {
+        final content = _patternBytes(20 * _mib + 512, 41);
+        final src = await writeFile('slow_parallel.bin', content);
+        final job = _ok(await repo.prepareUpload([src.path]));
+        final up = _ok(await repo.runUpload(job));
+
+        // Throttle payload chunks and fire flushTimer every 40 ms so multiple
+        // periodic map snapshots and per-writer flushes overlap with active writes.
+        worker.payloadChunkDelay = const Duration(milliseconds: 2);
+        final slowRepo = OdinRepositoryImpl(
+          config: configFor(worker.baseUri),
+          parallelMapFlushInterval: const Duration(milliseconds: 40),
+          sleep: (d) async => sleeps.add(d),
+        );
+        addTearDown(slowRepo.close);
+
+        final save = outDir('slow_parallel');
+        final down = _ok(await slowRepo.download(up.code, save));
+        expect(File(down.path).readAsBytesSync(), equals(content));
+        expect(Directory(save).listSync().map((e) => p.basename(e.path)), [
+          'slow_parallel.bin',
+        ]);
+      },
+    );
   });
 }
 
