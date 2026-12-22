@@ -52,6 +52,16 @@ void main() {
         reason: name,
       );
     }
+    // JetBrains Mono ships in two weights only.
+    for (final m in RegExp(
+      r'GoogleFonts\.jetBrainsMono\([^;]*?FontWeight\.(w\d00)',
+    ).allMatches(source)) {
+      expect(
+        ['w400', 'w700'],
+        contains(m[1]),
+        reason: 'JetBrains Mono ${m[1]}',
+      );
+    }
     expect(source, isNot(contains('FontWeight.bold')));
   });
 }
