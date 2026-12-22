@@ -68,7 +68,7 @@ cmp "$T/in.bin" "$T/out/in.bin" && echo ROUNDTRIP_OK
 ```
 
 `up.json` also has `code` (the typed `<ID>-SSSS-...` form): download it the same way to test typed codes.
-For multi-part uploads use a file above 8,388,736 bytes (one part); for the free-tier cap, above 100 MiB.
+For multi-part uploads use a file above 8,388,736 bytes (one part); for the free-tier cap, above 1 GiB.
 
 ## 4. iOS simulator
 

@@ -50,23 +50,21 @@ class SupportLink extends StatelessWidget {
   }
 }
 
-/// File lists the user already cleared at Home's size check (bought Pro or
-/// chose "Send anyway"), so the upload page doesn't show the paywall again.
-final sizeCleared = Expando<bool>();
-
-/// Total byte size already measured for a picked/shared [List<File>], so Home,
-/// UploadPage and OdinNotifier do not re-stat the same files repeatedly.
+/// Total byte size already measured for a [List<File>], so UploadPage and
+/// OdinNotifier do not stat the same files twice.
 final knownUploadBytes = Expando<int>();
 
 /// Shows the Odin Pro paywall. True when the user has Pro afterwards, or when
 /// plans can't load and the user chose to send anyway (the server decides).
 ///
-/// [neededBytes] is the size of the files that need Pro: it adds the reason
-/// to the top of the sheet and turns on "Send anyway" when plans can't load.
+/// The sheet opens with what the user was doing: [neededBytes] is the size of
+/// files that need Pro (it also turns on "Send anyway" when plans can't load),
+/// [days] a link duration that does.
 Future<bool> showPaywall(
   BuildContext context, {
   BillingService? billing,
   int? neededBytes,
+  int? days,
 }) async {
   final service = billing ?? locator<BillingService>();
   final color = OColor.withContext(context);
@@ -83,16 +81,23 @@ Future<bool> showPaywall(
       borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
     ),
     clipBehavior: Clip.antiAlias,
-    builder: (_) => PaywallSheet(billing: service, neededBytes: neededBytes),
+    builder: (_) =>
+        PaywallSheet(billing: service, neededBytes: neededBytes, days: days),
   );
   return service.tier.isPaid || sendAnyway == true;
 }
 
 class PaywallSheet extends StatefulWidget {
-  const PaywallSheet({super.key, required this.billing, this.neededBytes});
+  const PaywallSheet({
+    super.key,
+    required this.billing,
+    this.neededBytes,
+    this.days,
+  });
 
   final BillingService billing;
   final int? neededBytes;
+  final int? days;
 
   @override
   State<PaywallSheet> createState() => _PaywallSheetState();
@@ -127,8 +132,7 @@ class _PaywallSheetState extends State<PaywallSheet> {
     setState(() {
       _plans = plans;
       _loadFailed = plans.isEmpty;
-      _selected =
-          plans.where((p) => p.isMonthly).firstOrNull ?? plans.firstOrNull;
+      _selected = plans.firstOrNull;
     });
   }
 
@@ -147,38 +151,49 @@ class _PaywallSheetState extends State<PaywallSheet> {
     });
   }
 
-  /// Monthly is "Best value" only when a week of it costs less than weekly.
-  bool _monthlyIsBestValue(List<ProPlan> plans) {
-    final week = plans.where((p) => !p.isMonthly).firstOrNull;
-    final month = plans.where((p) => p.isMonthly).firstOrNull;
-    return week != null &&
-        month != null &&
-        month.pricePerWeek < week.pricePerWeek;
-  }
+  /// A trial only for someone who pays for nothing yet.
+  int? _trialDays(ProPlan plan) =>
+      widget.billing.tier.isPaid ? null : plan.trialDays;
 
   String _subscribeLabel(ProPlan plan) {
-    final current = widget.billing.tier;
-    if (plan.tier == current) return 'Your plan';
-    final verb = current.isPaid
-        ? 'Switch to ${plan.isMonthly ? 'monthly' : 'weekly'}'
-        : 'Subscribe';
-    return '$verb · ${plan.priceString} ${plan.periodLabel}';
+    if (widget.billing.isCurrentPlan(plan)) return 'Your plan';
+    if (widget.billing.tier.isPaid) {
+      return 'Switch to ${plan.name.toLowerCase()} · ${plan.priceString} '
+          '${plan.periodLabel}';
+    }
+    final trial = _trialDays(plan);
+    if (trial != null) return 'Try $trial days free';
+    return 'Subscribe · ${plan.priceString} ${plan.periodLabel}';
+  }
+
+  /// What happens to the user's money, next to the button.
+  String _terms(ProPlan? plan) {
+    final trial = plan == null ? null : _trialDays(plan);
+    if (trial != null) {
+      return 'Free for $trial days, then ${plan!.priceString} '
+          '${plan.periodLabel}. Cancel before the trial ends and pay nothing.';
+    }
+    return "Cancel any time. Links you've already sent keep working until "
+        'they expire.';
   }
 
   String get _reason {
     final needed = widget.neededBytes;
-    if (needed == null) return 'Send bigger files and keep links longer.';
-    final size = formatBytes(needed, needed >= 1024 * 1024 * 1024 ? 1 : 0);
-    return 'Your files are $size. Free sends up to '
-        '${SharingPolicy.free.maxLabel}. Odin Pro sends up to '
-        '${SharingPolicy.month.maxLabel}.';
+    if (needed != null) {
+      final size = formatBytes(needed, needed >= 1024 * 1024 * 1024 ? 1 : 0);
+      return 'Your files are $size. Free sends up to '
+          '${SharingPolicy.free.maxLabel}. Odin Pro sends up to '
+          '${SharingPolicy.month.maxLabel}.';
+    }
+    final days = widget.days;
+    if (days != null) return 'Keep this link for $days days.';
+    return 'Send bigger files and keep links longer.';
   }
 
   @override
   Widget build(BuildContext context) {
     final color = OColor.withContext(context);
     final plans = _plans;
-    final current = widget.billing.tier;
     final Widget body;
     if (_success) {
       body = _SuccessBody(color: color);
@@ -196,8 +211,13 @@ class _PaywallSheetState extends State<PaywallSheet> {
             : () => Navigator.of(context).pop(true),
       );
     } else {
-      final bestValue = _monthlyIsBestValue(plans);
+      final saving = yearlySavingPercent(
+        plans.where((p) => p.isYearly).firstOrNull,
+        plans.where((p) => p.isMonthly).firstOrNull,
+      );
       final selected = _selected;
+      final isCurrent =
+          selected != null && widget.billing.isCurrentPlan(selected);
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -206,10 +226,11 @@ class _PaywallSheetState extends State<PaywallSheet> {
               color: color,
               plan: plan,
               selected: identical(plan, selected),
-              badge: plan.tier == current
+              trialDays: _trialDays(plan),
+              badge: widget.billing.isCurrentPlan(plan)
                   ? 'Your plan'
-                  : plan.isMonthly && bestValue
-                  ? 'Best value'
+                  : plan.isYearly && saving != null
+                  ? 'Save $saving%'
                   : null,
               onTap: _busy ? null : () => setState(() => _selected = plan),
             ),
@@ -219,7 +240,7 @@ class _PaywallSheetState extends State<PaywallSheet> {
           SizedBox(
             height: 52,
             child: ElevatedButton(
-              onPressed: _busy || selected == null || selected.tier == current
+              onPressed: _busy || selected == null || isCurrent
                   ? null
                   : () => _run(() => widget.billing.purchase(selected)),
               style: ElevatedButton.styleFrom(
@@ -254,8 +275,7 @@ class _PaywallSheetState extends State<PaywallSheet> {
           ),
           const SizedBox(height: 10),
           Text(
-            "Cancel any time. Links you've already sent keep working until "
-            'they expire.',
+            _terms(selected),
             textAlign: TextAlign.center,
             style: GoogleFonts.inter(
               color: color.secondaryOnBackground,
@@ -334,10 +354,10 @@ class _PaywallSheetState extends State<PaywallSheet> {
                   ),
                 ),
                 const SizedBox(height: 16),
-                for (final benefit in const [
-                  'Send files up to 5 GB',
-                  'Links that last up to 30 days',
-                  'End-to-end encrypted, like always',
+                for (final benefit in [
+                  'Links that last 7 or 30 days',
+                  'Files up to ${SharingPolicy.month.maxLabel}',
+                  'Keeps an open-source app free of ads',
                 ])
                   Padding(
                     padding: const EdgeInsets.only(bottom: 10),
@@ -405,6 +425,7 @@ class _PlanTile extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.badge,
+    this.trialDays,
   });
 
   final OColor color;
@@ -412,16 +433,28 @@ class _PlanTile extends StatelessWidget {
   final bool selected;
   final VoidCallback? onTap;
   final String? badge;
+  final int? trialDays;
+
+  /// "7 days free, then billed yearly. $2.50 a month".
+  String get _detail {
+    final trial = trialDays;
+    final month = plan.perMonthString;
+    return [
+      if (trial != null) '$trial days free, then billed yearly.',
+      if (trial == null && plan.isYearly) 'Billed once a year.',
+      if (month != null) 'Works out at $month a month.',
+      if (!plan.isYearly) 'Billed every ${plan.isMonthly ? 'month' : 'week'}.',
+    ].join(' ');
+  }
 
   @override
   Widget build(BuildContext context) {
-    final name = plan.isMonthly ? 'Monthly' : 'Weekly';
     return Semantics(
       selected: selected,
       inMutuallyExclusiveGroup: true,
       label:
-          '$name, ${plan.priceString} ${plan.periodLabel}'
-          '${badge == null ? '' : ', $badge'}',
+          '${plan.name}, ${plan.priceString} ${plan.periodLabel}'
+          '${badge == null ? '' : ', $badge'}. $_detail',
       onTap: onTap,
       excludeSemantics: true,
       button: true,
@@ -459,7 +492,7 @@ class _PlanTile extends StatelessWidget {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text(
-                            name,
+                            plan.name,
                             style: GoogleFonts.inter(
                               color: color.secondary,
                               fontSize: 16,
@@ -489,9 +522,7 @@ class _PlanTile extends StatelessWidget {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        plan.isMonthly
-                            ? 'Links up to 30 days'
-                            : 'Links up to 7 days',
+                        _detail,
                         style: GoogleFonts.inter(
                           color: color.secondaryOnBackground,
                           fontSize: 13,

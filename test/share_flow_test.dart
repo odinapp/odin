@@ -9,7 +9,6 @@ import 'package:odin/services/locator.dart';
 import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
-import 'package:qr_flutter/qr_flutter.dart';
 
 void main() {
   test('too many files shows the zip advice', () {
@@ -46,9 +45,9 @@ void main() {
     const link = 'https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV';
     expect(find.text('Share link'), findsOneWidget);
     expect(find.text('K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV'), findsOneWidget);
-    expect(find.byType(QrImageView), findsOneWidget);
+    expect(find.text('QR code'), findsOneWidget);
     expect(
-      find.textContaining('Only people you send this to can open it'),
+      find.textContaining('Anyone with the link or the words can open it'),
       findsOneWidget,
     );
 

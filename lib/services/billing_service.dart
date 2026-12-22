@@ -14,11 +14,28 @@ final class ProPlan {
     required this.tier,
     required this.priceString,
     required this.price,
+    this.isYearly = false,
+    this.perMonthString,
+    this.trialDays,
+    this.productId,
     this.package,
   });
 
-  /// [SharingPolicy.week] or [SharingPolicy.month].
+  /// [SharingPolicy.week] or [SharingPolicy.month]. The yearly plan gives the
+  /// same limits as the monthly one.
   final SharingTier tier;
+
+  /// Billed once a year instead of once a month.
+  final bool isYearly;
+
+  /// A yearly price spread over 12 months, like "$2.50". Null when unknown.
+  final String? perMonthString;
+
+  /// Length of the free trial this user can still get. Null: none.
+  final int? trialDays;
+
+  /// The store's product id, like "odin_pro_monthly" (Google adds ":p1m").
+  final String? productId;
 
   /// The store's localized price, like "$4.99".
   final String priceString;
@@ -27,12 +44,30 @@ final class ProPlan {
   /// The RevenueCat `Package` behind this plan. Null in tests.
   final Object? package;
 
-  bool get isMonthly => tier == SharingPolicy.month;
-  String get periodLabel => isMonthly ? 'per month' : 'per week';
-
-  /// What one week of access costs, to compare plans.
-  double get pricePerWeek => isMonthly ? price * 12 / 52 : price;
+  bool get isMonthly => tier == SharingPolicy.month && !isYearly;
+  String get name => isYearly
+      ? 'Yearly'
+      : isMonthly
+      ? 'Monthly'
+      : 'Weekly';
+  String get periodLabel => isYearly
+      ? 'per year'
+      : isMonthly
+      ? 'per month'
+      : 'per week';
 }
+
+/// Whole percent a year on [yearly] saves over 12 months of [monthly]. Null
+/// when it saves nothing worth saying.
+int? yearlySavingPercent(ProPlan? yearly, ProPlan? monthly) {
+  if (yearly == null || monthly == null || monthly.price <= 0) return null;
+  final saving = ((1 - yearly.price / (monthly.price * 12)) * 100).floor();
+  return saving >= 5 ? saving : null;
+}
+
+/// Google adds the base plan ("odin_pro_monthly:p1m") in some places and
+/// leaves it out in others.
+String _baseProductId(String id) => id.split(':').first;
 
 enum BillingStatus { done, cancelled, failed }
 
@@ -68,15 +103,30 @@ abstract class BillingService {
   ValueListenable<int?> get preferredExpiryDays => _preferredExpiry;
 
   /// Days a new upload lasts: the user's default, clamped to their tier. With
-  /// no choice yet it is 24 hours for everyone, Pro included.
-  int get defaultExpiryDays =>
-      SharingPolicy.clampExpiry(_preferredExpiry.value ?? 1, _tier.value);
+  /// no choice yet it is 24 hours on free and 7 days on Pro.
+  int get defaultExpiryDays => SharingPolicy.clampExpiry(
+    _preferredExpiry.value ?? (tier.isPaid ? 7 : 1),
+    tier,
+  );
 
   /// False: no paywall, no Pro screen (desktop and web).
   bool get isAvailable;
 
   /// The RevenueCat app user id (anonymous). Null until configured.
   String? get appUserId;
+
+  /// The store product behind [tier]. Null for free or when unknown.
+  String? get activeProductId => null;
+
+  /// Whether [plan] is what the user pays for now. Monthly and yearly share a
+  /// tier, so the product id decides when it is known.
+  bool isCurrentPlan(ProPlan plan) {
+    if (plan.tier != tier) return false;
+    final active = activeProductId;
+    final id = plan.productId;
+    if (active == null || id == null) return !plan.isYearly;
+    return _baseProductId(active) == _baseProductId(id);
+  }
 
   /// False while the store hasn't confirmed [tier] (offline at launch). Then
   /// uploads send [appUserId] so the server can check the plan itself.
@@ -89,8 +139,8 @@ abstract class BillingService {
   /// more than once; it never throws.
   Future<void> configure();
 
-  /// The `default` offering's weekly and monthly plans. Throws or returns an
-  /// empty list when the store can't be reached.
+  /// The `default` offering's yearly and monthly plans, best value first.
+  /// Throws or returns an empty list when the store can't be reached.
   Future<List<ProPlan>> offerings();
 
   /// A cancelled purchase comes back as [BillingResult.cancelled], quietly.
@@ -168,6 +218,9 @@ class RevenueCatBillingService extends BillingService {
   bool get tierConfirmed => _tierConfirmed;
 
   @override
+  String? get activeProductId => _activeProductId;
+
+  @override
   bool get isAvailable => true;
 
   @override
@@ -219,29 +272,71 @@ class RevenueCatBillingService extends BillingService {
     final offerings = await Purchases.getOfferings();
     final offering = offerings.getOffering('default') ?? offerings.current;
     if (offering == null) return const [];
+    final annual = offering.annual;
+    final trialDays = annual == null
+        ? null
+        : await _trialDays(annual.storeProduct);
     return [
-      for (final (package, tier) in [
-        (offering.weekly, SharingPolicy.week),
-        (offering.monthly, SharingPolicy.month),
-      ])
+      for (final package in [annual, offering.monthly])
         if (package != null)
           ProPlan(
-            tier: tier,
+            tier: SharingPolicy.month,
+            isYearly: package == annual,
             priceString: package.storeProduct.priceString,
             price: package.storeProduct.price,
+            perMonthString: package == annual
+                ? package.storeProduct.pricePerMonthString
+                : null,
+            trialDays: package == annual ? trialDays : null,
+            productId: package.storeProduct.identifier,
             package: package,
           ),
     ];
   }
+
+  /// The free trial this user can still get, in days. Null when there is none
+  /// or the store can't say: never promise a trial that isn't given.
+  static Future<int?> _trialDays(StoreProduct product) async {
+    // Google only returns the offers this user can get.
+    final phase = product.defaultOption?.freePhase?.billingPeriod;
+    if (phase != null) return periodDays(phase.unit, phase.value);
+    final intro = product.introductoryPrice;
+    if (!Platform.isIOS || intro == null || intro.price != 0) return null;
+    try {
+      final id = product.identifier;
+      final status = (await Purchases.checkTrialOrIntroductoryPriceEligibility([
+        id,
+      ]))[id]?.status;
+      if (status != IntroEligibilityStatus.introEligibilityStatusEligible) {
+        return null;
+      }
+      return periodDays(
+        intro.periodUnit,
+        intro.periodNumberOfUnits * intro.cycles,
+      );
+    } on Object catch (e) {
+      logger.d('[billing] trial check failed: $e');
+      return null;
+    }
+  }
+
+  @visibleForTesting
+  static int? periodDays(PeriodUnit unit, int count) => switch (unit) {
+    PeriodUnit.day => count,
+    PeriodUnit.week => count * 7,
+    PeriodUnit.month => count * 30,
+    PeriodUnit.year => count * 365,
+    _ => null,
+  };
 
   @override
   Future<BillingResult> purchase(ProPlan plan) async {
     try {
       await _ready();
       // Google Play only replaces a subscription the purchase names; without
-      // this, weekly keeps billing next to the new monthly. iOS ignores it:
+      // this, the old plan keeps billing next to the new one. iOS ignores it:
       // the subscription group does the same job.
-      final replaces = plan.tier != tier ? _activeProductId : null;
+      final replaces = isCurrentPlan(plan) ? null : _activeProductId;
       final result = await Purchases.purchase(
         PurchaseParams.package(
           plan.package! as Package,

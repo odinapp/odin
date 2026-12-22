@@ -56,14 +56,14 @@ class _WindowButtonsState extends State<WindowButtons> {
               PopupMenuItem(
                 height: 32,
                 value: 1,
-                child: Text("About", style: GoogleFonts.poppins(fontSize: 12)),
+                child: Text("About", style: GoogleFonts.inter(fontSize: 12)),
               ),
               PopupMenuItem(
                 value: 2,
                 height: 32,
                 child: Text(
                   "Support us",
-                  style: GoogleFonts.poppins(fontSize: 12),
+                  style: GoogleFonts.inter(fontSize: 12),
                 ),
               ),
             ],

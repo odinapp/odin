@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:odin/amenities/app_info/amenity.dart';
 import 'package:flutter/services.dart';
+import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/pages/pro/paywall_sheet.dart' show knownUploadBytes;
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/cache_sweeper.dart';
@@ -271,6 +272,9 @@ class OdinNotifier with ChangeNotifier {
 
   /// Foreground uploads the user left with [leaveUpload], still running.
   final _leftUploads = <_ForegroundUpload>{};
+
+  /// The link duration picked for the current upload, kept for [retryUpload].
+  int? _chosenExpiryDays;
 
   /// The server id of the last failed foreground upload, for [retryUpload].
   String? _retryId;
@@ -631,7 +635,11 @@ class OdinNotifier with ChangeNotifier {
 
   /// Sends [files] from the upload page. A foreground upload already running
   /// is never stopped: it carries on in the background ([leaveUpload]).
-  Future<void> upload(List<File> files) => _uploadInForeground(files);
+  /// The link lasts [expiryDays]; null uses the user's default.
+  Future<void> upload(List<File> files, {int? expiryDays}) {
+    _chosenExpiryDays = expiryDays;
+    return _uploadInForeground(files);
+  }
 
   /// Runs an upload the upload page shows: a new one from [files], or the
   /// saved [resume] job (which already holds [files]).
@@ -711,7 +719,7 @@ class OdinNotifier with ChangeNotifier {
           ? core.Success<core.UploadJob, core.OdinFailure>(resume.job!)
           : await activeRepo.prepareUpload(
               [for (final f in files) f.path],
-              expiryDays: _billing?.defaultExpiryDays ?? 1,
+              expiryDays: _chosenExpiryDays ?? _billing?.defaultExpiryDays ?? 1,
               cancelToken: cancel,
             );
       switch (prepared) {
@@ -1450,7 +1458,7 @@ class OdinNotifier with ChangeNotifier {
         item?.job == null ||
         _deletedIds.contains(id) ||
         isDeleting(item!)) {
-      return upload(selectedFiles);
+      return upload(selectedFiles, expiryDays: _chosenExpiryDays);
     }
     _retrying = true;
     try {
@@ -1464,7 +1472,7 @@ class OdinNotifier with ChangeNotifier {
     item = _pendingById(id);
     if (item != null && _showIfFinished(item)) return;
     if (item?.job == null || _deletedIds.contains(id)) {
-      return upload(selectedFiles);
+      return upload(selectedFiles, expiryDays: _chosenExpiryDays);
     }
     return _uploadInForeground(selectedFiles, resume: item);
   }
@@ -1816,13 +1824,17 @@ class OdinNotifier with ChangeNotifier {
     notifyListeners();
   }
 
-  /// Boot-time check against `MIN_APP_VERSION`. Never blocks and never throws:
-  /// offline, a slow server or a bad value all mean "carry on".
+  /// Boot-time look at the server's config: `MIN_APP_VERSION` and the free
+  /// limit. Never blocks and never throws: offline, a slow server or a bad
+  /// value all mean "carry on".
   Future<void> checkMinVersion() async {
     try {
       final repo = await _getRepository();
       final result = await repo.getConfig();
       if (result case core.Success(:final value)) {
+        if (SharingPolicy.useServerFreeLimit(value.freeMaxBytes)) {
+          notifyListeners();
+        }
         if (core.isVersionBelow(_appVersion(), value.minAppVersion)) {
           requireUpdate();
         }

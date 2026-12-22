@@ -185,7 +185,10 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('tiger taco squad bunch latch'), findsOneWidget);
+      expect(
+        find.bySemanticsLabel('The 5 words: tiger taco squad bunch latch'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('receive screen has no overflow', (tester) async {

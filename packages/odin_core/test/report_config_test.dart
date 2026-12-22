@@ -101,6 +101,42 @@ void main() {
       expect(c.minAppVersion, '2.0.2');
     });
 
+    test('reads the free limit, and ignores a malformed one', () async {
+      for (final (tiers, want) in <(Object?, int?)>[
+        (
+          {
+            'free': {
+              'maxBytes': 1 << 30,
+              'expiryDays': [1],
+            },
+          },
+          1 << 30,
+        ),
+        (null, null),
+        ('free', null),
+        ({'free': 5}, null),
+        (
+          {
+            'free': {'maxBytes': '1 GB'},
+          },
+          null,
+        ),
+        (
+          {
+            'free': {'maxBytes': 0},
+          },
+          null,
+        ),
+      ]) {
+        worker.configTiers = tiers;
+        final c = (await repo.getConfig()).resolve(
+          (v) => v,
+          (_) => fail('fail'),
+        );
+        expect(c.freeMaxBytes, want, reason: '$tiers');
+      }
+    });
+
     test('a server error or a dead server is a failure, not a throw', () async {
       worker.forceNextStatus = 500;
       expect(fail_(await repo.getConfig()).reason, OdinFailureReason.unknown);
@@ -207,6 +243,19 @@ void main() {
         expect(worker.initCustomers, [null, r'$RCAnonymousID:abc']);
       },
     );
+
+    test('429 daily_limit has its own reason and is never retried', () async {
+      worker
+        ..forceNextStatus = 429
+        ..forceNextError = 'daily_limit'
+        ..forceNextHeaders = {'Retry-After': '40000'};
+      final j = await job();
+      final f = fail_(await repo.runUpload(j));
+      expect(f.reason, OdinFailureReason.dailyLimit);
+      expect(f.retryAfter, const Duration(seconds: 40000));
+      expect(sleeps, isEmpty);
+      expect(j.id, isNull);
+    });
 
     void billingDown() => worker
       ..forceNextStatus = 503

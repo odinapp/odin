@@ -45,7 +45,7 @@ The page is sent with `Content-Security-Policy: default-src 'none'; script-src '
 
 `ANDROID_CERT_SHA256` is a comma-separated list of 32-byte SHA-256 cert fingerprints (`AA:BB:...`, 64-char hex, or with an optional `SHA256:` prefix): the upload key and the Play App Signing key. Entries are normalized to uppercase colon-separated pairs, deduplicated, and invalid entries are dropped; `/.well-known/assetlinks.json` returns 404 when no valid fingerprints remain. Set it under `[vars]` in `wrangler.toml`, or in `.dev.vars` for `wrangler dev`.
 
-Tiers are in `src/lib/tier.ts`: `free` (100 MiB, 1 day), `week` (5 GiB, 1 or 7 days) and `month` (5 GiB, 1, 7 or 30 days).
+Tiers are in `src/lib/tier.ts`: `free` (1 GiB, 1 day), `week` (5 GiB, 1 or 7 days) and `month` (5 GiB, 1, 7 or 30 days). `FREE_MAX_BYTES` and `FREE_DAILY_BYTES` in `wrangler.toml` move the free limit and the daily allowance per network.
 
 ## Paid tiers (RevenueCat)
 

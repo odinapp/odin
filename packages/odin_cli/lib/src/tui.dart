@@ -25,6 +25,8 @@ String failureMessage(OdinFailure f) => switch (f.reason) {
     "That's over the size limit for your plan. A Pro plan raises it.",
   OdinFailureReason.updateRequired =>
     'This version of Odin is too old. Update it and try again.',
+  OdinFailureReason.dailyLimit =>
+    "This network has reached today's free limit. Try again tomorrow.",
   OdinFailureReason.rateLimited =>
     'Too many tries. Wait a minute and try again.',
   OdinFailureReason.billingUnavailable =>

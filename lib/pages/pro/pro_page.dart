@@ -30,7 +30,7 @@ class _ProPageState extends State<ProPage> {
 
   Future<void> _pickExpiry(int days) async {
     if (!_billing.tier.expiryDays.contains(days)) {
-      if (!await showPaywall(context, billing: _billing)) return;
+      if (!await showPaywall(context, billing: _billing, days: days)) return;
       if (!_billing.tier.expiryDays.contains(days)) return; // Weekly and 30.
     }
     await _billing.setDefaultExpiryDays(days);
@@ -78,6 +78,8 @@ class _ProPageState extends State<ProPage> {
     final tier = _billing.tier;
     final selectedDays = _billing.defaultExpiryDays;
     final planName = switch (tier.name) {
+      'month' when _billing.activeProductId?.contains('yearly') ?? false =>
+        'Odin Pro, yearly',
       'month' => 'Odin Pro, monthly',
       'week' => 'Odin Pro, weekly',
       _ => 'Free',
@@ -154,7 +156,7 @@ class _ProPageState extends State<ProPage> {
           ),
         ),
         const SizedBox(height: 28),
-        Text('DEFAULT LINK DURATION', style: sectionStyle),
+        Text('HOW LONG NEW LINKS LAST', style: sectionStyle),
         const SizedBox(height: 8),
         for (final days in SharingPolicy.allExpiryDays)
           _ExpiryOption(

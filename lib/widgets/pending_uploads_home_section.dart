@@ -307,7 +307,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                             Text(
                               status,
                               style: GoogleFonts.inter(
-                                color: color.primary,
+                                color: color.primaryText,
                                 fontSize: tokenSize,
                                 fontWeight: FontWeight.w600,
                               ),
@@ -450,7 +450,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              'Your uploads (${pending.pendingItems.length})',
+              'Your links (${pending.pendingItems.length})',
               style: GoogleFonts.inter(
                 color: color.secondary,
                 fontSize: titleSize,

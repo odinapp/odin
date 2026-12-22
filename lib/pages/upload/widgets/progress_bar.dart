@@ -8,13 +8,9 @@ String uploadPhaseText(UploadPhase phase) => switch (phase) {
 
 /// A bar that moves back and forth until the upload has a size to report.
 class _UploadBar extends StatelessWidget {
-  const _UploadBar({required this.color, this.waiting = false});
+  const _UploadBar({required this.color});
 
   final OColor color;
-
-  /// Before the upload starts (the size check or paywall is up): standing
-  /// still, so nothing animates behind the sheet.
-  final bool waiting;
 
   @override
   Widget build(BuildContext context) {
@@ -25,7 +21,7 @@ class _UploadBar extends StatelessWidget {
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: LinearProgressIndicator(
-        value: waiting ? 0 : (known ? notifier.progress : null),
+        value: known ? notifier.progress : null,
         minHeight: 6,
         color: color.primary,
         backgroundColor: color.secondaryOnBackground.withValues(alpha: 0.2),

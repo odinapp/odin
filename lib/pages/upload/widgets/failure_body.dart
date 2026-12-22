@@ -79,7 +79,9 @@ class _FailureActions extends StatelessWidget {
     final failure = notifier.uploadFailure;
     final canRetry = uploadCanRetry(failure);
     final offerPro =
-        failure?.reason == core.OdinFailureReason.tooLarge && _canBuyPro();
+        (failure?.reason == core.OdinFailureReason.tooLarge ||
+            failure?.reason == core.OdinFailureReason.dailyLimit) &&
+        _canBuyPro();
     final primary = canRetry || offerPro;
 
     Widget button(String label, VoidCallback onPressed, {bool main = false}) =>
@@ -109,24 +111,26 @@ class _FailureActions extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (canRetry) ...[
-          button('Try again', () {
-            // A second tap before the screen changes must not start twice.
-            if (notifier.apiStatus != ApiStatus.failed) return;
-            unawaited(notifier.retryUpload());
-          }, main: true),
-          const SizedBox(height: 12),
-        ],
         if (offerPro) ...[
           button('See Odin Pro', () async {
             final bought = await showPaywall(
               context,
-              neededBytes: notifier.selectedFilesSize,
+              neededBytes: failure?.reason == core.OdinFailureReason.tooLarge
+                  ? notifier.selectedFilesSize
+                  : null,
             );
             if (bought && notifier.apiStatus == ApiStatus.failed) {
               unawaited(notifier.retryUpload());
             }
           }, main: true),
+          const SizedBox(height: 12),
+        ],
+        if (canRetry) ...[
+          button('Try again', () {
+            // A second tap before the screen changes must not start twice.
+            if (notifier.apiStatus != ApiStatus.failed) return;
+            unawaited(notifier.retryUpload());
+          }, main: !offerPro),
           const SizedBox(height: 12),
         ],
         button('Back to home', () => _leave(context), main: !primary),
@@ -162,6 +166,9 @@ String uploadFailureTitle(core.OdinFailure? failure) {
   if (failure?.reason == core.OdinFailureReason.tooLarge) {
     return _uploadTier().isPaid ? 'Too big' : 'Too big for free';
   }
+  if (failure?.reason == core.OdinFailureReason.dailyLimit) {
+    return "Today's free limit is used up";
+  }
   return uploadCanRetry(failure) ? 'Upload stopped' : 'Upload failed';
 }
 
@@ -185,7 +192,7 @@ String uploadFailureMessage(
   final detail = failure?.message ?? '';
   return switch (failure?.reason) {
     core.OdinFailureReason.cancelled =>
-      'Upload paused. You can resume it from Your uploads.',
+      'Upload paused. You can resume it from the home screen.',
     core.OdinFailureReason.tooLarge =>
       _uploadTier().isPaid || bytes <= 0
           ? 'That is over the ${_uploadTier().maxLabel} limit. Choose fewer '
@@ -195,6 +202,9 @@ String uploadFailureMessage(
                 'Pro.',
     core.OdinFailureReason.billingUnavailable =>
       "Couldn't check your Odin Pro subscription. Try again in a moment.",
+    core.OdinFailureReason.dailyLimit =>
+      'People on this network have sent a lot today. Free sending starts '
+          'again tomorrow${_canBuyPro() ? ', or keep going with Odin Pro' : ''}.',
     core.OdinFailureReason.rateLimited =>
       'Too many uploads from this network. Wait a minute and try again.',
     core.OdinFailureReason.sourceChanged =>

@@ -5,9 +5,6 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/app.dart';
-import 'package:odin/constants/sharing_policy.dart';
-import 'package:odin/pages/home/home_page.dart';
-import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
@@ -225,10 +222,9 @@ class _CountingRepo implements core.OdinRepository {
 }
 
 class _BlockingBilling extends BillingService {
-  _BlockingBilling({this.confirmed = false, this.upgradeOnConfigure = false});
+  _BlockingBilling({this.confirmed = false});
 
   bool confirmed;
-  final bool upgradeOnConfigure;
   int configureCalls = 0;
   final configureGate = Completer<void>();
 
@@ -249,9 +245,6 @@ class _BlockingBilling extends BillingService {
     configureCalls++;
     await configureGate.future;
     confirmed = true;
-    if (upgradeOnConfigure) {
-      tier = SharingPolicy.month;
-    }
   }
 
   @override
@@ -587,113 +580,56 @@ void main() {
   });
 
   group('non-blocking RevenueCat check and stat deduplication', () {
-    testWidgets('checkSendSize allows <= 100 MiB immediately without awaiting '
-        'billing.configure()', (tester) async {
-      final billing = _BlockingBilling(confirmed: false);
-      locator.registerSingleton<BillingService>(billing);
+    testWidgets(
+      'UploadPage skips billing.configure() for a free-sized share and '
+      'reuses measured size without double-stating',
+      (tester) async {
+        tester.view.physicalSize = const Size(1170, 2532);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
 
-      late BuildContext ctx;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (c) {
-              ctx = c;
-              return const Scaffold();
-            },
+        final billing = _BlockingBilling(confirmed: false);
+        final repo = _CountingRepo();
+        final notifier = OdinNotifier(
+          repositoryFactory: (_) => repo,
+          billing: billing,
+        );
+        final router = _NoopRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+
+        locator.registerSingleton<BillingService>(billing);
+        locator.registerSingleton<OdinNotifier>(notifier);
+        locator.registerSingleton<AppRouter>(router);
+
+        final file = _CountingFile('/virtual/notes.pdf', 5 * _mib);
+        final files = <File>[file];
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(
+              theme: ThemeData.dark(),
+              home: UploadPage(uploadFiles: files),
+            ),
           ),
-        ),
-      );
+        );
+        await tester.pump();
+        await tester.tap(find.text('Send'));
+        await tester.pumpAndSettle();
 
-      final file = _CountingFile('/virtual/small.bin', 100 * _mib);
-      final files = <File>[file];
-      final ok = await checkSendSize(ctx, files);
-
-      expect(ok, isTrue);
-      expect(billing.configureCalls, 0);
-      expect(file.lengthSyncCalls, 1);
-      expect(knownUploadBytes[files], 100 * _mib);
-    });
-
-    testWidgets('checkSendSize awaits billing.configure() when > 100 MiB and '
-        'tier is not yet confirmed', (tester) async {
-      final billing = _BlockingBilling(
-        confirmed: false,
-        upgradeOnConfigure: true,
-      );
-      locator.registerSingleton<BillingService>(billing);
-
-      late BuildContext ctx;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (c) {
-              ctx = c;
-              return const Scaffold();
-            },
-          ),
-        ),
-      );
-
-      final files = <File>[_CountingFile('/virtual/big.bin', 200 * _mib)];
-      var finished = false;
-      final checkFuture = checkSendSize(ctx, files).then((ok) {
-        finished = true;
-        return ok;
-      });
-      await tester.pump();
-
-      expect(billing.configureCalls, 1);
-      expect(finished, isFalse);
-
-      billing.configureGate.complete();
-      expect(await checkFuture, isTrue);
-    });
-
-    testWidgets('UploadPage skips billing.configure() for <= 100 MiB and '
-        'reuses measured size without double-stating', (tester) async {
-      tester.view.physicalSize = const Size(1170, 2532);
-      tester.view.devicePixelRatio = 3;
-      addTearDown(tester.view.reset);
-
-      final billing = _BlockingBilling(confirmed: false);
-      final repo = _CountingRepo();
-      final notifier = OdinNotifier(
-        repositoryFactory: (_) => repo,
-        billing: billing,
-      );
-      final router = _NoopRouter();
-      addTearDown(() {
-        router.dispose();
-        notifier.dispose();
-      });
-
-      locator.registerSingleton<BillingService>(billing);
-      locator.registerSingleton<OdinNotifier>(notifier);
-      locator.registerSingleton<AppRouter>(router);
-
-      final file = _CountingFile('/virtual/photo.jpg', 5 * _mib);
-      final files = <File>[file];
-
-      await tester.pumpWidget(
-        ChangeNotifierProvider<OdinNotifier>.value(
-          value: notifier,
-          child: MaterialApp(
-            theme: ThemeData.dark(),
-            home: UploadPage(uploadFiles: files),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(billing.configureCalls, 0);
-      expect(repo.prepareCalls, 1);
-      expect(notifier.selectedFilesSize, 5 * _mib);
-      expect(
-        file.lengthCalls,
-        1,
-        reason: 'UploadPage and OdinNotifier share knownUploadBytes',
-      );
-    });
+        expect(billing.configureCalls, 0);
+        expect(repo.prepareCalls, 1);
+        expect(notifier.selectedFilesSize, 5 * _mib);
+        expect(
+          file.lengthCalls + file.lengthSyncCalls,
+          1,
+          reason: 'UploadPage and OdinNotifier share knownUploadBytes',
+        );
+      },
+    );
   });
 
   group('repository reuse', () {

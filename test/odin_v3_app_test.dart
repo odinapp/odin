@@ -317,6 +317,16 @@ class _FakeFile extends Fake implements File {
 
   @override
   Future<int> length() async => _len;
+
+  @override
+  int lengthSync() => _len;
+}
+
+/// Taps Send on "Ready to send", once the sizes are in.
+Future<void> tapSend(WidgetTester tester) async {
+  await tester.pump();
+  await tester.tap(find.text('Send'));
+  await tester.pump();
 }
 
 void main() {
@@ -672,7 +682,7 @@ void main() {
         );
         expect(
           uploadFailureMessage(notifier.uploadFailure),
-          'Upload paused. You can resume it from Your uploads.',
+          'Upload paused. You can resume it from the home screen.',
         );
         expect(
           uploadFailureMessage(notifier.uploadFailure),
@@ -1519,16 +1529,30 @@ void main() {
     test('SharingPolicy tiers match odin-worker tier definitions', () {
       const mib = 1024 * 1024;
       const gib = 1024 * mib;
-      expect(
-        SharingPolicy.tiers.keys,
-        unorderedEquals(['free', 'week', 'month']),
-      );
-      expect(SharingPolicy.free.maxBytes, 100 * mib);
+      expect(SharingPolicy.free.maxBytes, gib);
       expect(SharingPolicy.free.expiryDays, [1]);
       expect(SharingPolicy.week.maxBytes, 5 * gib);
       expect(SharingPolicy.week.expiryDays, [1, 7]);
       expect(SharingPolicy.month.maxBytes, 5 * gib);
       expect(SharingPolicy.month.expiryDays, [1, 7, 30]);
+      expect(SharingPolicy.month.maxLabel, '5 GB');
+    });
+
+    test('the server can move the free limit, within reason', () {
+      addTearDown(() => SharingPolicy.useServerFreeLimit(null));
+      const mib = 1024 * 1024;
+      expect(SharingPolicy.useServerFreeLimit(500 * mib), isTrue);
+      expect(SharingPolicy.free.maxBytes, 500 * mib);
+      expect(SharingPolicy.free.maxLabel, '500 MB');
+      expect(SharingPolicy.useServerFreeLimit(500 * mib), isFalse);
+      expect(SharingPolicy.useServerFreeLimit(1536 * mib), isTrue);
+      expect(SharingPolicy.free.maxLabel, '1.5 GB');
+      expect(SharingPolicy.month.maxBytes, 5 * 1024 * mib);
+      // Missing or absurd values fall back to the built-in limit.
+      for (final bad in [null, 0, -1, 9000 * 1024 * mib]) {
+        SharingPolicy.useServerFreeLimit(bad);
+        expect(SharingPolicy.free.maxLabel, '1 GB', reason: '$bad');
+      }
     });
 
     test('fileInfoSummary and downloadedFiles handle edge cases safely', () {
@@ -1608,6 +1632,7 @@ void main() {
           ),
         ),
       );
+      await tapSend(tester);
       await tester.pumpAndSettle();
 
       // An unknown failure can be retried, so it reads "stopped".
@@ -1662,6 +1687,7 @@ void main() {
             ),
           ),
         );
+        await tapSend(tester);
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
@@ -1809,7 +1835,9 @@ void main() {
         // NOT the previous upload's ShareDetails.
         expect(find.byType(ShareDetails), findsNothing);
         expect(find.text('Your link is ready'), findsNothing);
-        expect(find.text('Getting your files ready…'), findsOneWidget);
+        expect(find.text('Ready to send'), findsOneWidget);
+        await tapSend(tester);
+        expect(find.byType(ShareDetails), findsNothing);
 
         // Pump microtasks so the new upload starts, then complete it.
         await tester.pump();
@@ -2093,6 +2121,8 @@ void main() {
 
         router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/a.txt', 5)]));
         await tester.pumpAndSettle();
+        await tapSend(tester);
+        await tester.pumpAndSettle();
         await started.future;
         await tester.pump();
 
@@ -2188,6 +2218,8 @@ void main() {
         started = Completer<void>();
         router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/a.txt', 5)]));
         await tester.pumpAndSettle();
+        await tapSend(tester);
+        await tester.pumpAndSettle();
         await started.future;
         await tester.pump();
 
@@ -2213,6 +2245,8 @@ void main() {
         started = Completer<void>();
         router.push(UploadRoute(uploadFiles: [_FakeFile('/virtual/b.txt', 5)]));
         await tester.pumpAndSettle();
+        await tapSend(tester);
+        await tester.pumpAndSettle();
         await started.future;
         await tester.pump();
 
@@ -2221,7 +2255,7 @@ void main() {
         expect(find.byType(UploadPage), findsNothing);
         expect(find.byType(HomePage), findsOneWidget);
         expect(
-          find.text('Still sending. Find it under Your uploads.'),
+          find.text("Still sending. It's on Odin's home screen."),
           findsOneWidget,
         );
         expect(cancelCount, 1);
@@ -2281,12 +2315,16 @@ void main() {
 
         router.push(sharedUploadRoute([_FakeFile('/virtual/a.txt', 5)]));
         await tester.pumpAndSettle();
+        await tapSend(tester);
+        await tester.pumpAndSettle();
         expect(prepared, ['/virtual/a.txt']);
         expect(notifier.hasForegroundTransfer, isFalse);
 
         // A second share while the first result is on screen: the same path
         // main.dart takes (openSharedUpload -> replaceUpload).
         router.replace(sharedUploadRoute([_FakeFile('/virtual/b.txt', 5)]));
+        await tester.pumpAndSettle();
+        await tapSend(tester);
         await tester.pumpAndSettle();
         expect(prepared, ['/virtual/a.txt', '/virtual/b.txt']);
         expect(find.byType(UploadPage), findsOneWidget);
