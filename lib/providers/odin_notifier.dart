@@ -814,6 +814,11 @@ class OdinNotifier with ChangeNotifier {
         if (value.reason == core.OdinFailureReason.updateRequired) {
           requireUpdate();
         }
+        // The server may have a lower free limit than the one read at boot
+        // (or boot was offline): read it again so the message is right.
+        if (value.reason == core.OdinFailureReason.tooLarge) {
+          unawaited(checkMinVersion());
+        }
     }
   }
 

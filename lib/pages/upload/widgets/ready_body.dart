@@ -64,6 +64,8 @@ class _ReadyBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final over = _total > tier.maxBytes;
+    // Never sell Pro for files that Pro can't send either.
+    final sellable = canBuy && _total <= SharingPolicy.month.maxBytes;
     final muted = GoogleFonts.inter(
       color: color.secondaryOnBackground,
       fontSize: 13,
@@ -170,7 +172,9 @@ class _ReadyBody extends StatelessWidget {
                 ? "That's ${_sizeLabel(_total)}. "
                       '${tier.isPaid ? 'Odin Pro' : 'Free'} sends up to '
                       '${tier.maxLabel}.'
-                      '${canBuy ? '' : ' Remove some files to send the rest.'}'
+                      '${canBuy && !sellable ? ' Odin Pro sends up to '
+                                '${SharingPolicy.month.maxLabel}.' : ''}'
+                      '${sellable ? '' : ' Remove some files to send the rest.'}'
                 : '$count${_total > 0 ? ', ${_sizeLabel(_total)}' : ''}. '
                       'Encrypted on this device first.',
             textAlign: TextAlign.center,
@@ -183,7 +187,7 @@ class _ReadyBody extends StatelessWidget {
         ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 56),
           child: ElevatedButton(
-            onPressed: busy || measuring || (over && !canBuy) ? null : onSend,
+            onPressed: busy || measuring || (over && !sellable) ? null : onSend,
             style: ElevatedButton.styleFrom(
               backgroundColor: color.primary,
               foregroundColor: Colors.white,
@@ -205,7 +209,7 @@ class _ReadyBody extends StatelessWidget {
                     ),
                   )
                 : Text(
-                    over && canBuy ? 'Send with Odin Pro' : 'Send',
+                    over && sellable ? 'Send with Odin Pro' : 'Send',
                     style: GoogleFonts.inter(
                       fontSize: 17,
                       fontWeight: FontWeight.w700,

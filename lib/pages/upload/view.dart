@@ -200,8 +200,9 @@ class _UploadPageState extends State<UploadPage> {
       if (!mounted) return;
       if (size != null) _sizes[f.path] = size;
     }
-    // A newer selection is being measured by its own call.
-    if (!identical(files, _files)) return;
+    // The selection changed meanwhile (a file removed or added): measure what
+    // is there now. Sizes already known are not read again.
+    if (!identical(files, _files)) return _measure();
     setState(() => _measuring = false);
     // Over the free limit: find out early whether this is a subscriber whose
     // plan the store hasn't confirmed yet. Free-sized shares never wait on it.
@@ -211,6 +212,11 @@ class _UploadPageState extends State<UploadPage> {
         billing.isAvailable &&
         !billing.tierConfirmed) {
       unawaited(billing.configure());
+    }
+    // The free limit may have moved since launch: ask before any paywall.
+    if (_total > _tier.maxBytes && !_tier.isPaid) {
+      await _notifier.checkMinVersion();
+      if (mounted) setState(() {});
     }
   }
 

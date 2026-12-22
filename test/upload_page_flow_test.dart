@@ -120,6 +120,15 @@ class _Repo extends Fake implements core.OdinRepository {
     );
   }
 
+  /// What the server's config says the free limit is.
+  int? freeMaxBytes;
+
+  @override
+  Future<core.Result<core.RemoteConfig, core.OdinFailure>> getConfig({
+    Duration timeout = const Duration(seconds: 5),
+    CancelToken? cancelToken,
+  }) async => core.Success(core.RemoteConfig(freeMaxBytes: freeMaxBytes));
+
   @override
   Future<core.Result<void, core.OdinFailure>> abortUpload(
     core.UploadJob job, {
@@ -142,6 +151,37 @@ class _FakeFile extends Fake implements File {
 
   @override
   int lengthSync() => _len;
+}
+
+/// One folder whose listing the test finishes by hand.
+final class _SlowFolder extends IOOverrides {
+  _SlowFolder(this.path);
+
+  final String path;
+  final listing = StreamController<FileSystemEntity>();
+
+  @override
+  FileSystemEntityType fseGetTypeSync(String p, bool followLinks) => p == path
+      ? FileSystemEntityType.directory
+      : super.fseGetTypeSync(p, followLinks);
+
+  @override
+  Directory createDirectory(String p) =>
+      p == path ? _FakeDir(p, listing.stream) : super.createDirectory(p);
+}
+
+class _FakeDir extends Fake implements Directory {
+  _FakeDir(this.path, this._entries);
+
+  @override
+  final String path;
+  final Stream<FileSystemEntity> _entries;
+
+  @override
+  Stream<FileSystemEntity> list({
+    bool recursive = false,
+    bool followLinks = true,
+  }) => _entries;
 }
 
 class _Router extends AppRouter {
@@ -251,6 +291,22 @@ void main() {
       expect(find.text('Too big for free'), findsOneWidget);
       expect(find.text('See Odin Pro'), findsOneWidget);
       expect(find.text('Try again'), findsNothing);
+    });
+
+    testWidgets('too big names the limit the server has now', (tester) async {
+      addTearDown(() => SharingPolicy.useServerFreeLimit(null));
+      final repo = _Repo()
+        ..freeMaxBytes = 100 * _mib
+        ..failNext = const core.OdinFailure(core.OdinFailureReason.tooLarge);
+      await pump(
+        tester,
+        repo: repo,
+        billing: _Billing(SharingPolicy.free),
+        files: [_FakeFile('/virtual/a.bin', 500 * _mib)],
+      );
+
+      expect(SharingPolicy.free.maxBytes, 100 * _mib);
+      expect(find.textContaining('Free sends up to 100 MB'), findsOneWidget);
     });
 
     test('each failure says what happened and what to do', () {
@@ -396,6 +452,30 @@ void main() {
       await tester.tap(find.text('Send'));
       await tester.pumpAndSettle();
       expect(repo.paths, ['/virtual/right.pdf']);
+    });
+
+    testWidgets('removing a file while a folder is still being measured '
+        'does not leave Send off', (tester) async {
+      final folder = _SlowFolder('/virtual/Trip');
+      IOOverrides.global = folder;
+      addTearDown(() => IOOverrides.global = null);
+      final (repo, _, _) = await pump(
+        tester,
+        send: false,
+        settle: false,
+        files: [File(folder.path), _FakeFile('/virtual/other.pdf', _mib)],
+      );
+      expect(find.textContaining('Checking the size'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Remove other.pdf'));
+      await tester.pump();
+      await folder.listing.close();
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Checking the size'), findsNothing);
+      await tester.tap(find.text('Send'));
+      await tester.pumpAndSettle();
+      expect(repo.paths, ['/virtual/Trip']);
     });
 
     testWidgets('free: longer links open the paywall and are not picked', (
@@ -610,6 +690,41 @@ void main() {
       expect(repo.prepared, 0);
       expect(router.pops, 0);
       expect(find.text('Ready to send'), findsOneWidget);
+    });
+
+    testWidgets('Pro is not sold for files that Pro cannot send either', (
+      tester,
+    ) async {
+      final (repo, _, _) = await pump(
+        tester,
+        billing: _Billing(SharingPolicy.free),
+        files: [_FakeFile('/virtual/a.bin', 6000 * _mib)],
+        send: false,
+      );
+      expect(find.text('Send with Odin Pro'), findsNothing);
+      expect(find.textContaining('Odin Pro sends up to 5 GB'), findsOneWidget);
+      await tester.tap(find.text('Send'));
+      await tester.pumpAndSettle();
+      expect(find.byType(PaywallSheet), findsNothing);
+      expect(repo.prepared, 0);
+    });
+
+    testWidgets('a free limit the server raised since launch is used before '
+        'any paywall', (tester) async {
+      addTearDown(() => SharingPolicy.useServerFreeLimit(null));
+      final (repo, _, _) = await pump(
+        tester,
+        repo: _Repo()..freeMaxBytes = 3000 * _mib,
+        billing: _Billing(SharingPolicy.free),
+        files: [_FakeFile('/virtual/a.bin', 2000 * _mib)],
+        send: false,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Send with Odin Pro'), findsNothing);
+      await tester.tap(find.text('Send'));
+      await tester.pumpAndSettle();
+      expect(find.byType(PaywallSheet), findsNothing);
+      expect(repo.prepared, 1);
     });
 
     testWidgets('Send anyway (plans did not load) lets the server decide', (
