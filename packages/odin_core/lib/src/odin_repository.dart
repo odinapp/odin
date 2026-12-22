@@ -2956,8 +2956,18 @@ class OdinRepositoryImpl implements OdinRepository {
         cancelToken: cancelToken,
       );
       if (r.statusCode != 200) return Failure(_httpFailure(r));
-      final min = _map(r)['minAppVersion'];
-      return Success(RemoteConfig(minAppVersion: min is String ? min : null));
+      final body = _map(r);
+      final min = body['minAppVersion'];
+      final free = switch (body['tiers']) {
+        {'free': {'maxBytes': final int n}} when n > 0 => n,
+        _ => null,
+      };
+      return Success(
+        RemoteConfig(
+          minAppVersion: min is String ? min : null,
+          freeMaxBytes: free,
+        ),
+      );
     } on Object catch (e) {
       return Failure(_failureFrom(e, cancelToken));
     }
@@ -3631,6 +3641,7 @@ OdinFailure _statusFailure(
     413 => OdinFailureReason.tooLarge,
     426 => OdinFailureReason.updateRequired,
     422 => OdinFailureReason.corrupted,
+    429 when message == 'daily_limit' => OdinFailureReason.dailyLimit,
     429 => OdinFailureReason.rateLimited,
     503 when message == 'billing_unavailable' =>
       OdinFailureReason.billingUnavailable,
@@ -3680,12 +3691,9 @@ bool _isSourceFailure(OdinFailure f) =>
 /// another try. A request the server refused, a cancel, or a full disk is not.
 bool _retryable(OdinFailure f) => switch (f.statusCode) {
   null => f.reason == OdinFailureReason.unknown,
-  408 ||
-  429 ||
-  500 ||
-  502 ||
-  503 ||
-  504 => f.reason != OdinFailureReason.billingUnavailable,
+  408 || 429 || 500 || 502 || 503 || 504 =>
+    f.reason != OdinFailureReason.billingUnavailable &&
+        f.reason != OdinFailureReason.dailyLimit,
   _ => false,
 };
 

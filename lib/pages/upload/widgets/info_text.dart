@@ -26,7 +26,7 @@ class _InfoText extends StatelessWidget {
         style: color.textStyle(
           color: color.secondaryOnBackground,
           fontSize: 22.toAutoScaledFont,
-          fontWeight: FontWeight.w300,
+          fontWeight: FontWeight.w400,
           height: 34.toAutoScaledFont / 22.toAutoScaledFont,
         ),
       ),

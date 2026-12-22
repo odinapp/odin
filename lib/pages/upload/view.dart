@@ -12,12 +12,15 @@ import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
 import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/pages/home/home_page.dart'
+    show pickFilesToSend, showOdinHomeSnackBar;
 import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/rating_prompt.dart';
 import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
 import 'package:odin/utilities/byte_formatter.dart';
@@ -36,6 +39,7 @@ part 'widgets/info_text.dart';
 part 'widgets/progress_bar.dart';
 part 'widgets/success_body.dart';
 part 'widgets/failure_body.dart';
+part 'widgets/ready_body.dart';
 part 'widgets/share_details.dart';
 
 String _fileBaseName(String path) => path.split(RegExp(r'[/\\]')).last;
@@ -71,7 +75,7 @@ void _leaveRunning(ScaffoldMessengerState? messenger, OColor color) {
   if (!notifier.hasForegroundTransfer) return;
   notifier.leaveUpload();
   if (messenger != null) {
-    _snack(messenger, color, 'Still sending. Find it under Your uploads.');
+    _snack(messenger, color, "Still sending. It's on Odin's home screen.");
   }
 }
 
@@ -140,6 +144,17 @@ class _ScrollFill extends StatelessWidget {
   }
 }
 
+_UploadPageState? _readyPage;
+
+/// Adds files shared from another app to the open "Ready to send" list. False
+/// when there is none, or its upload already started.
+bool addToReadySend(List<File> files) {
+  final page = _readyPage;
+  if (page == null || page._started) return false;
+  unawaited(page._addFiles(files));
+  return true;
+}
+
 @RoutePage()
 class UploadPage extends StatefulWidget {
   const UploadPage({super.key, required this.uploadFiles});
@@ -152,80 +167,180 @@ class UploadPage extends StatefulWidget {
 
 class _UploadPageState extends State<UploadPage> {
   bool _started = false;
-  bool _declined = false;
+  bool _busy = false;
+  bool _measuring = true;
+
+  /// The link duration picked on this screen. Null: the user's default.
+  int? _days;
+  late List<File> _files = List.of(widget.uploadFiles);
+  final _sizes = <String, int>{};
   ScaffoldMessengerState? _messenger;
   late final OdinNotifier _notifier = locator<OdinNotifier>();
+
+  BillingService? get _billing =>
+      locator.isRegistered<BillingService>() ? locator<BillingService>() : null;
+
+  SharingTier get _tier => _billing?.tier ?? SharingPolicy.free;
+
+  int get _total => _files.fold(0, (sum, f) => sum + (_sizes[f.path] ?? 0));
 
   @override
   void initState() {
     super.initState();
     _leaving = false;
-    _notifier.resetUpload(widget.uploadFiles);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _uploadFiles();
-    });
+    _readyPage = this;
+    _notifier.resetUpload(_files);
+    unawaited(_measure());
   }
 
   @override
   void dispose() {
+    if (identical(_readyPage, this)) _readyPage = null;
+    // Left without sending: the shared copies in Odin's cache can go.
+    if (!_started) unawaited(_discard(_files));
     super.dispose();
   }
 
-  /// Keeps the screen on while the upload runs on a phone.
-  Future<void> _uploadFiles() async {
-    final needed = await _blockedBytes(widget.uploadFiles);
-    if (!mounted) return;
-    if (needed != null) {
-      // Like cancelling the picker: back home, nothing uploaded.
-      setState(() => _declined = true);
-      final messenger = ScaffoldMessenger.maybeOf(context);
-      if (messenger != null) {
-        _snack(
-          messenger,
-          OColor.withContext(context),
-          'That is ${formatBytes(needed, 0)}. Free sends up to '
-          '${SharingPolicy.free.maxLabel}. Choose fewer files or get Pro.',
-        );
-      }
-      // The shared copies in Odin's cache are no longer needed.
-      unawaited(_notifier.discardSharedCopies(widget.uploadFiles));
-      _leaving = true;
-      locator<AppRouter>().pop();
-      return;
+  Future<void> _discard(List<File> files) =>
+      _notifier.discardSharedCopies(files).catchError((Object _) {});
+
+  Future<void> _measure() async {
+    if (!_measuring) setState(() => _measuring = true);
+    final files = _files;
+    for (final f in files) {
+      if (_sizes.containsKey(f.path)) continue;
+      final size = await _sizeOf(f);
+      if (!mounted) return;
+      if (size != null) _sizes[f.path] = size;
     }
-    setState(() => _started = true);
-    await _notifier.upload(widget.uploadFiles);
+    // The selection changed meanwhile (a file removed or added): measure what
+    // is there now. Sizes already known are not read again.
+    if (!identical(files, _files)) return _measure();
+    setState(() => _measuring = false);
+    // Over the free limit: find out early whether this is a subscriber whose
+    // plan the store hasn't confirmed yet. Free-sized shares never wait on it.
+    final billing = _billing;
+    if (_total > _tier.maxBytes &&
+        billing != null &&
+        billing.isAvailable &&
+        !billing.tierConfirmed) {
+      unawaited(billing.configure());
+    }
+    // The free limit may have moved since launch: ask before any paywall.
+    if (_total > _tier.maxBytes && !_tier.isPaid) {
+      await _notifier.checkMinVersion();
+      if (mounted) setState(() {});
+    }
   }
 
-  /// A free user over the free limit sees the paywall first. Null when the
-  /// upload may start; otherwise the size they could not send.
-  Future<int?> _blockedBytes(List<File> files) async {
-    if (!locator.isRegistered<BillingService>()) return null;
-    final billing = locator<BillingService>();
-    if (!billing.isAvailable || billing.tier.isPaid) return null;
-    final cached = knownUploadBytes[files];
-    final int total;
-    if (cached != null) {
-      total = cached;
-    } else {
-      var sum = 0;
-      try {
-        for (final f in files) {
-          sum += await f.length();
-        }
-      } on Object {
-        return null; // The upload reports unreadable files itself.
-      }
-      total = sum;
-      knownUploadBytes[files] = total;
+  void _remove(File file) {
+    setState(() {
+      _files = [..._files]..remove(file);
+      _sizes.remove(file.path);
+    });
+    unawaited(_discard([file]));
+  }
+
+  Future<void> _add() async {
+    final pick = await pickFilesToSend(context);
+    if (!mounted || pick == null) return;
+    if (pick.errorMessage case final message?) {
+      showOdinHomeSnackBar(context, message);
+      return;
     }
-    // Free-sized shares never wait on RevenueCat.
-    if (total <= SharingPolicy.free.maxBytes || !mounted) return null;
-    if (!billing.tierConfirmed) await billing.configure();
-    if (billing.tier.isPaid || !mounted) return null;
-    if (sizeCleared[files] ?? false) return null; // Home already asked.
-    final ok = await showPaywall(context, billing: billing, neededBytes: total);
-    return ok ? null : total;
+    await _addFiles(pick.files ?? const []);
+  }
+
+  Future<void> _addFiles(List<File> files) async {
+    final have = {for (final f in _files) f.path};
+    final added = [
+      for (final f in files)
+        if (have.add(f.path)) f,
+    ];
+    if (added.isEmpty) return;
+    _files = [..._files, ...added];
+    _measuring = false; // [_measure] turns it on and rebuilds.
+    await _measure();
+  }
+
+  Future<void> _pickDays(int days) async {
+    if (!_tier.expiryDays.contains(days)) {
+      await showPaywall(context, billing: _billing, days: days);
+      if (!mounted || !_tier.expiryDays.contains(days)) return;
+    }
+    setState(() => _days = days);
+  }
+
+  Future<void> _send() async {
+    if (_busy || _started) return;
+    final billing = _billing;
+    if (_total > _tier.maxBytes && billing != null) {
+      setState(() => _busy = true);
+      if (!billing.tierConfirmed) await billing.configure();
+      if (!mounted) return;
+      setState(() => _busy = false);
+      if (_total > _tier.maxBytes) {
+        // True also for "Send anyway" when plans can't load: the server
+        // decides.
+        final ok = await showPaywall(
+          context,
+          billing: billing,
+          neededBytes: _total,
+        );
+        if (!ok || !mounted) return;
+      }
+    }
+    if (_started) return;
+    setState(() => _started = true);
+    if (_files.every((f) => _sizes.containsKey(f.path))) {
+      knownUploadBytes[_files] = _total;
+    }
+    await _notifier.upload(_files, expiryDays: _effectiveDays);
+  }
+
+  int get _effectiveDays => SharingPolicy.clampExpiry(
+    _days ?? _billing?.defaultExpiryDays ?? 1,
+    _tier,
+  );
+
+  void _cancel() {
+    if (_leaving) return;
+    _leaving = true;
+    locator<AppRouter>().pop();
+  }
+
+  Widget _ready(BuildContext context, OColor color, bool mobile) {
+    Widget body(BuildContext context) {
+      final clamp = mobile ? mobileClampedTextScale : desktopClampedTextScale;
+      return clamp(
+        context,
+        child: _ReadyBody(
+          color: color,
+          files: _files,
+          sizes: _sizes,
+          measuring: _measuring,
+          days: _effectiveDays,
+          tier: _tier,
+          canBuy: (_billing?.isAvailable ?? false) && !_tier.isPaid,
+          busy: _busy,
+          onRemove: _remove,
+          onAdd: _add,
+          onPickDays: _pickDays,
+          onSend: _send,
+          onCancel: _cancel,
+        ),
+      );
+    }
+
+    final billing = _billing;
+    if (billing == null) return body(context);
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        billing.currentTier,
+        billing.preferredExpiryDays,
+      ]),
+      builder: (context, _) => body(context),
+    );
   }
 
   @override
@@ -238,11 +353,17 @@ class _UploadPageState extends State<UploadPage> {
     return KeepTransferOnBack(
       child: PopScope(
         onPopInvokedWithResult: (didPop, _) {
-          if (didPop) _leaveRunning(_messenger, color);
+          if (!didPop || !_started) return;
+          if (_notifier.uploadResult != null) {
+            unawaited(RatingPrompt.sendFinished());
+          }
+          _leaveRunning(_messenger, color);
         },
         child: Scaffold(
           backgroundColor: color.background,
           body: Container(
+            // The colours reach the bottom under short content too.
+            constraints: const BoxConstraints.expand(),
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 colors: [color.background, color.backgroundContainer],
@@ -251,14 +372,8 @@ class _UploadPageState extends State<UploadPage> {
               ),
             ),
             child: () {
-              // Nothing moves while the page leaves after a declined paywall.
-              if (_declined) return const SizedBox.expand();
+              if (!_started) return _ready(context, color, mobile);
               final notifier = Provider.of<OdinNotifier>(context);
-              if (!_started) {
-                return mobile
-                    ? _MobileLoadingBody(color: color, waiting: true)
-                    : const _Body();
-              }
               switch (notifier.apiStatus) {
                 case ApiStatus.init:
                 case ApiStatus.loading:
@@ -326,12 +441,9 @@ class _SuccessBody extends StatelessWidget {
 // ── Mobile: Loading ──────────────────────────────────────────────────────────
 
 class _MobileLoadingBody extends StatelessWidget {
-  const _MobileLoadingBody({required this.color, this.waiting = false});
+  const _MobileLoadingBody({required this.color});
 
   final OColor color;
-
-  /// The upload has not started yet.
-  final bool waiting;
 
   @override
   Widget build(BuildContext context) {
@@ -418,7 +530,7 @@ class _MobileLoadingBody extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 24),
-                _UploadBar(color: color, waiting: waiting),
+                _UploadBar(color: color),
                 const SizedBox(height: 12),
                 _TransferInfo(color: color),
                 const SizedBox(height: 32),

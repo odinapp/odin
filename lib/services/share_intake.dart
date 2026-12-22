@@ -91,8 +91,9 @@ String _failureMessage(
   return '${parts.join(' ')}$rest';
 }
 
-/// Routes shared files to the upload page: never over a running transfer,
-/// and an open upload page is replaced instead of stacked. During a transfer
+/// Routes shared files to the upload page: never over a running transfer.
+/// While the user is still choosing files there, [addToOpen] takes them (true);
+/// any other open upload page is replaced instead of stacked. During a transfer
 /// the files go to [queue] (`OdinNotifier.queueShare`) when it is given.
 void openSharedUpload({
   required List<File> files,
@@ -102,6 +103,7 @@ void openSharedUpload({
   required void Function(List<File> files) replaceUpload,
   required void Function(String message) showMessage,
   void Function(List<File> files)? queue,
+  bool Function(List<File> files)? addToOpen,
 }) {
   if (hasForegroundTransfer && queue != null) {
     queue(files);
@@ -109,6 +111,7 @@ void openSharedUpload({
   } else if (hasForegroundTransfer) {
     showMessage('Finish the current transfer before sharing more files.');
   } else if (isOnUploadRoute) {
+    if (addToOpen?.call(files) ?? false) return;
     replaceUpload(files);
   } else {
     pushUpload(files);

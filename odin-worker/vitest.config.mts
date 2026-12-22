@@ -12,6 +12,7 @@ export default defineConfig({
         compatibilityFlags: ['nodejs_compat', 'unhandled_rejection_after_microtask_checkpoint'],
         kvNamespaces: ['KV_METADATA'],
         r2Buckets: ['R2_BUCKET'],
+        durableObjects: { FREE_QUOTA: { className: 'FreeQuota', useSQLite: true } },
         ratelimits: {
           RL_INIT: { namespace_id: '1001', simple: { limit: 5, period: 60 } },
           RL_READ: { namespace_id: '1002', simple: { limit: 60, period: 60 } },

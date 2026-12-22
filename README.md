@@ -9,16 +9,16 @@
 <a href="LICENSE"><img src="https://img.shields.io/github/license/odinapp/odin.svg" alt="License: GPL-3.0"></a>
 </p>
 
-Pick a file or a folder. Odin encrypts it on your device and gives you a link, a QR code and a short code.
-Whoever has it can download the files in the Odin app or in any web browser. Nobody else can open them,
+Pick your files. Odin encrypts them on your device and gives you a link, a QR code and 5 short words.
+Whoever has them can download the files in the Odin app or in any web browser. Nobody else can open them,
 not even the server.
 
 ## Get Odin
 
 - **Android:** [Google Play](https://play.google.com/store/apps/details?id=com.odin.odin), or the APK on
   [GitHub Releases](https://github.com/odinapp/odin/releases).
-- **iOS:** coming to the App Store.
-- **Any browser:** a link like `https://odin.prismwalls.com/d/<ID>#<SECRET>` opens a page that downloads
+- **iOS:** the [App Store](https://apps.apple.com/app/id6761715226).
+- **Any browser:** a link like `https://odin.prismwalls.com/d/#tiger-taco-squad-bunch-latch` opens a page that downloads
   and decrypts the files. The receiver needs nothing installed.
 - **Terminal:** the [`odin` CLI](packages/odin_cli).
 - **Desktop (macOS, Windows, Linux):** build from source (see below).
@@ -31,26 +31,27 @@ not even the server.
 
 | Tablet | Browser receive page |
 | --- | --- |
-| <img src="docs/screenshots/tablet_home.png" width="300" alt="Tablet home with Your uploads"> <img src="docs/screenshots/tablet_share.png" width="300" alt="Tablet share screen"> | <img src="docs/screenshots/web-preview.png" width="180" alt="Receive page in a browser"> <img src="docs/screenshots/web-folder.png" width="180" alt="Receive page showing a folder"> <img src="docs/screenshots/web-wrong.png" width="180" alt="Receive page with a wrong code"> |
+| <img src="docs/screenshots/tablet_home.png" width="300" alt="Tablet home with Your links"> <img src="docs/screenshots/tablet_share.png" width="300" alt="Tablet share screen"> | <img src="docs/screenshots/web-preview.png" width="180" alt="Receive page in a browser"> <img src="docs/screenshots/web-folder.png" width="180" alt="Receive page showing a folder"> <img src="docs/screenshots/web-wrong.png" width="180" alt="Receive page with a wrong code"> |
 
 ## Features
 
 - **End-to-end encrypted.** Files are encrypted on the device with AES-256-GCM before upload. The key comes
-  from a 100-bit secret that is part of the link (after the `#`, so browsers never send it) or the typed
-  code. The server stores only ciphertext and never sees a key, a file name or file contents.
-- **Link, QR code or typed code.** `https://odin.prismwalls.com/d/<ID>#<SECRET>`, a QR code of that link,
-  or `ID-SSSS-SSSS-SSSS-SSSS-SSSS` to read out.
-- **No account.** No sign-up, no ads, no analytics.
-- **Files and folders.** Several files or a folder are zipped into one share. The receiver sees the name,
+  from 5 random words (about 52 bits, stretched with Argon2id so guessing is slow and costly). They are in
+  the link after the `#`, so browsers never send them. The server stores only ciphertext and never sees a key, a file name or file contents.
+- **Link, QR code or 5 words.** `https://odin.prismwalls.com/d/#tiger-taco-squad-bunch-latch`, a QR code of
+  that link, or the words to read out.
+- **No account.** No sign-up, no ads, no tracking. The server keeps anonymous totals only (see the
+  [privacy policy](https://odin.prismwalls.com/privacy)).
+- **Many files at once.** Several files (or a folder, on a computer) are zipped into one share. The receiver sees the name,
   size and file list before downloading.
 - **Resumable.** Interrupted uploads and downloads continue where they stopped.
-- **Expiry and delete.** Free shares hold up to 100 MB and expire after 24 hours. Delete them sooner from
-  "Your uploads".
+- **Expiry and delete.** Free shares hold up to 1 GB and expire after 24 hours. Delete them sooner from
+  "Your links".
 - **Android extras.** Share files into Odin from any app, transfers keep going in the background with a
   progress notification, and Odin links open in the app.
 - **Open source.** The app, the CLI and the backend are all in this repo.
 
-Paid tiers (5 GB, up to 7 or 30 days) are planned; every upload is on the free tier for now.
+Odin Pro, a subscription in the iOS and Android apps, sends up to 5 GB with links that last up to 30 days.
 
 ## How it works
 
@@ -101,7 +102,7 @@ Android release builds need your own signing key (`make android-keystore`, then
 - [x] Browser receive page that decrypts locally
 - [x] Resumable multipart uploads and downloads in the app and CLI
 - [x] Android share target and background transfers
-- [ ] Paid tiers: 5 GB uploads, 7 and 30 day expiry
+- [x] Paid tiers: 5 GB uploads, 7 and 30 day expiry
 - [ ] iOS App Store release
 - [ ] Upload from the browser
 

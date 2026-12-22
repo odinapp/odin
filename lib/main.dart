@@ -6,7 +6,10 @@ import 'package:bitsdojo_window/bitsdojo_window.dart';
 import 'package:cryptography_flutter/cryptography_flutter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/theme.dart';
+import 'package:odin/pages/upload/view.dart' show addToReadySend;
 import 'package:odin/pages/update/update_required_page.dart';
 import 'package:odin/providers/booter_notifier.dart';
 import 'package:odin/providers/odin_notifier.dart';
@@ -27,6 +30,19 @@ import 'package:provider/provider.dart';
 @pragma('vm:entry-point')
 void odinDuplicateNoop() {}
 
+/// Every font ships in `assets/google_fonts/`, so the app never asks Google
+/// for one. A new weight or family needs its file there first.
+void useBundledFonts() {
+  GoogleFonts.config.allowRuntimeFetching = false;
+  LicenseRegistry.addLicense(() async* {
+    for (final family in ['Inter', 'JetBrainsMono']) {
+      yield LicenseEntryWithLineBreaks([
+        family,
+      ], await rootBundle.loadString('assets/google_fonts/$family-OFL.txt'));
+    }
+  });
+}
+
 void main() {
   runZonedGuarded(
     () async {
@@ -35,6 +51,7 @@ void main() {
       // plugin also registers itself; this pins it so nothing swaps it out.
       // ignore: deprecated_member_use
       FlutterCryptography.enable();
+      useBundledFonts();
       // Initialize the app
       setupLocator();
       await locator<EnvironmentService>().init();
@@ -164,6 +181,7 @@ class _MyAppState extends State<MyApp> {
           replaceUpload: (f) => router.replace(sharedUploadRoute(f)),
           showMessage: showMessage,
           queue: locator<OdinNotifier>().queueShare,
+          addToOpen: addToReadySend,
         );
       },
       showMessage: showMessage,

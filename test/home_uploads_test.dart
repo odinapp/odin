@@ -1,11 +1,7 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/app.dart';
-import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/pages/home/home_page.dart';
-import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
@@ -15,8 +11,6 @@ import 'package:odin/services/locator.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-
-const _mib = 1024 * 1024;
 
 class _Storage implements core.OdinStorage {
   _Storage(this.items);
@@ -30,45 +24,6 @@ class _Storage implements core.OdinStorage {
 
   @override
   Future<void> savePendingUploads(List<core.PendingUpload> list) async {}
-}
-
-class _Billing extends BillingService {
-  _Billing() {
-    tier = SharingPolicy.free;
-  }
-
-  @override
-  bool get isAvailable => true;
-
-  @override
-  String? get appUserId => null;
-
-  @override
-  String? get managementUrl => null;
-
-  @override
-  Future<void> configure() async {}
-
-  @override
-  Future<List<ProPlan>> offerings() async => const [];
-
-  @override
-  Future<BillingResult> purchase(ProPlan plan) async => BillingResult.done;
-
-  @override
-  Future<BillingResult> restore() async => BillingResult.done;
-}
-
-/// A file that claims a size without holding the bytes.
-class _BigFile extends Fake implements File {
-  _BigFile(this.size);
-  final int size;
-
-  @override
-  String get path => '/virtual/big.bin';
-
-  @override
-  int lengthSync() => size;
 }
 
 class _Router extends AppRouter {
@@ -177,7 +132,8 @@ void main() {
     expect(find.text('Send big files to anyone'), findsOneWidget);
     expect(find.text('Send files'), findsOneWidget);
     expect(find.text('I have a link or 5 words'), findsOneWidget);
-    expect(find.text('Your uploads (2)'), findsOneWidget);
+    expect(find.text('Your links'), findsOneWidget);
+    expect(find.text('See all'), findsOneWidget);
 
     expect(find.text('Holiday.\u2060zip'), findsOneWidget);
     expect(find.text('Link works 23 h more'), findsOneWidget);
@@ -191,7 +147,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Share link'), findsOneWidget);
     expect(find.text('Copy link'), findsOneWidget);
-    expect(find.bySemanticsLabel('QR code of the share link'), findsOneWidget);
+    expect(find.text('QR code'), findsOneWidget);
     expect(find.text(done.code!.typed), findsOneWidget);
   });
 
@@ -220,80 +176,5 @@ void main() {
       ),
       findsOneWidget,
     );
-  });
-
-  testWidgets('a file over the free limit shows a message and the paywall, '
-      'and never opens the upload page', (tester) async {
-    await pumpHome(tester, billing: _Billing());
-    late BuildContext ctx;
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: ThemeData.dark(),
-        home: Builder(
-          builder: (c) {
-            ctx = c;
-            return const Scaffold();
-          },
-        ),
-      ),
-    );
-
-    final result = checkSendSize(ctx, [_BigFile(312 * _mib)]);
-    await tester.pumpAndSettle();
-
-    expect(
-      find.text("That's 312 MB. Free sends up to 100 MB."),
-      findsOneWidget,
-    );
-    expect(find.byType(PaywallSheet), findsOneWidget);
-    Navigator.of(ctx).pop(); // Close the paywall without buying.
-    await tester.pumpAndSettle();
-    expect(await result, isFalse);
-    expect(router.pushed, isEmpty);
-  });
-
-  testWidgets('Send anyway (plans did not load) lets the files through', (
-    tester,
-  ) async {
-    await pumpHome(tester, billing: _Billing());
-    late BuildContext ctx;
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: ThemeData.dark(),
-        home: Builder(
-          builder: (c) {
-            ctx = c;
-            return const Scaffold();
-          },
-        ),
-      ),
-    );
-    final files = <File>[_BigFile(312 * _mib)];
-
-    final result = checkSendSize(ctx, files);
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Send anyway'));
-    await tester.tap(find.text('Send anyway'));
-    await tester.pumpAndSettle();
-
-    expect(await result, isTrue);
-    expect(sizeCleared[files], isTrue, reason: 'the upload page skips it');
-  });
-
-  testWidgets('a file under the limit goes straight through', (tester) async {
-    await pumpHome(tester, billing: _Billing());
-    late BuildContext ctx;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (c) {
-            ctx = c;
-            return const Scaffold();
-          },
-        ),
-      ),
-    );
-    expect(await checkSendSize(ctx, [_BigFile(5 * _mib)]), isTrue);
-    expect(find.byType(PaywallSheet), findsNothing);
   });
 }

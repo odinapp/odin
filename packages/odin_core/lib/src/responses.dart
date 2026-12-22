@@ -21,6 +21,10 @@ enum OdinFailureReason {
   /// 429: too many requests from this address.
   rateLimited,
 
+  /// 429 `daily_limit`: this network used up today's free allowance. It starts
+  /// again after [OdinFailure.retryAfter] (midnight UTC); paid uploads go on.
+  dailyLimit,
+
   /// 503 `billing_unavailable`: the server could not check the subscription
   /// and the upload needs a paid tier. Nothing was created; retry the same job
   /// after [OdinFailure.retryAfter].
@@ -84,10 +88,13 @@ final class UploadResult {
 
 /// What `GET /api/v3/config` says that the app acts on.
 final class RemoteConfig {
-  const RemoteConfig({this.minAppVersion});
+  const RemoteConfig({this.minAppVersion, this.freeMaxBytes});
 
   /// Semver like `2.0.1`. Null: no minimum.
   final String? minAppVersion;
+
+  /// The largest free share right now, in bytes. Null: the server didn't say.
+  final int? freeMaxBytes;
 }
 
 enum ReportReason { illegal, csam, malware, copyright, harassment, other }

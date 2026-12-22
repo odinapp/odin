@@ -1,6 +1,6 @@
 import type { Env } from '../types';
 import { CHUNK_PT, PART_SIZE } from '../lib/v3';
-import { TIERS } from '../lib/tier';
+import { tiersFor } from '../lib/tier';
 import { parseVersion } from '../lib/version';
 
 export function minAppVersion(env: Env): string | null {
@@ -10,7 +10,7 @@ export function minAppVersion(env: Env): string | null {
 
 export function handleConfig(env: Env): Response {
   return Response.json({
-    tiers: TIERS,
+    tiers: tiersFor(env),
     chunkSize: CHUNK_PT,
     partSize: PART_SIZE,
     singleUploadMaxBytes: PART_SIZE,

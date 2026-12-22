@@ -28,6 +28,8 @@ final class FakeWorker {
   final initCustomers = <String?>[];
 
   /// Like the worker's `MIN_APP_VERSION`.
+  /// `tiers` in the config, when set.
+  Object? configTiers;
   String? minAppVersion;
   final ranges = <String?>[];
   final partBodies = <(int, Uint8List)>[];
@@ -134,7 +136,10 @@ final class FakeWorker {
         if (configDelay > Duration.zero) {
           await Future<void>.delayed(configDelay);
         }
-        return _json(res, 200, {'minAppVersion': minAppVersion});
+        return _json(res, 200, {
+          'minAppVersion': minAppVersion,
+          'tiers': ?configTiers,
+        });
       }
       if (path == '/api/v3/reports' && req.method == 'POST') {
         return await _report(req);
@@ -278,7 +283,7 @@ final class FakeWorker {
         !b64.hasMatch(manifest)) {
       return _error(req.response, 400, 'invalid manifest');
     }
-    if (ctSize > ctLen(100 * 1024 * 1024)) {
+    if (ctSize > ctLen(1024 * 1024 * 1024)) {
       return _error(req.response, 413, 'file too large for tier');
     }
     if (body['expiryDays'] != 1) {
@@ -369,7 +374,7 @@ final class FakeWorker {
       await req.drain<void>();
       return _error(req.response, 400, 'invalid manifest');
     }
-    if (ctSize > ctLen(100 * 1024 * 1024)) {
+    if (ctSize > ctLen(1024 * 1024 * 1024)) {
       await req.drain<void>();
       return _error(req.response, 413, 'file too large for tier');
     }

@@ -9,15 +9,20 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const _mib = 1024 * 1024;
 
-const _weekly = ProPlan(
-  tier: SharingPolicy.week,
-  priceString: r'$1.99',
-  price: 1.99,
+const _yearly = ProPlan(
+  tier: SharingPolicy.month,
+  isYearly: true,
+  priceString: r'$29.99',
+  price: 29.99,
+  perMonthString: r'$2.50',
+  trialDays: 7,
+  productId: 'odin_pro_yearly',
 );
 const _monthly = ProPlan(
   tier: SharingPolicy.month,
   priceString: r'$4.99',
   price: 4.99,
+  productId: 'odin_pro_monthly',
 );
 
 class _Billing extends BillingService {
@@ -26,6 +31,11 @@ class _Billing extends BillingService {
   }
 
   bool offeringsFail = false;
+  String? active;
+
+  @override
+  String? get activeProductId => active;
+
   Completer<BillingResult>? purchaseGate;
 
   @override
@@ -43,7 +53,7 @@ class _Billing extends BillingService {
   @override
   Future<List<ProPlan>> offerings() async {
     if (offeringsFail) throw StateError('offline');
-    return const [_weekly, _monthly];
+    return const [_yearly, _monthly];
   }
 
   @override
@@ -92,18 +102,23 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   testWidgets('neededBytes explains why Pro is needed', (tester) async {
-    await _open(tester, _Billing(), neededBytes: 312 * _mib);
+    await _open(tester, _Billing(), neededBytes: 2000 * _mib);
     expect(
       find.text(
-        'Your files are 312 MB. Free sends up to 100 MB. Odin Pro sends up '
-        'to 5 GB.',
+        'Your files are 2.0 GB. Free sends up to 1 GB. Odin Pro sends up to '
+        '5 GB.',
       ),
       findsOneWidget,
     );
-    expect(find.text(r'Subscribe · $4.99 per month'), findsOneWidget);
+    expect(find.text('Try 7 days free'), findsOneWidget);
     expect(find.byTooltip('Close'), findsOneWidget);
     expect(find.text('Restore purchases'), findsOneWidget);
     expect(find.text('Need help? Contact support'), findsOneWidget);
+
+    // Monthly has no trial: the button and the small print say what it costs.
+    await tester.tap(find.text('Monthly'));
+    await tester.pumpAndSettle();
+    expect(find.text(r'Subscribe · $4.99 per month'), findsOneWidget);
     expect(
       find.textContaining("Links you've already sent keep working"),
       findsOneWidget,
@@ -124,7 +139,7 @@ void main() {
     final results = await _open(
       tester,
       _Billing()..offeringsFail = true,
-      neededBytes: 312 * _mib,
+      neededBytes: 2000 * _mib,
     );
     expect(
       find.text("Couldn't load plans. Check your connection."),
@@ -145,18 +160,34 @@ void main() {
   });
 
   testWidgets('closing returns false for a free user', (tester) async {
-    final results = await _open(tester, _Billing(), neededBytes: 312 * _mib);
+    final results = await _open(tester, _Billing(), neededBytes: 2000 * _mib);
     await tester.tap(find.byTooltip('Close'));
     await tester.pumpAndSettle();
     expect(results, [false]);
   });
 
-  testWidgets('a weekly user sees Your plan and Switch to monthly', (
+  testWidgets('a weekly user can switch, and is promised no trial', (
     tester,
   ) async {
     await _open(tester, _Billing(initial: SharingPolicy.week));
-    expect(find.text('Your plan'), findsOneWidget);
+    expect(find.text('Your plan'), findsNothing);
+    expect(find.text(r'Switch to yearly · $29.99 per year'), findsOneWidget);
+    expect(find.textContaining('days free'), findsNothing);
+    await tester.tap(find.text('Monthly'));
+    await tester.pumpAndSettle();
     expect(find.text(r'Switch to monthly · $4.99 per month'), findsOneWidget);
+  });
+
+  testWidgets('a monthly user sees which of the two they have', (tester) async {
+    await _open(
+      tester,
+      _Billing(initial: SharingPolicy.month)..active = 'odin_pro_monthly:p1m',
+    );
+    expect(find.text('Your plan'), findsOneWidget); // The badge.
+    expect(find.text(r'Switch to yearly · $29.99 per year'), findsOneWidget);
+    await tester.tap(find.text('Monthly'));
+    await tester.pumpAndSettle();
+    expect(find.text('Your plan'), findsNWidgets(2)); // And the button.
   });
 
   testWidgets('the sheet cannot be closed while a purchase is running', (
@@ -165,7 +196,7 @@ void main() {
     final billing = _Billing()..purchaseGate = Completer<BillingResult>();
     await _open(tester, billing);
 
-    await tester.tap(find.textContaining('Subscribe'));
+    await tester.tap(find.text('Try 7 days free'));
     await tester.pump();
     expect(find.byTooltip('Close'), findsOneWidget);
     expect(
@@ -183,12 +214,12 @@ void main() {
     expect(find.byType(PaywallSheet), findsNothing);
   });
 
-  test('a Pro user defaults to 24 hours until they pick longer', () async {
+  test('a Pro user defaults to 7 days until they pick', () async {
     final billing = _Billing(initial: SharingPolicy.month);
     await billing.configure();
-    expect(billing.defaultExpiryDays, 1);
-    await billing.setDefaultExpiryDays(7);
     expect(billing.defaultExpiryDays, 7);
+    await billing.setDefaultExpiryDays(1);
+    expect(billing.defaultExpiryDays, 1);
   });
 
   test('the support link carries the app user id', () {

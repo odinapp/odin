@@ -29,7 +29,7 @@ class ToastService {
               const SizedBox(width: 12.0),
               Text(
                 text,
-                style: GoogleFonts.poppins(
+                style: GoogleFonts.inter(
                   color: Colors.white,
                   fontSize: 12,
                   fontWeight: FontWeight.normal,

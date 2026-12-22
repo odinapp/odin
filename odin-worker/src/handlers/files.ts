@@ -1,5 +1,6 @@
 import type { Env, FileRecord } from '../types';
 import { rateLimited } from '../lib/ratelimit';
+import { count } from '../lib/metrics';
 import { jsonError } from '../lib/response';
 
 async function completeRecord(env: Env, id: string): Promise<FileRecord | null> {
@@ -58,6 +59,10 @@ export async function handlePayload(req: Request, env: Env, id: string): Promise
 
   const obj = await env.R2_BUCKET.get(rec.r2Key, range ? { range } : {});
   if (!obj) return jsonError(404, 'not found');
+  // Parallel downloads ask for many ranges; only the one with the first byte counts.
+  if (req.method === 'GET' && (!range || range.offset === 0)) {
+    count(req, env, 'download', { size: rec.ctSize, tier: rec.tier, expiryDays: rec.expiryDays });
+  }
   if (!range) {
     headers.set('Content-Length', String(rec.ctSize));
     return new Response(obj.body, { status: 200, headers });

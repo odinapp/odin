@@ -605,6 +605,24 @@ void main() {
       ]);
     });
 
+    test('adds to a list the user is still choosing', () {
+      var added = <File>[];
+      openSharedUpload(
+        files: files,
+        hasForegroundTransfer: false,
+        isOnUploadRoute: true,
+        pushUpload: (_) => events.add('push'),
+        replaceUpload: (_) => events.add('replace'),
+        showMessage: events.add,
+        addToOpen: (f) {
+          added = f;
+          return true;
+        },
+      );
+      expect(added, files);
+      expect(events, isEmpty);
+    });
+
     test('replaces an idle upload page', () {
       open(busy: false, onUpload: true);
       expect(events, ['replace']);

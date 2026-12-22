@@ -57,7 +57,7 @@ class ShareDetails extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        _ShareLabel(color: color, text: 'Other ways'),
+        _ShareLabel(color: color, text: 'QR code'),
         const SizedBox(height: 4),
         Text(
           'Let them scan this with a phone camera.',
@@ -77,7 +77,7 @@ class ShareDetails extends StatelessWidget {
             ),
             child: QrImageView(
               data: link,
-              size: wide ? 196 : 168,
+              size: wide ? 196 : 260,
               padding: EdgeInsets.zero,
               semanticsLabel: '',
             ),
@@ -110,11 +110,28 @@ class ShareDetails extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 12),
-        _BigButton(
-          color: color,
-          label: 'Copy link',
-          icon: Icons.copy_rounded,
-          onPressed: () => _copy(context, color, link, 'Link'),
+        Row(
+          children: [
+            Expanded(
+              child: _BigButton(
+                color: color,
+                label: 'Copy link',
+                icon: Icons.copy_rounded,
+                onPressed: () => _copy(context, color, link, 'Link'),
+              ),
+            ),
+            if (!wide) ...[
+              const SizedBox(width: 12),
+              Expanded(
+                child: _BigButton(
+                  color: color,
+                  label: 'QR code',
+                  icon: Icons.qr_code_rounded,
+                  onPressed: () => _showQr(context, qr),
+                ),
+              ),
+            ],
+          ],
         ),
         const SizedBox(height: 28),
         Text(
@@ -126,61 +143,27 @@ class ShareDetails extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.fromLTRB(16, 12, 4, 12),
-          decoration: BoxDecoration(
-            color: color.cardOnBackground,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: color.primary.withValues(alpha: 0.25)),
+        if (words)
+          _WordTiles(
+            color: color,
+            typed: typed,
+            onCopy: () => _copy(context, color, typed, 'Words'),
+          )
+        else
+          _CodeBox(
+            color: color,
+            code: typed,
+            onCopy: () => _copy(context, color, typed, 'Code'),
           ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: Semantics(
-                  label: words ? 'The 5 words: $typed' : 'The code: $typed',
-                  excludeSemantics: true,
-                  child: SelectableText(
-                    typed,
-                    style: words
-                        ? GoogleFonts.inter(
-                            color: color.secondary,
-                            fontSize: 24,
-                            fontWeight: FontWeight.w700,
-                            height: 1.35,
-                          )
-                        : GoogleFonts.jetBrainsMono(
-                            color: color.secondary,
-                            fontSize: 22,
-                            fontWeight: FontWeight.w700,
-                            height: 1.35,
-                          ),
-                  ),
-                ),
-              ),
-              IconButton(
-                tooltip: words ? 'Copy the words' : 'Copy the code',
-                onPressed: () =>
-                    _copy(context, color, typed, words ? 'Words' : 'Code'),
-                icon: Icon(
-                  Icons.copy_rounded,
-                  size: 20,
-                  color: color.secondaryOnBackground,
-                ),
-              ),
-            ],
-          ),
-        ),
         const SizedBox(height: 8),
         Text(
-          'Or in the Odin app, tap Receive files and type this.',
+          'They type them in the Odin app, or at ${linkBase.host}.',
           style: GoogleFonts.inter(
             color: color.secondaryOnBackground,
             fontSize: 13,
             height: 1.45,
           ),
         ),
-        if (!wide) ...[const SizedBox(height: 28), qr],
         const SizedBox(height: 20),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -189,8 +172,8 @@ class ShareDetails extends StatelessWidget {
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                'Only people you send this to can open it. Files are '
-                'encrypted before leaving your ${wide ? 'computer' : 'phone'}.',
+                'Anyone with the link or the words can open it until it '
+                'expires. Odin can\'t.',
                 style: GoogleFonts.inter(
                   color: color.secondaryOnBackground,
                   fontSize: 13,
@@ -231,6 +214,24 @@ class ShareDetails extends StatelessWidget {
     return details;
   }
 
+  Future<void> _showQr(BuildContext context, Widget qr) =>
+      showModalBottomSheet<void>(
+        context: context,
+        useSafeArea: true,
+        isScrollControlled: true,
+        showDragHandle: true,
+        backgroundColor: color.background,
+        builder: (_) => SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(
+            24,
+            0,
+            24,
+            24 + MediaQuery.paddingOf(context).bottom,
+          ),
+          child: Center(child: qr),
+        ),
+      );
+
   Future<void> _shareLink(BuildContext btnContext, String message) async {
     final box = btnContext.findRenderObject() as RenderBox?;
     await share_plus.Share.share(
@@ -238,6 +239,156 @@ class ShareDetails extends StatelessWidget {
       sharePositionOrigin: box == null
           ? null
           : box.localToGlobal(Offset.zero) & box.size,
+    );
+  }
+}
+
+/// The 5 words as numbered tiles: easy to read out, and what people remember
+/// Odin by.
+class _WordTiles extends StatelessWidget {
+  const _WordTiles({
+    required this.color,
+    required this.typed,
+    required this.onCopy,
+  });
+
+  final OColor color;
+  final String typed;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = typed.split(' ');
+    Widget tile(int i) => Container(
+      constraints: const BoxConstraints(minHeight: 48),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: color.cardOnBackground,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.primary.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        children: [
+          Text(
+            '${i + 1}',
+            style: GoogleFonts.inter(
+              color: color.secondaryOnBackground,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Flexible(
+            child: Text(
+              words[i],
+              style: GoogleFonts.inter(
+                color: color.secondary,
+                fontSize: 22,
+                fontWeight: FontWeight.w800,
+                height: 1.2,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    final copy = OutlinedButton(
+      onPressed: onCopy,
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        foregroundColor: color.primaryText,
+        side: BorderSide(color: color.borderSubtleOnBackground),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+      child: Text(
+        'Copy words',
+        textAlign: TextAlign.center,
+        style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w700),
+      ),
+    );
+    final cells = [
+      for (var i = 0; i < words.length; i++)
+        Semantics(
+          label: i == 0 ? 'The ${words.length} words: $typed' : null,
+          excludeSemantics: true,
+          child: tile(i),
+        ),
+      copy,
+    ];
+    return Column(
+      children: [
+        for (var i = 0; i < cells.length; i += 2) ...[
+          if (i > 0) const SizedBox(height: 8),
+          IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: cells[i]),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: i + 1 < cells.length
+                      ? cells[i + 1]
+                      : const SizedBox.shrink(),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// The typed code of a share made before 5 words existed.
+class _CodeBox extends StatelessWidget {
+  const _CodeBox({
+    required this.color,
+    required this.code,
+    required this.onCopy,
+  });
+
+  final OColor color;
+  final String code;
+  final VoidCallback onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 12, 4, 12),
+      decoration: BoxDecoration(
+        color: color.cardOnBackground,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.primary.withValues(alpha: 0.25)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Semantics(
+              label: 'The code: $code',
+              excludeSemantics: true,
+              child: SelectableText(
+                code,
+                style: GoogleFonts.jetBrainsMono(
+                  color: color.secondary,
+                  fontSize: 22,
+                  fontWeight: FontWeight.w700,
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Copy the code',
+            onPressed: onCopy,
+            icon: Icon(
+              Icons.copy_rounded,
+              size: 20,
+              color: color.secondaryOnBackground,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -280,6 +431,8 @@ class _BigButton extends StatelessWidget {
               style: ElevatedButton.styleFrom(
                 backgroundColor: color.primary,
                 foregroundColor: Colors.white,
+                // The theme paints button icons purple: unseen on purple.
+                iconColor: Colors.white,
                 elevation: 0,
                 shape: shape,
               ),

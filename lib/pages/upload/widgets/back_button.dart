@@ -28,7 +28,7 @@ class _BackButton extends StatelessWidget {
               style: color.textStyle(
                 color: color.secondaryOnBackground,
                 fontSize: 24.toAutoScaledFont,
-                fontWeight: FontWeight.w300,
+                fontWeight: FontWeight.w400,
                 height: 28.toAutoScaledFont / 24.toAutoScaledFont,
               ),
             ),

@@ -1,16 +1,23 @@
 import type { Env } from '../types';
 import { hex } from './code';
+import { bytesVar } from './quota';
 
-const MiB = 1024 * 1024;
-const GiB = 1024 * MiB;
+const GiB = 1024 ** 3;
 
 export const TIERS = {
-  free: { maxBytes: 100 * MiB, expiryDays: [1] },
+  free: { maxBytes: GiB, expiryDays: [1] },
   week: { maxBytes: 5 * GiB, expiryDays: [1, 7] },
   month: { maxBytes: 5 * GiB, expiryDays: [1, 7, 30] },
 } as const;
 
 export type TierName = keyof typeof TIERS;
+export type Tier = { readonly maxBytes: number; readonly expiryDays: readonly number[] };
+
+/** The tiers in force. `FREE_MAX_BYTES` moves the free limit, never above what paying customers get. */
+export function tiersFor(env: Env): Record<TierName, Tier> {
+  const maxBytes = Math.min(bytesVar(env.FREE_MAX_BYTES, TIERS.free.maxBytes), TIERS.week.maxBytes);
+  return { ...TIERS, free: { ...TIERS.free, maxBytes } };
+}
 
 /** `unavailable`: RevenueCat could not be asked, so a paying customer may be shown as free. */
 export type TierResolution = { tier: TierName; unavailable: boolean };

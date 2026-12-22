@@ -186,11 +186,10 @@ export function isInAppBrowser(ua) {
  * included), and Chrome opens the Play Store via browser_fallback_url when the app isn't installed.
  *
  * iOS: there is no custom URL scheme, so this is the https universal link in a new tab. iOS ignores
- * universal links to the same domain as the current page, so this only works where the source page
- * is treated as another site (some in-app browsers, Chrome); otherwise it opens the page again.
- * A reliable button needs a second associated domain in the app (see the package report).
+ * universal links to the same domain as the current page, so Safari would just open the page again:
+ * no button there. It works where the page counts as another site (in-app browsers, Chrome).
  */
-export function appLinks(link, platform) {
+export function appLinks(link, platform, ua = '') {
   if (platform === 'android') {
     const u = new URL(link);
     const fallback = encodeURIComponent(PLAY_STORE);
@@ -199,7 +198,10 @@ export function appLinks(link, platform) {
       store: PLAY_STORE,
     };
   }
-  if (platform === 'ios') return { open: link, store: APP_STORE };
+  if (platform === 'ios') {
+    const safari = !isInAppBrowser(ua) && !/CriOS|FxiOS|EdgiOS|OPT\//.test(ua);
+    return { open: safari ? null : link, store: APP_STORE };
+  }
   return { open: null, store: null };
 }
 
@@ -572,13 +574,15 @@ function showCard() {
   $('download').hidden = blocked;
   $('download').textContent = 'Download';
 
-  const links = appLinks(shareLink, PLATFORM);
+  const links = appLinks(shareLink, PLATFORM, navigator.userAgent);
   $('open-app').hidden = links.open === null;
   $('get-app').hidden = links.store === null;
   if (links.open) $('open-app').href = links.open;
   if (links.store) $('get-app').href = links.store;
   $('copy-link').textContent = PLATFORM === 'desktop' ? 'Copy link' : 'Copy link to open on a computer';
   $('link-out').hidden = true;
+  $('invite').hidden = true;
+  $('invite-link').href = links.store ?? '/';
   $('card').hidden = false;
 }
 
@@ -1052,6 +1056,8 @@ async function download() {
         offerFile(file, name);
       }
       $('download').textContent = 'Download again';
+      $('invite').hidden = false;
+      $('get-app').hidden = true; // The invite has the same link.
     } catch (e) {
       if (writable) await writable.abort().catch(() => {});
       if (signal.aborted) setStatus('Download cancelled.');

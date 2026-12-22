@@ -766,7 +766,8 @@ class _CodeInputState extends State<_CodeInput>
         style: GoogleFonts.jetBrainsMono(
           color: status == ApiStatus.success ? color.primary : color.secondary,
           fontSize: widget.fontSize,
-          fontWeight: FontWeight.w600,
+          // Bundled: Regular and Bold only.
+          fontWeight: FontWeight.w700,
         ),
         cursorColor: color.primary,
         decoration: InputDecoration(

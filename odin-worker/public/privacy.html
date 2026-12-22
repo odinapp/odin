@@ -11,9 +11,9 @@
 </head>
 <body>
   <main class="doc">
-    <p class="brand">Odin</p>
+    <p class="brand"><a href="/">Odin</a></p>
     <h1>Privacy policy</h1>
-    <p class="lede">Last updated 17 December 2026. This policy covers the Odin apps for Android and iOS, the Odin command-line tool, and odin.prismwalls.com.</p>
+    <p class="lede">Last updated 22 December 2026. This policy covers the Odin apps for Android and iOS, the Odin command-line tool, and odin.prismwalls.com.</p>
 
     <h2>The short version</h2>
     <p>Odin has no accounts, no ads and no tracking. Your files are encrypted on your device before upload. We store only the encrypted bytes, so we can't read your files, their names or their contents.</p>
@@ -28,8 +28,12 @@
     <p>We don't collect your name, email address (except one you choose to add to a report, see below), phone number, contacts, location, device identifiers or advertising identifiers. The app has no analytics or crash-reporting SDKs and asks for no sign-in.</p>
 
     <h2>Network data</h2>
-    <p>Odin runs on Cloudflare. Like any website, Cloudflare sees your IP address when your device connects. We use it only for rate limiting, to stop abuse, and we don't keep it in our records. See <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare's privacy policy</a>.</p>
-    <p>The first time the app opens, it downloads its fonts from Google Fonts, so Google sees your IP address for that request. No other data is sent. See <a href="https://policies.google.com/privacy">Google's privacy policy</a>.</p>
+    <p>Odin runs on Cloudflare. Like any website, Cloudflare sees your IP address when your device connects. We use it only to limit how much one network can send, to stop abuse, and we don't keep it in our records. For the daily limit on free sharing we keep a counter under a scrambled code made from the network address, the date and a secret key. The counter holds only a number of bytes, never the address itself. The code changes every day, and the counter is deleted about a day later. See <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare's privacy policy</a>.</p>
+
+    <p>App versions before 2.4.0 download their fonts from Google Fonts the first time they open, so Google sees your IP address for that request. Newer versions don't.</p>
+
+    <h2>Totals we count</h2>
+    <p>Our server counts how often things happen: uploads, downloads, refused uploads, errors and visits to the front page. With each count it notes a size range, the plan (free or Pro), how long the link lasts, and whether the request came from an app, the command-line tool or a browser. It never includes your IP address, a file or customer id, or anything that tells one person from another.</p>
 
     <h2>Purchases</h2>
     <p>Odin Pro is an optional auto-renewing subscription in the iOS and Android apps. Apple or Google processes the payment; we never see your payment details. <a href="https://www.revenuecat.com/privacy">RevenueCat</a>, a purchase service, keeps the purchase records for us, tied to a random anonymous id that the app makes. It is not your name, email or Apple or Google account. The app sends that id to our server only when a subscriber uploads, so the server can ask RevenueCat for the plan. The server doesn't log or store the id. It keeps the answer for up to five minutes under a one-way hash of the id.</p>
@@ -47,7 +51,7 @@
     <p>Anyone can report a file from the app or the receive page. A report stores the file id, the reason, the details and contact email if you add them, and the country the request came from. It stores the full link, which includes the 5 words, only if you leave the option to include the link ticked. It is ticked by default, and you can untick it. The link lets us open the file to check it. We keep a report for 90 days and use it only for moderation. We do not store IP addresses with reports. If we take a file down, we delete it from our servers.</p>
 
     <h2>Deleting your data</h2>
-    <p>Delete a share at any time from “Your uploads” in the app. Otherwise it is removed when it expires.</p>
+    <p>Delete a share at any time from “Your links” in the app. Otherwise it is removed when it expires.</p>
 
     <h2>Contact</h2>
     <p>Questions: <a href="mailto:hash.studios.inc@gmail.com">hash.studios.inc@gmail.com</a>. Odin is open source: <a href="https://github.com/odinapp/odin">github.com/odinapp/odin</a>.</p>

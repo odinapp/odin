@@ -10,7 +10,7 @@ Odin is an open-source file sharing app. It has three parts:
 - A Dart CLI (`packages/odin_cli`).
 - A Cloudflare Workers backend (`odin-worker/`).
 
-A user uploads files and gets a share code. No account is needed. Multiple files or folders are zipped first. The app, CLI, and worker all speak v3, where the code is an 8-symbol id plus a 20-symbol secret that never reaches the server. Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 100 MiB, 1 day; weekly pass: 5 GiB, up to 7 days; monthly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
+A user uploads files and gets a share code. No account is needed. Multiple files or folders are zipped first. The app, CLI, and worker all speak v3, where the code is an 8-symbol id plus a 20-symbol secret that never reaches the server. Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 1 GiB, 1 day; weekly: 5 GiB, up to 7 days; monthly and yearly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
 
 ## Flutter / Dart rule
 
@@ -26,7 +26,7 @@ packages/odin_cli/   CLI (bin/odin.dart)
 odin-worker/         Cloudflare Workers backend (TypeScript)
 tool/release/        Release scripts (preflight, version, worktree, ipa build, smoke); see docs/release.md
 docs/release.md      How to release (the /odin-release skill runs it), abuse reports and takedowns
-tool/admin/          Moderation scripts: reports.sh (list reports), takedown.sh (delete a file). Both take --local
+tool/admin/          reports.sh (list reports) and takedown.sh (delete a file), both take --local; stats.sh (anonymous totals)
 metadata/            Store listing copy and screenshots (play/, app-store/)
 ```
 
@@ -42,10 +42,13 @@ metadata/            Store listing copy and screenshots (play/, app-store/)
   - `GET /api/v3/config` returns only `{tiers, chunkSize, partSize, minAppVersion}`; the app keeps its UI copy locally.
   - `MIN_APP_VERSION` (optional var, semver) is the forced-update floor. `POST /api/v3/uploads` returns 426 `{error: "update_required", minAppVersion}` for an `X-App-Version` below it. The CLI (`odin-cli/...`) and a missing header are never blocked. The app checks `getConfig()` at boot (`ConfigBooter`) and on a 426, then shows a full-screen `UpdateRequiredPage` (`lib/pages/update/`).
   - `GET /d/:id` serves the browser receive page (`public/receive.{html,css,js}`, static assets with `run_worker_first`). It decrypts in the browser: it streams to disk through `showSaveFilePicker` where that exists, and otherwise uses an in-memory Blob up to 250 MiB.
+  - `GET /` serves the front page (`public/home.{html,css,js}`), `GET /terms` the terms of use.
   - `GET /privacy` serves the privacy policy (`public/privacy.html`) with the receive page's headers; store listings link to it.
   - `GET /.well-known/assetlinks.json` lists `com.odin.odin` with the fingerprints in the `ANDROID_CERT_SHA256` var (comma-separated). Fingerprints are normalized and validated (invalid entries dropped; 404 when none remain).
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
 - Expiry: KV `expiration` decides access (24h TTL while uploading, `now + expiryDays` once complete). R2 lifecycle rules in `r2-lifecycle.json` delete the bytes; apply them once with `npx wrangler r2 bucket lifecycle set <bucket> --file r2-lifecycle.json`. There is no cron.
+- Free limits: `FREE_MAX_BYTES` (unset: 1 GiB) moves the free limit without an app release, because the app reads `tiers.free.maxBytes` from the config at boot. `FREE_DAILY_BYTES` (unset: 10 GiB) is the free allowance per network per UTC day, counted by the `FreeQuota` Durable Object (`src/lib/quota.ts`) under an HMAC of the address and the day. Past it, init returns 429 `{error: "daily_limit"}` (`OdinFailureReason.dailyLimit`). The `FREE_QUOTA` binding (with its `[[migrations]]` entry) and the `METRICS` binding are optional, so a missing one fails silently: a `wrangler.toml` made before 2.4.0 must copy them from `wrangler.toml.example`, or there is no daily allowance and no totals.
+- Totals: `src/lib/metrics.ts` writes anonymous counts to Analytics Engine (`METRICS`); read them with `tool/admin/stats.sh`. Never add an address, file id, customer id or exact size: the privacy policy promises that.
 - `REPORT_WEBHOOK_URL` is optional; treat it as a secret (`npx wrangler secret put REPORT_WEBHOOK_URL`).
 - `REVENUECAT_SECRET_KEY` is optional; without it every upload is free. See "Paid tiers" below.
 - `UPLOAD_TOKEN_KEY` is the only required secret. Set it with `npx wrangler secret put UPLOAD_TOKEN_KEY`. Never commit it or put it in `wrangler.toml` (use gitignored `.dev.vars` for local `wrangler dev`).
@@ -64,9 +67,9 @@ Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source 
 
 ## Paid tiers (Phase 3, RevenueCat)
 
-- Products `odin_pro_weekly` and `odin_pro_monthly` (Play base plans `p1w`, `p1m`). RevenueCat entitlement lookup keys `weekly` and `monthly` map to tiers `week` and `month`; monthly wins.
+- Products `odin_pro_monthly`, `odin_pro_yearly` (7-day trial) and `odin_pro_weekly` (no longer sold; Play base plans `p1m`, `p1y`, `p1w`). Monthly and yearly share the `monthly` entitlement. RevenueCat entitlement lookup keys `weekly` and `monthly` map to tiers `week` and `month`; monthly wins.
 - App: `lib/services/billing_service.dart`. `RevenueCatBillingService` on iOS and Android (anonymous app user ids, public SDK keys in the file), `NoBillingService` on desktop and web (always free, no billing UI). `ConfigBooter` starts it without blocking. It exposes `currentTier`, `appUserId`, `offerings()`, `purchase()`, `restore()`, `managementUrl`, and the default link duration (`default_expiry_days` in shared preferences, clamped to the tier).
-- `OdinNotifier` sends `appUserId` as `customerId` (header `X-Odin-Customer`) only when the tier is paid. A free upload over 100 MB opens the paywall (`lib/pages/pro/paywall_sheet.dart`) before it starts. The mobile home header opens the Odin Pro screen (`lib/pages/pro/pro_page.dart`).
+- `OdinNotifier` sends `appUserId` as `customerId` (header `X-Odin-Customer`) only when the tier is paid. Every send stops at "Ready to send" (`lib/pages/upload/widgets/ready_body.dart`): files, link duration, Send. Over the free limit, or a longer link, opens the paywall (`lib/pages/pro/paywall_sheet.dart`). Pro links default to 7 days. The mobile home header opens the Odin Pro screen (`lib/pages/pro/pro_page.dart`).
 - Worker: `resolveTier` in `src/lib/tier.ts` asks RevenueCat's REST API v2 for the customer's active entitlements (3 s timeout) and caches paid results in KV as `rc:<sha256 of the id>` for up to 300 s. It never caches free and never stores the raw id. When RevenueCat fails and the upload needs a paid tier, init returns 503 `{error: "billing_unavailable"}` with `Retry-After: 30` (`OdinFailureReason.billingUnavailable`).
 - Worker vars: `REVENUECAT_PROJECT_ID`, `REVENUECAT_ENTITLEMENT_MONTH`, `REVENUECAT_ENTITLEMENT_WEEK` (values in `wrangler.toml.example`). Secret: `REVENUECAT_SECRET_KEY`, a V2 secret key with read-only customer information access (`npx wrangler secret put REVENUECAT_SECRET_KEY`). Without it every upload is free.
 
@@ -112,6 +115,10 @@ API_VERSION=v3
 ```
 
 `SUCCESSFUL_STATUS_CODE` (default `200`) is legacy and unused in v3. To point at your own worker, set `API_URL` in `.env`.
+
+### Fonts
+
+Inter and JetBrains Mono ship in `assets/google_fonts/`, and runtime fetching is off. A new weight or family needs its file there (`test/launch_build_test.dart` checks).
 
 ### Routes
 

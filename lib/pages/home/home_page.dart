@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:auto_route/auto_route.dart';
 import 'package:flutter/cupertino.dart'
     show
@@ -15,14 +13,12 @@ import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
 import 'package:odin/constants/sharing_policy.dart';
-import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/pages/pro/pro_page.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/constants/size.dart';
-import 'package:odin/utilities/byte_formatter.dart';
 import 'package:odin/utilities/mobile_a11y.dart';
 import 'package:odin/utilities/responsive.dart';
 import 'package:odin/widgets/pending_uploads_home_section.dart';
@@ -104,64 +100,6 @@ Future<FilePickResult?> pickFilesToSend(
   }
 }
 
-/// Bytes in [files]; folders are walked. Unreadable paths count as 0 (the
-/// upload reports them itself). Plain files use a sync stat, which is cheap.
-Future<({int total, bool complete})> _totalBytes(List<File> files) async {
-  var total = 0;
-  var complete = true;
-  for (final f in files) {
-    try {
-      if (FileSystemEntity.typeSync(f.path) == FileSystemEntityType.directory) {
-        await for (final e in Directory(
-          f.path,
-        ).list(recursive: true, followLinks: false)) {
-          if (e is File) total += await e.length();
-        }
-      } else {
-        total += f.lengthSync();
-      }
-    } on Object {
-      complete = false;
-      continue;
-    }
-  }
-  return (total: total, complete: complete);
-}
-
-/// Checks [files] against the user's plan before the Upload page opens. Over
-/// the limit: says so, offers the paywall to free users, and returns false
-/// unless they end up with a plan that fits.
-Future<bool> checkSendSize(BuildContext context, List<File> files) async {
-  final cached = knownUploadBytes[files];
-  final int total;
-  if (cached != null) {
-    total = cached;
-  } else {
-    final measured = await _totalBytes(files);
-    total = measured.total;
-    if (measured.complete) knownUploadBytes[files] = total;
-  }
-  // Free-sized shares never wait on RevenueCat.
-  if (total <= SharingPolicy.free.maxBytes) return true;
-  final billing = _billing;
-  final canBuy = billing?.isAvailable ?? false;
-  if (canBuy && !billing!.tierConfirmed) await billing.configure();
-  final tier = billing?.tier ?? SharingPolicy.free;
-  if (total <= tier.maxBytes) return true;
-  if (!context.mounted) return false;
-  final plan = tier.isPaid ? 'Odin Pro' : 'Free';
-  showOdinHomeSnackBar(
-    context,
-    "That's ${formatBytes(total, 0)}. $plan sends up to ${tier.maxLabel}."
-    '${canBuy && !tier.isPaid ? '' : ' Choose fewer files.'}',
-  );
-  if (!canBuy || tier.isPaid) return false;
-  // True also for "Send anyway" when plans can't load: the server decides.
-  final ok = await showPaywall(context, billing: billing, neededBytes: total);
-  if (ok) sizeCleared[files] = true;
-  return ok;
-}
-
 void showOdinHomeSnackBar(BuildContext context, String message) {
   if (!context.mounted) return;
   final color = OColor.withContext(context);
@@ -219,7 +157,6 @@ class _HomePageState extends State<HomePage> {
     }
     final files = pick.files;
     if (files == null || files.isEmpty) return;
-    if (!await checkSendSize(context, files) || !mounted) return;
     locator<AppRouter>().push(UploadRoute(uploadFiles: files));
   }
 
@@ -342,6 +279,8 @@ class _DesktopPolicyStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final billing = _billing;
+    // Rebuilds when the server moves the free limit.
+    context.select<OdinNotifier, int>((_) => SharingPolicy.free.maxBytes);
     if (billing == null) return _strip(mobilePolicyCopy(null));
     return ValueListenableBuilder(
       valueListenable: billing.currentTier,
@@ -441,7 +380,7 @@ class _MobileBody extends StatelessWidget {
                               maxLines: 1,
                               softWrap: false,
                               style: GoogleFonts.inter(
-                                color: color.primary,
+                                color: color.primaryText,
                                 fontSize: 18,
                                 fontWeight: FontWeight.w900,
                                 letterSpacing: 0.5,
@@ -454,14 +393,9 @@ class _MobileBody extends StatelessWidget {
                                 alignment: WrapAlignment.end,
                                 crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
-                                  if (_billing?.isAvailable ?? false)
-                                    _HeaderTextButton(
-                                      color: color,
-                                      label: 'Pro',
-                                      tooltip: 'Odin Pro',
-                                      onPressed: () => ProPage.open(context),
-                                    ),
-                                  _MobilePendingUploadsAction(color: color),
+                                  if (_billing case final billing?
+                                      when billing.isAvailable)
+                                    _ProButton(color: color, billing: billing),
                                 ],
                               ),
                             ),
@@ -480,22 +414,17 @@ class _MobileBody extends StatelessWidget {
                         ),
                         const SizedBox(height: 12),
                         Text(
-                          'Photos, videos and folders. Encrypted, no account. '
-                          'They open it in a browser.',
+                          'Photos, videos and documents. Encrypted, no '
+                          'account. They open it in a browser.',
                           style: GoogleFonts.inter(
                             color: color.secondaryOnBackground,
                             fontSize: 16,
                             height: 1.4,
                           ),
                         ),
+                        const SizedBox(height: 24),
+                        _YourLinks(color: color),
                         const Spacer(flex: 2),
-                        PendingUploadsHomeSection(
-                          color: color,
-                          showHeader: false,
-                          hideWhenEmpty: true,
-                          limit: 2,
-                          maxListHeight: 220,
-                        ),
                         const SizedBox(height: 12),
                         _MobilePrimaryButton(color: color, onPressed: onSend),
                         const SizedBox(height: 12),
@@ -565,7 +494,7 @@ Future<void> showMobilePendingUploadsSheet(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Your uploads',
+                        'Your links',
                         style: GoogleFonts.inter(
                           color: color.secondary,
                           fontSize: 20,
@@ -609,59 +538,101 @@ Future<void> showMobilePendingUploadsSheet(
   );
 }
 
-class _MobilePendingUploadsAction extends StatelessWidget {
-  const _MobilePendingUploadsAction({required this.color});
+/// The newest links, right on Home, with a way to the full list. Nothing
+/// until something was sent.
+class _YourLinks extends StatelessWidget {
+  const _YourLinks({required this.color});
 
   final OColor color;
 
+  static const _shown = 2;
+
   @override
   Widget build(BuildContext context) {
-    return Consumer<OdinNotifier>(
-      builder: (context, pending, _) {
-        final n = pending.pendingItems.length;
-        return _HeaderTextButton(
+    final count = context.select<OdinNotifier, int>(
+      (n) => n.pendingItems.length,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (count > 0)
+          Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    'Your links',
+                    style: GoogleFonts.inter(
+                      color: color.secondary,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: () =>
+                    showMobilePendingUploadsSheet(context, color: color),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  foregroundColor: color.primaryText,
+                ),
+                child: Text(
+                  count > _shown ? 'See all ($count)' : 'See all',
+                  style: GoogleFonts.inter(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        // Also loads the saved links, so it stays even while there are none.
+        PendingUploadsHomeSection(
           color: color,
-          label: n == 0 ? 'Your uploads' : 'Your uploads ($n)',
-          highlight: n > 0,
-          onPressed: () => showMobilePendingUploadsSheet(context, color: color),
-        );
-      },
+          showHeader: false,
+          hideWhenEmpty: true,
+          limit: _shown,
+          maxListHeight: 220,
+        ),
+      ],
     );
   }
 }
 
-class _HeaderTextButton extends StatelessWidget {
-  const _HeaderTextButton({
-    required this.color,
-    required this.label,
-    required this.onPressed,
-    this.tooltip,
-    this.highlight = false,
-  });
+/// "Get Pro" on free, "Pro" for a subscriber.
+class _ProButton extends StatelessWidget {
+  const _ProButton({required this.color, required this.billing});
 
   final OColor color;
-  final String label;
-  final String? tooltip;
-  final bool highlight;
-  final VoidCallback onPressed;
+  final BillingService billing;
 
   @override
   Widget build(BuildContext context) {
-    final button = TextButton(
-      onPressed: onPressed,
-      style: TextButton.styleFrom(
-        minimumSize: const Size(44, 44),
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        foregroundColor: highlight
-            ? color.primary
-            : color.secondaryOnBackground,
-      ),
-      child: Text(
-        label,
-        style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w700),
+    return ValueListenableBuilder(
+      valueListenable: billing.currentTier,
+      builder: (context, tier, _) => Tooltip(
+        message: 'Odin Pro',
+        child: OutlinedButton(
+          onPressed: () => ProPage.open(context),
+          style: OutlinedButton.styleFrom(
+            // 36 high to look at, 48 to touch.
+            minimumSize: const Size(48, 36),
+            tapTargetSize: MaterialTapTargetSize.padded,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            foregroundColor: color.primaryText,
+            side: BorderSide(color: color.primary),
+            shape: const StadiumBorder(),
+          ),
+          child: Text(
+            tier.isPaid ? 'Pro' : 'Get Pro',
+            style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+        ),
       ),
     );
-    return tooltip == null ? button : Tooltip(message: tooltip!, child: button);
   }
 }
 
@@ -698,6 +669,8 @@ class _MobilePolicyStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final billing = _billing;
+    // Rebuilds when the server moves the free limit.
+    context.select<OdinNotifier, int>((_) => SharingPolicy.free.maxBytes);
     if (billing == null) return _strip(mobilePolicyCopy(null));
     return ValueListenableBuilder(
       valueListenable: billing.currentTier,

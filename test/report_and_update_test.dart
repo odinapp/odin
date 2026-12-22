@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/theme.dart';
 import 'package:odin/main.dart';
@@ -330,6 +331,25 @@ void main() {
       });
     }
 
+    test('the boot check takes the free limit from the server and tells the '
+        'screens', () async {
+      addTearDown(() => SharingPolicy.useServerFreeLimit(null));
+      final notifier = await _setup(
+        _Repo(
+          configResult: const core.Success(
+            core.RemoteConfig(freeMaxBytes: 500 * 1024 * 1024),
+          ),
+        ),
+        appVersion: '2.4.0',
+      );
+      addTearDown(notifier.dispose);
+      var told = 0;
+      notifier.addListener(() => told++);
+      await notifier.checkMinVersion();
+      expect(SharingPolicy.free.maxLabel, '500 MB');
+      expect(told, 1);
+    });
+
     test('checkMinVersion: getConfig failure allows', () async {
       final notifier = await _setup(
         _Repo(
@@ -487,6 +507,8 @@ void main() {
       final router = locator<AppRouter>();
       unawaited(router.push(UploadRoute(uploadFiles: [first])));
       await settle(tester);
+      await tester.tap(find.text('Send'));
+      await settle(tester);
       expect(notifier.hasForegroundTransfer, isTrue);
 
       // Shared while it runs, and still on the upload screen when it ends
@@ -509,6 +531,8 @@ void main() {
       expect(notifier.queuedShares, isEmpty);
       expect(find.byType(UploadPage), findsOneWidget);
       expect(notifier.selectedFiles.single.path, shared.path);
+      // It waits for Send like any other.
+      expect(find.text('Ready to send'), findsOneWidget);
 
       // Leaving that one opens nothing more.
       router.pop();

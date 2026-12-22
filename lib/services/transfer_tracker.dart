@@ -208,7 +208,7 @@ class TransferTracker {
           ? 'Upload done. Tap Copy link to share it.'
           : 'Upload done. Tap to open Odin.',
     (true, TransferOutcome.failed) => 'Upload failed. Tap to open Odin.',
-    (true, _) => 'Upload paused. Resume it from Your uploads in Odin.',
+    (true, _) => 'Upload paused. Open Odin to resume it.',
     (false, TransferOutcome.done) => 'Download saved.',
     (false, _) => 'Download paused. Open Odin and download it again.',
   };

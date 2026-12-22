@@ -26,17 +26,14 @@ class MacTopBar extends StatelessWidget {
                 PopupMenuItem(
                   height: 32,
                   value: 1,
-                  child: Text(
-                    "About",
-                    style: GoogleFonts.poppins(fontSize: 12),
-                  ),
+                  child: Text("About", style: GoogleFonts.inter(fontSize: 12)),
                 ),
                 PopupMenuItem(
                   value: 2,
                   height: 32,
                   child: Text(
                     "Support us",
-                    style: GoogleFonts.poppins(fontSize: 12),
+                    style: GoogleFonts.inter(fontSize: 12),
                   ),
                 ),
               ],
@@ -60,7 +57,7 @@ class TitleBar extends StatelessWidget {
     return Center(
       child: Text(
         "Odin",
-        style: GoogleFonts.poppins(fontSize: 10, color: Colors.white60),
+        style: GoogleFonts.inter(fontSize: 10, color: Colors.white60),
       ),
     );
   }
