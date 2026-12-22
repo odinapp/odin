@@ -478,6 +478,25 @@ void main() {
       expect(repo.paths, ['/virtual/Trip']);
     });
 
+    testWidgets('files shared meanwhile join the list, until it is sent', (
+      tester,
+    ) async {
+      final (repo, _, _) = await pump(tester, send: false);
+      final shared = <File>[_FakeFile('/virtual/shared.jpg', _mib)];
+      expect(addToReadySend(shared), isTrue);
+      expect(addToReadySend(shared), isTrue); // Once is enough.
+      await tester.pumpAndSettle();
+      expect(find.textContaining('2 files, 4 MB'), findsOneWidget);
+
+      await tester.tap(find.text('Send'));
+      await tester.pumpAndSettle();
+      expect(repo.paths, ['/virtual/a.bin', '/virtual/shared.jpg']);
+      expect(addToReadySend(shared), isFalse);
+
+      await tester.pumpWidget(const SizedBox());
+      expect(addToReadySend(shared), isFalse);
+    });
+
     testWidgets('free: longer links open the paywall and are not picked', (
       tester,
     ) async {

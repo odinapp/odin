@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/theme.dart';
+import 'package:odin/pages/upload/view.dart' show addToReadySend;
 import 'package:odin/pages/update/update_required_page.dart';
 import 'package:odin/providers/booter_notifier.dart';
 import 'package:odin/providers/odin_notifier.dart';
@@ -180,6 +181,7 @@ class _MyAppState extends State<MyApp> {
           replaceUpload: (f) => router.replace(sharedUploadRoute(f)),
           showMessage: showMessage,
           queue: locator<OdinNotifier>().queueShare,
+          addToOpen: addToReadySend,
         );
       },
       showMessage: showMessage,

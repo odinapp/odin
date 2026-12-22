@@ -144,6 +144,17 @@ class _ScrollFill extends StatelessWidget {
   }
 }
 
+_UploadPageState? _readyPage;
+
+/// Adds files shared from another app to the open "Ready to send" list. False
+/// when there is none, or its upload already started.
+bool addToReadySend(List<File> files) {
+  final page = _readyPage;
+  if (page == null || page._started) return false;
+  unawaited(page._addFiles(files));
+  return true;
+}
+
 @RoutePage()
 class UploadPage extends StatefulWidget {
   const UploadPage({super.key, required this.uploadFiles});
@@ -177,12 +188,14 @@ class _UploadPageState extends State<UploadPage> {
   void initState() {
     super.initState();
     _leaving = false;
+    _readyPage = this;
     _notifier.resetUpload(_files);
     unawaited(_measure());
   }
 
   @override
   void dispose() {
+    if (identical(_readyPage, this)) _readyPage = null;
     // Left without sending: the shared copies in Odin's cache can go.
     if (!_started) unawaited(_discard(_files));
     super.dispose();
@@ -235,9 +248,13 @@ class _UploadPageState extends State<UploadPage> {
       showOdinHomeSnackBar(context, message);
       return;
     }
+    await _addFiles(pick.files ?? const []);
+  }
+
+  Future<void> _addFiles(List<File> files) async {
     final have = {for (final f in _files) f.path};
     final added = [
-      for (final f in pick.files ?? const <File>[])
+      for (final f in files)
         if (have.add(f.path)) f,
     ];
     if (added.isEmpty) return;
