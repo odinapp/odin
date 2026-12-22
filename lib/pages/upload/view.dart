@@ -339,6 +339,8 @@ class _UploadPageState extends State<UploadPage> {
         child: Scaffold(
           backgroundColor: color.background,
           body: Container(
+            // The colours reach the bottom under short content too.
+            constraints: const BoxConstraints.expand(),
             decoration: BoxDecoration(
               gradient: LinearGradient(
                 colors: [color.background, color.backgroundContainer],

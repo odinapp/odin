@@ -2,6 +2,7 @@
 .home section { margin-bottom: 56px; }
 .home h1 { font-size: clamp(2.25rem, 6vw, 3.5rem); font-weight: 800; text-wrap: balance; }
 .home h2 { margin-bottom: 12px; }
+.home .lede { margin-top: 16px; }
 .home a:not(.button) { color: var(--primary-text); }
 .home .brand { font-weight: 900; font-size: 1.25rem; }
 .small { font-size: 0.9rem; }
@@ -9,7 +10,7 @@
 .hero { display: grid; gap: 40px; align-items: center; }
 .stores { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 
-.words { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; counter-reset: word; }
+.words { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0; padding: 0; list-style: none; counter-reset: word; }
 .words li {
   counter-increment: word;
   padding: 10px 16px;
@@ -28,7 +29,8 @@
   font-weight: 600;
 }
 
-#receive-status { min-height: 1.5em; margin: 8px 0 0; }
+#receive-status:not(:empty) { margin: 12px 0 0; }
+#receive-status { margin: 0; }
 .steps { display: grid; gap: 12px; margin: 0; padding-left: 20px; color: var(--muted); }
 .steps strong, .facts dt { color: var(--text); font-weight: 600; }
 .facts { display: grid; gap: 20px; margin: 0; }
@@ -38,5 +40,6 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 
 @media (min-width: 760px) {
   .hero { grid-template-columns: 3fr 2fr; }
+  .words { grid-template-columns: 1fr; }
   .facts { grid-template-columns: repeat(3, 1fr); }
 }

@@ -77,6 +77,7 @@ class _ReadyBody extends StatelessWidget {
           onPressed: busy ? null : onCancel,
           style: TextButton.styleFrom(
             minimumSize: const Size(48, 48),
+            padding: const EdgeInsets.only(right: 16),
             foregroundColor: color.secondaryOnBackground,
           ),
           child: Text(
@@ -105,6 +106,7 @@ class _ReadyBody extends StatelessWidget {
         onPressed: busy ? null : onAdd,
         style: TextButton.styleFrom(
           minimumSize: const Size(48, 48),
+          padding: const EdgeInsets.only(right: 16),
           foregroundColor: color.primaryText,
         ),
         icon: const Icon(Icons.add_rounded, size: 20),

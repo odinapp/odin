@@ -1057,6 +1057,7 @@ async function download() {
       }
       $('download').textContent = 'Download again';
       $('invite').hidden = false;
+      $('get-app').hidden = true; // The invite has the same link.
     } catch (e) {
       if (writable) await writable.abort().catch(() => {});
       if (signal.aborted) setStatus('Download cancelled.');
