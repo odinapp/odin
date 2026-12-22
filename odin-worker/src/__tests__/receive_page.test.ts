@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import worker from '../index';
-import { ARGON2_WORKER_CSP, PAGE_CSP, STATIC_FILES, WORKER_CSP, parseFingerprints } from '../handlers/web';
+import { ARGON2_WORKER_CSP, HOME_CSP, PAGE_CSP, STATIC_FILES, WORKER_CSP, parseFingerprints } from '../handlers/web';
 import { CHUNK_PT, PARALLEL_MIN_BYTES, ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
 import { WORDS } from '../../public/words.js';
 import {
@@ -31,6 +31,7 @@ import {
   userError,
   validateFileMeta,
 } from '../../public/receive.js';
+import { limitLabel, receivePath } from '../../public/home.js';
 
 const run = (req: Request, e: typeof env) => worker.fetch(req, e, createExecutionContext());
 const BASE = 'https://odin.test';
@@ -43,6 +44,49 @@ function expectBaselineHeaders(res: Response, csp = DEFAULT_CSP) {
   expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
   expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
 }
+
+describe('GET / and /terms', () => {
+  it('serves a front page with the store links, the code form and CSP-clean markup', async () => {
+    const res = await SELF.fetch(`${BASE}/`);
+    expect(res.status).toBe(200);
+    expectBaselineHeaders(res, HOME_CSP);
+    expect(HOME_CSP).toContain("img-src 'self' data:");
+    const html = await res.text();
+    expect(html).toContain(APP_STORE);
+    expect(html).toContain(PLAY_STORE);
+    expect(html).toContain('id="receive-form"');
+    expect(html).not.toMatch(/<style|\sstyle\s*=|\son[a-z]+\s*=/i);
+    for (const [, path] of html.matchAll(/(?:src|href)="(\/[^"]+)"/g)) {
+      const asset = await SELF.fetch(`${BASE}${path}`);
+      expect(asset.status, path).toBe(200);
+      await asset.arrayBuffer();
+    }
+  });
+
+  it('serves the terms, and links them from the front page', async () => {
+    const res = await SELF.fetch(`${BASE}/terms`);
+    expect(res.status).toBe(200);
+    expectBaselineHeaders(res, PAGE_CSP);
+    expect(await res.text()).toContain('<h1>Terms of use</h1>');
+  });
+
+  it('sends pasted text to a /d/ path on this site, never anywhere else', () => {
+    const words = '/d/#tiger-taco-squad-bunch-latch';
+    expect(receivePath('tiger taco squad bunch latch')).toBe(words);
+    expect(receivePath(' Tiger, Taco. squad-bunch latch ')).toBe(words);
+    expect(receivePath(`Here: https://odin.prismwalls.com${words} bye`)).toBe(words);
+    expect(receivePath('https://odin.prismwalls.com/d/%23tiger-taco-squad-bunch-latch')).toBe(words);
+    expect(receivePath('https://evil.example/d/#tiger-taco-squad-bunch-latch')).toBe(words);
+    expect(receivePath('96W1SERA-E13M-YPW2-PMYQ-JGCK-6M27')).toBe('/d/96W1SERA#E13MYPW2PMYQJGCK6M27');
+    for (const empty of ['', '   ', '!!', null]) expect(receivePath(empty)).toBeNull();
+    expect(parseShareCode(new URL(receivePath('tiger taco squad bunch latch')!, BASE).href).secret).toBeTruthy();
+  });
+
+  it('labels the free limit and ignores nonsense', () => {
+    expect([1024 ** 3, 1.5 * 1024 ** 3, 500 * 1024 ** 2].map(limitLabel)).toEqual(['1 GB', '1.5 GB', '500 MB']);
+    for (const bad of [undefined, NaN, 0, -5, '1 GB']) expect(limitLabel(bad as number)).toBeNull();
+  });
+});
 
 describe('GET /privacy', () => {
   it('serves the privacy policy with the page headers and CSP-clean markup', async () => {
@@ -160,8 +204,8 @@ describe('GET /d/:id', () => {
     expect(await res.text()).toContain('/argon2.js');
   });
 
-  it('serves the code form page for / and /d', async () => {
-    for (const p of ['/', '/d', '/D', '/d/']) {
+  it('serves the code form page for /d', async () => {
+    for (const p of ['/d', '/D', '/d/']) {
       const res = await SELF.fetch(`${BASE}${p}`);
       expect(res.status, p).toBe(200);
       expect(res.headers.get('Content-Type')).toMatch(/^text\/html/);
@@ -981,7 +1025,12 @@ describe('receive.js helpers', () => {
 
   it('builds the app and store links per platform', () => {
     const link = 'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar';
-    expect(appLinks(link, 'ios')).toEqual({ open: link, store: APP_STORE });
+    // Safari reloads the page instead of opening the app, so it gets no button.
+    const safari = 'Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) Version/27.0 Mobile/15E148 Safari/604.1';
+    expect(appLinks(link, 'ios', safari)).toEqual({ open: null, store: APP_STORE });
+    for (const tag of ['CriOS/140.0', 'WhatsApp/2.24']) {
+      expect(appLinks(link, 'ios', `${safari} ${tag}`), tag).toEqual({ open: link, store: APP_STORE });
+    }
     expect(APP_STORE).toBe('https://apps.apple.com/app/id6761715226');
     expect(PLAY_STORE).toBe('https://play.google.com/store/apps/details?id=com.odin.odin');
     const android = appLinks(link, 'android');

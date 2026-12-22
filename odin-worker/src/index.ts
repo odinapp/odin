@@ -4,7 +4,10 @@ import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUploa
 import { handleReport } from './handlers/reports';
 import { handleInfo, handlePayload } from './handlers/files';
 import { handleAppleAppSiteAssociation, handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
+import { count } from './lib/metrics';
 import { jsonError } from './lib/response';
+
+export { FreeQuota } from './lib/quota';
 
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";
 
@@ -43,9 +46,13 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
     return handlePayload(req, env, m[1]);
   }
   const page = method === 'GET' || method === 'HEAD';
-  // /d/ alone carries a words code in the fragment; /d/<id> an older v3 code. / and /d show the code form.
-  if (page && (path === '/' || /^\/d(\/([0-9A-Za-z]{8})?)?$/i.test(path))) return handlePage(req, env);
-  if (path === '/privacy' && page) return handlePage(req, env, '/privacy');
+  if (path === '/' && page) {
+    if (method === 'GET') count(req, env, 'home');
+    return handlePage(req, env, '/home');
+  }
+  // /d/ alone carries a words code in the fragment; /d/<id> an older v3 code. /d shows the code form.
+  if (page && /^\/d(\/([0-9A-Za-z]{8})?)?$/i.test(path)) return handlePage(req, env);
+  if ((path === '/privacy' || path === '/terms') && page) return handlePage(req, env, path);
   if (STATIC_FILES.has(path) && method === 'GET') return handleStatic(req, env, path);
   if (path === '/.well-known/assetlinks.json' && method === 'GET') return handleAssetLinks(env);
   if (path === '/.well-known/apple-app-site-association' && method === 'GET') return handleAppleAppSiteAssociation();
@@ -63,6 +70,7 @@ export default {
       console.error('unhandled', e);
       res = jsonError(500, 'internal error');
     }
+    if (res.status >= 500) count(req, env, 'error', { detail: String(res.status) });
     return withSecurityHeaders(res, req.method);
   },
 };

@@ -5,6 +5,9 @@ export const PAGE_CSP =
   "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src data:; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
+/** The front page also shows its own icon. It never handles a secret or a decrypted file. */
+export const HOME_CSP = PAGE_CSP.replace('img-src data:', "img-src 'self' data:");
+
 // The only files in public/ that are served. Everything else (dotfiles, future additions) stays private.
 export const STATIC_FILES = new Set([
   '/receive.js',
@@ -14,6 +17,10 @@ export const STATIC_FILES = new Set([
   '/argon2.js',
   '/argon2-worker.js',
   '/save-worker.js',
+  '/home.js',
+  '/home.css',
+  '/icon.png',
+  '/og.png',
 ]);
 
 // A worker runs under the CSP of its own script response, not the page's. The save worker fetches the
@@ -40,8 +47,8 @@ export function parseFingerprints(raw: string | undefined): string[] {
 }
 
 /**
- * The receive page for /, /d and /d/:id (the page reads the secret from the fragment, which never reaches
- * the server), GET/HEAD /privacy, and, with status 404, any other page path so people land on a real page.
+ * The front page for /, the receive page for /d and /d/:id (the page reads the secret from the fragment, which
+ * never reaches the server), GET/HEAD /privacy and /terms, and, with status 404, any other page path so people land on a real page.
  */
 export async function handlePage(req: Request, env: Env, page = '/receive', status = 200): Promise<Response> {
   const unavailable = page === '/receive' ? 'receive page unavailable' : 'page unavailable';
@@ -55,7 +62,7 @@ export async function handlePage(req: Request, env: Env, page = '/receive', stat
   if (req.method === 'HEAD') await res.body?.cancel();
   const out = new Response(req.method === 'HEAD' ? null : res.body, { status, headers: res.headers });
   out.headers.delete('ETag');
-  out.headers.set('Content-Security-Policy', PAGE_CSP);
+  out.headers.set('Content-Security-Policy', page === '/home' ? HOME_CSP : PAGE_CSP);
   out.headers.set('Referrer-Policy', 'no-referrer');
   out.headers.set('X-Content-Type-Options', 'nosniff');
   out.headers.set('X-Frame-Options', 'DENY');

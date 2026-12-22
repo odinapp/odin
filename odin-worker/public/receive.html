@@ -21,7 +21,7 @@
 </head>
 <body>
   <main>
-    <p class="brand">Odin</p>
+    <p class="brand"><a href="/">Odin</a></p>
     <h1>Receive files</h1>
     <p class="lede">Someone sent you files. They are encrypted, and only this browser can unlock them. The key in your link never reaches our server.</p>
 
@@ -54,6 +54,11 @@
         <button id="copy-link" type="button" class="button">Copy link</button>
       </div>
       <input id="link-out" type="text" readonly aria-label="Link to these files" hidden>
+      <section id="invite" class="invite" hidden aria-labelledby="invite-title">
+        <h3 id="invite-title">Need to send something back?</h3>
+        <p class="muted">Send big files free. No account.</p>
+        <a id="invite-link" class="button filled" href="/" target="_blank" rel="noopener">Get Odin</a>
+      </section>
       <button id="report-open" type="button" class="link report-link" aria-expanded="false" aria-controls="report-form">Report this file</button>
       <form id="report-form" hidden>
         <h3>Report this file</h3>

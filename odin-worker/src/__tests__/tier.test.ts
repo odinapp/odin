@@ -223,7 +223,7 @@ describe('resolveTier', () => {
 });
 
 describe('handleInit with RevenueCat', () => {
-  const FREE_MAX_CT = ctLen(100 * 1024 * 1024);
+  const FREE_MAX_CT = ctLen(1024 ** 3);
 
   it('a monthly customer may upload 5 GB for 30 days; the record keeps the tier, never the id', async () => {
     const id = customer();

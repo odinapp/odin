@@ -32,6 +32,7 @@ main {
 .brand { margin: 0 0 32px; font-weight: 700; color: var(--primary-text); letter-spacing: 0.02em; }
 h1 { margin: 0 0 8px; font-size: 2.25rem; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em; }
 h2 { margin: 0 0 4px; font-size: 1.25rem; font-weight: 600; overflow-wrap: anywhere; }
+.brand a { color: inherit; text-decoration: none; }
 .lede { margin: 0 0 32px; color: var(--muted); }
 .muted { color: var(--muted); margin: 0; }
 
@@ -80,6 +81,11 @@ button.link { min-height: 44px; padding: 4px 0; border: 0; background: none; col
   text-decoration: none;
 }
 .button:hover { background: #262626; }
+a.button.filled { border-color: var(--primary); background: var(--primary); color: #fff; }
+a.button.filled:hover { background: var(--primary-dark); }
+.invite { margin-top: 20px; padding: 16px; border: 1px solid #4a3f7a; border-radius: 12px; }
+.invite h3 { margin: 0 0 4px; font-size: 1.05rem; }
+.invite .button { margin-top: 12px; }
 .apps { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .apps > * { flex: 1 1 140px; }
 .note { margin: 16px 0 0; padding: 12px 14px; border-radius: 12px; background: #2a2340; }

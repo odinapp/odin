@@ -1,3 +1,4 @@
+import type { FreeQuota } from './lib/quota';
 import type { TierName } from './lib/tier';
 
 export interface Env {
@@ -9,6 +10,14 @@ export interface Env {
   /** Optional so a deploy without the binding keeps working; see wrangler.toml.example. */
   RL_PART?: RateLimit;
   ASSETS: Fetcher;
+  /** Daily free allowance per network. Optional so a deploy without the binding keeps working (no allowance). */
+  FREE_QUOTA?: DurableObjectNamespace<FreeQuota>;
+  /** Anonymous totals. Optional: without it nothing is counted. */
+  METRICS?: AnalyticsEngineDataset;
+  /** Largest free share in bytes. Unset: 1 GiB. Lower it to throttle free uploads without an app release. */
+  FREE_MAX_BYTES?: string;
+  /** Free bytes one network may start per UTC day. Unset: 10 GiB. */
+  FREE_DAILY_BYTES?: string;
   /** Comma-separated SHA-256 signing-cert fingerprints for Android App Links. */
   ANDROID_CERT_SHA256?: string;
   /** Semver like "2.0.1". Apps reporting a lower X-App-Version get 426 on upload init. Unset: no minimum. */

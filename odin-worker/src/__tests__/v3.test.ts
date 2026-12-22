@@ -102,7 +102,7 @@ describe('GET /api/v3/config', () => {
   it('returns tiers, chunk, part, singleUploadMaxBytes and minAppVersion', async () => {
     const body = (await (await SELF.fetch(`${BASE}/api/v3/config`)).json()) as Record<string, any>;
     expect(Object.keys(body).sort()).toEqual(['chunkSize', 'minAppVersion', 'partSize', 'singleUploadMaxBytes', 'tiers']);
-    expect(body.tiers.free).toEqual({ maxBytes: 100 * 1024 * 1024, expiryDays: [1] });
+    expect(body.tiers.free).toEqual({ maxBytes: 1024 ** 3, expiryDays: [1] });
     expect(body.chunkSize).toBe(1048576);
     expect(body.partSize).toBe(PART_SIZE);
     expect(body.singleUploadMaxBytes).toBe(PART_SIZE);
@@ -166,8 +166,8 @@ describe('POST /api/v3/uploads', () => {
   });
 
   it('413 when ctSize exceeds the tier', async () => {
-    expect((await init({ ctSize: ctLen(100 * 1024 * 1024) })).status).toBe(200);
-    expect((await init({ ctSize: ctLen(100 * 1024 * 1024) + 1 })).status).toBe(413);
+    expect((await init({ ctSize: ctLen(1024 ** 3) })).status).toBe(200);
+    expect((await init({ ctSize: ctLen(1024 ** 3) + 1 })).status).toBe(413);
   });
 
   it('400 when expiryDays is not allowed for the tier', async () => {

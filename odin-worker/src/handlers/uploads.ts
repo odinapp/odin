@@ -1,6 +1,8 @@
 import type { Env, FileRecord } from '../types';
 import { PART_SIZE, UPLOAD_TTL_S, ctLen, partCountFor, partLength } from '../lib/v3';
-import { TIERS, resolveTier, type TierName } from '../lib/tier';
+import { resolveTier, tiersFor, type TierName } from '../lib/tier';
+import { takeFreeQuota } from '../lib/quota';
+import { count } from '../lib/metrics';
 import { fromB64url, hashSecret, hex, newId, newOwnerSecret, randomBytes, secretMatches } from '../lib/code';
 import { signUploadToken, verifyUploadToken, type UploadClaims } from '../lib/upload_token';
 import { rateLimited } from '../lib/ratelimit';
@@ -65,6 +67,12 @@ async function r2Head(bucket: R2Bucket, key: string): Promise<{ ok: true; obj: R
 function unavailable(message: string): Response {
   const res = jsonError(503, message);
   res.headers.set('Retry-After', '2');
+  return res;
+}
+
+function billingUnavailable(): Response {
+  const res = jsonError(503, 'billing_unavailable');
+  res.headers.set('Retry-After', '30');
   return res;
 }
 
@@ -143,8 +151,9 @@ async function authorizeAndCheckId(
   allowIdempotentComplete = false,
 ): Promise<{ ok: true; tierName: TierName; replay?: SingleReplay } | { ok: false; res: Response }> {
   const { wantedId, ctSize, expiryDays, salt, manifest, ownerSecret } = meta;
-  const tooBigFor = (t: TierName) => ctSize > ctLen(TIERS[t].maxBytes);
-  const badExpiryFor = (t: TierName) => !(TIERS[t].expiryDays as readonly number[]).includes(expiryDays);
+  const tiers = tiersFor(env);
+  const tooBigFor = (t: TierName) => ctSize > ctLen(tiers[t].maxBytes);
+  const badExpiryFor = (t: TierName) => !tiers[t].expiryDays.includes(expiryDays);
 
   const [{ tier: tierName, unavailable: billingDown }, taken] = await Promise.all([
     resolveTier(req, env, (t) => !tooBigFor(t) && !badExpiryFor(t), ctx),
@@ -155,11 +164,12 @@ async function authorizeAndCheckId(
   const badExpiry = badExpiryFor(tierName);
   // RevenueCat was down: only a request that needs a paid tier has to wait; free-sized ones go ahead.
   if (billingDown && (tooBig || badExpiry)) {
-    const res = jsonError(503, 'billing_unavailable');
-    res.headers.set('Retry-After', '30');
-    return { ok: false, res };
+    return { ok: false, res: billingUnavailable() };
   }
-  if (tooBig) return { ok: false, res: jsonError(413, 'file too large for tier') };
+  if (tooBig) {
+    count(req, env, 'refused', { size: ctSize, tier: tierName, detail: 'too_large' });
+    return { ok: false, res: jsonError(413, 'file too large for tier') };
+  }
   if (badExpiry) return { ok: false, res: jsonError(400, 'expiryDays not allowed for tier') };
 
   if (typeof wantedId === 'string') {
@@ -184,11 +194,35 @@ async function authorizeAndCheckId(
     // uploading, so only the client that sent them can repeat them. The new record replaces the old one.
     const sameClient = taken?.status === 'uploading' && taken.salt === salt && taken.manifest === manifest;
     if (taken !== null && !sameClient) return { ok: false, res: jsonError(409, 'id taken') };
+    // A repeat of an init that already counted against the allowance. A bigger size counts again.
+    const counted = sameClient && taken.tier === 'free' && ctSize <= taken.ctSize;
+    const refused = counted ? null : await overFreeQuota(req, env, tierName, billingDown, ctSize);
+    if (refused) return { ok: false, res: refused };
     if (taken && taken.uploadId) {
       await env.R2_BUCKET.resumeMultipartUpload(taken.r2Key, taken.uploadId).abort().catch(() => {});
     }
+  } else {
+    const refused = await overFreeQuota(req, env, tierName, billingDown, ctSize);
+    if (refused) return { ok: false, res: refused };
   }
   return { ok: true, tierName };
+}
+
+/** The refusal for a free upload past the network's daily allowance, or null. Paid uploads never count. */
+async function overFreeQuota(
+  req: Request,
+  env: Env,
+  tierName: TierName,
+  billingDown: boolean,
+  ctSize: number,
+): Promise<Response | null> {
+  if (tierName !== 'free') return null;
+  const over = await takeFreeQuota(req, env, ctSize);
+  if (!over) return null;
+  // This may be a paying customer we could not look up: ask them to retry, not to come back tomorrow.
+  if (billingDown) return billingUnavailable();
+  count(req, env, 'refused', { size: ctSize, tier: tierName, detail: 'daily_limit' });
+  return over;
 }
 
 export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
@@ -316,6 +350,7 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
     await env.R2_BUCKET.delete(r2Key).catch(() => {});
     throw err;
   }
+  count(req, env, 'upload', { size: ctSize, tier: tierName, expiryDays });
   return Response.json({ id, ownerSecret, expiresAt: done.expiresAt });
 }
 
@@ -438,6 +473,7 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
     await env.KV_METADATA.delete(id).catch(() => {});
     return jsonError(404, 'not found');
   }
+  count(req, env, 'upload', { size: rec.ctSize, tier: rec.tier, expiryDays: rec.expiryDays });
   return Response.json({ id, expiresAt: done.expiresAt });
 }
 
