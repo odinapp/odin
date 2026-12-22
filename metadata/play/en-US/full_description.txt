@@ -1,0 +1,26 @@
+Send large files and videos to anyone, up to 1 GB free. Odin encrypts them on your phone first, then gives you a link, or 5 short words you can read out, like "tiger taco squad bunch latch". The words are the key. Our server never sees them, so nobody else can open your files, not even us.
+
+WHY ODIN
+• 1 GB free per send. Long videos and whole photo albums fit.
+• End-to-end encrypted. Files are locked with AES-256 on your device before upload.
+• No account. No sign-up, no ads, no tracking.
+• Link or 5 words. Send the link in any chat, or say the words on a call.
+• The other person does not need the app. The link opens in any browser and decrypts there.
+• Check before you send. See every file, remove one, and choose how long the link lasts.
+• You stay in control. Free links stop working after 24 hours, or delete them sooner.
+• Share from any app. Pick Odin in the share menu of your gallery or files.
+• Keeps going in the background. Big uploads and downloads carry on when you switch apps.
+• Open source. Every line is on GitHub: github.com/odinapp/odin
+
+HOW IT WORKS
+1. Tap Send files and pick your files.
+2. Share the link or the 5 words.
+3. The other person opens the link, or types the words in Odin or at odin.prismwalls.com.
+
+ODIN PRO
+Send up to 5 GB, with links that last 7 or 30 days.
+Odin Pro is an optional auto-renewing subscription: $29.99 a year with a 7-day free trial for new subscribers, or $4.99 a month. Prices vary by country. Payment is charged to your Google Play account at confirmation of purchase, or when the free trial ends. The subscription renews automatically unless you cancel at least 24 hours before the end of the trial or period. Manage or cancel it in Google Play under Payments & subscriptions. Links you already sent keep working until they expire. Purchases go through Google and RevenueCat under a random anonymous id.
+
+Questions: hash.studios.inc@gmail.com
+Terms: https://odin.prismwalls.com/terms
+Privacy Policy: https://odin.prismwalls.com/privacy

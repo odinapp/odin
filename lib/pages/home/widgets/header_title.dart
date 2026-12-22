@@ -33,7 +33,7 @@ class HeaderTitle extends StatelessWidget {
             ),
             SizedBox(height: 16.toAutoScaledHeight),
             Text(
-              'Photos, videos and folders. Encrypted, no account. '
+              'Photos, videos and documents. Encrypted, no account. '
               'They open it in a browser.',
               style: color.textStyle(
                 color: color.secondary.withValues(alpha: 0.85),

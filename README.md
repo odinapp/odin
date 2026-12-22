@@ -31,7 +31,7 @@ not even the server.
 
 | Tablet | Browser receive page |
 | --- | --- |
-| <img src="docs/screenshots/tablet_home.png" width="300" alt="Tablet home with Your uploads"> <img src="docs/screenshots/tablet_share.png" width="300" alt="Tablet share screen"> | <img src="docs/screenshots/web-preview.png" width="180" alt="Receive page in a browser"> <img src="docs/screenshots/web-folder.png" width="180" alt="Receive page showing a folder"> <img src="docs/screenshots/web-wrong.png" width="180" alt="Receive page with a wrong code"> |
+| <img src="docs/screenshots/tablet_home.png" width="300" alt="Tablet home with Your links"> <img src="docs/screenshots/tablet_share.png" width="300" alt="Tablet share screen"> | <img src="docs/screenshots/web-preview.png" width="180" alt="Receive page in a browser"> <img src="docs/screenshots/web-folder.png" width="180" alt="Receive page showing a folder"> <img src="docs/screenshots/web-wrong.png" width="180" alt="Receive page with a wrong code"> |
 
 ## Features
 
