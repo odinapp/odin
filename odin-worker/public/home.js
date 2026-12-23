@@ -1,4 +1,5 @@
-// The front page: sends a pasted link or typed words to the receive page, and shows the current free limit.
+// The front page: sends files (send.js), opens a pasted link or typed words, and shows the current free limit.
+import { setFreeMax, startSender } from './send.js';
 
 /**
  * Where to open what someone pasted: always a path on this site that starts with /d/, with the secret in
@@ -34,9 +35,11 @@ function main() {
     if (path) location.assign(path);
     else document.getElementById('receive-status').textContent = 'Paste the link or type the 5 words first.';
   });
+  startSender();
   fetch('/api/v3/config')
     .then((r) => r.json())
     .then((c) => {
+      setFreeMax(c?.tiers?.free?.maxBytes);
       const label = limitLabel(c?.tiers?.free?.maxBytes);
       if (label) document.getElementById('free-max').textContent = label;
     })

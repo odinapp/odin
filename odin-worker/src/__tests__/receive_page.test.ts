@@ -10,27 +10,23 @@ import {
   BLOB_MAX_IOS,
   OPFS_MARGIN,
   PLAY_STORE,
-  TransferRate,
   appLinks,
   buildReport,
   downloadError,
   expiresIn,
   extractShareInput,
-  formatBytes,
-  formatTimeLeft,
   fromB64url,
   httpError,
   isInAppBrowser,
   pipeDecrypted,
   platformOf,
-  progressText,
   safeName,
-  sanitizeDisplayText,
   savePath,
   saveToBlob,
   userError,
   validateFileMeta,
 } from '../../public/receive.js';
+import { TransferRate, formatBytes, formatTimeLeft, progressText, sanitizeDisplayText } from '../../public/format.js';
 import { limitLabel, receivePath } from '../../public/home.js';
 
 const run = (req: Request, e: typeof env) => worker.fetch(req, e, createExecutionContext());

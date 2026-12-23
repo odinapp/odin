@@ -19,6 +19,7 @@
   <link rel="canonical" href="https://odin.prismwalls.com/">
   <link rel="stylesheet" href="/receive.css">
   <link rel="stylesheet" href="/home.css">
+  <script defer src="/argon2.js"></script>
   <script type="module" src="/home.js"></script>
 </head>
 <body>
@@ -29,15 +30,67 @@
       <div>
         <h1>Send big files.<br>Only they can open them.</h1>
         <p class="lede">Odin encrypts your files before they leave your device. Share a link, or read out 5 words. No account and no ads.</p>
+        <p class="muted small">Send up to <span id="free-max">1 GB</span> free with the app:</p>
         <div class="stores">
-          <a class="button filled" href="https://apps.apple.com/app/id6761715226" rel="noopener">Get it for iPhone</a>
-          <a class="button filled" href="https://play.google.com/store/apps/details?id=com.odin.odin" rel="noopener">Get it for Android</a>
+          <a class="button" href="https://apps.apple.com/app/id6761715226" rel="noopener">Get it for iPhone</a>
+          <a class="button" href="https://play.google.com/store/apps/details?id=com.odin.odin" rel="noopener">Get it for Android</a>
         </div>
-        <p class="muted small">Free for files up to <span id="free-max">1 GB</span>.</p>
       </div>
-      <ol class="words" aria-label="Example: a file shared as 5 words">
-        <li>tiger</li><li>taco</li><li>squad</li><li>bunch</li><li>latch</li>
-      </ol>
+
+      <div id="send" class="card" role="region" aria-labelledby="send-title">
+        <h2 id="send-title" tabindex="-1">Send files</h2>
+        <input id="send-input" type="file" multiple hidden>
+
+        <div id="send-pick">
+          <button id="send-choose" type="button" class="primary wide">Choose files</button>
+          <p class="muted small">Or drop them here. Up to <span id="send-max">100 MB</span> from this page, no app needed.</p>
+          <noscript><p class="error">Sending needs JavaScript, because your files are encrypted in this browser.</p></noscript>
+        </div>
+
+        <div id="send-ready" hidden>
+          <ul id="send-list" class="files"></ul>
+          <div class="row between">
+            <span id="send-total" class="muted"></span>
+            <button id="send-more" type="button" class="link">Add files</button>
+          </div>
+          <div id="send-over" class="note" hidden>
+            <p id="send-over-text"></p>
+            <div class="stores">
+              <a class="button" href="https://apps.apple.com/app/id6761715226" rel="noopener">iPhone app</a>
+              <a class="button" href="https://play.google.com/store/apps/details?id=com.odin.odin" rel="noopener">Android app</a>
+            </div>
+          </div>
+          <button id="send-go" type="button" class="primary wide">Send</button>
+          <p class="muted small">The link works for 24 hours. By sending you agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</p>
+        </div>
+
+        <div id="send-sending" hidden>
+          <progress id="send-bar" max="1" aria-label="Upload progress"></progress>
+          <div class="row between">
+            <span id="send-progress-text" class="muted"></span>
+            <button id="send-cancel" type="button" class="link">Cancel</button>
+          </div>
+          <p class="muted small">Keep this page open until it finishes.</p>
+        </div>
+
+        <div id="send-done" hidden>
+          <p class="muted small">Say these 5 words, or send the link.</p>
+          <ol id="send-words" class="words" aria-label="The 5 words"></ol>
+          <input id="send-link" type="text" readonly aria-label="Link to your files">
+          <button id="send-copy" type="button" class="primary wide">Copy link</button>
+          <div class="stores">
+            <button id="send-copy-words" type="button" class="button">Copy words</button>
+            <button id="send-share" type="button" class="button" hidden>Share…</button>
+          </div>
+          <p class="muted small">Anyone with the link or the words can open your files. <span id="send-expiry"></span></p>
+          <div class="row between">
+            <button id="send-again" type="button" class="link">Send more files</button>
+            <button id="send-delete" type="button" class="link">Delete now</button>
+          </div>
+        </div>
+
+        <p id="send-status" role="status" aria-live="polite"></p>
+      </div>
     </section>
 
     <section class="card" aria-labelledby="receive-title">
@@ -57,8 +110,8 @@
     <section aria-labelledby="how-title">
       <h2 id="how-title">How it works</h2>
       <ol class="steps">
-        <li><strong>Pick your files.</strong> Photos, videos, documents, or many files at once.</li>
-        <li><strong>Share the link or the 5 words.</strong> Send it in any chat, or say the words on a call.</li>
+        <li><strong>Pick your files.</strong> Here or in the app. Photos, videos, documents, or many files at once.</li>
+        <li><strong>Share the link or the 5 words.</strong> Send it in any chat, or say the words on a call, like “tiger taco squad bunch latch”.</li>
         <li><strong>They open it in a browser.</strong> They don't need the app or an account.</li>
       </ol>
     </section>

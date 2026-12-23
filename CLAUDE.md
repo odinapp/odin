@@ -14,7 +14,7 @@ A user uploads files and gets a share code. No account is needed. Multiple files
 
 ## Flutter / Dart rule
 
-Always use `fvm flutter` and `fvm dart`. Never bare `flutter` or `dart`. The version is pinned in `.fvmrc`.
+Always use `fvm flutter` and `fvm dart`. Never bare `flutter` or `dart`. The version is pinned in `.fvmrc` to an exact number, not `stable`: a newer Flutter can need a newer Gradle than the repo has, so raise both together and check an Android build.
 
 ## Repo layout
 
@@ -42,7 +42,7 @@ metadata/            Store listing copy and screenshots (play/, app-store/)
   - `GET /api/v3/config` returns only `{tiers, chunkSize, partSize, minAppVersion}`; the app keeps its UI copy locally.
   - `MIN_APP_VERSION` (optional var, semver) is the forced-update floor. `POST /api/v3/uploads` returns 426 `{error: "update_required", minAppVersion}` for an `X-App-Version` below it. The CLI (`odin-cli/...`) and a missing header are never blocked. The app checks `getConfig()` at boot (`ConfigBooter`) and on a 426, then shows a full-screen `UpdateRequiredPage` (`lib/pages/update/`).
   - `GET /d/:id` serves the browser receive page (`public/receive.{html,css,js}`, static assets with `run_worker_first`). It decrypts in the browser: it streams to disk through `showSaveFilePicker` where that exists, and otherwise uses an in-memory Blob up to 250 MiB.
-  - `GET /` serves the front page (`public/home.{html,css,js}`), `GET /terms` the terms of use.
+  - `GET /` serves the front page (`public/home.{html,css,js}`), `GET /terms` the terms of use. The front page also sends files: `public/send.js` zips, encrypts and uploads in the browser with the app's own calls, up to `BROWSER_MAX` (100 MiB) or the free limit if that is lower, always for 1 day. Every file in `public/` must also be in `STATIC_FILES` (`src/handlers/web.ts`).
   - `GET /privacy` serves the privacy policy (`public/privacy.html`) with the receive page's headers; store listings link to it.
   - `GET /.well-known/assetlinks.json` lists `com.odin.odin` with the fingerprints in the `ANDROID_CERT_SHA256` var (comma-separated). Fingerprints are normalized and validated (invalid entries dropped; 404 when none remain).
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
@@ -60,7 +60,7 @@ metadata/            Store listing copy and screenshots (play/, app-store/)
 Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source of truth.
 
 - The sender's device makes a 100-bit secret. The server never sees it. A share is `https://odin.prismwalls.com/d/<ID>#<SECRET>` or the typed code `<ID>-SSSS-SSSS-SSSS-SSSS-SSSS` (`ShareCode` in `packages/odin_core/lib/src/share_code.dart`).
-- HKDF-SHA256 turns the secret and a per-upload salt into a manifest key and a payload key. The payload is STREAM AES-256-GCM in 1 MiB chunks, and each 8 MiB upload part holds whole chunks (`packages/odin_core/lib/src/odin_v3.dart`). The browser decrypter is `odin-worker/public/odin-v3.js`.
+- HKDF-SHA256 turns the secret and a per-upload salt into a manifest key and a payload key. The payload is STREAM AES-256-GCM in 1 MiB chunks, and each 8 MiB upload part holds whole chunks (`packages/odin_core/lib/src/odin_v3.dart`). The browser codec (both directions) is `odin-worker/public/odin-v3.js`.
 - `packages/odin_core/test/vectors/v3.json` pins the format. The Dart tests and `odin-worker/src/__tests__/v3_vectors.test.ts` both check against it. Change the format only by regenerating the vectors (`ODIN_WRITE_VECTORS=1`) and passing both test suites.
 - The worker stores and serves only ciphertext. Never add a server-side key or decrypt path.
 - Migration status: all spec slices (1 to 6) have landed.

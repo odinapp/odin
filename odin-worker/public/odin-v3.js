@@ -1,4 +1,4 @@
-// Odin v3 decrypt-side codec. Plain ES module, WebCrypto only, no build step.
+// Odin v3 codec. Plain ES module, WebCrypto only, no build step.
 // Mirrors packages/odin_core/lib/src/odin_v3.dart and share_code.dart.
 // Words codes also need Argon2id: /argon2.js (hash-wasm 4.12.0, MIT) sets
 // globalThis.hashwasm; load it before using a words code.
@@ -16,6 +16,8 @@ export const PARALLEL_MIN_BYTES = 2 * PART_SIZE;
 const DECRYPT_CONCURRENCY = 6;
 
 const chunkCount = (plainLen) => Math.max(1, Math.ceil(plainLen / CHUNK_PT));
+
+export const partCountFor = (ctSize) => Math.max(1, Math.ceil(ctSize / PART_SIZE));
 
 export function ctLen(plainLen) {
   if (!Number.isSafeInteger(plainLen) || plainLen < 0) throw new RangeError('plainLen');
@@ -139,6 +141,17 @@ export function parseShareCode(input) {
 export async function resolveShareCode(input) {
   const c = parseShareCode(input);
   return c.id === null ? { id: await wordsId(c.secret), secret: c.secret } : c;
+}
+
+/** 5 random words. Rejection sampling, so every word is equally likely. Same as newWords in share_code.dart. */
+export function newWords() {
+  const fair = 2 ** 32 - (2 ** 32 % WORDS.length);
+  const out = [];
+  while (out.length < WORD_COUNT) {
+    const [n] = crypto.getRandomValues(new Uint32Array(1));
+    if (n < fair) out.push(WORDS[n % WORDS.length]);
+  }
+  return out.join('-');
 }
 
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -296,6 +309,52 @@ function nonce(counter, last) {
   for (let k = 10, c = counter; k >= 0 && c > 0; k--, c = Math.floor(c / 256)) n[k] = c % 256;
   n[11] = last ? 1 : 0;
   return n;
+}
+
+async function seal(key, plain, i, last) {
+  return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce(i, last) }, key, plain));
+}
+
+/**
+ * The sealed bytes of 1-based `part` of `source`, a Blob. Seal a part once and resend those bytes on a retry:
+ * reading the file again could seal different bytes under the same key and nonce.
+ */
+export async function sealPart(keys, source, part) {
+  const plainLen = source.size;
+  const chunks = chunkCount(plainLen);
+  if (!Number.isSafeInteger(part) || part < 1 || part > partCountFor(ctLen(plainLen))) throw new RangeError('part');
+  const start = (part - 1) * PART_CHUNKS;
+  const end = Math.min(part * PART_CHUNKS, chunks);
+  const from = start * CHUNK_PT;
+  const plain = new Uint8Array(await source.slice(from, Math.min(end * CHUNK_PT, plainLen)).arrayBuffer());
+  if (plain.length !== Math.min(end * CHUNK_PT, plainLen) - from) throw new Error('The file changed.');
+  const sealed = await Promise.all(
+    Array.from({ length: end - start }, (_, k) =>
+      seal(keys.payload, plain.subarray(k * CHUNK_PT, (k + 1) * CHUNK_PT), start + k, start + k === chunks - 1),
+    ),
+  );
+  const out = new Uint8Array(plain.length + TAG_LEN * sealed.length);
+  sealed.forEach((ct, k) => out.set(ct, k * CHUNK_CT));
+  return out;
+}
+
+/** Seals the manifest as one final chunk. Past MANIFEST_CT_MAX, files are dropped from the end; fileCount stays. */
+export async function sealManifest(keys, manifest) {
+  const size = (v) => new TextEncoder().encode(JSON.stringify(v)).length;
+  let kept = manifest;
+  if (size(manifest) + TAG_LEN > MANIFEST_CT_MAX && Array.isArray(manifest.files)) {
+    let budget = MANIFEST_CT_MAX - TAG_LEN - size({ ...manifest, files: [] });
+    let keep = 0;
+    for (const f of manifest.files) {
+      budget -= size(f) + (keep > 0 ? 1 : 0);
+      if (budget < 0) break;
+      keep++;
+    }
+    kept = { ...manifest, files: manifest.files.slice(0, keep) };
+  }
+  const plain = new TextEncoder().encode(JSON.stringify(kept));
+  if (plain.length + TAG_LEN > MANIFEST_CT_MAX) throw new Error('The file name is too long.');
+  return seal(keys.manifest, plain, 0, true);
 }
 
 async function open(key, ct, i, last) {
