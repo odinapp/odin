@@ -5,12 +5,13 @@ export const PAGE_CSP =
   "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src data:; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/** The front page also shows its own icon. It never handles a secret or a decrypted file. */
+/** The front page sends files, like the receive page opens them. It also shows its own icon. */
 export const HOME_CSP = PAGE_CSP.replace('img-src data:', "img-src 'self' data:");
 
 // The only files in public/ that are served. Everything else (dotfiles, future additions) stays private.
 export const STATIC_FILES = new Set([
   '/receive.js',
+  '/format.js',
   '/receive.css',
   '/odin-v3.js',
   '/words.js',
@@ -18,6 +19,7 @@ export const STATIC_FILES = new Set([
   '/argon2-worker.js',
   '/save-worker.js',
   '/home.js',
+  '/send.js',
   '/home.css',
   '/icon.png',
   '/og.png',
