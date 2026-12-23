@@ -136,6 +136,16 @@ describe('preparing files', () => {
     ]);
   });
 
+  it('keeps a slash out of a name, so no receiver reads it as a folder', async () => {
+    expect(uniqueNames(['trail\\', '..\\up.txt', 'C:\\x.txt', 'a/b', 'a_b'])).toEqual(['trail_', '.._up.txt', 'C:_x.txt', 'a_b', 'a_b (1)']);
+    const files = [file('..\\up.txt', 'x'), file('ok.txt', 'y')];
+    const { source, manifest } = await prepare(files);
+    expect(manifest.files.map((f: any) => f.path)).toEqual(['.._up.txt', 'ok.txt']);
+    expect(new TextDecoder().decode(await source.arrayBuffer())).not.toContain('\\');
+    expect(source.size).toBe(sendSize(files));
+    expect((await prepare([file('one\\file', 'x')])).manifest.name).toBe('one_file');
+  });
+
   it('computes CRC-32, whole or in pieces', () => {
     const check = new TextEncoder().encode('123456789');
     expect(crc32(check)).toBe(0xcbf43926);

@@ -35,10 +35,14 @@ export function crc32(bytes, crc = 0) {
   return ~c >>> 0;
 }
 
-/** "a.txt", then "a (1).txt" when the name is taken. Same as _uniqueName in upload_preparation.dart. */
+/**
+ * "a.txt", then "a (1).txt" when the name is taken. Same as _uniqueName in upload_preparation.dart.
+ * A "\" or "/" in a name becomes "_": receivers read both as a folder, so "a\" is lost and "..\a" stops the unpacking.
+ */
 export function uniqueNames(names) {
   const used = new Set();
-  return names.map((base) => {
+  return names.map((raw) => {
+    const base = raw.replace(/[\\/]/g, '_');
     const dot = base.lastIndexOf('.');
     const cut = dot > 0 ? dot : base.length;
     let name = base;
@@ -513,10 +517,12 @@ async function send() {
 }
 
 async function deleteSent() {
-  if (!sent || !confirm('Delete these files now? The link and the words will stop working.')) return;
+  const share = sent;
+  if (!share || !confirm('Delete these files now? The link and the words will stop working.')) return;
   $('send-delete').disabled = true;
-  const { status } = await xhrRequest(deleteRequest(sent)).catch(() => ({ status: 0 }));
+  const { status } = await xhrRequest(deleteRequest(share)).catch(() => ({ status: 0 }));
   $('send-delete').disabled = false;
+  if (sent !== share) return; // "Send more files" was chosen while this ran: leave the new files alone.
   if (status === 204 || status === 404) {
     reset();
     say('Deleted. The link and the words no longer work.');
@@ -582,6 +588,10 @@ export function startSender() {
     if (ctrl) ev.preventDefault();
   });
   document.addEventListener('visibilitychange', keepAwake);
+  // A page kept open, or brought back by the back button, must not show a share that has ended.
+  addEventListener('pageshow', () => {
+    if (sent && !(Date.parse(sent.expiresAt) > Date.now())) reset();
+  });
 
   sent = restore();
   if (sent) showDone();

@@ -39,6 +39,7 @@
   font-size: 1.375rem;
   font-weight: 800;
 }
+@media (max-width: 380px) { .words { grid-template-columns: 1fr; } } /* Two columns split a long word from its number. */
 .words li::before {
   content: counter(word);
   display: inline-block;
