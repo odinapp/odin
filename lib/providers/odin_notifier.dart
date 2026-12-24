@@ -123,6 +123,8 @@ class OdinNotifier with ChangeNotifier {
     repositoryFactory,
     Future<String> Function()? saveDirProvider,
     TransferHost? transferHost,
+    UploadActivity? uploadActivity,
+    Duration backgroundRetryWait = const Duration(seconds: 5),
     Future<String?> Function(String path)? publishDownload,
     List<String>? cachedCopyRoots,
     List<String>? directCopyRoots,
@@ -146,10 +148,11 @@ class OdinNotifier with ChangeNotifier {
        _appVersion = appVersion ?? _defaultAppVersion,
        _progressThrottle = progressThrottle,
        _pendingSaveDebounce = pendingSaveDebounce,
+       _backgroundRetryWait = backgroundRetryWait,
        _now = clock ?? DateTime.now,
        transfers = TransferTracker(
          transferHost ?? TransferTracker.platformHost(),
-         activity: UploadActivity.platform(),
+         activity: uploadActivity ?? UploadActivity.platform(),
          clock: clock,
        ) {
     transfers.activity?.onChanged = notifyListeners;
@@ -161,6 +164,7 @@ class OdinNotifier with ChangeNotifier {
   final String Function() _appVersion;
   final Duration _progressThrottle;
   final Duration _pendingSaveDebounce;
+  final Duration _backgroundRetryWait;
   final DateTime Function() _now;
 
   static String _defaultAppVersion() => AppInfoAmenity.instance.info.version;
@@ -503,6 +507,10 @@ class OdinNotifier with ChangeNotifier {
     _lookupToken.cancel();
     for (final token in List.of(_running.values)) {
       token.cancel();
+    }
+    // One the server doesn't have yet is not in [_running].
+    for (final left in _leftUploads) {
+      left.token.cancel();
     }
     for (final token in List.of(_deleteTokens)) {
       token.cancel();
@@ -870,50 +878,70 @@ class OdinNotifier with ChangeNotifier {
     int? firstDone;
 
     try {
-      final result = await repo.runUpload(
-        job,
-        cancelToken: cancel,
-        customerId: _customerId,
-        onProgress: (done, total) {
-          final isFirst = firstDone == null;
-          firstDone ??= done;
-          final id = job.id;
-          if (id != null && total > 0) {
-            _runningProgress[id] = (done / total).clamp(0.0, 1.0);
-          }
-          transfers.progress(transfer, done, total);
-          final prevPhase = uploadPhase;
-          onProgress?.call(done, total);
-          final completed = total > 0 && done >= total;
-          final phaseChanged = uploadPhase != prevPhase;
-          _notifyProgress(
-            immediate: isFirst || done == 0 || completed || phaseChanged,
+      Future<core.Result<core.UploadResult, core.OdinFailure>> attempt() =>
+          repo.runUpload(
+            job,
+            cancelToken: cancel,
+            customerId: _customerId,
+            onProgress: (done, total) {
+              final isFirst = firstDone == null;
+              firstDone ??= done;
+              final id = job.id;
+              if (id != null && total > 0) {
+                _runningProgress[id] = (done / total).clamp(0.0, 1.0);
+              }
+              transfers.progress(transfer, done, total);
+              final prevPhase = uploadPhase;
+              onProgress?.call(done, total);
+              final completed = total > 0 && done >= total;
+              final phaseChanged = uploadPhase != prevPhase;
+              _notifyProgress(
+                immediate: isFirst || done == 0 || completed || phaseChanged,
+              );
+            },
+            onJobUpdate: (j) {
+              final id = j.id!;
+              onUploadId?.call(id);
+              if (_deletedIds.contains(id)) return null;
+              trackedId = id;
+              _running[id] = cancel;
+              _runFutures[id] = trackedFuture;
+              final itemCreated = j.createdAt ?? created;
+              final item = core.PendingUpload(
+                id: id,
+                code: core.ShareCode(id, j.secret),
+                ownerSecret: j.ownerSecret,
+                expiresAt: itemCreated.add(_uploadingLifetime),
+                createdAt: itemCreated,
+                fileSummary: j.fileSummary,
+                job: j,
+              );
+              if (_pendingLoaded && _pendingById(id) != null) {
+                _upsertPendingDebounced(item);
+                return null;
+              }
+              return _upsertPending(item);
+            },
           );
-        },
-        onJobUpdate: (j) {
-          final id = j.id!;
-          onUploadId?.call(id);
-          if (_deletedIds.contains(id)) return null;
-          trackedId = id;
-          _running[id] = cancel;
-          _runFutures[id] = trackedFuture;
-          final itemCreated = j.createdAt ?? created;
-          final item = core.PendingUpload(
-            id: id,
-            code: core.ShareCode(id, j.secret),
-            ownerSecret: j.ownerSecret,
-            expiresAt: itemCreated.add(_uploadingLifetime),
-            createdAt: itemCreated,
-            fileSummary: j.fileSummary,
-            job: j,
-          );
-          if (_pendingLoaded && _pendingById(id) != null) {
-            _upsertPendingDebounced(item);
-            return null;
-          }
-          return _upsertPending(item);
-        },
-      );
+      var result = await attempt();
+      // The network dropped while iOS keeps Odin running in the background.
+      // Ending here would let iOS stop Odin, and nothing could resume the
+      // upload until the user opens it, so keep trying as long as iOS allows.
+      while (!_disposed && transfers.keepsSendingInBackground) {
+        final failure = switch (result) {
+          core.Failure(:final value) => value,
+          core.Success() => null,
+        };
+        if (failure == null || !core.isRetryableFailure(failure)) break;
+        final asked = failure.retryAfter ?? Duration.zero;
+        await _waitInBackground(
+          asked > _backgroundRetryWait ? asked : _backgroundRetryWait,
+          cancel,
+        );
+        // Also after a cancel or when Odin was opened meanwhile: this attempt
+        // then ends as cancelled, or carries on in the app.
+        result = await attempt();
+      }
       stopwatch.stop();
 
       switch (result) {
@@ -971,6 +999,21 @@ class OdinNotifier with ChangeNotifier {
       }
       notifyListeners();
     }
+  }
+
+  /// Waits [delay], but no longer once [cancel] fires or the user opens Odin.
+  Future<void> _waitInBackground(Duration delay, CancelToken cancel) async {
+    final over = Completer<void>();
+    void end() {
+      if (!over.isCompleted) over.complete();
+    }
+
+    final timer = Timer(delay, end);
+    final opened = AppLifecycleListener(onResume: end);
+    unawaited(cancel.whenCancel.then((_) => end()));
+    await over.future;
+    timer.cancel();
+    opened.dispose();
   }
 
   void _logThroughput(core.UploadJob job, int bytes, Duration elapsed) {

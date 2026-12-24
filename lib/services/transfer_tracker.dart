@@ -133,6 +133,10 @@ class TransferTracker {
 
   int get activeCount => _active.length;
 
+  /// Odin is in the background and iOS keeps it running for the upload.
+  bool get keepsSendingInBackground =>
+      (activity?.keepsSending ?? false) && _isBackground();
+
   /// Registers a transfer; pass the returned handle to [progress] and [end].
   /// [name] shows in the notification. [onCancel] runs when the user taps
   /// Cancel there; [onPause] when Android ends the service for time. Both

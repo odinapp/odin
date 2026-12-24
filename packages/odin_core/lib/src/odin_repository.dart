@@ -190,6 +190,9 @@ class OdinRepositoryImpl implements OdinRepository {
   static const _openCacheTtl = Duration(seconds: 60);
   static const _openCacheMaxEntries = 16;
 
+  /// The owner secret each single-shot job was first sent with.
+  static final _pendingOwnerSecrets = Expando<String>();
+
   /// Origins known to return 404/405 for `POST /api/v3/uploads/single`.
   static final _singleUploadUnsupportedOrigins = <String>{};
   static const _maxUnsupportedOrigins = 64;
@@ -405,7 +408,10 @@ class OdinRepositoryImpl implements OdinRepository {
             // Supply a client-generated ownerSecret so a lost-reply retry after
             // commit replays idempotently instead of hitting 409 id taken,
             // without mutating job.ownerSecret before the server accepts it.
-            final pendingOwnerSecret = _b64(_randomBytes(32));
+            // Kept for the job, so running it again replays too.
+            final pendingOwnerSecret = _pendingOwnerSecrets[job] ??= _b64(
+              _randomBytes(32),
+            );
             final metaHeader = _b64(
               utf8.encode(
                 jsonEncode({
@@ -500,9 +506,11 @@ class OdinRepositoryImpl implements OdinRepository {
                 );
               }
             }
-            return const Failure(
+            return Failure(
               OdinFailure(
                 OdinFailureReason.unknown,
+                // An answer, not a lost connection: never worth another try.
+                statusCode: r.statusCode,
                 message: 'The server expects a different part layout.',
               ),
             );
@@ -953,7 +961,7 @@ class OdinRepositoryImpl implements OdinRepository {
         return Failure(f);
       }
       if (attempt >= _singleAttempts ||
-          !_retryable(f) ||
+          !isRetryableFailure(f) ||
           !await _backoff(attempt, f.retryAfter, cancelToken)) {
         return Failure((cancelToken?.isCancelled ?? false) ? _cancelled : f);
       }
@@ -1408,7 +1416,7 @@ class OdinRepositoryImpl implements OdinRepository {
             }
             if (inner.isCancelled ||
                 attempt >= _partAttempts ||
-                !_retryable(f) ||
+                !isRetryableFailure(f) ||
                 !await _backoff(attempt, f.retryAfter, inner)) {
               failure ??= (cancelToken?.isCancelled ?? false) ? _cancelled : f;
               break;
@@ -1945,7 +1953,7 @@ class OdinRepositoryImpl implements OdinRepository {
         }
         // A dropped or cut-short stream resumes from the last verified chunk.
         if (attempt >= _downloadAttempts ||
-            !_retryable(f) ||
+            !isRetryableFailure(f) ||
             !await _backoff(attempt, f.retryAfter, cancelToken)) {
           return Failure((cancelToken?.isCancelled ?? false) ? _cancelled : f);
         }
@@ -3689,7 +3697,7 @@ bool _isSourceFailure(OdinFailure f) =>
 
 /// A dropped connection, a stall, an odd reply, or a busy server: worth
 /// another try. A request the server refused, a cancel, or a full disk is not.
-bool _retryable(OdinFailure f) => switch (f.statusCode) {
+bool isRetryableFailure(OdinFailure f) => switch (f.statusCode) {
   null => f.reason == OdinFailureReason.unknown,
   408 || 429 || 500 || 502 || 503 || 504 =>
     f.reason != OdinFailureReason.billingUnavailable &&
