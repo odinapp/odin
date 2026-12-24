@@ -28,7 +28,7 @@
     android:dataExtractionRules="@xml/data_extraction_rules"
     android:icon="@mipmap/ic_launcher">
     <activity
-      android:name=".MainActivity"
+      android:name=".OdinActivity"
       android:exported="true"
       android:launchMode="singleTop"
       android:theme="@style/LaunchTheme"
@@ -52,19 +52,78 @@
         android:name="io.flutter.embedding.android.SplashScreenDrawable"
         android:resource="@drawable/launch_background"
       />
-      <intent-filter>
-        <action android:name="android.intent.action.MAIN" />
-        <category android:name="android.intent.category.LAUNCHER" />
-      </intent-filter>
       <!-- Share links open in the app. Flutter's deep linking passes the full
            URI, #secret included, to the router. -->
       <meta-data
         android:name="flutter_deeplinking_enabled"
         android:value="true" />
     </activity>
-    <!-- App Links and Share -> Odin land here first, then go to the single MainActivity in
+    <!-- One launcher entry per app icon; AppIcon.kt enables one of them. An alias doesn't inherit
+         meta-data, so each repeats what Flutter reads at launch. Never rename .MainActivity: home
+         screen icons point at that name and would disappear in an update. -->
+    <activity-alias
+      android:name=".MainActivity"
+      android:targetActivity=".OdinActivity"
+      android:enabled="true"
+      android:exported="true"
+      android:icon="@mipmap/ic_launcher">
+      <meta-data
+        android:name="io.flutter.embedding.android.NormalTheme"
+        android:resource="@style/NormalTheme" />
+      <meta-data
+        android:name="io.flutter.embedding.android.SplashScreenDrawable"
+        android:resource="@drawable/launch_background" />
+      <meta-data
+        android:name="flutter_deeplinking_enabled"
+        android:value="true" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity-alias>
+    <activity-alias
+      android:name=".VioletIcon"
+      android:targetActivity=".OdinActivity"
+      android:enabled="false"
+      android:exported="true"
+      android:icon="@mipmap/ic_launcher_violet">
+      <meta-data
+        android:name="io.flutter.embedding.android.NormalTheme"
+        android:resource="@style/NormalTheme" />
+      <meta-data
+        android:name="io.flutter.embedding.android.SplashScreenDrawable"
+        android:resource="@drawable/launch_background" />
+      <meta-data
+        android:name="flutter_deeplinking_enabled"
+        android:value="true" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity-alias>
+    <activity-alias
+      android:name=".StickersIcon"
+      android:targetActivity=".OdinActivity"
+      android:enabled="false"
+      android:exported="true"
+      android:icon="@mipmap/ic_launcher_stickers">
+      <meta-data
+        android:name="io.flutter.embedding.android.NormalTheme"
+        android:resource="@style/NormalTheme" />
+      <meta-data
+        android:name="io.flutter.embedding.android.SplashScreenDrawable"
+        android:resource="@drawable/launch_background" />
+      <meta-data
+        android:name="flutter_deeplinking_enabled"
+        android:value="true" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity-alias>
+    <!-- App Links and Share -> Odin land here first, then go to the single OdinActivity in
          Odin's own task (see IntentTrampoline.kt). Without it, singleTop would start a second
-         MainActivity and Flutter engine inside the sharing app's task. -->
+         OdinActivity and Flutter engine inside the sharing app's task. -->
     <activity
       android:name=".IntentTrampoline"
       android:exported="true"
