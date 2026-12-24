@@ -4,6 +4,7 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var uploadActivity: UploadActivityHost?
+  private var nearby: NearbyHost?
 
   override func application(
     _ application: UIApplication,
@@ -14,6 +15,8 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
-    uploadActivity = UploadActivityHost(messenger: engineBridge.applicationRegistrar.messenger())
+    let messenger = engineBridge.applicationRegistrar.messenger()
+    uploadActivity = UploadActivityHost(messenger: messenger)
+    nearby = NearbyHost(messenger: messenger)
   }
 }

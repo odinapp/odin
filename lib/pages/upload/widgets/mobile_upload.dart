@@ -36,6 +36,7 @@ class _MobileReady extends StatelessWidget {
     required this.onAdd,
     required this.onPickDays,
     required this.onSend,
+    required this.onNearby,
     required this.onCancel,
   });
 
@@ -50,6 +51,9 @@ class _MobileReady extends StatelessWidget {
   final VoidCallback onAdd;
   final ValueChanged<int> onPickDays;
   final VoidCallback onSend;
+
+  /// Null: not on this phone, or too much for it.
+  final VoidCallback? onNearby;
   final VoidCallback onCancel;
 
   int get _total => files.fold(0, (sum, f) => sum + (sizes[f.path] ?? 0));
@@ -137,6 +141,15 @@ class _MobileReady extends StatelessWidget {
           busy: busy,
           onPressed: busy || measuring || (over && !sellable) ? null : onSend,
         ),
+        if (onNearby case final nearby?) ...[
+          const SizedBox(height: 10),
+          BigButton(
+            'Send to a nearby iPhone',
+            icon: Icons.wifi_tethering_rounded,
+            kind: ButtonKind.soft,
+            onPressed: busy || measuring ? null : nearby,
+          ),
+        ],
         const SizedBox(height: 10),
         Body(_line(over: over, sellable: sellable), size: 13, live: true),
         const SizedBox(height: 14),

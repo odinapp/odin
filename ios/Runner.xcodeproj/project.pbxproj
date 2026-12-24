@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
 		2A5E624D54EFE7F36C3AF1E5 /* UploadActivityHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8184E95AF1D0B3B3040C588E /* UploadActivityHost.swift */; };
+		6E41B7A05C3D4F21A9E0D812 /* NearbyHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E41B7A05C3D4F21A9E0D813 /* NearbyHost.swift */; };
 		331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C807B294A618700263BE5 /* RunnerTests.swift */; };
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
 		43393B04E8F9D6C37F2D8040 /* Onest-SemiBold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 6379C25CA5DD8CF875BEC2DA /* Onest-SemiBold.ttf */; };
@@ -85,6 +86,7 @@
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		7F2638E734683AECC81FD099 /* UploadActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = UploadActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		8184E95AF1D0B3B3040C588E /* UploadActivityHost.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = UploadActivityHost.swift; sourceTree = "<group>"; };
+		6E41B7A05C3D4F21A9E0D813 /* NearbyHost.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NearbyHost.swift; sourceTree = "<group>"; };
 		83F38C9748D4AEC1034FB142 /* Pods-Runner.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.release.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig"; sourceTree = "<group>"; };
 		8B72AC464EA6B21802DAEEC4 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
@@ -208,6 +210,7 @@
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				8184E95AF1D0B3B3040C588E /* UploadActivityHost.swift */,
+				6E41B7A05C3D4F21A9E0D813 /* NearbyHost.swift */,
 			);
 			path = Runner;
 			sourceTree = "<group>";
@@ -489,6 +492,7 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				2A5E624D54EFE7F36C3AF1E5 /* UploadActivityHost.swift in Sources */,
+				6E41B7A05C3D4F21A9E0D812 /* NearbyHost.swift in Sources */,
 				5A8C767844F7DC48DA579FAD /* UploadActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

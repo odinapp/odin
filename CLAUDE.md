@@ -141,6 +141,15 @@ Uploads only. `lib/services/upload_activity.dart` sends a snapshot every second 
 - `Look` in `UploadActivityWidget.swift` copies the values of `lib/design/design.dart`, and the SVGs in its asset catalog come from `lib/design/sticker_art.dart`: change both.
 - Simulators don't run continued processing tasks, so test that on a phone. Slimmed simulators have Live Activities off: `simslim enable <udid> widgets`, then restart SpringBoard.
 
+### Nearby sharing (iPhone to iPhone)
+
+Sends straight to another iPhone, with no server, link or size tier (up to 5 GiB, free). Phone layout on iOS only.
+
+- `packages/odin_core/lib/src/nearby.dart`: `NearbySender` is a small HTTP server on the phone's loopback that answers the worker's two `GET`s with v3 ciphertext, so the receiver uses the ordinary `OdinRepository.download` (resume, checks, unzip). `NearbyPairing` hands over the secret: X25519 with a commitment, and two words both screens show. Nothing about the files leaves before the sender confirms the words. Keep the commitment and the limit on pairings: without them someone in between could search for matching words.
+- `ios/Runner/NearbyHost.swift` (channel `com.odin.odin/nearby`, Dart side `lib/services/nearby_host.dart`) finds the phone with Bonjour (`_odin-share._tcp`, also in `NSBonjourServices`) and carries the bytes over peer-to-peer Wi-Fi. Never put a file name in the Bonjour record: it shows only the phone's model.
+- Screens: `lib/pages/upload/widgets/nearby_send.dart`, `lib/pages/download/widgets/nearby_receive.dart`. The download runs through `OdinNotifier.downloadNearby`.
+- Both apps must stay open. Two simulators on one Mac find each other, but over the Mac's own network, and its firewall drops the transfer unless it lets Runner in. Peer-to-peer Wi-Fi needs two real iPhones.
+
 ### Desktop
 
 `bitsdojo_window` sets up the window on Windows and macOS (min and initial size 720x512). Linux uses its native GTK runner (1280x720).
@@ -191,7 +200,7 @@ Only run `make android-keystore` before the first Play upload. Once an upload ke
 
 ## Tests
 
-- `test/`: Flutter app tests (`test/widget_test.dart`, `test/share_flow_test.dart`, `test/odin_v3_app_test.dart`, `test/background_and_share_test.dart`, `test/pro_billing_test.dart`; `make test`).
+- `test/`: Flutter app tests (`test/widget_test.dart`, `test/share_flow_test.dart`, `test/odin_v3_app_test.dart`, `test/background_and_share_test.dart`, `test/pro_billing_test.dart`, `test/nearby_test.dart`; `make test`).
 - `packages/odin_core/test/`: core tests (`make cli-test`).
 - `packages/odin_cli/test/`: CLI tests (`cd packages/odin_cli && fvm dart test`).
 - `odin-worker/src/__tests__/`: worker tests (`npm test`).
