@@ -86,7 +86,7 @@ lib/
   painters/    Custom painters
   providers/   BooterNotifier, OdinNotifier
   router/      auto_route (router.gr.dart is generated)
-  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, billing
+  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, upload_activity, billing
   utilities/   byte_formatter, debounce, mobile_a11y, networking, responsive, persistent_storage
   widgets/     Shared UI
 ```
@@ -129,6 +129,16 @@ Phones use Archivo Expanded (titles) and Onest (text) from `assets/fonts/`, decl
 ### Phone design
 
 Phone layouts (`isMobileLayout`) live in `widgets/mobile_*.dart` and are built from `lib/design/`; desktop and tablets keep their own bodies. Looping motion goes through `Loop`, which rests when the system asks for less motion and in tests (`test/flutter_test_config.dart`). After a visual change run `tool/screens/run.sh` and look at every screen.
+
+### Live Activity (iOS)
+
+Uploads only. `lib/services/upload_activity.dart` sends a snapshot every second to `ios/Runner/UploadActivityHost.swift`, which updates the card in `ios/UploadActivity/` (a widget extension, bundle id `com.hash.odin.UploadActivity`, iOS 16.2+).
+
+- A Live Activity gives no background time. On iOS 26+ the host asks for a `BGContinuedProcessingTask`, and iOS draws its own progress card for it next to ours; apps can't hide or restyle that one. Otherwise there are about 30 seconds, then the card says "Paused" and the upload goes on when Odin is opened.
+- If Odin is closed, the card goes stale after about 2 minutes (the soonest iOS does it) and shows "Paused" by itself.
+- Never put a share code or link in the card's state.
+- `Look` in `UploadActivityWidget.swift` copies the values of `lib/design/design.dart`, and the SVGs in its asset catalog come from `lib/design/sticker_art.dart`: change both.
+- Simulators don't run continued processing tasks, so test that on a phone. Slimmed simulators have Live Activities off: `simslim enable <udid> widgets`, then restart SpringBoard.
 
 ### Desktop
 

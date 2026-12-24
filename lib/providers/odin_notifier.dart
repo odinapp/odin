@@ -15,6 +15,7 @@ import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
 import 'package:odin/services/transfer_tracker.dart';
+import 'package:odin/services/upload_activity.dart';
 import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:path/path.dart' as p;
@@ -148,8 +149,11 @@ class OdinNotifier with ChangeNotifier {
        _now = clock ?? DateTime.now,
        transfers = TransferTracker(
          transferHost ?? TransferTracker.platformHost(),
+         activity: UploadActivity.platform(),
          clock: clock,
-       );
+       ) {
+    transfers.activity?.onChanged = notifyListeners;
+  }
 
   final core.OdinRepository Function(core.OdinClientConfig config)?
   _repositoryFactory;
@@ -287,7 +291,8 @@ class OdinNotifier with ChangeNotifier {
   /// Files shared into Odin while a transfer ran, waiting their turn.
   final _queuedShares = <File>[];
 
-  /// Keeps Android's foreground service up while anything transfers.
+  /// Keeps Android's foreground service, or iOS's Live Activity, up while
+  /// anything transfers.
   final TransferTracker transfers;
 
   double _progress = 0;
@@ -317,6 +322,9 @@ class OdinNotifier with ChangeNotifier {
   StreamSubscription<Object?>? _onlineSub;
   Future<void>? _resumingAll;
   bool _resumeAgain = false;
+
+  /// iOS: whether the upload goes on after the user leaves Odin.
+  bool get keepsSending => transfers.activity?.keepsSending ?? false;
 
   bool get hasForegroundTransfer => _activeOp != _ForegroundOp.none;
 
@@ -675,7 +683,11 @@ class OdinNotifier with ChangeNotifier {
     apiStatus = ApiStatus.loading;
     final transfer = transfers.begin(
       upload: true,
-      name: files.length == 1 ? p.basename(files.single.path) : null,
+      name: files.length == 1
+          ? p.basename(files.single.path)
+          : transfers.activity == null
+          ? null // Android's notification has no count.
+          : '${files.length} files',
       onCancel: () {
         if (_cancelToken == cancel) {
           cancelCurrentRequest();

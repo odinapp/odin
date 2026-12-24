@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:odin/services/logger.dart';
+import 'package:odin/services/upload_activity.dart';
 
 /// The platform side of [TransferTracker]: Android's `TransferService`, a
 /// foreground service that keeps the app alive with one notification.
@@ -84,9 +85,11 @@ class _Transfer {
 
 /// Counts running uploads and downloads. The host starts with the first and
 /// stops after the last. Without a host (iOS, desktop, tests) it does nothing.
+/// On iOS, uploads show in [activity] instead.
 class TransferTracker {
   TransferTracker(
     this._host, {
+    this.activity,
     bool Function()? isBackground,
     this.stallAfter = const Duration(seconds: 20),
     this.progressThrottle = const Duration(milliseconds: 250),
@@ -98,6 +101,7 @@ class TransferTracker {
   }
 
   final TransferHost? _host;
+  final UploadActivity? activity;
   final bool Function() _isBackground;
   final DateTime Function() _now;
 
@@ -146,6 +150,7 @@ class TransferTracker {
     }
     _sync(force: true);
     _ensureWatchdog();
+    if (upload) activity?.changed(_uploads);
     return handle;
   }
 
@@ -177,6 +182,12 @@ class TransferTracker {
     final t = _active.remove(handle);
     if (t == null) return;
     _sync(force: true);
+    if (t.upload) {
+      activity?.changed(
+        _uploads,
+        outcome: outcome == TransferOutcome.none ? null : outcome.name,
+      );
+    }
     final host = _host;
     if (outcome == TransferOutcome.none ||
         host is! TransferHostEvents ||
@@ -197,6 +208,10 @@ class TransferTracker {
       ),
     );
   }
+
+  Iterable<UploadSnapshot> _uploads() => _active.values
+      .where((t) => t.upload)
+      .map((t) => (name: t.name, done: t.done, total: t.total));
 
   static String finishedText({
     required bool upload,
@@ -268,9 +283,10 @@ class TransferTracker {
     _watchdog = null;
   }
 
-  /// Releases any active stall watchdog timer.
+  /// Releases the timers.
   void dispose() {
     _stopWatchdog();
+    activity?.dispose();
   }
 
   static const waitingText = 'Waiting for connection…';

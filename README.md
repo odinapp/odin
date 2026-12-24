@@ -51,6 +51,9 @@ not even the server.
   "Your links".
 - **Android extras.** Share files into Odin from any app, transfers keep going in the background with a
   progress notification, and Odin links open in the app.
+- **iPhone Live Activity.** An upload shows on the Lock Screen and in the Dynamic Island. On iOS 26 and
+  later it keeps going after you leave Odin; before that, iOS pauses it after about 30 seconds and it goes
+  on when you come back.
 - **Open source.** The app, the CLI and the backend are all in this repo.
 
 Odin Pro, a subscription in the iOS and Android apps, sends up to 5 GB with links that last up to 30 days.
