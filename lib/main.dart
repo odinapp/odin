@@ -9,6 +9,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/theme.dart';
+import 'package:odin/design/design.dart';
+import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/upload/view.dart' show addToReadySend;
 import 'package:odin/pages/update/update_required_page.dart';
 import 'package:odin/providers/booter_notifier.dart';
@@ -21,6 +23,7 @@ import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
 import 'package:odin/services/share_intake.dart';
 // import 'package:odin/services/toast_service.dart';
+import 'package:odin/utilities/responsive.dart';
 import 'package:provider/provider.dart';
 
 // import 'package:url_launcher/url_launcher_string.dart';
@@ -39,6 +42,11 @@ void useBundledFonts() {
       yield LicenseEntryWithLineBreaks([
         family,
       ], await rootBundle.loadString('assets/google_fonts/$family-OFL.txt'));
+    }
+    for (final family in ['Archivo', 'Onest']) {
+      yield LicenseEntryWithLineBreaks([
+        family,
+      ], await rootBundle.loadString('assets/fonts/$family-OFL.txt'));
     }
   });
 }
@@ -112,23 +120,17 @@ class _MyAppState extends State<MyApp> {
   Future<bool> _askOpenCopied() async {
     final context = locator<AppRouter>().navigatorKey.currentContext;
     if (context == null) return false;
-    return await showDialog<bool>(
-          context: context,
-          builder: (context) => AlertDialog(
-            title: const Text('Open the link you copied?'),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: const Text('No thanks'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: const Text('Open'),
-              ),
-            ],
-          ),
-        ) ??
-        false;
+    return confirmSheet(
+      context,
+      hero: const Sticker(StickerArt.link, 112, angle: -4, float: true),
+      heroHeight: 100,
+      title: 'Open the link you copied?',
+      body: 'Odin only reads what you copied if you say yes.',
+      yes: 'Open it',
+      no: 'No thanks',
+      yesFirst: true,
+      danger: false,
+    );
   }
 
   // Wait for the first route so HomeRoute sits under a shared UploadRoute.
@@ -201,6 +203,20 @@ class _MyAppState extends State<MyApp> {
     router.push(sharedUploadRoute(notifier.takeQueuedShares()));
   }
 
+  /// Closes the send screen and everything opened from it (dialogs, the
+  /// paywall, the QR code), so one tap always leaves the update gate.
+  void _leaveSend(AppRouter router) {
+    var left = false;
+    router.popUntil((r) {
+      if (r.settings.name == UploadRoute.name) {
+        left = true;
+        return false;
+      }
+      // Never past Home: a second tap finds the send screen already leaving.
+      return r.isFirst || (left && r is PageRoute);
+    });
+  }
+
   @override
   void dispose() {
     if (_waitingForRoute) {
@@ -229,7 +245,12 @@ class _MyAppState extends State<MyApp> {
       themeMode: ThemeMode.dark,
       // A too-old app cannot send, but it can still receive.
       builder: (context, child) {
-        final app = child ?? const SizedBox.shrink();
+        final app = Theme(
+          data: isMobileLayout(context)
+              ? Theme.of(context).copyWith(snackBarTheme: phoneSnackBars)
+              : Theme.of(context),
+          child: child ?? const SizedBox.shrink(),
+        );
         if (!context.select<OdinNotifier, bool>((n) => n.updateRequired)) {
           return app;
         }
@@ -248,12 +269,7 @@ class _MyAppState extends State<MyApp> {
                   appRouter.current.name == UploadRoute.name)
                 Positioned.fill(
                   child: UpdateRequiredPage(
-                    // Also closes dialogs hidden under the gate, so one tap
-                    // always leaves the send screen.
-                    onDismiss: () => appRouter.popUntil(
-                      (r) =>
-                          r is PageRoute && r.settings.name != UploadRoute.name,
-                    ),
+                    onDismiss: () => _leaveSend(appRouter),
                   ),
                 ),
             ],

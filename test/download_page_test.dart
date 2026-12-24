@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -5,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/theme.dart';
+import 'package:odin/design/design.dart';
 import 'package:odin/pages/download/view.dart';
 import 'package:odin/pages/download/widgets/report_sheet.dart';
 import 'package:odin/providers/odin_notifier.dart';
@@ -25,6 +27,10 @@ class _Repo extends Fake implements core.OdinRepository {
   final core.Result<void, core.OdinFailure>? reportResult;
   int reports = 0;
   int downloads = 0;
+  int lookups = 0;
+
+  /// The first lookup waits for this, then finds no connection.
+  Completer<void>? offlineGate;
 
   @override
   Future<core.Result<core.DownloadResult, core.OdinFailure>> download(
@@ -42,17 +48,27 @@ class _Repo extends Fake implements core.OdinRepository {
   Future<core.Result<core.FileInfo, core.OdinFailure>> fetchInfo(
     core.ShareCode code, {
     CancelToken? cancelToken,
-  }) async => core.Success(
-    core.FileInfo(
-      name: 'photo.jpg',
-      size: 2048,
-      zipped: false,
-      fileCount: 1,
-      files: [core.FileEntry(path: 'photo.jpg', size: 2048)],
-      ctSize: 2080,
-      expiresAt: DateTime.now().add(const Duration(hours: 5, minutes: 30)),
-    ),
-  );
+  }) async {
+    lookups++;
+    if (offlineGate case final gate?) {
+      offlineGate = null;
+      await gate.future;
+      return const core.Failure(
+        core.OdinFailure(core.OdinFailureReason.unknown),
+      );
+    }
+    return core.Success(
+      core.FileInfo(
+        name: 'photo.jpg',
+        size: 2048,
+        zipped: false,
+        fileCount: 1,
+        files: [core.FileEntry(path: 'photo.jpg', size: 2048)],
+        ctSize: 2080,
+        expiresAt: DateTime.now().add(const Duration(hours: 5, minutes: 30)),
+      ),
+    );
+  }
 
   @override
   Future<core.Result<void, core.OdinFailure>> reportFile({
@@ -100,6 +116,15 @@ Widget _app(OdinNotifier n, Widget home) =>
       value: n,
       child: MaterialApp(theme: ThemeData.dark(), home: home),
     );
+
+/// Labels of everything a screen reader announces by itself.
+List<String> _live(WidgetTester tester) => [
+  for (final node
+      in find.semantics
+          .byPredicate((n) => n.getSemanticsData().flagsCollection.isLiveRegion)
+          .evaluate())
+    node.label,
+];
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -190,9 +215,103 @@ void main() {
     await tester.enterText(find.byType(TextField), 'tiger taco squad');
     await tester.pump();
     expect(find.text('3 of 5 words'), findsOneWidget);
-    expect(find.text('Paste the link or type the 5 words'), findsOneWidget);
+    expect(find.text('tiger'), findsOneWidget); // Landed as a sticker.
     // Let the debounce timer finish.
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('a wrong fifth word is named, and a half-typed one is not', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final notifier = await _setup(_Repo());
+    addTearDown(notifier.dispose);
+    await tester.pumpWidget(_app(notifier, const DownloadPage()));
+    await tester.pumpAndSettle();
+
+    Future<void> type(String text) async {
+      await tester.enterText(find.byType(TextField), text);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+    }
+
+    // No code word starts like this, so there is no need to wait.
+    await type('tiger taco squad bunch xylophone');
+    expect(
+      find.text('"xylophone" is not one of the code words.'),
+      findsOneWidget,
+    );
+
+    // "la" can still become "latch"...
+    await type('tiger taco squad bunch la');
+    expect(find.textContaining('not one of the code words'), findsNothing);
+    // ...until the user presses Done.
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('"la"'), findsOneWidget);
+  });
+
+  testWidgets('the words field has a label and a value for screen readers, and '
+      'the caret nobody can see stays at the end', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final notifier = await _setup(_Repo());
+    addTearDown(notifier.dispose);
+    await tester.pumpWidget(_app(notifier, const DownloadPage()));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'tiger taco');
+    await tester.pump(const Duration(seconds: 1));
+    expect(
+      tester.getSemantics(
+        find.bySemanticsLabel('Paste the link or type the 5 words'),
+      ),
+      isSemantics(isTextField: true, value: 'tiger taco'),
+    );
+
+    // On the first word: typing on must still add the next one.
+    await tester.tapAt(
+      tester.getTopLeft(find.byType(TextField)) + const Offset(12, 14),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.selection,
+      const TextSelection.collapsed(offset: 10),
+    );
+  });
+
+  testWidgets('the entry screen announces each change once', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final notifier = await _setup(_Repo());
+    addTearDown(notifier.dispose);
+    await tester.pumpWidget(_app(notifier, const DownloadPage()));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'tiger taco');
+    await tester.pump(const Duration(seconds: 1));
+    expect(_live(tester), ['2 of 5 words']);
+  });
+
+  testWidgets('why a download stopped is announced', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final notifier = await _setup(_Repo());
+    addTearDown(notifier.dispose);
+    await tester.pumpWidget(_app(notifier, const DownloadPage()));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), _link);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    notifier.downloadFailure = const core.OdinFailure(
+      core.OdinFailureReason.diskFull,
+    );
+    notifier.notifyListeners();
+    await tester.pumpAndSettle();
+    expect(_live(tester), contains(contains('Not enough space')));
   });
 
   testWidgets('after a failed download the button reads Resume download', (
@@ -219,6 +338,7 @@ void main() {
     await tester.pump();
     expect(find.text('Resume download'), findsOneWidget);
     expect(find.textContaining('progress is saved'), findsOneWidget);
+    expect(find.text('Report'), findsOneWidget);
   });
 
   testWidgets('a failed report keeps the sheet open with the error', (
@@ -266,7 +386,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(repo.reports, 1);
-    expect(find.text('Tell us what is wrong'), findsOneWidget);
+    expect(find.text('what’s wrong?'), findsOneWidget);
     expect(find.textContaining('Could not send the report'), findsOneWidget);
     expect(find.text('typed text'), findsOneWidget);
     // Sending again is possible.
@@ -295,13 +415,15 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pumpAndSettle();
 
-    // Another share typed over it; the lookup waits on the debounce.
+    // Another share typed instead; the lookup waits on the debounce.
+    await tester.tap(find.text('Use a different link'));
+    await tester.pumpAndSettle();
     await tester.enterText(
       find.byType(TextField),
       'https://odin.prismwalls.com/d/M8RN4YQB#8YM3RG0NQS5VX9AEJ4PW',
     );
     await tester.pump();
-    await tester.tap(find.byType(ElevatedButton));
+    expect(find.text('Download'), findsNothing);
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
     expect(repo.downloads, 0);
@@ -311,6 +433,41 @@ void main() {
     await tester.tap(find.text('Download'));
     await tester.pumpAndSettle();
     expect(repo.downloads, 1);
+  });
+
+  testWidgets('Start over also drops a lookup that was still waiting', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final gate = Completer<void>();
+    final repo = _Repo()..offlineGate = gate;
+    final notifier = await _setup(repo);
+    addTearDown(notifier.dispose);
+    await tester.pumpWidget(_app(notifier, const DownloadPage()));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), _link);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(repo.lookups, 1);
+
+    // Changed while it runs; then the first lookup fails.
+    await tester.enterText(
+      find.byType(TextField),
+      'https://odin.prismwalls.com/d/M8RN4YQB#8YM3RG0NQS5VX9AEJ4PW',
+    );
+    gate.complete();
+    await tester.pump();
+    await tester.pump();
+    tester
+        .widget<BigButton>(
+          find.widgetWithText(BigButton, 'Use a different link'),
+        )
+        .onPressed!();
+    await tester.pump(const Duration(seconds: 1));
+    expect(repo.lookups, 1);
+    expect(find.text('got a link?'), findsOneWidget);
+    await tester.pumpAndSettle();
   });
 
   testWidgets('a screen reader can press Download', (tester) async {
@@ -359,7 +516,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 2));
     expect(tester.takeException(), isNull);
-    await tester.ensureVisible(find.text('Back to home'));
-    expect(find.text('Back to home').hitTestable(), findsOneWidget);
+    await tester.ensureVisible(find.text('Home'));
+    expect(find.text('Home').hitTestable(), findsOneWidget);
   });
 }

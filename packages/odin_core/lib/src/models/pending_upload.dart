@@ -12,6 +12,7 @@ class PendingUpload {
     this.code,
     this.ownerSecret,
     this.fileSummary,
+    this.size,
     this.job,
   });
 
@@ -21,6 +22,9 @@ class PendingUpload {
   final DateTime expiresAt;
   final DateTime createdAt;
   final String? fileSummary;
+
+  /// Bytes sent. Null for uploads finished before this field existed.
+  final int? size;
   final UploadJob? job;
 
   bool get isFinished => job == null;
@@ -32,6 +36,7 @@ class PendingUpload {
     'expiresAt': expiresAt.millisecondsSinceEpoch,
     'createdAt': createdAt.millisecondsSinceEpoch,
     'fileSummary': ?fileSummary,
+    'size': ?size,
     'job': ?job?.toJson(),
   };
 
@@ -45,6 +50,7 @@ class PendingUpload {
       expiresAt: DateTime.fromMillisecondsSinceEpoch(j['expiresAt'] as int),
       createdAt: DateTime.fromMillisecondsSinceEpoch(j['createdAt'] as int),
       fileSummary: j['fileSummary'] as String?,
+      size: j['size'] as int?,
       job: job == null ? null : UploadJob.fromJson(job.cast<String, dynamic>()),
     );
   }

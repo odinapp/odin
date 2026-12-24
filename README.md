@@ -25,9 +25,11 @@ not even the server.
 
 ## Screenshots
 
-| Home | Share | Receive | Done |
-| --- | --- | --- | --- |
-| <img src="docs/screenshots/app_1_home.png" width="200" alt="Home screen"> | <img src="docs/screenshots/app_2_share.png" width="200" alt="Link, QR code and typed code after an upload"> | <img src="docs/screenshots/app_3_receive.png" width="200" alt="Receive screen with a code entered"> | <img src="docs/screenshots/app_5_done.png" width="200" alt="Download complete"> |
+| Home | Ready to send | Sending |
+| --- | --- | --- |
+| <img src="docs/screenshots/app_1_home.png" width="200" alt="Home screen with a link that has 23 hours left"> | <img src="docs/screenshots/app_2_ready.png" width="200" alt="Three files ready to send, with a choice of how long the link lasts"> | <img src="docs/screenshots/app_3_sending.png" width="200" alt="Upload at 45 percent"> |
+| **Share** | **Receive** | **Done** |
+| <img src="docs/screenshots/app_4_share.png" width="200" alt="QR code and five words after an upload"> | <img src="docs/screenshots/app_5_receive.png" width="200" alt="Files found, ready to download"> | <img src="docs/screenshots/app_6_done.png" width="200" alt="Download complete"> |
 
 | Tablet | Browser receive page |
 | --- | --- |

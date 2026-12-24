@@ -2,8 +2,8 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:odin/constants/colors.dart';
+import 'package:odin/design/design.dart';
+import 'package:odin/design/stickers.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const _playUrl = 'https://play.google.com/store/apps/details?id=com.odin.odin';
@@ -61,97 +61,64 @@ class UpdateRequiredPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = OColor.withContext(context);
     return PopScope<dynamic>(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) onDismiss?.call();
       },
       child: Scaffold(
-        backgroundColor: color.background,
-        body: SafeArea(
-          child: Center(
-            child: SingleChildScrollView(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 420),
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.system_update_rounded,
-                        size: 56,
-                        color: color.primary,
+        backgroundColor: Colors.black,
+        body: LookPage(
+          children: [
+            const Spacer(),
+            const SizedBox(height: 30),
+            Center(
+              child: SizedBox(
+                width: 260,
+                height: Look.fit(context, 210),
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    Sticker(
+                      StickerArt.box,
+                      Look.fit(context, 170),
+                      angle: -6,
+                      float: true,
+                    ),
+                    const Align(
+                      alignment: Alignment(-.95, -.8),
+                      child: Sticker(StickerArt.star, 50, float: true),
+                    ),
+                    const Align(
+                      alignment: Alignment(.9, .6),
+                      child: Sticker(
+                        StickerArt.star,
+                        34,
+                        float: true,
+                        phase: .5,
                       ),
-                      const SizedBox(height: 24),
-                      Text(
-                        'Update Odin',
-                        textAlign: TextAlign.center,
-                        style: GoogleFonts.inter(
-                          color: color.secondary,
-                          fontSize: 32,
-                          fontWeight: FontWeight.w900,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        'This version of Odin is too old to send files. '
-                        'Update to send. You can still receive files.',
-                        textAlign: TextAlign.center,
-                        style: GoogleFonts.inter(
-                          color: color.secondaryOnBackground,
-                          fontSize: 15,
-                          height: 1.5,
-                        ),
-                      ),
-                      const SizedBox(height: 32),
-                      SizedBox(
-                        width: double.infinity,
-                        height: 52,
-                        child: ElevatedButton(
-                          onPressed: () => _update(context),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: color.primary,
-                            foregroundColor: Colors.white,
-                            elevation: 0,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                          ),
-                          child: Text(
-                            'Update',
-                            style: GoogleFonts.inter(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (onDismiss != null) ...[
-                        const SizedBox(height: 8),
-                        SizedBox(
-                          width: double.infinity,
-                          height: 48,
-                          child: TextButton(
-                            onPressed: onDismiss,
-                            child: Text(
-                              'Not now',
-                              style: GoogleFonts.inter(
-                                color: color.secondaryOnBackground,
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ),
-          ),
+            const SizedBox(height: 26),
+            const Spacer(),
+            BigTitle('Time to update', size: Look.fit(context, 42)),
+            const SizedBox(height: 11),
+            const Body(
+              'This version of Odin is too old to send files. Update to send '
+              'again. You can still receive files.',
+            ),
+            const SizedBox(height: 26),
+            BigButton('Update Odin', onPressed: () => _update(context)),
+            if (onDismiss != null)
+              BigButton(
+                'Not now',
+                kind: ButtonKind.quiet,
+                onPressed: onDismiss,
+              ),
+          ],
         ),
       ),
     );

@@ -14,6 +14,7 @@ import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/pages/download/view.dart';
 import 'package:odin/pages/home/home_page.dart';
+import 'package:odin/pages/links/links.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/billing_service.dart';
@@ -25,7 +26,6 @@ import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
 import 'package:odin/services/odin_storage_impl.dart';
 import 'package:odin/utilities/networking.dart';
-import 'package:odin/widgets/pending_uploads_home_section.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -325,7 +325,7 @@ class _FakeFile extends Fake implements File {
 /// Taps Send on "Ready to send", once the sizes are in.
 Future<void> tapSend(WidgetTester tester) async {
   await tester.pump();
-  await tester.tap(find.text('Send'));
+  await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
   await tester.pump();
 }
 
@@ -492,7 +492,10 @@ void main() {
             ),
             (_) {},
           );
-          await tester.pumpAndSettle();
+          // The lock turns while words are checked, so settle by hand.
+          for (var i = 0; i < 10; i++) {
+            await tester.pump(const Duration(milliseconds: 100));
+          }
 
           expect(find.byType(DownloadPage), findsOneWidget);
           final page = tester.widget<DownloadPage>(find.byType(DownloadPage));
@@ -1635,8 +1638,8 @@ void main() {
       await tapSend(tester);
       await tester.pumpAndSettle();
 
-      // An unknown failure can be retried, so it reads "stopped".
-      expect(find.text('Upload stopped'), findsOneWidget);
+      // An unknown failure can be retried, so it reads as a lost connection.
+      expect(find.text('we got cut off'), findsOneWidget);
       expect(find.text('Back to home'), findsOneWidget);
       expect(find.text('Try again'), findsOneWidget);
     });
@@ -1832,12 +1835,12 @@ void main() {
         );
 
         // Frame 1 (before post-frame callback rebuilds): must show loading,
-        // NOT the previous upload's ShareDetails.
-        expect(find.byType(ShareDetails), findsNothing);
-        expect(find.text('Your link is ready'), findsNothing);
-        expect(find.text('Ready to send'), findsOneWidget);
+        // NOT the previous upload's ticket.
+        expect(find.byType(LinkTicket), findsNothing);
+        expect(find.text('your link is ready'), findsNothing);
+        expect(find.text('ready to send'), findsOneWidget);
         await tapSend(tester);
-        expect(find.byType(ShareDetails), findsNothing);
+        expect(find.byType(LinkTicket), findsNothing);
 
         // Pump microtasks so the new upload starts, then complete it.
         await tester.pump();
@@ -1845,7 +1848,7 @@ void main() {
         uploadGate.complete();
         await tester.pumpAndSettle();
 
-        expect(find.byType(ShareDetails), findsOneWidget);
+        expect(find.byType(LinkTicket), findsOneWidget);
         expect(find.text(core.ShareCode(_id2, _secret2).typed), findsOneWidget);
         expect(find.text(core.ShareCode(_id1, _secret1).typed), findsNothing);
       },
@@ -1954,31 +1957,20 @@ void main() {
             value: notifier,
             child: MaterialApp(
               theme: ThemeData.dark(),
-              home: Scaffold(
-                body: PendingUploadsHomeSection(
-                  color: OColor(),
-                  showHeader: false,
-                ),
-              ),
+              home: const LinksPage(),
             ),
           ),
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.text('Resume'));
+        await notifier.refreshPendingUploads(); // Home does this.
+        await tester.pump();
+        await tester.tap(find.byTooltip(RegExp('^Resume')));
         await tester.pumpAndSettle();
 
         expect(
           find.textContaining('Too many uploads from this network'),
           findsOneWidget,
-        );
-
-        await tester.tap(find.byTooltip('Dismiss'));
-        await tester.pumpAndSettle();
-
-        expect(
-          find.textContaining('Too many uploads from this network'),
-          findsNothing,
         );
       },
     );
@@ -2141,7 +2133,7 @@ void main() {
         finishUpload.complete();
         await tester.pumpAndSettle();
         expect(notifier.hasForegroundTransfer, isFalse);
-        expect(find.text('Your link is ready'), findsOneWidget);
+        expect(find.text('your link is ready'), findsOneWidget);
 
         final claimedAfter = await sendPredictiveBack(tester, commit: true);
         await tester.pumpAndSettle();
@@ -2225,7 +2217,7 @@ void main() {
 
         await tester.tap(find.text('Cancel'));
         await tester.pumpAndSettle();
-        expect(find.text('Cancel this upload?'), findsOneWidget);
+        expect(find.text('cancel this upload?'), findsOneWidget);
         await tester.tap(find.text('Keep sending'));
         await tester.pumpAndSettle();
         expect(find.byType(UploadPage), findsOneWidget);
@@ -2255,7 +2247,7 @@ void main() {
         expect(find.byType(UploadPage), findsNothing);
         expect(find.byType(HomePage), findsOneWidget);
         expect(
-          find.text("Still sending. It's on Odin's home screen."),
+          find.text('Still sending. You can keep using Odin.'),
           findsOneWidget,
         );
         expect(cancelCount, 1);
@@ -2428,9 +2420,8 @@ void main() {
 
         // In-app Back arrow while downloading cancels and pops.
         await tester.tap(find.byTooltip('Back'));
-        // The progress bar animates forever, so settle by hand.
-        await tester.pump(const Duration(milliseconds: 400));
-        expect(find.text('Stop downloading?'), findsOneWidget);
+        await tester.pumpAndSettle();
+        expect(find.text('stop downloading?'), findsOneWidget);
         await tester.tap(find.text('Stop'));
         await tester.pumpAndSettle();
         expect(cancelled, isTrue);
@@ -2450,7 +2441,7 @@ void main() {
         dlFinish.complete();
         await tester.pumpAndSettle();
 
-        expect(find.text('Download complete'), findsOneWidget);
+        expect(find.text('delivered!'), findsOneWidget);
         expect(notifier.hasForegroundTransfer, isFalse);
 
         final claimedDone = await sendPredictiveBack(tester, commit: true);

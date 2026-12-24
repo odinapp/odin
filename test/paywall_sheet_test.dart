@@ -37,6 +37,7 @@ class _Billing extends BillingService {
   String? get activeProductId => active;
 
   Completer<BillingResult>? purchaseGate;
+  Completer<BillingResult>? restoreGate;
 
   @override
   bool get isAvailable => true;
@@ -61,7 +62,8 @@ class _Billing extends BillingService {
       purchaseGate?.future ?? Future.value(BillingResult.cancelled);
 
   @override
-  Future<BillingResult> restore() async => BillingResult.cancelled;
+  Future<BillingResult> restore() =>
+      restoreGate?.future ?? Future.value(BillingResult.cancelled);
 }
 
 /// Opens the paywall from a button and records what it returned.
@@ -113,7 +115,7 @@ void main() {
     expect(find.text('Try 7 days free'), findsOneWidget);
     expect(find.byTooltip('Close'), findsOneWidget);
     expect(find.text('Restore purchases'), findsOneWidget);
-    expect(find.text('Need help? Contact support'), findsOneWidget);
+    expect(find.text('Get help'), findsOneWidget);
 
     // Monthly has no trial: the button and the small print say what it costs.
     await tester.tap(find.text('Monthly'));
@@ -141,10 +143,7 @@ void main() {
       _Billing()..offeringsFail = true,
       neededBytes: 2000 * _mib,
     );
-    expect(
-      find.text("Couldn't load plans. Check your connection."),
-      findsOneWidget,
-    );
+    expect(find.text('couldn’t load plans'), findsOneWidget);
     expect(find.text('Try again'), findsOneWidget);
     expect(find.text('Restore purchases'), findsOneWidget);
     expect(find.text('Privacy'), findsOneWidget);
@@ -210,6 +209,30 @@ void main() {
     billing.purchaseGate!.complete(BillingResult.cancelled);
     await tester.pumpAndSettle();
     await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(PaywallSheet), findsNothing);
+  });
+
+  testWidgets('it cannot be closed while a restore runs, plans or not', (
+    tester,
+  ) async {
+    final billing = _Billing()
+      ..offeringsFail = true
+      ..restoreGate = Completer<BillingResult>();
+    await _open(tester, billing, neededBytes: 2000 * _mib);
+    await tester.ensureVisible(find.text('Restore purchases'));
+    await tester.tap(find.text('Restore purchases'));
+    await tester.pump();
+    for (final button in [find.text('Send anyway'), find.byTooltip('Close')]) {
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(find.byType(PaywallSheet), findsOneWidget);
+    }
+
+    billing.restoreGate!.complete(BillingResult.cancelled);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Close'));
     await tester.pumpAndSettle();
     expect(find.byType(PaywallSheet), findsNothing);
   });

@@ -13,6 +13,7 @@ import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/environment_service.dart';
+import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/odin_storage_impl.dart';
 import 'package:odin/utilities/networking.dart';
@@ -184,6 +185,27 @@ class _FakeDir extends Fake implements Directory {
   }) => _entries;
 }
 
+class _Notifier extends OdinNotifier {
+  _Notifier({super.repositoryFactory, super.billing});
+
+  final discarded = <String>[];
+
+  @override
+  Future<void> discardSharedCopies(List<File> files) async =>
+      discarded.addAll([for (final f in files) f.path]);
+}
+
+/// Picks [files] every time.
+class _Picker extends FileService {
+  _Picker(this.files);
+
+  final List<File> files;
+
+  @override
+  Future<FilePickResult> pickMultipleFiles() async =>
+      FilePickResult(files: files);
+}
+
 class _Router extends AppRouter {
   var pops = 0;
 
@@ -200,7 +222,7 @@ void main() {
     await locator.reset();
   });
 
-  Future<(_Repo, _Router, OdinNotifier)> pump(
+  Future<(_Repo, _Router, _Notifier)> pump(
     WidgetTester tester, {
     List<File>? files,
     _Repo? repo,
@@ -224,7 +246,7 @@ void main() {
     locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
     final theRepo = repo ?? _Repo();
     final router = _Router();
-    final notifier = OdinNotifier(
+    final notifier = _Notifier(
       repositoryFactory: (_) => theRepo,
       billing: billing,
     );
@@ -252,7 +274,7 @@ void main() {
     );
     if (send) {
       await tester.pump(); // Sizes are in.
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
     }
     if (settle) {
       await tester.pumpAndSettle();
@@ -271,14 +293,14 @@ void main() {
         ..failNext = const core.OdinFailure(core.OdinFailureReason.unknown);
       await pump(tester, repo: repo);
 
-      expect(find.text('Upload stopped'), findsOneWidget);
+      expect(find.text('we got cut off'), findsOneWidget);
       expect(find.text('Try again'), findsOneWidget);
       await tester.tap(find.text('Try again'));
       await tester.pumpAndSettle();
 
       expect(repo.prepared, 2);
-      expect(find.text('Upload stopped'), findsNothing);
-      expect(find.text('Your link is ready'), findsOneWidget);
+      expect(find.text('we got cut off'), findsNothing);
+      expect(find.text('your link is ready'), findsOneWidget);
     });
 
     testWidgets('too big on free offers Odin Pro, not Try again', (
@@ -288,7 +310,7 @@ void main() {
         ..failNext = const core.OdinFailure(core.OdinFailureReason.tooLarge);
       await pump(tester, repo: repo, billing: _Billing(SharingPolicy.free));
 
-      expect(find.text('Too big for free'), findsOneWidget);
+      expect(find.text('too big for free'), findsOneWidget);
       expect(find.text('See Odin Pro'), findsOneWidget);
       expect(find.text('Try again'), findsNothing);
     });
@@ -307,6 +329,54 @@ void main() {
 
       expect(SharingPolicy.free.maxBytes, 100 * _mib);
       expect(find.textContaining('Free sends up to 100 MB'), findsOneWidget);
+    });
+
+    testWidgets('picking a vanished file again sends the new one and drops the '
+        'old shared copy', (tester) async {
+      final repo = _Repo()
+        ..failNext = const core.OdinFailure(
+          core.OdinFailureReason.sourceMissing,
+        );
+      final (_, _, notifier) = await pump(tester, repo: repo);
+      locator.registerSingleton<FileService>(
+        _Picker([_FakeFile('/virtual/b.bin', 5 * _mib)]),
+      );
+
+      await tester.tap(find.text('Pick it again'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Files'));
+      await tester.pumpAndSettle();
+      expect(find.text('ready to send'), findsOneWidget);
+      expect(find.text('Send 5 MB'), findsOneWidget);
+      expect(notifier.discarded, ['/virtual/a.bin']);
+
+      await tester.tap(find.text('Send 5 MB'));
+      await tester.pumpAndSettle();
+      expect(repo.paths, ['/virtual/b.bin']);
+      expect(find.text('your link is ready'), findsOneWidget);
+    });
+
+    testWidgets('too big: fewer files goes back to the list with the same ones '
+        'and keeps their copies', (tester) async {
+      final repo = _Repo()
+        ..failNext = const core.OdinFailure(core.OdinFailureReason.tooLarge);
+      final (_, _, notifier) = await pump(
+        tester,
+        repo: repo,
+        files: [
+          _FakeFile('/virtual/a.bin', 3 * _mib),
+          _FakeFile('/virtual/b.bin', 5 * _mib),
+        ],
+      );
+      await tester.tap(find.text('Choose fewer files'));
+      await tester.pumpAndSettle();
+      expect(notifier.discarded, isEmpty);
+      await tester.tap(find.byTooltip('Remove b.bin'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Send 3 MB'));
+      await tester.pumpAndSettle();
+      expect(repo.paths, ['/virtual/a.bin']);
+      expect(notifier.discarded, ['/virtual/b.bin']);
     });
 
     test('each failure says what happened and what to do', () {
@@ -367,10 +437,12 @@ void main() {
         settle: false,
       );
 
-      expect(find.text('Getting your files ready…'), findsOneWidget);
+      expect(find.text('packing your files'), findsOneWidget);
       expect(find.text('Uploading…'), findsNothing);
-      expect(find.text('These will be sent together as one ZIP.'), findsOne);
-      expect(find.text('Link lasts 24 hours.'), findsOneWidget);
+      expect(
+        find.textContaining('go as one ZIP, and the link lasts 24 hours.'),
+        findsOneWidget,
+      );
 
       repo.prepareGate!.complete();
       repo.runGate = Completer<void>();
@@ -396,8 +468,8 @@ void main() {
       notifier.apiStatus = ApiStatus.loading;
       await tester.pump();
 
-      await tester.tap(find.text('Cancel'));
-      await tester.tap(find.text('Cancel'));
+      await tester.tap(find.byTooltip('Close'));
+      await tester.tap(find.byTooltip('Close'));
       await tester.pump();
 
       expect(router.pops, 1);
@@ -418,16 +490,17 @@ void main() {
           _FakeFile('/virtual/notes.pdf', 3 * _mib),
         ],
       );
-      expect(find.text('Ready to send'), findsOneWidget);
+      expect(find.text('ready to send'), findsOneWidget);
       expect(find.text('Holiday.mov'), findsOneWidget);
       expect(find.text('420 MB'), findsOneWidget);
       expect(
-        find.text('2 files, 423 MB. Encrypted on this device first.'),
+        find.text('2 files. Encrypted on this phone first.'),
         findsOneWidget,
       );
+      expect(find.text('Send 423 MB'), findsOneWidget);
       expect(repo.prepared, 0);
 
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(repo.paths, ['/virtual/Holiday.mov', '/virtual/notes.pdf']);
     });
@@ -448,8 +521,8 @@ void main() {
 
       expect(find.text('wrong.jpg'), findsNothing);
       expect(find.byTooltip('Remove right.pdf'), findsNothing);
-      expect(find.textContaining('1 file, 2 MB'), findsOneWidget);
-      await tester.tap(find.text('Send'));
+      expect(find.text('Send 2 MB'), findsOneWidget);
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(repo.paths, ['/virtual/right.pdf']);
     });
@@ -473,7 +546,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.textContaining('Checking the size'), findsNothing);
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(repo.paths, ['/virtual/Trip']);
     });
@@ -486,9 +559,9 @@ void main() {
       expect(addToReadySend(shared), isTrue);
       expect(addToReadySend(shared), isTrue); // Once is enough.
       await tester.pumpAndSettle();
-      expect(find.textContaining('2 files, 4 MB'), findsOneWidget);
+      expect(find.text('Send 4 MB'), findsOneWidget);
 
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(repo.paths, ['/virtual/a.bin', '/virtual/shared.jpg']);
       expect(addToReadySend(shared), isFalse);
@@ -513,7 +586,7 @@ void main() {
       await tester.tap(find.byTooltip('Close'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(repo.days, [1]);
     });
@@ -529,7 +602,7 @@ void main() {
       await tester.tap(find.byTooltip('Close'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(repo.days, [30]);
     });
@@ -547,7 +620,7 @@ void main() {
       );
       await tester.tap(find.text('24 hours'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(repo.days, [1]);
       expect(billing.preferredExpiryDays.value, isNull);
@@ -564,7 +637,7 @@ void main() {
       );
       await tester.tap(find.text('30 days'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Try again'));
       await tester.pumpAndSettle();
@@ -584,18 +657,17 @@ void main() {
         );
         expect(
           find.text(
-            "That's 1.8 GB. Free sends up to 1 GB. Remove some files to send "
-            'the rest.',
+            'Free sends up to 1 GB. Remove some files to send the rest.',
           ),
           findsOneWidget,
         );
-        await tester.tap(find.text('Send'));
+        await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
         await tester.pumpAndSettle();
         expect(repo.prepared, 0);
 
         await tester.tap(find.byTooltip('Remove b.bin'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Send'));
+        await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
         await tester.pumpAndSettle();
         expect(repo.prepared, 1);
       },
@@ -640,7 +712,7 @@ void main() {
         );
         expect(tester.takeException(), isNull);
         await tester.scrollUntilVisible(
-          find.text('Send'),
+          find.textContaining(RegExp(r'^Send( |$)')),
           300,
           scrollable: find.byType(Scrollable).first,
         );
@@ -660,9 +732,24 @@ void main() {
 
       expect(router.pops, 1);
       expect(
-        find.text("Still sending. It's on Odin's home screen."),
+        find.text('Still sending. You can keep using Odin.'),
         findsOneWidget,
       );
+    });
+
+    testWidgets('a screen reader hears that the upload started', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        repo: _Repo()..runGate = Completer<void>(),
+        settle: false,
+      );
+      await tester.pump(const Duration(seconds: 1));
+      final live = find.semantics
+          .byPredicate((n) => n.getSemanticsData().flagsCollection.isLiveRegion)
+          .evaluate();
+      expect([for (final n in live) n.label], [contains('Uploading…')]);
     });
 
     testWidgets('Cancel asks first', (tester) async {
@@ -671,16 +758,17 @@ void main() {
 
       await tester.tap(find.text('Cancel'));
       await tester.pump();
-      expect(find.text('Cancel this upload?'), findsOneWidget);
-      expect(find.text("You'll need to send the files again."), findsOneWidget);
+      expect(find.text('cancel this upload?'), findsOneWidget);
+      expect(find.text('You’ll need to send the files again.'), findsOneWidget);
 
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Keep sending'));
-      await tester.pump();
-      expect(find.text('Cancel this upload?'), findsNothing);
+      await tester.pumpAndSettle();
+      expect(find.text('cancel this upload?'), findsNothing);
       expect(router.pops, 0);
 
       await tester.tap(find.text('Cancel'));
-      await tester.pump();
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Cancel upload'));
       await tester.pump();
       expect(router.pops, 1);
@@ -698,7 +786,7 @@ void main() {
         send: false,
       );
       expect(
-        find.text("That's 2.0 GB. Free sends up to 1 GB."),
+        find.bySemanticsLabel('Your files are 2.0 GB. Free sends up to 1 GB.'),
         findsOneWidget,
       );
       await tester.tap(find.text('Send with Odin Pro'));
@@ -708,7 +796,7 @@ void main() {
 
       expect(repo.prepared, 0);
       expect(router.pops, 0);
-      expect(find.text('Ready to send'), findsOneWidget);
+      expect(find.text('Send with Odin Pro'), findsOneWidget);
     });
 
     testWidgets('Pro is not sold for files that Pro cannot send either', (
@@ -722,7 +810,7 @@ void main() {
       );
       expect(find.text('Send with Odin Pro'), findsNothing);
       expect(find.textContaining('Odin Pro sends up to 5 GB'), findsOneWidget);
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(find.byType(PaywallSheet), findsNothing);
       expect(repo.prepared, 0);
@@ -740,7 +828,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Send with Odin Pro'), findsNothing);
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(find.byType(PaywallSheet), findsNothing);
       expect(repo.prepared, 1);
@@ -769,9 +857,9 @@ void main() {
       final repo = _Repo()
         ..failNext = const core.OdinFailure(core.OdinFailureReason.dailyLimit);
       await pump(tester, repo: repo, billing: _Billing(SharingPolicy.free));
-      expect(find.text("Today's free limit is used up"), findsOneWidget);
+      expect(find.text('that’s it for today'), findsOneWidget);
       expect(find.textContaining('starts again tomorrow'), findsOneWidget);
-      expect(find.text('See Odin Pro'), findsOneWidget);
+      expect(find.text('Keep going with Odin Pro'), findsOneWidget);
       expect(find.text('Try again'), findsOneWidget);
     });
   });
@@ -782,36 +870,27 @@ void main() {
     ) async {
       final (_, router, _) = await pump(tester);
 
-      expect(find.text('Your link is ready'), findsOneWidget);
+      expect(find.text('your link is ready'), findsOneWidget);
       expect(find.text('Share link'), findsOneWidget);
       expect(find.text('Copy link'), findsOneWidget);
-      expect(find.text('Or read out these 5 words'), findsOneWidget);
+      expect(find.text('or read out these 5 words'), findsOneWidget);
       for (final word in _words.split(' ')) {
         expect(
           tester.widget<Text>(find.text(word)).style!.fontSize,
-          greaterThanOrEqualTo(22),
+          greaterThanOrEqualTo(20), // In a very wide face.
         );
       }
       // Read out once, as a whole, not word by word.
       expect(find.bySemanticsLabel('The 5 words: $_words'), findsOneWidget);
-      expect(find.textContaining('1 file, 3 MB · link works until'), findsOne);
+      expect(find.textContaining('3 MB · works until'), findsOne);
       expect(find.text('Copy words'), findsOneWidget);
 
-      // The icon must show on the purple button (it was purple on purple).
-      final icon = tester.widget<RichText>(
-        find.descendant(
-          of: find.byIcon(Icons.ios_share_rounded),
-          matching: find.byType(RichText),
-        ),
-      );
-      expect((icon.text as TextSpan).style!.color, Colors.white);
-
-      // The QR code is one tap away.
-      expect(find.byType(QrImageView), findsNothing);
-      await tester.tap(find.text('QR code'));
-      await tester.pumpAndSettle();
+      // The QR code is right there, and opens large.
       expect(find.byType(QrImageView), findsOneWidget);
-      Navigator.of(tester.element(find.byType(QrImageView))).pop();
+      await tester.tap(find.byType(QrImageView));
+      await tester.pumpAndSettle();
+      expect(find.text('point a camera here'), findsOneWidget);
+      await tester.tap(find.byTooltip('Close'));
       await tester.pumpAndSettle();
 
       await tester.ensureVisible(find.text('Send more files'));

@@ -27,6 +27,7 @@ odin-worker/         Cloudflare Workers backend (TypeScript)
 tool/release/        Release scripts (preflight, version, worktree, ipa build, smoke); see docs/release.md
 docs/release.md      How to release (the /odin-release skill runs it), abuse reports and takedowns
 tool/admin/          reports.sh (list reports) and takedown.sh (delete a file), both take --local; stats.sh (anonymous totals)
+tool/screens/        run.sh screenshots every phone screen on a booted iOS simulator (fake server) into build/screens/
 metadata/            Store listing copy and screenshots (play/, app-store/)
 ```
 
@@ -69,7 +70,7 @@ Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source 
 
 - Products `odin_pro_monthly`, `odin_pro_yearly` (7-day trial) and `odin_pro_weekly` (no longer sold; Play base plans `p1m`, `p1y`, `p1w`). Monthly and yearly share the `monthly` entitlement. RevenueCat entitlement lookup keys `weekly` and `monthly` map to tiers `week` and `month`; monthly wins.
 - App: `lib/services/billing_service.dart`. `RevenueCatBillingService` on iOS and Android (anonymous app user ids, public SDK keys in the file), `NoBillingService` on desktop and web (always free, no billing UI). `ConfigBooter` starts it without blocking. It exposes `currentTier`, `appUserId`, `offerings()`, `purchase()`, `restore()`, `managementUrl`, and the default link duration (`default_expiry_days` in shared preferences, clamped to the tier).
-- `OdinNotifier` sends `appUserId` as `customerId` (header `X-Odin-Customer`) only when the tier is paid. Every send stops at "Ready to send" (`lib/pages/upload/widgets/ready_body.dart`): files, link duration, Send. Over the free limit, or a longer link, opens the paywall (`lib/pages/pro/paywall_sheet.dart`). Pro links default to 7 days. The mobile home header opens the Odin Pro screen (`lib/pages/pro/pro_page.dart`).
+- `OdinNotifier` sends `appUserId` as `customerId` (header `X-Odin-Customer`) only when the tier is paid. Every send stops at "Ready to send" (`lib/pages/upload/widgets/mobile_upload.dart` on phones, `ready_body.dart` elsewhere): files, link duration, Send. Over the free limit, or a longer link, opens the paywall (`lib/pages/pro/paywall_sheet.dart`). Pro links default to 7 days. The mobile home header opens the Odin Pro screen (`lib/pages/pro/pro_page.dart`).
 - Worker: `resolveTier` in `src/lib/tier.ts` asks RevenueCat's REST API v2 for the customer's active entitlements (3 s timeout) and caches paid results in KV as `rc:<sha256 of the id>` for up to 300 s. It never caches free and never stores the raw id. When RevenueCat fails and the upload needs a paid tier, init returns 503 `{error: "billing_unavailable"}` with `Retry-After: 30` (`OdinFailureReason.billingUnavailable`).
 - Worker vars: `REVENUECAT_PROJECT_ID`, `REVENUECAT_ENTITLEMENT_MONTH`, `REVENUECAT_ENTITLEMENT_WEEK` (values in `wrangler.toml.example`). Secret: `REVENUECAT_SECRET_KEY`, a V2 secret key with read-only customer information access (`npx wrangler secret put REVENUECAT_SECRET_KEY`). Without it every upload is free.
 
@@ -80,7 +81,8 @@ lib/
   amenities/   Device capabilities: app info, auth, connectivity, device info
   booters/     Boot sequence (AmenitiesBooter, ConfigBooter)
   constants/   Colors, theme, sizes, images, sharing policy
-  pages/       Home, Upload, Download (each has widgets/), Pro (paywall, Odin Pro screen)
+  design/      The phone design: `Look` tokens, page/button/sheet kit, stickers, parcel cards
+  pages/       Home, Upload, Download (each has widgets/), Links (feed, all links, ticket), Pro (paywall, Odin Pro screen)
   painters/    Custom painters
   providers/   BooterNotifier, OdinNotifier
   router/      auto_route (router.gr.dart is generated)
@@ -118,11 +120,15 @@ API_VERSION=v3
 
 ### Fonts
 
-Inter and JetBrains Mono ship in `assets/google_fonts/`, and runtime fetching is off. A new weight or family needs its file there (`test/launch_build_test.dart` checks).
+Phones use Archivo Expanded (titles) and Onest (text) from `assets/fonts/`, declared in `pubspec.yaml`; use `Look.title` and `Look.text`. Desktop and tablets keep Inter and JetBrains Mono, which ship in `assets/google_fonts/`, and runtime fetching is off. A new weight or family needs its file there (`test/launch_build_test.dart` checks).
 
 ### Routes
 
 `/` HomePage, `/upload` UploadPage (takes `List<File>`), `/download` `DownloadPage(initialCode: ...)`. `/d/*` deep links (e.g. Android App Links) are handled via `shareLinkDeepLink` in `lib/router/router.dart`, which opens `DownloadRoute(initialCode: ...)` with the full URI (including `#<SECRET>`) prefilled. Run `make codegen` after changing routes.
+
+### Phone design
+
+Phone layouts (`isMobileLayout`) live in `widgets/mobile_*.dart` and are built from `lib/design/`; desktop and tablets keep their own bodies. Looping motion goes through `Loop`, which rests when the system asks for less motion and in tests (`test/flutter_test_config.dart`). After a visual change run `tool/screens/run.sh` and look at every screen.
 
 ### Desktop
 

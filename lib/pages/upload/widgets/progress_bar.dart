@@ -6,32 +6,6 @@ String uploadPhaseText(UploadPhase phase) => switch (phase) {
   UploadPhase.finishing => 'Finishing up…',
 };
 
-/// A bar that moves back and forth until the upload has a size to report.
-class _UploadBar extends StatelessWidget {
-  const _UploadBar({required this.color});
-
-  final OColor color;
-
-  @override
-  Widget build(BuildContext context) {
-    final notifier = Provider.of<OdinNotifier>(context);
-    final known =
-        notifier.uploadPhase == UploadPhase.uploading &&
-        notifier.transferTotal > 0;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: LinearProgressIndicator(
-        value: known ? notifier.progress : null,
-        minHeight: 6,
-        color: color.primary,
-        backgroundColor: color.secondaryOnBackground.withValues(alpha: 0.2),
-        // The value is read out as a percentage by default.
-        semanticsLabel: 'Upload progress',
-      ),
-    );
-  }
-}
-
 /// "180 MB of 480 MB", speed and time left, and the notes that go with them.
 class _TransferInfo extends StatelessWidget {
   const _TransferInfo({required this.color, this.padding = EdgeInsets.zero});

@@ -13,6 +13,9 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
 
   String? get initialCode;
 
+  /// Opens the keyboard with the page.
+  bool get focusOnOpen => true;
+
   OdinNotifier get notifier => locator<OdinNotifier>();
 
   void initReceive() {
@@ -29,7 +32,7 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
       n.miniApiStatus = ApiStatus.init;
       if (controller.text.isNotEmpty) {
         n.lookUp(controller.text);
-      } else {
+      } else if (focusOnOpen) {
         focusNode.requestFocus();
       }
     });
@@ -93,7 +96,9 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
       n.download();
     } else if (n.miniApiStatus != ApiStatus.loading) {
       _debounce.dispose();
-      retryLookup();
+      // Done means done: say what is wrong even if the last word could still
+      // become one.
+      n.lookUp(controller.text, done: true);
     }
   }
 
@@ -119,7 +124,7 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
 
   /// The helper under the field: words counter, "Unlocking…" or the error,
   /// with "Try again" when it can help.
-  Widget helper(OColor color, OdinNotifier n, {bool desktop = false}) {
+  Widget helper(OColor color, OdinNotifier n) {
     final h = receiveHelper(
       controller.text,
       n.miniApiStatus,
@@ -137,7 +142,7 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
                 h.text,
                 style: color.textStyle(
                   color: h.error ? color.error : color.secondaryOnBackground,
-                  fontSize: _fs(desktop, 14),
+                  fontSize: 14.toAutoScaledFont,
                   height: 1.4,
                 ),
               ),
@@ -178,14 +183,12 @@ class _DownloadButton extends StatelessWidget {
   const _DownloadButton({
     required this.color,
     required this.notifier,
-    this.height = 52,
-    this.desktop = false,
+    required this.height,
   });
 
   final OColor color;
   final OdinNotifier notifier;
   final double height;
-  final bool desktop;
 
   @override
   Widget build(BuildContext context) {
@@ -215,7 +218,7 @@ class _DownloadButton extends StatelessWidget {
                 : color.primary,
             disabledBackgroundColor: color.secondaryContainerOnBackground,
             shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(desktop ? 20 : 12),
+              borderRadius: BorderRadius.circular(20),
             ),
             elevation: 0,
           ),
@@ -232,7 +235,7 @@ class _DownloadButton extends StatelessWidget {
                   label,
                   style: color.textStyle(
                     color: fg,
-                    fontSize: _fs(desktop, desktop ? 24 : 16),
+                    fontSize: 24.toAutoScaledFont,
                     fontWeight: FontWeight.w700,
                   ),
                 ),

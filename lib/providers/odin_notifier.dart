@@ -916,6 +916,7 @@ class OdinNotifier with ChangeNotifier {
               expiresAt: value.expiresAt,
               createdAt: job.createdAt ?? created,
               fileSummary: job.fileSummary,
+              size: job.sourceSize,
             ),
           );
         case core.Failure(:final value):
@@ -1536,8 +1537,8 @@ class OdinNotifier with ChangeNotifier {
 
   /// Parses [input] and fetches the share's decrypted manifest. While the
   /// input is still too short to be a code, it clears the lookup instead of
-  /// showing an error.
-  Future<void> lookUp(String input) async {
+  /// showing an error, unless the user says it is [done].
+  Future<void> lookUp(String input, {bool done = false}) async {
     if (isDownloadingCode(input)) {
       // A new page for the share being downloaded: follow it.
       _code = _downloadingCode;
@@ -1557,7 +1558,7 @@ class OdinNotifier with ChangeNotifier {
     try {
       core.ShareCode.check(input);
     } on FormatException catch (e) {
-      if (!_looksFinished(input)) {
+      if (!done && !_looksFinished(input)) {
         miniApiStatus = ApiStatus.init;
         return;
       }
@@ -1604,8 +1605,9 @@ class OdinNotifier with ChangeNotifier {
   static bool _looksFinished(String input) {
     if (!input.contains(RegExp('[0-9]')) &&
         !RegExp('/d/', caseSensitive: false).hasMatch(input)) {
-      // Words: done once the fifth word is a whole word or is followed by a
-      // space, so the user isn't told "not a word" halfway through typing it.
+      // Words: done once the fifth word is a whole word, can't become one, or
+      // is followed by a space, so the user isn't told "not a word" halfway
+      // through typing it.
       final words = input
           .toLowerCase()
           .split(RegExp('[^a-z]+'))
@@ -1613,7 +1615,9 @@ class OdinNotifier with ChangeNotifier {
           .toList();
       return words.length > core.shareWordCount ||
           (words.length == core.shareWordCount &&
+              // A whole word, or something no code word starts with.
               (core.shareWords.contains(words.last) ||
+                  !core.shareWords.any((w) => w.startsWith(words.last)) ||
                   RegExp(r'[^A-Za-z]$').hasMatch(input)));
     }
     final symbols = input.replaceAll(RegExp('[^0-9A-Za-z]'), '');
