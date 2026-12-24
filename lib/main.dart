@@ -28,8 +28,8 @@ import 'package:provider/provider.dart';
 
 // import 'package:url_launcher/url_launcher_string.dart';
 
-/// Entry point for a duplicate Android MainActivity that is about to close
-/// (see `MainActivity.getDartEntrypointFunctionName`). It must do nothing.
+/// Entry point for a duplicate Android OdinActivity that is about to close
+/// (see `OdinActivity.getDartEntrypointFunctionName`). It must do nothing.
 @pragma('vm:entry-point')
 void odinDuplicateNoop() {}
 

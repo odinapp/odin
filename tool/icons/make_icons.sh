@@ -19,7 +19,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 for svg in tile tile-dark sticker-black sticker-violet sticker-stickers; do
   "$chrome" --headless --disable-gpu --hide-scrollbars --default-background-color=00000000 \
-    --window-size=1024,1024 --screenshot="$tmp/$svg.png" "file://$PWD/$src/$svg.svg" >/dev/null 2>&1
+    --window-size=1024,1024 --screenshot="$tmp/$svg.png" "file://$PWD/$src/$svg.svg" >/dev/null 2>&1 || true
   [ -s "$tmp/$svg.png" ] || { echo "Chrome could not draw $svg.svg" >&2; exit 1; }
 done
 

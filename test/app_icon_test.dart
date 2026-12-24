@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:ui' show Tristate;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/pages/pro/pro_page.dart';
@@ -101,6 +102,27 @@ void main() {
     answer('black');
     await pump(tester, size: const Size(320, 568), text: 2);
     expect(tester.takeException(), isNull);
+    // One line: a word never breaks in the middle.
+    final label = tester.renderObject<RenderParagraph>(find.text('Stickers'));
+    expect(label.size.height, label.getMaxIntrinsicHeight(double.infinity));
+  });
+
+  testWidgets('a switch the native side doesn’t know can be tried again', (
+    tester,
+  ) async {
+    var tries = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'get') return 'black';
+      tries++;
+      throw MissingPluginException();
+    });
+    await pump(tester);
+    for (var i = 1; i <= 2; i++) {
+      await tester.tap(find.text('Violet'));
+      await tester.pumpAndSettle();
+      expect(tries, i);
+      expect(find.textContaining('Couldn’t change'), findsOneWidget);
+    }
   });
 
   test('every icon exists on both platforms', () {

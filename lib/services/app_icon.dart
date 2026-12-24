@@ -19,9 +19,7 @@ enum AppIcon {
   static Future<AppIcon?> current() async {
     try {
       return values.asNameMap()[await _channel.invokeMethod<String>('get')];
-    } on MissingPluginException {
-      return null;
-    } on PlatformException {
+    } on Exception {
       return null;
     }
   }
@@ -32,7 +30,7 @@ enum AppIcon {
     try {
       await _channel.invokeMethod<void>('set', name);
       return true;
-    } on PlatformException {
+    } on Exception {
       return false;
     }
   }
