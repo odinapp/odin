@@ -92,7 +92,7 @@ describe('GET /privacy', () => {
     expectBaselineHeaders(res, PAGE_CSP);
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
     expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
-    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('Cache-Control')).toBe('no-store, no-transform');
     expect(res.headers.get('ETag')).toBeNull();
     const html = await res.text();
     expect(html).toContain('<h1>Privacy policy</h1>');
@@ -110,7 +110,7 @@ describe('GET /privacy', () => {
     expectBaselineHeaders(res, PAGE_CSP);
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
     expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
-    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('Cache-Control')).toBe('no-store, no-transform');
     expect(res.headers.get('ETag')).toBeNull();
     expect(await res.text()).toBe('');
   });
@@ -145,7 +145,7 @@ describe('GET /d/:id', () => {
     expect(PAGE_CSP.replace("'wasm-unsafe-eval'", '')).not.toContain('unsafe');
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
     expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
-    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(res.headers.get('Cache-Control')).toBe('no-store, no-transform');
     expect(res.headers.get('ETag')).toBeNull();
     const html = await res.text();
     expect(html).toContain('<h1>Receive files</h1>');
@@ -187,7 +187,7 @@ describe('GET /d/:id', () => {
       expectBaselineHeaders(res, PAGE_CSP);
       expect(res.headers.get('X-Frame-Options')).toBe('DENY');
       expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
-      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(res.headers.get('Cache-Control')).toBe('no-store, no-transform');
       expect(res.headers.get('ETag')).toBeNull();
       expect(await res.text()).toContain('<h1>Receive files</h1>');
     }
@@ -206,7 +206,7 @@ describe('GET /d/:id', () => {
       expect(res.status, p).toBe(200);
       expect(res.headers.get('Content-Type')).toMatch(/^text\/html/);
       expectBaselineHeaders(res, PAGE_CSP);
-      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(res.headers.get('Cache-Control')).toBe('no-store, no-transform');
       expect(await res.text()).toContain('Paste the link or type the 5 words');
     }
   });
@@ -218,7 +218,7 @@ describe('GET /d/:id', () => {
       expect(res.headers.get('Content-Type'), p).toMatch(/^text\/html/);
       expectBaselineHeaders(res, PAGE_CSP);
       expect(res.headers.get('X-Frame-Options')).toBe('DENY');
-      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(res.headers.get('Cache-Control')).toBe('no-store, no-transform');
       expect(await res.text()).toContain('<h1>Receive files</h1>');
     }
     const head = await SELF.fetch(`${BASE}/nope`, { method: 'HEAD' });
