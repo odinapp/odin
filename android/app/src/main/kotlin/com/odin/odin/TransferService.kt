@@ -41,14 +41,14 @@ class TransferService : Service() {
         private var onActiveChanged: (() -> Unit)? = null
 
         // Native -> Dart: cancel, copyLink, timeout. Dart -> native: finished.
-        // Opened on the messenger MainActivity passes to attach().
+        // Opened on the messenger OdinActivity passes to attach().
         private var events: MethodChannel? = null
         private var eventsMessenger: BinaryMessenger? = null
         private var appContext: Context? = null
 
         private var attached: BinaryMessenger? = null
 
-        /** MainActivity hands over its engine's messenger for the events channel. */
+        /** OdinActivity hands over its engine's messenger for the events channel. */
         fun attach(messenger: BinaryMessenger) {
             attached = messenger
         }
@@ -80,7 +80,7 @@ class TransferService : Service() {
 
         private fun openApp(context: Context) = PendingIntent.getActivity(
             context, 0,
-            Intent(context, MainActivity::class.java),
+            Intent(context, OdinActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 

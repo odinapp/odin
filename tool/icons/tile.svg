@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="t" x1="0" y1="0" x2="0" y2="1" gradientUnits="objectBoundingBox">
+<stop offset="0" stop-color="#8E70FF" stop-opacity="1"/>
+<stop offset="1" stop-color="#4A34A0" stop-opacity="1"/>
+</linearGradient>
+<radialGradient id="k" gradientUnits="userSpaceOnUse" cx="512" cy="-80" r="760">
+<stop offset="0" stop-color="#C2B0FF" stop-opacity="0.85"/>
+<stop offset="0.45" stop-color="#C2B0FF" stop-opacity="0.3"/>
+<stop offset="1" stop-color="#C2B0FF" stop-opacity="0"/>
+</radialGradient>
+<radialGradient id="v" gradientUnits="userSpaceOnUse" cx="512" cy="430" r="800">
+<stop offset="0.55" stop-color="#1D1147" stop-opacity="0"/>
+<stop offset="1" stop-color="#1D1147" stop-opacity="0.6"/>
+</radialGradient>
+<filter id="tb" filterUnits="userSpaceOnUse" x="-512" y="-512" width="2048" height="2048">
+<feGaussianBlur stdDeviation="60"/>
+</filter>
+<filter id="tg" x="-150%" y="-150%" width="400%" height="400%" color-interpolation-filters="sRGB">
+<feMerge>
+<feMergeNode in="SourceGraphic"/>
+</feMerge>
+</filter>
+</defs>
+<g filter="url(#tg)">
+<rect width="1024" height="1024" fill="url(#t)"/>
+<g filter="url(#tb)">
+</g>
+<rect width="1024" height="1024" fill="url(#k)"/>
+<rect width="1024" height="1024" fill="url(#v)"/>
+</g>
+</svg>

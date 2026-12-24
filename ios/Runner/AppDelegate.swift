@@ -14,6 +14,31 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
-    uploadActivity = UploadActivityHost(messenger: engineBridge.applicationRegistrar.messenger())
+    let messenger = engineBridge.applicationRegistrar.messenger()
+    uploadActivity = UploadActivityHost(messenger: messenger)
+    FlutterMethodChannel(name: "com.odin.odin/app_icon", binaryMessenger: messenger)
+      .setMethodCallHandler(Self.handleAppIcon)
+  }
+
+  /// The icon picked on the Odin Pro page (lib/services/app_icon.dart). The names are the
+  /// alternate icons in Assets.xcassets; nil is the main one, AppIcon.icon.
+  private static func handleAppIcon(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    let names: [String: String?] = [
+      "black": nil, "violet": "AppIconViolet", "stickers": "AppIconStickers",
+    ]
+    let app = UIApplication.shared
+    switch call.method {
+    case "get":
+      result(app.supportsAlternateIcons ? names.first { $0.value == app.alternateIconName }?.key : nil)
+    case "set":
+      guard let icon = call.arguments as? String, let name = names[icon] else {
+        return result(FlutterError(code: "app_icon", message: "unknown icon", details: nil))
+      }
+      app.setAlternateIconName(name) { error in
+        result(error.map { FlutterError(code: "app_icon", message: $0.localizedDescription, details: nil) })
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
   }
 }

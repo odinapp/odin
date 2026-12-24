@@ -140,6 +140,14 @@ Uploads only. `lib/services/upload_activity.dart` sends a snapshot every second 
 - `Look` in `UploadActivityWidget.swift` copies the values of `lib/design/design.dart`, and the SVGs in its asset catalog come from `lib/design/sticker_art.dart`: change both.
 - Simulators don't run continued processing tasks, so test that on a phone. Slimmed simulators have Live Activities off: `simslim enable <udid> widgets`, then restart SpringBoard.
 
+### App icons
+
+Three free icons (black is the default, violet, stickers), picked on the Odin Pro page. `lib/services/app_icon.dart` names them, `AppDelegate.swift` and `AppIcon.kt` switch them, and `test/app_icon_test.dart` checks that all three agree.
+
+- Edit `tool/icons/*.svg`, then `make icons`. Never edit the PNGs.
+- iOS and macOS build the main icon from `assets/appicon/AppIcon.icon` (Icon Composer). The other two are `.appiconset`s in `ios/Runner/Assets.xcassets`.
+- Android: one `activity-alias` per icon, all opening `OdinActivity`. The main alias must stay `.MainActivity`, or home screen icons disappear in an update. The switch happens when the user leaves, never during a transfer, because Android closes the app's task when its alias is disabled. Debug and profile builds show a second icon, for `flutter run`.
+
 ### Desktop
 
 `bitsdojo_window` sets up the window on Windows and macOS (min and initial size 720x512). Linux uses its native GTK runner (1280x720).
