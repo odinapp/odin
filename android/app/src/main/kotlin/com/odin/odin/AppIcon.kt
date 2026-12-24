@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.PowerManager
 
 /**
  * The launcher icon the user picked (lib/services/app_icon.dart). Each icon is an activity-alias of
@@ -41,12 +42,14 @@ object AppIcon {
     fun applyIfLeft(activity: OdinActivity) {
         val wanted = chosen(activity)
         if (aliases.keys.all { isOn(activity, it) == (it == wanted) }) return
-        if (TransferService.active || activity.isChangingConfigurations) return
-        // A file picker or the camera on top of Odin also stops the activity. The user hasn't left then.
-        val manager = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val task = manager.appTasks.firstOrNull { it.taskInfo?.id == activity.taskId || it.taskInfo?.persistentId == activity.taskId }
-        val top = task?.taskInfo?.topActivity
-        if (!activity.isFinishing && top != null && !isOdin(activity, top)) return
+        if (TransferService.busy || activity.isChangingConfigurations) return
+        // A locked screen, or a file picker or the camera on top of Odin, also stops the activity.
+        // The user hasn't left then.
+        if (!activity.isFinishing) {
+            if (!activity.getSystemService(PowerManager::class.java).isInteractive) return
+            val top = topActivity(activity)
+            if (top == null || !isOdin(activity, top)) return
+        }
         // The new one first, so there is never a moment without an icon.
         for (icon in listOf(wanted) + (aliases.keys - wanted)) {
             activity.packageManager.setComponentEnabledSetting(
@@ -57,6 +60,13 @@ object AppIcon {
             )
         }
     }
+
+    private fun topActivity(activity: OdinActivity): ComponentName? =
+        activity.getSystemService(ActivityManager::class.java).appTasks
+            // taskInfo throws for a task that closed since, such as IntentTrampoline's.
+            .mapNotNull { runCatching { it.taskInfo }.getOrNull() }
+            .firstOrNull { it.id == activity.taskId || it.persistentId == activity.taskId }
+            ?.topActivity
 
     private fun isOdin(context: Context, top: ComponentName) =
         top.packageName == context.packageName &&

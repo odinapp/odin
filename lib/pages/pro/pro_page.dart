@@ -322,13 +322,16 @@ class _IconOption extends StatelessWidget {
               child: Image.asset(icon.asset, width: 72, height: 72),
             ),
             const SizedBox(height: 6),
-            Text(
-              icon.label,
-              textAlign: TextAlign.center,
-              style: Look.text(
-                14,
-                weight: FontWeight.w600,
-                color: selected ? Colors.white : Look.dim,
+            // Large text shrinks to the column instead of breaking the word.
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                icon.label,
+                style: Look.text(
+                  14,
+                  weight: FontWeight.w600,
+                  color: selected ? Colors.white : Look.dim,
+                ),
               ),
             ),
           ],

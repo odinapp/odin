@@ -320,7 +320,7 @@ class TransferTracker {
         _timedOut = false;
         return;
       }
-      if (_shown == null) return;
+      // Also after a refused start: Android then still counts the transfer as going.
       ++_epoch;
       _shown = null;
       _call(host.stop());

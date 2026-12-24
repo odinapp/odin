@@ -182,7 +182,7 @@ class OdinNotifier with ChangeNotifier {
   final Future<int?> Function(String dir) _freeSpace;
 
   static Future<int?> _defaultFreeSpace(String dir) async {
-    // ponytail: Android only (MainActivity `freeSpace`); add iOS and desktop
+    // ponytail: Android only (OdinActivity `freeSpace`); add iOS and desktop
     // when big downloads there hit full disks.
     if (kIsWeb || !Platform.isAndroid) return null;
     try {

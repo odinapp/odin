@@ -35,7 +35,10 @@ import UIKit
         return result(FlutterError(code: "app_icon", message: "unknown icon", details: nil))
       }
       app.setAlternateIconName(name) { error in
-        result(error.map { FlutterError(code: "app_icon", message: $0.localizedDescription, details: nil) })
+        // UIKit may call this off the main thread, where Flutter must not be answered.
+        DispatchQueue.main.async {
+          result(error.map { FlutterError(code: "app_icon", message: $0.localizedDescription, details: nil) })
+        }
       }
     default:
       result(FlutterMethodNotImplemented)

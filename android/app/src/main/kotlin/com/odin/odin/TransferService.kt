@@ -140,6 +140,10 @@ class TransferService : Service() {
         /** True while Dart has a transfer going. */
         val active get() = wanted
 
+        /** Like [active], but stays true while Dart carries on after Android refused or ended the service. */
+        var busy = false
+            private set
+
         fun setActiveListener(listener: (() -> Unit)?) {
             onActiveChanged = listener
         }
@@ -155,6 +159,7 @@ class TransferService : Service() {
             this.text = text
             this.upload = upload
             setWanted(true)
+            busy = true
             if (running == null) {
                 val intent = Intent(context, TransferService::class.java)
                 try {
@@ -177,6 +182,7 @@ class TransferService : Service() {
 
         fun stop() {
             setWanted(false)
+            busy = false
             running?.finish()
         }
     }
@@ -222,6 +228,7 @@ class TransferService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         events?.invokeMethod("timeout", null)
         setWanted(false)
+        busy = false
         finish()
     }
 
