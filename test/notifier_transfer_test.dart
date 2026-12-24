@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -10,6 +11,7 @@ import 'package:odin/services/locator.dart';
 import 'package:odin/services/odin_storage_impl.dart';
 import 'package:odin/services/share_intake.dart';
 import 'package:odin/services/transfer_tracker.dart';
+import 'package:odin/services/upload_activity.dart';
 import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -178,6 +180,26 @@ class _Repo implements core.OdinRepository {
   void close() {}
 }
 
+typedef _Server = (int, Map<String, Object?>) Function(RequestOptions options);
+
+class _Adapter implements HttpClientAdapter {
+  _Adapter(this.server);
+  final _Server server;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<List<int>>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    final (status, body) = server(options);
+    return ResponseBody.fromString(jsonEncode(body), status);
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
 class _Host implements TransferHost {
   @override
   Future<void> start(String text, {required bool upload}) async {}
@@ -241,11 +263,15 @@ void main() {
     Future<int?> Function(String dir)? freeSpace,
     Future<String?> Function(String path)? publish,
     TransferHost? host,
+    UploadActivity? activity,
+    Duration retryWait = Duration.zero,
   }) {
     final n = OdinNotifier(
       repositoryFactory: (_) => _Repo(calls, run: run, download_: download),
       saveDirProvider: () async => tmp.path,
       transferHost: host ?? _Host(),
+      uploadActivity: activity,
+      backgroundRetryWait: retryWait,
       publishDownload: publish,
       cachedCopyRoots: const [],
       appVersion: () => '9.9.9',
@@ -257,6 +283,242 @@ void main() {
   }
 
   File file() => File('${tmp.path}/a.txt')..writeAsStringSync('hello');
+
+  group('network lost in the background on iOS', () {
+    const lost = core.Failure<core.UploadResult, core.OdinFailure>(
+      core.OdinFailure(core.OdinFailureReason.unknown),
+    );
+    late UploadActivity activity;
+
+    void goTo(AppLifecycleState state) => TestWidgetsFlutterBinding.instance
+        .handleAppLifecycleStateChanged(state);
+
+    setUp(() {
+      activity = UploadActivity();
+      goTo(AppLifecycleState.paused);
+    });
+    tearDown(() => goTo(AppLifecycleState.resumed));
+
+    /// Fails [failures] times with [failure], then finishes.
+    _Run flaky(
+      int failures, {
+      core.Result<core.UploadResult, core.OdinFailure> failure = lost,
+      bool granted = true,
+    }) {
+      var left = failures;
+      return (job, cancel, onJobUpdate) async {
+        activity.keepsSending = granted;
+        await _init(job, onJobUpdate);
+        return left-- > 0 ? failure : core.Success(_done(job));
+      };
+    }
+
+    int runs() => calls.where((c) => c.startsWith('run:')).length;
+
+    test('keeps trying the same upload until it is done', () async {
+      final n = make(run: flaky(3), activity: activity);
+      await n.upload([file()]);
+      expect(calls, [
+        'prepare',
+        'run:null',
+        for (var i = 0; i < 3; i++) 'run:$_id',
+      ]);
+      expect(n.apiStatus, ApiStatus.success);
+      expect(n.pendingItems.single.job, isNull, reason: 'finished');
+    });
+
+    test('a resumed upload keeps trying too', () async {
+      await locator<core.OdinStorage>().savePendingUploads([_pending()]);
+      final n = make(run: flaky(2), activity: activity);
+      await n.refreshPendingUploads();
+      expect(await n.resumeUpload(n.pendingItems.single), isNull);
+      expect(runs(), 3);
+    });
+
+    test('stops when iOS has not agreed, or Odin is open', () async {
+      final refused = make(run: flaky(3, granted: false), activity: activity);
+      await refused.upload([file()]);
+      expect((runs(), refused.apiStatus), (1, ApiStatus.failed));
+
+      calls.clear();
+      goTo(AppLifecycleState.resumed);
+      final open = make(run: flaky(3), activity: activity);
+      await open.upload([file()]);
+      expect((runs(), open.apiStatus), (1, ApiStatus.failed));
+    });
+
+    test('never repeats what the server refused', () async {
+      const refused = core.Failure<core.UploadResult, core.OdinFailure>(
+        core.OdinFailure(core.OdinFailureReason.unknown, statusCode: 409),
+      );
+      final n = make(
+        run: flaky(3, failure: refused),
+        activity: activity,
+      );
+      await n.upload([file()]);
+      expect(runs(), 1);
+    });
+
+    test('Cancel does not wait for the next try', () async {
+      final failed = Completer<void>();
+      final n = make(
+        retryWait: const Duration(minutes: 5),
+        activity: activity,
+        run: (job, cancel, onJobUpdate) async {
+          activity.keepsSending = true;
+          if (cancel!.isCancelled) {
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.cancelled),
+            );
+          }
+          await _init(job, onJobUpdate);
+          failed.complete();
+          return lost;
+        },
+      );
+      final upload = n.upload([file()]);
+      await failed.future;
+      await pumpEventQueue();
+      expect(n.hasForegroundTransfer, isTrue, reason: 'waiting to try again');
+      await n.cancelUpload().timeout(const Duration(seconds: 5));
+      await upload;
+      expect(runs(), 2);
+      expect(n.pendingItems, isEmpty);
+    });
+
+    test('opening Odin ends the wait, with one run of the upload', () async {
+      final n = make(
+        activity: activity,
+        run: flaky(
+          1,
+          failure: const core.Failure(
+            core.OdinFailure(
+              core.OdinFailureReason.rateLimited,
+              statusCode: 429,
+              retryAfter: Duration(hours: 1),
+            ),
+          ),
+        ),
+      )..autoResume(const Stream.empty());
+      final upload = n.upload([file()]);
+      await pumpEventQueue();
+      expect(n.hasForegroundTransfer, isTrue, reason: 'waiting to try again');
+      goTo(AppLifecycleState.hidden);
+      goTo(AppLifecycleState.inactive);
+      goTo(AppLifecycleState.resumed);
+      await upload.timeout(const Duration(seconds: 5));
+      await pumpEventQueue();
+      expect((runs(), n.apiStatus), (2, ApiStatus.success));
+    });
+
+    test('dispose stops an upload the user left that has no id yet', () async {
+      final cancelled = <bool>[];
+      final again = Completer<void>();
+      final n = OdinNotifier(
+        repositoryFactory: (_) => _Repo(
+          calls,
+          run: (job, cancel, onJobUpdate) async {
+            activity.keepsSending = true;
+            cancelled.add(cancel!.isCancelled);
+            if (cancelled.length == 2) again.complete();
+            return lost;
+          },
+        ),
+        transferHost: _Host(),
+        uploadActivity: activity,
+        backgroundRetryWait: const Duration(minutes: 5),
+        cachedCopyRoots: const [],
+        appVersion: () => '9.9.9',
+        keepScreenOn: (_) async {},
+      );
+      unawaited(n.upload([file()]));
+      await pumpEventQueue();
+      n.leaveUpload();
+      n.dispose();
+      await again.future.timeout(const Duration(seconds: 5));
+      expect(cancelled, [false, true]);
+    });
+
+    core.OdinRepository realRepo(_Server server) => core.OdinRepositoryImpl(
+      config: core.OdinClientConfig(
+        environment: locator<EnvironmentService>().environment,
+        appVersion: '9.9.9',
+      ),
+      dio: Dio(
+        BaseOptions(
+          baseUrl: 'https://odin.test/',
+          validateStatus: (_) => true,
+          responseType: ResponseType.plain,
+        ),
+      )..httpClientAdapter = _Adapter(server),
+      sleep: (_) async {},
+    );
+
+    Future<core.UploadJob> prepared(core.OdinRepository repo) async =>
+        (await repo.prepareUpload([file().path])
+                as core.Success<core.UploadJob, core.OdinFailure>)
+            .value;
+
+    test(
+      'a small file whose reply was lost finishes on the next run',
+      () async {
+        // Like the worker: a repeat counts only with the same owner secret.
+        String? owner;
+        var requests = 0;
+        final repo = realRepo((options) {
+          final meta =
+              jsonDecode(
+                    utf8.decode(
+                      base64Url.decode(
+                        base64Url.normalize(
+                          options.headers['X-Odin-Meta'] as String,
+                        ),
+                      ),
+                    ),
+                  )
+                  as Map<String, dynamic>;
+          owner ??= meta['ownerSecret'] as String;
+          // The first run gets no reply at all.
+          if (++requests <= 3) throw const SocketException('lost');
+          if (meta['ownerSecret'] != owner) return (409, {'error': 'id taken'});
+          return (
+            200,
+            {
+              'id': meta['id'],
+              'ownerSecret': owner,
+              'expiresAt': '2027-01-01T00:00:00.000Z',
+            },
+          );
+        });
+        final job = await prepared(repo);
+        final first = await repo.runUpload(job);
+        expect(
+          core.isRetryableFailure(
+            (first as core.Failure<core.UploadResult, core.OdinFailure>).value,
+          ),
+          isTrue,
+        );
+        expect(requests, 3);
+        expect(
+          await repo.runUpload(job),
+          isA<core.Success<core.UploadResult, core.OdinFailure>>(),
+        );
+      },
+    );
+
+    test('a server with other part sizes is not asked again', () async {
+      final repo = realRepo(
+        (options) => options.path.endsWith('single')
+            ? (404, const {})
+            : (200, {'partSize': 1, 'partCount': 1}),
+      );
+      final result = await repo.runUpload(await prepared(repo));
+      final failure =
+          (result as core.Failure<core.UploadResult, core.OdinFailure>).value;
+      expect(failure.message, contains('part layout'));
+      expect(core.isRetryableFailure(failure), isFalse);
+    });
+  });
 
   group('leaveUpload', () {
     test('keeps the upload running under Your uploads', () async {
