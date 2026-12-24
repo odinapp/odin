@@ -135,6 +135,7 @@ Phone layouts (`isMobileLayout`) live in `widgets/mobile_*.dart` and are built f
 Uploads only. `lib/services/upload_activity.dart` sends a snapshot every second to `ios/Runner/UploadActivityHost.swift`, which updates the card in `ios/UploadActivity/` (a widget extension, bundle id `com.hash.odin.UploadActivity`, iOS 16.2+).
 
 - A Live Activity gives no background time. On iOS 26+ the host asks for a `BGContinuedProcessingTask`, and iOS draws its own progress card for it next to ours; apps can't hide or restyle that one. Otherwise there are about 30 seconds, then the card says "Paused" and the upload goes on when Odin is opened.
+- When the network drops in the background, `OdinNotifier._run` tries the same job again every few seconds for as long as that task runs. In the app, on Android, or without the task, a lost connection ends the run as before.
 - If Odin is closed, the card goes stale after about 2 minutes (the soonest iOS does it) and shows "Paused" by itself.
 - Never put a share code or link in the card's state.
 - `Look` in `UploadActivityWidget.swift` copies the values of `lib/design/design.dart`, and the SVGs in its asset catalog come from `lib/design/sticker_art.dart`: change both.
