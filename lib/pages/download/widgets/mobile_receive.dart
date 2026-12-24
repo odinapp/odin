@@ -23,6 +23,9 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
   /// Keeps the text field alive when it moves from the slots to the link box.
   final _field = GlobalKey();
 
+  /// Getting files straight from a phone next to this one.
+  bool _nearby = false;
+
   @override
   String? get initialCode => widget.initialCode;
 
@@ -67,12 +70,24 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
 
   @override
   Widget build(BuildContext context) {
+    if (_nearby) {
+      return NearbyReceive(onBack: () => setState(() => _nearby = false));
+    }
     final n = Provider.of<OdinNotifier>(context);
     final result = n.downloadResult;
     if (result != null) return _Delivered(result);
 
     final info = n.fileInfo;
-    if (n.apiStatus == ApiStatus.loading) return _downloading(n);
+    if (n.apiStatus == ApiStatus.loading) {
+      return _MobileDownloading(
+        onBack: () => _back(n),
+        trailing: IconTile(
+          Icons.flag_outlined,
+          tooltip: 'Report this file',
+          onPressed: () => showReportSheet(context),
+        ),
+      );
+    }
     if (n.miniApiStatus == ApiStatus.success && info != null) {
       return n.downloadFailure == null ? _found(n, info) : _stopped(n, info);
     }
@@ -277,6 +292,15 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
             kind: idle ? ButtonKind.primary : ButtonKind.soft,
             onPressed: paste,
           ),
+          if (idle && NearbyHost.supported) ...[
+            const SizedBox(height: 10),
+            BigButton(
+              'From a nearby iPhone',
+              icon: Icons.wifi_tethering_rounded,
+              kind: ButtonKind.soft,
+              onPressed: () => setState(() => _nearby = true),
+            ),
+          ],
           if (idle) ...[
             const SizedBox(height: 10),
             const Body('Files are unlocked on this phone.', size: 13),
@@ -287,14 +311,6 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
   }
 
   // ── Found ──────────────────────────────────────────────────────────────────
-
-  String _title(core.FileInfo info) =>
-      info.fileCount == 1 && info.files.isNotEmpty
-      ? _basename(info.files.first.path)
-      : info.name;
-
-  ParcelKind _kind(core.FileInfo info) =>
-      info.fileCount == 1 ? ParcelKind.of(_title(info)) : ParcelKind.many;
 
   Widget _found(OdinNotifier n, core.FileInfo info) {
     final size = formatBytes(info.size, info.size < 1024 ? 0 : 1);
@@ -384,35 +400,7 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
     );
   }
 
-  // ── Downloading, stopped ───────────────────────────────────────────────────
-
-  Widget _downloading(OdinNotifier n) {
-    final info = n.fileInfo;
-    final done = n.transferDone, total = n.transferTotal;
-    final saving = total > 0 && done >= total;
-    final text = downloadProgressText(
-      done,
-      total,
-      zipped: info?.zipped ?? false,
-    );
-    final (left, speed) = splitStats(saving ? null : n.transferStats);
-    return TransferPage(
-      name: info == null ? 'Your files' : _title(info),
-      kind: info == null ? ParcelKind.many : _kind(info),
-      progress: n.progress,
-      percent: n.progressPercentage,
-      headline: saving || total <= 0 ? text : left ?? 'Downloading…',
-      detail: saving || total <= 0 ? null : [text, ?speed].join(' · '),
-      label: 'Download progress',
-      trailing: IconTile(
-        Icons.flag_outlined,
-        tooltip: 'Report this file',
-        onPressed: () => showReportSheet(context),
-      ),
-      onBack: () => _back(n),
-      onCancel: saving ? null : () => stopDownloadAfterConfirm(context, n),
-    );
-  }
+  // ── Stopped ───────────────────────────────────────────────────
 
   Widget _stopped(OdinNotifier n, core.FileInfo info) {
     final failure = n.downloadFailure!;
@@ -442,6 +430,49 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
           onPressed: _startOver,
         ),
       ],
+    );
+  }
+}
+
+String _title(core.FileInfo info) =>
+    info.fileCount == 1 && info.files.isNotEmpty
+    ? _basename(info.files.first.path)
+    : info.name;
+
+ParcelKind _kind(core.FileInfo info) =>
+    info.fileCount == 1 ? ParcelKind.of(_title(info)) : ParcelKind.many;
+
+class _MobileDownloading extends StatelessWidget {
+  const _MobileDownloading({required this.onBack, this.trailing, this.warning});
+
+  final VoidCallback onBack;
+  final Widget? trailing;
+  final String? warning;
+
+  @override
+  Widget build(BuildContext context) {
+    final n = Provider.of<OdinNotifier>(context);
+    final info = n.fileInfo;
+    final done = n.transferDone, total = n.transferTotal;
+    final saving = total > 0 && done >= total;
+    final text = downloadProgressText(
+      done,
+      total,
+      zipped: info?.zipped ?? false,
+    );
+    final (left, speed) = splitStats(saving ? null : n.transferStats);
+    return TransferPage(
+      name: info == null ? 'Your files' : _title(info),
+      kind: info == null ? ParcelKind.many : _kind(info),
+      progress: n.progress,
+      percent: n.progressPercentage,
+      headline: saving || total <= 0 ? text : left ?? 'Downloading…',
+      detail: saving || total <= 0 ? null : [text, ?speed].join(' · '),
+      label: 'Download progress',
+      warning: warning,
+      trailing: trailing,
+      onBack: onBack,
+      onCancel: saving ? null : () => stopDownloadAfterConfirm(context, n),
     );
   }
 }
@@ -594,9 +625,12 @@ class _GoneArt extends StatelessWidget {
 // ── Downloaded ───────────────────────────────────────────────────────────────
 
 class _Delivered extends StatefulWidget {
-  const _Delivered(this.result);
+  const _Delivered(this.result, {this.canReport = true});
 
   final core.DownloadResult result;
+
+  /// False for a nearby share: Odin's server never had it.
+  final bool canReport;
 
   @override
   State<_Delivered> createState() => _DeliveredState();
@@ -752,11 +786,12 @@ class _DeliveredState extends State<_Delivered> {
             ),
           ],
         ),
-        BigButton(
-          'Report this file',
-          kind: ButtonKind.quiet,
-          onPressed: () => showReportSheet(context),
-        ),
+        if (widget.canReport)
+          BigButton(
+            'Report this file',
+            kind: ButtonKind.quiet,
+            onPressed: () => showReportSheet(context),
+          ),
       ],
     );
   }
