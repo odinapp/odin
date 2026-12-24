@@ -524,7 +524,9 @@ class _MobileSending extends StatelessWidget {
       label: 'Upload progress',
       phase: uploadPhaseText(notifier.uploadPhase),
       warning: !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS
-          ? 'Keep Odin open until it’s done'
+          ? notifier.keepsSending
+                ? 'You can leave, it keeps sending'
+                : 'Keep Odin open until it’s done'
           : null,
       onBack: () => _leave(context),
       onCancel: () => _confirmCancel(context),

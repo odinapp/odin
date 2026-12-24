@@ -76,6 +76,12 @@
 	<string>Odin uses the camera only when you tap Take Photo, to send that photo.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Odin doesn't use your location. The file picker it uses includes camera geotagging support, so iOS needs this note.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).upload.*</string>
+	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 </dict>

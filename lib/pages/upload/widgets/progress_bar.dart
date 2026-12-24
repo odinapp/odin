@@ -31,7 +31,9 @@ class _TransferInfo extends StatelessWidget {
       if (notifier.uploadPhase == UploadPhase.preparing)
         'Link lasts ${_linkLife()}.',
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS)
-        'Keep Odin open until this finishes.',
+        notifier.keepsSending
+            ? 'You can leave Odin. It keeps sending.'
+            : 'Keep Odin open until this finishes.',
     ];
     return Padding(
       padding: padding,
