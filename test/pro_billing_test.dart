@@ -262,9 +262,9 @@ void main() {
         'and its trial', (tester) async {
       await _pumpPaywall(tester, FakeBilling());
 
-      expect(find.text('Odin Pro'), findsOneWidget);
-      expect(find.text('Links that last 7 or 30 days'), findsOneWidget);
-      expect(find.text('Files up to 5 GB'), findsOneWidget);
+      expect(find.text('go bigger'), findsOneWidget);
+      expect(find.text('5 GB'), findsOneWidget);
+      expect(find.text('30 days'), findsOneWidget);
       expect(find.text(r'$29.99'), findsOneWidget);
       expect(find.text(r'$4.99'), findsOneWidget);
       expect(find.text('per year'), findsOneWidget);
@@ -272,9 +272,8 @@ void main() {
       expect(find.text('Save 49%'), findsOneWidget);
       expect(find.text('Try 7 days free'), findsOneWidget);
       expect(
-        find.text(
-          r'Free for 7 days, then $29.99 per year. Cancel before the trial '
-          'ends and pay nothing.',
+        find.textContaining(
+          r'$29.99 per year. Cancel before the trial ends and pay nothing.',
         ),
         findsOneWidget,
       );
@@ -336,8 +335,8 @@ void main() {
 
       expect(billing.purchased, [_monthly]);
       expect(billing.tier, SharingPolicy.month);
-      expect(find.text("You're on Odin Pro."), findsOneWidget);
-      expect(find.text('Continue'), findsOneWidget);
+      expect(find.text('you’re on odin pro'), findsOneWidget);
+      expect(find.text('Let’s go'), findsOneWidget);
     });
 
     testWidgets('a double tap buys once', (tester) async {
@@ -358,13 +357,15 @@ void main() {
       final billing = FakeBilling()..purchaseResult = BillingResult.cancelled;
       await _pumpPaywall(tester, billing);
 
+      await tester.ensureVisible(find.text('Try 7 days free'));
+      await tester.pump();
       await tester.tap(find.text('Try 7 days free'));
       await tester.pumpAndSettle();
 
       expect(billing.purchased, [_yearly]);
       expect(billing.tier, SharingPolicy.free);
       expect(find.text('Try 7 days free'), findsOneWidget);
-      expect(find.text("You're on Odin Pro."), findsNothing);
+      expect(find.text('you’re on odin pro'), findsNothing);
       expect(find.byType(SnackBar), findsNothing);
     });
 
@@ -375,6 +376,8 @@ void main() {
           'No connection. Try again.',
         );
       await _pumpPaywall(tester, billing);
+      await tester.ensureVisible(find.text('Try 7 days free'));
+      await tester.pump();
       await tester.tap(find.text('Try 7 days free'));
       await tester.pumpAndSettle();
       expect(find.text('No connection. Try again.'), findsOneWidget);
@@ -384,6 +387,8 @@ void main() {
       final billing = FakeBilling();
       await _pumpPaywall(tester, billing);
 
+      await tester.ensureVisible(find.text('Restore purchases'));
+      await tester.pump();
       await tester.tap(find.text('Restore purchases'));
       await tester.pumpAndSettle();
       expect(
@@ -392,17 +397,19 @@ void main() {
       );
 
       billing.restoreResult = BillingResult.done;
+      await tester.ensureVisible(find.text('Restore purchases'));
+      await tester.pump();
       await tester.tap(find.text('Restore purchases'));
       await tester.pumpAndSettle();
       expect(billing.restores, 2);
-      expect(find.text("You're on Odin Pro."), findsOneWidget);
+      expect(find.text('you’re on odin pro'), findsOneWidget);
     });
 
     testWidgets('offerings that fail to load can be retried', (tester) async {
       final billing = FakeBilling()..offeringsFail = true;
       await _pumpPaywall(tester, billing);
 
-      expect(find.textContaining("Couldn't load plans"), findsOneWidget);
+      expect(find.textContaining('couldn’t load plans'), findsOneWidget);
       expect(find.text('Try 7 days free'), findsNothing);
 
       billing.offeringsFail = false;
@@ -673,7 +680,7 @@ void main() {
       final billing = FakeBilling();
       await pumpPro(tester, billing);
 
-      expect(find.text('Free'), findsOneWidget);
+      expect(find.textContaining('Free plan.'), findsOneWidget);
       expect(find.text('See plans'), findsOneWidget);
       expect(find.text('Manage subscription'), findsNothing);
       expect(find.bySemanticsLabel('24 hours'), findsOneWidget);
@@ -689,11 +696,13 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.textContaining('Subscribe'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Continue'));
+      await tester.ensureVisible(find.text('Let’s go'));
+      await tester.pump();
+      await tester.tap(find.text('Let’s go'));
       await tester.pumpAndSettle();
       expect(billing.tier, SharingPolicy.month);
       expect(billing.preferredExpiryDays.value, 30);
-      expect(find.text('Odin Pro, monthly'), findsOneWidget);
+      expect(find.textContaining('Monthly plan.'), findsOneWidget);
       expect(find.text('Manage subscription'), findsOneWidget);
       expect(find.bySemanticsLabel('30 days'), findsOneWidget);
     });
@@ -704,7 +713,7 @@ void main() {
       await billing.setDefaultExpiryDays(7);
       await pumpPro(tester, billing);
 
-      expect(find.text('Odin Pro, weekly'), findsOneWidget);
+      expect(find.textContaining('Weekly plan.'), findsOneWidget);
       expect(find.bySemanticsLabel('7 days'), findsOneWidget);
       expect(find.bySemanticsLabel('30 days, needs Odin Pro'), findsOneWidget);
       expect(
@@ -831,9 +840,13 @@ void main() {
         _FakeFile('/virtual/a.bin', 1025 * _mib),
       ]);
 
+      await tester.ensureVisible(find.text('Try 7 days free'));
+      await tester.pump();
       await tester.tap(find.text('Try 7 days free'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Continue'));
+      await tester.ensureVisible(find.text('Let’s go'));
+      await tester.pump();
+      await tester.tap(find.text('Let’s go'));
       await tester.pumpAndSettle();
 
       // Pro's own default, not the free 24 hours it was opened with.
@@ -937,7 +950,7 @@ void main() {
       );
       await tester.tap(find.byTooltip('Odin Pro'));
       await tester.pumpAndSettle();
-      expect(find.text('HOW LONG NEW LINKS LAST'), findsOneWidget);
+      expect(find.text('How long new links last'), findsOneWidget);
     });
 
     Future<void> pumpDesktopHome(
@@ -979,7 +992,7 @@ void main() {
 
       await tester.tap(find.byTooltip('Odin Pro'));
       await tester.pumpAndSettle();
-      expect(find.text('HOW LONG NEW LINKS LAST'), findsOneWidget);
+      expect(find.text('How long new links last'), findsOneWidget);
     });
 
     testWidgets('the desktop layout has no Odin Pro button without billing', (

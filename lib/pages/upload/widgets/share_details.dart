@@ -1,7 +1,7 @@
 part of '../view.dart';
 
 /// "Thu 3:45 PM", or "Dec 28, 3:45 PM" when it is more than 5 days away.
-String _expiryLabel(DateTime expiresAt, [DateTime? now]) {
+String linkExpiryLabel(DateTime expiresAt, [DateTime? now]) {
   final local = expiresAt.toLocal();
   final near = local.difference(now ?? DateTime.now()).inDays < 5;
   return DateFormat(near ? 'E h:mm a' : 'MMM d, h:mm a').format(local);
@@ -10,7 +10,7 @@ String _expiryLabel(DateTime expiresAt, [DateTime? now]) {
 /// What the OS share sheet sends along with the link.
 String shareMessage(String link, DateTime expiresAt, [DateTime? now]) =>
     'I sent you files with Odin. Open the link on any phone or computer, no '
-    'app needed. It works until ${_expiryLabel(expiresAt, now)}:\n$link';
+    'app needed. It works until ${linkExpiryLabel(expiresAt, now)}:\n$link';
 
 /// The finished upload: share and copy the link, the words to read out, a QR
 /// code, and how long it all works.
@@ -45,7 +45,7 @@ class ShareDetails extends StatelessWidget {
     final link = result.code.link(linkBase).toString();
     final typed = result.code.typed;
     final words = result.code.isWords;
-    final until = 'link works until ${_expiryLabel(result.expiresAt)}';
+    final until = 'link works until ${linkExpiryLabel(result.expiresAt)}';
     final count = fileCount ?? 0;
     final summary = count > 0
         ? '$count ${count == 1 ? 'file' : 'files'}'

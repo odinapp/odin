@@ -1,18 +1,15 @@
 import 'package:auto_route/auto_route.dart';
-import 'package:flutter/cupertino.dart'
-    show
-        CupertinoActionSheet,
-        CupertinoActionSheetAction,
-        showCupertinoModalPopup;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/svg.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
 import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/design/design.dart';
+import 'package:odin/design/stickers.dart';
+import 'package:odin/pages/links/links.dart';
 import 'package:odin/pages/pro/pro_page.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
@@ -26,6 +23,7 @@ import 'package:provider/provider.dart';
 import 'package:odin/providers/odin_notifier.dart';
 
 part 'widgets/main_container.dart';
+part 'widgets/mobile_home.dart';
 part 'widgets/bg_illustration.dart';
 part 'widgets/primary_button.dart';
 part 'widgets/header_title.dart';
@@ -34,7 +32,7 @@ part 'widgets/secondary_button.dart';
 
 bool _pickFilesInFlight = false;
 
-/// Opens the Send picker. On phones an action sheet asks what to send first
+/// Opens the Send picker. On phones a page asks what to send first
 /// (the document picker can't reach the photo library or the camera). Returns
 /// null when the user cancels. [onBusy] is true while the chosen picker works.
 Future<FilePickResult?> pickFilesToSend(
@@ -53,45 +51,24 @@ Future<FilePickResult?> pickFilesToSend(
       return await picker.pickMultipleFiles();
     }
     var chosen = false;
-    void choose(
-      BuildContext sheet, [
-      Future<FilePickResult> Function()? action,
-    ]) {
-      if (chosen) return;
-      chosen = true;
-      Navigator.pop(sheet, action);
-    }
-
-    final source =
-        await showCupertinoModalPopup<Future<FilePickResult> Function()>(
-          context: context,
-          builder: (sheet) => CupertinoActionSheet(
-            title: const Text('What do you want to send?'),
-            actions: [
-              CupertinoActionSheetAction(
-                onPressed: () => choose(sheet, picker.pickMedia),
-                child: const Text('Photos and videos'),
-              ),
-              CupertinoActionSheetAction(
-                onPressed: () => choose(sheet, picker.takePhoto),
-                child: const Text('Take a photo'),
-              ),
-              CupertinoActionSheetAction(
-                onPressed: () => choose(sheet, picker.pickMultipleFiles),
-                child: const Text('Files'),
-              ),
-            ],
-            cancelButton: CupertinoActionSheetAction(
-              isDefaultAction: true,
-              onPressed: () => choose(sheet),
-              child: const Text('Cancel'),
-            ),
-          ),
-        );
+    final source = await showGeneralDialog<_Source>(
+      context: context,
+      pageBuilder: (_, _, _) => _SourcePicker(
+        onPick: (page, source) {
+          if (chosen) return; // A double tap must not pop twice.
+          chosen = true;
+          Navigator.pop(page, source);
+        },
+      ),
+    );
     if (source == null) return null;
     onBusy?.call(true);
     try {
-      return await source();
+      return await switch (source) {
+        _Source.media => picker.pickMedia(),
+        _Source.files => picker.pickMultipleFiles(),
+        _Source.camera => picker.takePhoto(),
+      };
     } finally {
       onBusy?.call(false);
     }
@@ -102,20 +79,24 @@ Future<FilePickResult?> pickFilesToSend(
 
 void showOdinHomeSnackBar(BuildContext context, String message) {
   if (!context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context)..hideCurrentSnackBar();
+  if (isMobileLayout(context)) {
+    messenger.showSnackBar(SnackBar(content: Text(message)));
+    return;
+  }
   final color = OColor.withContext(context);
   final isDark = Theme.of(context).brightness == Brightness.dark;
-  final snackBg = isDark ? color.cardOnBackground : color.lBackgroundContainer;
-  final snackFg = isDark ? color.secondary : color.lSecondary;
-  ScaffoldMessenger.of(context).hideCurrentSnackBar();
-  ScaffoldMessenger.of(context).showSnackBar(
+  messenger.showSnackBar(
     SnackBar(
       behavior: SnackBarBehavior.floating,
       margin: const EdgeInsets.all(16),
-      backgroundColor: snackBg,
+      backgroundColor: isDark
+          ? color.cardOnBackground
+          : color.lBackgroundContainer,
       content: Text(
         message,
         style: color.textStyle(
-          color: snackFg,
+          color: isDark ? color.secondary : color.lSecondary,
           fontSize: 14,
           fontWeight: FontWeight.w500,
           height: 1.45,
@@ -179,7 +160,7 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
               child: isMobileLayout(context)
-                  ? _MobileBody(color: color, onSend: _onSend)
+                  ? _MobileBody(onSend: _onSend)
                   : _Body(onSend: _onSend, onSendFolder: _onSendFolder),
             ),
           ),
@@ -201,7 +182,7 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-// ── Desktop layout (unchanged) ──────────────────────────────────────────────
+// ── Desktop layout ──────────────────────────────────────────────────────────
 
 class _Body extends StatelessWidget {
   const _Body({required this.onSend, required this.onSendFolder});
@@ -255,7 +236,6 @@ class _Body extends StatelessWidget {
                       width: 1040.toAutoScaledWidth,
                       child: PendingUploadsHomeSection(
                         color: color,
-                        compact: false,
                         maxListHeight: 220,
                       ),
                     ),
@@ -326,316 +306,6 @@ class _DesktopPolicyStrip extends StatelessWidget {
   }
 }
 
-// ── Mobile layout ────────────────────────────────────────────────────────────
-
-class _MobileBody extends StatelessWidget {
-  const _MobileBody({required this.color, required this.onSend});
-
-  final OColor color;
-  final VoidCallback onSend;
-
-  void _onReceive() {
-    locator<AppRouter>().push(DownloadRoute());
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return mobileClampedTextScale(
-      context,
-      child: Stack(
-        fit: StackFit.expand,
-        clipBehavior: Clip.none,
-        children: [
-          Positioned(
-            bottom: 40,
-            right: 0,
-            child: IgnorePointer(
-              child: Opacity(
-                opacity: 0.36,
-                child: Image.asset(
-                  oImage.odinBG,
-                  width: MediaQuery.sizeOf(context).width * 0.85,
-                  fit: BoxFit.contain,
-                  excludeFromSemantics: true,
-                ),
-              ),
-            ),
-          ),
-          SafeArea(
-            child: LayoutBuilder(
-              builder: (context, box) => SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 24),
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(minHeight: box.maxHeight),
-                  child: IntrinsicHeight(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        const SizedBox(height: 12),
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            Text(
-                              'odin',
-                              maxLines: 1,
-                              softWrap: false,
-                              style: GoogleFonts.inter(
-                                color: color.primaryText,
-                                fontSize: 18,
-                                fontWeight: FontWeight.w900,
-                                letterSpacing: 0.5,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            // Wraps under itself with large system text.
-                            Expanded(
-                              child: Wrap(
-                                alignment: WrapAlignment.end,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  if (_billing case final billing?
-                                      when billing.isAvailable)
-                                    _ProButton(color: color, billing: billing),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                        const Spacer(),
-                        Text(
-                          'Send big files to anyone',
-                          style: GoogleFonts.inter(
-                            color: color.secondary,
-                            fontSize: 38,
-                            fontWeight: FontWeight.w900,
-                            height: 1.1,
-                            letterSpacing: -0.5,
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          'Photos, videos and documents. Encrypted, no '
-                          'account. They open it in a browser.',
-                          style: GoogleFonts.inter(
-                            color: color.secondaryOnBackground,
-                            fontSize: 16,
-                            height: 1.4,
-                          ),
-                        ),
-                        const SizedBox(height: 24),
-                        _YourLinks(color: color),
-                        const Spacer(flex: 2),
-                        const SizedBox(height: 12),
-                        _MobilePrimaryButton(color: color, onPressed: onSend),
-                        const SizedBox(height: 12),
-                        _MobileSecondaryButton(
-                          color: color,
-                          onPressed: _onReceive,
-                        ),
-                        const SizedBox(height: 10),
-                        _MobilePolicyStrip(color: color),
-                        const SizedBox(height: 16),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-Future<void> showMobilePendingUploadsSheet(
-  BuildContext context, {
-  required OColor color,
-}) async {
-  if (!MediaQuery.disableAnimationsOf(context)) {
-    HapticFeedback.lightImpact();
-  }
-  if (!context.mounted) return;
-  await showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    backgroundColor: color.background,
-    barrierColor: Colors.black.withValues(alpha: 0.5),
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-    ),
-    clipBehavior: Clip.antiAlias,
-    builder: (ctx) {
-      final mq = MediaQuery.of(ctx);
-      final listMaxH = (mq.size.height * 0.55).clamp(240.0, 480.0);
-      final bottomInset = mq.padding.bottom;
-      return Padding(
-        padding: EdgeInsets.fromLTRB(20, 10, 12, 20 + bottomInset),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: color.secondaryOnBackground.withValues(alpha: 0.25),
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Your links',
-                        style: GoogleFonts.inter(
-                          color: color.secondary,
-                          fontSize: 20,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -0.35,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Share a link again, or delete it before it expires.',
-                        style: GoogleFonts.inter(
-                          color: color.secondaryOnBackground,
-                          fontSize: 13,
-                          height: 1.35,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  tooltip: 'Close',
-                  style: IconButton.styleFrom(
-                    foregroundColor: color.secondaryOnBackground,
-                    minimumSize: const Size(48, 48),
-                  ),
-                  icon: const Icon(Icons.close_rounded, size: 24),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            PendingUploadsHomeSection(
-              color: color,
-              showHeader: false,
-              maxListHeight: listMaxH,
-            ),
-          ],
-        ),
-      );
-    },
-  );
-}
-
-/// The newest links, right on Home, with a way to the full list. Nothing
-/// until something was sent.
-class _YourLinks extends StatelessWidget {
-  const _YourLinks({required this.color});
-
-  final OColor color;
-
-  static const _shown = 2;
-
-  @override
-  Widget build(BuildContext context) {
-    final count = context.select<OdinNotifier, int>(
-      (n) => n.pendingItems.length,
-    );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (count > 0)
-          Row(
-            children: [
-              Expanded(
-                child: Semantics(
-                  header: true,
-                  child: Text(
-                    'Your links',
-                    style: GoogleFonts.inter(
-                      color: color.secondary,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ),
-              TextButton(
-                onPressed: () =>
-                    showMobilePendingUploadsSheet(context, color: color),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(48, 48),
-                  foregroundColor: color.primaryText,
-                ),
-                child: Text(
-                  count > _shown ? 'See all ($count)' : 'See all',
-                  style: GoogleFonts.inter(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        // Also loads the saved links, so it stays even while there are none.
-        PendingUploadsHomeSection(
-          color: color,
-          showHeader: false,
-          hideWhenEmpty: true,
-          limit: _shown,
-          maxListHeight: 220,
-        ),
-      ],
-    );
-  }
-}
-
-/// "Get Pro" on free, "Pro" for a subscriber.
-class _ProButton extends StatelessWidget {
-  const _ProButton({required this.color, required this.billing});
-
-  final OColor color;
-  final BillingService billing;
-
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder(
-      valueListenable: billing.currentTier,
-      builder: (context, tier, _) => Tooltip(
-        message: 'Odin Pro',
-        child: OutlinedButton(
-          onPressed: () => ProPage.open(context),
-          style: OutlinedButton.styleFrom(
-            // 36 high to look at, 48 to touch.
-            minimumSize: const Size(48, 36),
-            tapTargetSize: MaterialTapTargetSize.padded,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            foregroundColor: color.primaryText,
-            side: BorderSide(color: color.primary),
-            shape: const StadiumBorder(),
-          ),
-          child: Text(
-            tier.isPaid ? 'Pro' : 'Get Pro',
-            style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w700),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 BillingService? get _billing =>
     locator.isRegistered<BillingService>() ? locator<BillingService>() : null;
 
@@ -658,171 +328,4 @@ BillingService? get _billing =>
         'Free uploads: up to ${tier.maxLabel}. Links last '
         '${SharingPolicy.expiryLabel(1)}.',
   );
-}
-
-/// Single muted line; full wording in [Semantics] for screen readers.
-class _MobilePolicyStrip extends StatelessWidget {
-  const _MobilePolicyStrip({required this.color});
-
-  final OColor color;
-
-  @override
-  Widget build(BuildContext context) {
-    final billing = _billing;
-    // Rebuilds when the server moves the free limit.
-    context.select<OdinNotifier, int>((_) => SharingPolicy.free.maxBytes);
-    if (billing == null) return _strip(mobilePolicyCopy(null));
-    return ValueListenableBuilder(
-      valueListenable: billing.currentTier,
-      builder: (_, _, _) => _strip(mobilePolicyCopy(billing)),
-    );
-  }
-
-  Widget _strip(({String text, String label}) copy) {
-    return Semantics(
-      label: copy.label,
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Flexible(
-            child: ExcludeSemantics(
-              child: Text(
-                copy.text,
-                textAlign: TextAlign.center,
-                style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w400,
-                  height: 1.3,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MobilePrimaryButton extends StatelessWidget {
-  const _MobilePrimaryButton({required this.color, required this.onPressed});
-
-  final OColor color;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    // A minimum, not a fixed height: large system text must grow it.
-    return ConstrainedBox(
-      constraints: const BoxConstraints(
-        minWidth: double.infinity,
-        minHeight: 56,
-      ),
-      child: ElevatedButton(
-        onPressed: () {
-          HapticFeedback.lightImpact();
-          onPressed();
-        },
-        style: ElevatedButton.styleFrom(
-          backgroundColor: color.primary,
-          foregroundColor: Colors.white,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-          ),
-          elevation: 0,
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Expanded(
-              child: Text(
-                'Send files',
-                style: GoogleFonts.inter(
-                  color: Colors.white,
-                  fontSize: 17,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            SvgPicture.asset(
-              oImage.arrowRight,
-              width: 20,
-              height: 20,
-              colorFilter: const ColorFilter.mode(
-                Colors.white,
-                BlendMode.srcIn,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _MobileSecondaryButton extends StatelessWidget {
-  const _MobileSecondaryButton({required this.color, required this.onPressed});
-
-  final OColor color;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    // A minimum, not a fixed height: large system text must grow it.
-    return ConstrainedBox(
-      constraints: const BoxConstraints(
-        minWidth: double.infinity,
-        minHeight: 68,
-      ),
-      child: ElevatedButton(
-        onPressed: () {
-          HapticFeedback.selectionClick();
-          onPressed();
-        },
-        style: ElevatedButton.styleFrom(
-          backgroundColor: color.cardOnBackground,
-          foregroundColor: color.secondary,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-          ),
-          elevation: 0,
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Receive files',
-                    style: GoogleFonts.inter(
-                      color: color.secondary,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  Text(
-                    'I have a link or 5 words',
-                    style: GoogleFonts.inter(
-                      color: color.secondaryOnBackground,
-                      fontSize: 13,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            SvgPicture.asset(
-              oImage.cloudDownload,
-              width: 20,
-              height: 20,
-              colorFilter: ColorFilter.mode(color.secondary, BlendMode.srcIn),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }

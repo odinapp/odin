@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/colors.dart';
+import 'package:odin/design/design.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/utilities/responsive.dart';
@@ -60,15 +61,11 @@ class ReportButton extends StatelessWidget {
 /// shows a snackbar with the outcome.
 Future<void> showReportSheet(BuildContext context) async {
   final messenger = ScaffoldMessenger.of(context);
-  final sheet = _ReportForm(color: OColor.withContext(context));
   final String? message;
   if (isMobileLayout(context)) {
-    message = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => sheet,
+    message = await showLookSheet<String>(
+      context,
+      children: (_) => const [_ReportForm()],
     );
   } else {
     message = await showDialog<String>(
@@ -77,7 +74,7 @@ Future<void> showReportSheet(BuildContext context) async {
         backgroundColor: Colors.transparent,
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 520),
-          child: sheet,
+          child: const SheetBody(child: _ReportForm()),
         ),
       ),
     );
@@ -88,9 +85,7 @@ Future<void> showReportSheet(BuildContext context) async {
 }
 
 class _ReportForm extends StatefulWidget {
-  const _ReportForm({required this.color});
-
-  final OColor color;
+  const _ReportForm();
 
   @override
   State<_ReportForm> createState() => _ReportFormState();
@@ -103,8 +98,6 @@ class _ReportFormState extends State<_ReportForm> {
   bool _includeKey = true;
   bool _sending = false;
   String? _error;
-
-  OColor get color => widget.color;
 
   @override
   void dispose() {
@@ -137,160 +130,140 @@ class _ReportFormState extends State<_ReportForm> {
     );
   }
 
-  InputDecoration _decoration(String label) => InputDecoration(
-    labelText: label,
-    filled: true,
-    fillColor: color.background,
-    border: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(12),
-      borderSide: BorderSide(color: color.borderSubtleOnBackground),
-    ),
-  );
+  InputDecoration _decoration(String label) {
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(20),
+      borderSide: BorderSide.none,
+    );
+    return InputDecoration(
+      labelText: label,
+      labelStyle: Look.text(15, color: Look.dim),
+      floatingLabelStyle: Look.text(14, color: Look.dim),
+      filled: true,
+      fillColor: const Color(0x14FFFFFF),
+      counterText: '',
+      border: border,
+      enabledBorder: border,
+      disabledBorder: border,
+      focusedBorder: border.copyWith(
+        borderSide: const BorderSide(color: Colors.white, width: 2),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final label = GoogleFonts.inter(
-      color: color.secondary,
-      fontSize: 14,
-      fontWeight: FontWeight.w500,
-    );
-    return Material(
-      color: color.cardOnBackground,
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-      child: SafeArea(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            24,
-            20,
-            24,
-            20 + MediaQuery.of(context).viewInsets.bottom,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Tell us what is wrong',
-                        style: GoogleFonts.inter(
-                          color: color.secondary,
-                          fontSize: 20,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        'Pick the closest reason. Odin reads every report.',
-                        style: GoogleFonts.inter(
-                          color: color.secondaryOnBackground,
-                          fontSize: 13,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (final entry in _reasonLabels.entries)
-                            ChoiceChip(
-                              label: Text(entry.value),
-                              selected: _reason == entry.key,
-                              onSelected: _sending
-                                  ? null
-                                  : (_) => setState(() => _reason = entry.key),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      TextField(
-                        controller: _details,
-                        maxLength: 1000,
-                        maxLines: 3,
-                        minLines: 2,
-                        enabled: !_sending,
-                        decoration: _decoration('Details (optional)'),
-                      ),
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: _contact,
-                        maxLength: 200,
-                        enabled: !_sending,
-                        keyboardType: TextInputType.emailAddress,
-                        decoration: _decoration('Your email (optional)'),
-                      ),
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: Text('Include the link', style: label),
-                        subtitle: Text(
-                          "Lets Odin open the file to check it. Without it we can't "
-                          "see what's inside.",
-                          style: GoogleFonts.inter(
-                            color: color.secondaryOnBackground,
-                            fontSize: 13,
-                            height: 1.4,
-                          ),
-                        ),
-                        value: _includeKey,
-                        onChanged: _sending
-                            ? null
-                            : (v) => setState(() => _includeKey = v),
-                      ),
-                      if (_error != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Semantics(
-                            liveRegion: true,
-                            child: Text(
-                              _error!,
-                              style: GoogleFonts.inter(
-                                color: color.error,
-                                fontSize: 14,
-                                height: 1.4,
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+    final typed = Look.text(15);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: BigTitle(
+                'What’s wrong?',
+                size: 27,
+                align: TextAlign.start,
               ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  TextButton(
-                    onPressed: _sending
-                        ? null
-                        : () => Navigator.of(context).pop(),
-                    child: const Text('Cancel'),
-                  ),
-                  const Spacer(),
-                  ElevatedButton(
-                    onPressed: _reason == null || _sending ? null : _send,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: color.primary,
-                      foregroundColor: Colors.white,
-                    ),
-                    child: _sending
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Text('Send report'),
-                  ),
-                ],
-              ),
-            ],
-          ),
+            ),
+            const SizedBox(width: 10),
+            IconTile.close(
+              onPressed: _sending ? null : () => Navigator.of(context).pop(),
+            ),
+          ],
         ),
-      ),
+        const SizedBox(height: 6),
+        const Body(
+          'Pick the closest reason. Odin reads every report.',
+          size: 13.5,
+          align: TextAlign.start,
+        ),
+        const SizedBox(height: 14),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final entry in _reasonLabels.entries)
+              ChoiceChip(
+                label: Text(entry.value),
+                selected: _reason == entry.key,
+                showCheckmark: false,
+                labelStyle: Look.text(
+                  14.5,
+                  weight: FontWeight.w600,
+                  color: _reason == entry.key ? Look.ink : Colors.white,
+                ),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
+                backgroundColor: const Color(0x17FFFFFF),
+                selectedColor: Colors.white,
+                disabledColor: const Color(0x0FFFFFFF),
+                side: BorderSide.none,
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                onSelected: _sending
+                    ? null
+                    : (_) => setState(() => _reason = entry.key),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _details,
+          maxLength: 1000,
+          maxLines: 3,
+          minLines: 2,
+          enabled: !_sending,
+          style: typed,
+          cursorColor: Colors.white,
+          decoration: _decoration('Details (optional)'),
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          controller: _contact,
+          maxLength: 200,
+          enabled: !_sending,
+          keyboardType: TextInputType.emailAddress,
+          style: typed,
+          cursorColor: Colors.white,
+          decoration: _decoration('Your email (optional)'),
+        ),
+        const SizedBox(height: 4),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          activeThumbColor: Colors.white,
+          activeTrackColor: const Color(0xFF1FA874),
+          title: Text(
+            'Include the link',
+            style: Look.text(15, weight: FontWeight.w700),
+          ),
+          subtitle: const Body(
+            "Lets Odin open the file to check it. Without it we can't "
+            "see what's inside.",
+            size: 13,
+            align: TextAlign.start,
+          ),
+          value: _includeKey,
+          onChanged: _sending ? null : (v) => setState(() => _includeKey = v),
+        ),
+        if (_error case final error?)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Body(
+              error,
+              size: 14,
+              color: Look.badText,
+              align: TextAlign.start,
+              live: true,
+            ),
+          ),
+        const SizedBox(height: 12),
+        BigButton(
+          'Send report',
+          busy: _sending,
+          onPressed: _reason == null || _sending ? null : _send,
+        ),
+      ],
     );
   }
 }

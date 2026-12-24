@@ -16,32 +16,17 @@ String pendingUploadFileLabel(String name) {
   return '${name.substring(0, dot)}.\u2060${name.substring(dot + 1)}';
 }
 
-/// Lists uploads stored locally that can still be deleted on the server.
+/// The desktop list of uploads that can still be deleted on the server. Phones
+/// use `LinksFeed`.
 class PendingUploadsHomeSection extends StatefulWidget {
   const PendingUploadsHomeSection({
     super.key,
     required this.color,
-    this.compact = true,
     this.maxListHeight = 200,
-    this.showHeader = true,
-    this.limit,
-    this.hideWhenEmpty = false,
   });
 
   final OColor color;
-  final bool compact;
   final double maxListHeight;
-
-  /// When false (e.g. bottom sheet), only the list or empty state is shown;
-  /// the parent supplies the title row.
-  final bool showHeader;
-
-  /// Show only the newest [limit] rows (Home cards). Null: all, with the full
-  /// words of each link.
-  final int? limit;
-
-  /// Draw nothing when there are no uploads (Home), not the empty message.
-  final bool hideWhenEmpty;
 
   @override
   State<PendingUploadsHomeSection> createState() =>
@@ -49,9 +34,6 @@ class PendingUploadsHomeSection extends StatefulWidget {
 }
 
 class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
-  String? _noticeMessage;
-  bool _noticeIsError = false;
-
   @override
   void initState() {
     super.initState();
@@ -61,19 +43,8 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
     });
   }
 
-  void _showFeedback(
-    BuildContext context,
-    String message, {
-    bool isError = false,
-  }) {
+  void _showFeedback(BuildContext context, String message) {
     if (!mounted) return;
-    if (!widget.showHeader) {
-      setState(() {
-        _noticeMessage = message;
-        _noticeIsError = isError;
-      });
-      return;
-    }
     final color = widget.color;
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
@@ -104,52 +75,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
         !context.mounted) {
       return;
     }
-    _showFeedback(context, uploadFailureMessage(failure), isError: true);
-  }
-
-  Widget? _buildNotice(OColor color) {
-    final message = _noticeMessage;
-    if (widget.showHeader || message == null) return null;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
-        decoration: BoxDecoration(
-          color: color.cardOnBackground,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: (_noticeIsError ? color.error : color.primary).withValues(
-              alpha: 0.4,
-            ),
-          ),
-        ),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                message,
-                style: GoogleFonts.inter(
-                  color: _noticeIsError ? color.error : color.secondary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                  height: 1.35,
-                ),
-              ),
-            ),
-            IconButton(
-              tooltip: 'Dismiss',
-              visualDensity: VisualDensity.compact,
-              onPressed: () => setState(() => _noticeMessage = null),
-              icon: Icon(
-                Icons.close_rounded,
-                size: 18,
-                color: color.secondaryOnBackground,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
+    _showFeedback(context, uploadFailureMessage(failure));
   }
 
   Future<void> _confirmDelete(
@@ -211,45 +137,27 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
       success
           ? 'Deleted. The link no longer works.'
           : 'Could not delete. Check your connection and try again.',
-      isError: !success,
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final color = widget.color;
-    final titleSize = widget.compact ? 13.0 : 15.0;
-    final bodySize = widget.compact ? 12.0 : 13.0;
-    final tokenSize = widget.compact ? 11.0 : 12.0;
+    final titleSize = 15.0;
+    final bodySize = 13.0;
+    final tokenSize = 12.0;
 
     return Consumer<OdinNotifier>(
       builder: (context, pending, _) {
-        final notice = _buildNotice(color);
-        if (pending.pendingItems.isEmpty) {
-          if (widget.hideWhenEmpty) return notice ?? const SizedBox.shrink();
-          if (!widget.showHeader) {
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                ?notice,
-                _PendingUploadsSheetEmpty(color: color),
-              ],
-            );
-          }
-          return const SizedBox.shrink();
-        }
-
-        final items = widget.limit == null
-            ? pending.pendingItems
-            : pending.pendingItems.take(widget.limit!).toList();
+        final items = pending.pendingItems;
+        if (items.isEmpty) return const SizedBox.shrink();
         Widget buildRow(BuildContext context, int index) {
           final u = items[index];
           final title = pendingUploadFileLabel(u.fileSummary ?? u.id);
           final running = pending.isUploading(u);
           final deleting = pending.isDeleting(u);
           final progress = pending.uploadProgressOf(u);
-          final percent = ((running ? progress ?? 0 : _doneShare(u)) * 100)
+          final percent = ((running ? progress ?? 0 : uploadedShare(u)) * 100)
               .floor();
           final status = deleting
               ? 'Deleting…'
@@ -272,12 +180,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                     : null,
                 child: Container(
                   constraints: const BoxConstraints(minHeight: 56),
-                  padding: EdgeInsets.fromLTRB(
-                    widget.compact ? 12 : 14,
-                    widget.compact ? 10 : 12,
-                    4,
-                    widget.compact ? 10 : 12,
-                  ),
+                  padding: EdgeInsets.fromLTRB(14, 12, 4, 12),
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
@@ -303,7 +206,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
-                            SizedBox(height: widget.compact ? 2 : 4),
+                            SizedBox(height: 4),
                             Text(
                               status,
                               style: GoogleFonts.inter(
@@ -312,9 +215,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
-                            if (widget.limit == null &&
-                                u.isFinished &&
-                                u.code != null) ...[
+                            if (u.isFinished && u.code != null) ...[
                               const SizedBox(height: 4),
                               Text(
                                 u.code!.typed,
@@ -329,7 +230,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                               ClipRRect(
                                 borderRadius: BorderRadius.circular(4),
                                 child: LinearProgressIndicator(
-                                  value: running ? progress : _doneShare(u),
+                                  value: running ? progress : uploadedShare(u),
                                   minHeight: 4,
                                   backgroundColor:
                                       color.borderSubtleOnBackground,
@@ -411,39 +312,16 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
           );
         }
 
-        final gap = SizedBox(height: widget.compact ? 8 : 10);
-        // A short Home list is a plain Column (the Home body measures its
-        // height); the long ones scroll.
-        final list = widget.limit != null
-            ? Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var i = 0; i < items.length; i++) ...[
-                    if (i > 0) gap,
-                    buildRow(context, i),
-                  ],
-                ],
-              )
-            : ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: widget.maxListHeight),
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  physics: const ClampingScrollPhysics(),
-                  itemCount: items.length,
-                  separatorBuilder: (context, index) => gap,
-                  itemBuilder: buildRow,
-                ),
-              );
-
-        if (!widget.showHeader) {
-          if (notice == null) return list;
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [notice, list],
-          );
-        }
+        final list = ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: widget.maxListHeight),
+          child: ListView.separated(
+            shrinkWrap: true,
+            physics: const ClampingScrollPhysics(),
+            itemCount: items.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 10),
+            itemBuilder: buildRow,
+          ),
+        );
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -458,7 +336,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                 letterSpacing: -0.2,
               ),
             ),
-            SizedBox(height: widget.compact ? 6 : 8),
+            SizedBox(height: 8),
             Text(
               'Share a link again, or delete it before it expires.',
               style: GoogleFonts.inter(
@@ -467,7 +345,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                 height: 1.35,
               ),
             ),
-            SizedBox(height: widget.compact ? 10 : 12),
+            SizedBox(height: 12),
             list,
           ],
         );
@@ -476,51 +354,8 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
   }
 }
 
-class _PendingUploadsSheetEmpty extends StatelessWidget {
-  const _PendingUploadsSheetEmpty({required this.color});
-
-  final OColor color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 28),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.inventory_2_outlined,
-            size: 44,
-            color: color.secondaryOnBackground.withValues(alpha: 0.55),
-          ),
-          const SizedBox(height: 16),
-          Text(
-            'Nothing here yet',
-            textAlign: TextAlign.center,
-            style: GoogleFonts.inter(
-              color: color.secondary,
-              fontSize: 16,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'Files you send show up here, so you can share the link again or delete it early.',
-            textAlign: TextAlign.center,
-            style: GoogleFonts.inter(
-              color: color.secondaryOnBackground,
-              fontSize: 13,
-              height: 1.4,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// Share of the parts already sent, for a paused upload.
-double _doneShare(core.PendingUpload u) {
+double uploadedShare(core.PendingUpload u) {
   final job = u.job;
   if (job == null || job.partCount == 0) return 0;
   return job.etags.length / job.partCount;

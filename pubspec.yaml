@@ -109,6 +109,24 @@ flutter:
     - assets/png/
     - assets/svg/
     - assets/google_fonts/
+    - assets/fonts/Archivo-OFL.txt
+    - assets/fonts/Onest-OFL.txt
+  # The phone design (lib/design). Static cuts of the open-licence families:
+  # Archivo at width 125, weight 850, and Onest.
+  fonts:
+    - family: ArchivoExpanded
+      fonts:
+        - asset: assets/fonts/ArchivoExpanded-Heavy.ttf
+    - family: Onest
+      fonts:
+        - asset: assets/fonts/Onest-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Onest-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Onest-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/Onest-ExtraBold.ttf
+          weight: 800
   #   - images/a_dot_ham.jpeg
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/assets-and-images/#resolution-aware.

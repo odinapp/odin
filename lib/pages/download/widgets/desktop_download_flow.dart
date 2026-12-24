@@ -141,14 +141,10 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody>
                                     ),
                                     SizedBox(
                                       width: tokenRowWidth,
-                                      child: helper(
-                                        color,
-                                        notifier,
-                                        desktop: true,
-                                      ),
+                                      child: helper(color, notifier),
                                     ),
                                   ] else if (miniStatus == ApiStatus.loading)
-                                    helper(color, notifier, desktop: true),
+                                    helper(color, notifier),
                                   if (miniStatus == ApiStatus.success &&
                                       notifier.fileInfo != null) ...[
                                     SizedBox(height: 16.toAutoScaledHeight),
@@ -157,7 +153,6 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody>
                                       child: _ReadyCard(
                                         color: color,
                                         info: notifier.fileInfo!,
-                                        desktop: true,
                                       ),
                                     ),
                                     changeLink(color, notifier),
@@ -170,7 +165,6 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody>
                                       child: _ReceiveProgress(
                                         color: color,
                                         notifier: notifier,
-                                        desktop: true,
                                         onCancel: () =>
                                             stopDownloadAfterConfirm(
                                               context,
@@ -186,7 +180,6 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody>
                                       color: color,
                                       notifier: notifier,
                                       height: 72.toAutoScaledHeight,
-                                      desktop: true,
                                     ),
                                   ),
                                   SizedBox(
@@ -194,7 +187,6 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody>
                                     child: _DownloadFailureNote(
                                       color: color,
                                       notifier: notifier,
-                                      desktop: true,
                                     ),
                                   ),
                                 ],
@@ -384,7 +376,7 @@ class _DesktopDownloadSuccessCardState
                     child: Column(
                       children: [
                         const Spacer(),
-                        const _SuccessMarkWithDelight(desktopScale: true),
+                        const _SuccessMarkWithDelight(),
                         SizedBox(height: 28.toAutoScaledHeight),
                         Text(
                           'Download complete',
@@ -577,19 +569,17 @@ class _DesktopDownloadSuccessCardState
   }
 }
 
-/// Subtle entrance; [desktopScale] uses auto-scaled dimensions for the card.
+/// Subtle entrance.
 class _SuccessMarkWithDelight extends StatelessWidget {
-  const _SuccessMarkWithDelight({this.desktopScale = false});
-
-  final bool desktopScale;
+  const _SuccessMarkWithDelight();
 
   @override
   Widget build(BuildContext context) {
-    final double side = desktopScale ? 220.toAutoScaledWidth : 120;
+    final double side = 220.toAutoScaledWidth;
     final child = Image.asset(
       oImage.success,
       width: side,
-      height: desktopScale ? 220.toAutoScaledHeight : side,
+      height: 220.toAutoScaledHeight,
       excludeFromSemantics: true,
     );
 

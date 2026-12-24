@@ -1,11 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
-import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/design/design.dart';
 import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/locator.dart';
-import 'package:odin/utilities/mobile_a11y.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// The "Odin Pro" screen: current plan, default link duration, restore and
@@ -49,154 +47,101 @@ class _ProPageState extends State<ProPage> {
     if (message == null) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(behavior: SnackBarBehavior.floating, content: Text(message)),
-      );
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
-  Widget build(BuildContext context) {
-    final color = OColor.withContext(context);
-    return Scaffold(
-      backgroundColor: color.background,
-      body: mobileClampedTextScale(
-        context,
-        child: SafeArea(
-          child: ListenableBuilder(
-            listenable: Listenable.merge([
-              _billing.currentTier,
-              _billing.preferredExpiryDays,
-            ]),
-            builder: (context, _) => _content(context, color),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: Colors.black,
+    body: ListenableBuilder(
+      listenable: Listenable.merge([
+        _billing.currentTier,
+        _billing.preferredExpiryDays,
+      ]),
+      builder: (context, _) => _content(context),
+    ),
+  );
 
-  Widget _content(BuildContext context, OColor color) {
+  Widget _content(BuildContext context) {
     final tier = _billing.tier;
     final selectedDays = _billing.defaultExpiryDays;
-    final planName = switch (tier.name) {
+    final plan = switch (tier.name) {
       'month' when _billing.activeProductId?.contains('yearly') ?? false =>
-        'Odin Pro, yearly',
-      'month' => 'Odin Pro, monthly',
-      'week' => 'Odin Pro, weekly',
-      _ => 'Free',
+        'Yearly plan',
+      'month' => 'Monthly plan',
+      'week' => 'Weekly plan',
+      _ => 'Free plan',
     };
     final manageUrl = _billing.managementUrl;
-    final sectionStyle = GoogleFonts.inter(
-      color: color.secondaryOnBackground,
-      fontSize: 13,
-      fontWeight: FontWeight.w600,
-      letterSpacing: 0.2,
-    );
 
-    return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 24),
+    return LookPage(
+      leading: IconTile.back(onPressed: () => Navigator.of(context).pop()),
       children: [
-        const SizedBox(height: 16),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: mobileToolbarIconButton(
-            context: context,
-            onPressed: () => Navigator.of(context).pop(),
-            tooltip: 'Back',
-            icon: Icon(
-              Icons.arrow_back_rounded,
-              color: color.secondaryOnBackground,
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Semantics(
-          header: true,
-          child: Text(
-            'Odin Pro',
-            style: GoogleFonts.inter(
-              color: color.secondary,
-              fontSize: 36,
-              fontWeight: FontWeight.w900,
-              height: 1.1,
-              letterSpacing: -0.5,
-            ),
-          ),
+        const Center(child: CrownedParcel(size: 116)),
+        const SizedBox(height: 18),
+        BigTitle(tier.isPaid ? 'You’re Pro' : 'Odin Pro', size: 42),
+        const SizedBox(height: 7),
+        Body(
+          '$plan. Files up to ${tier.maxLabel}, links up to '
+          '${SharingPolicy.expiryLabel(tier.expiryDays.last)}.',
+          strong: '$plan.',
         ),
         const SizedBox(height: 24),
-        Text('YOUR PLAN', style: sectionStyle),
-        const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: color.cardOnBackground,
-            borderRadius: BorderRadius.circular(14),
+        const Padding(
+          padding: EdgeInsets.only(left: 6, bottom: 8),
+          child: Body(
+            'How long new links last',
+            size: 13.5,
+            align: TextAlign.start,
           ),
+        ),
+        Panel(
+          padding: EdgeInsets.zero,
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                planName,
-                style: GoogleFonts.inter(
-                  color: color.secondary,
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
+              for (final (i, days) in SharingPolicy.allExpiryDays.indexed) ...[
+                if (i > 0)
+                  const Divider(
+                    height: 1,
+                    indent: 16,
+                    endIndent: 16,
+                    color: Color(0x1AFFFFFF),
+                  ),
+                _ExpiryOption(
+                  label: SharingPolicy.expiryLabel(days),
+                  selected: days == selectedDays,
+                  locked: !tier.expiryDays.contains(days),
+                  onTap: () => _pickExpiry(days),
                 ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Files up to ${tier.maxLabel}, links up to '
-                '${SharingPolicy.expiryLabel(tier.expiryDays.last)}.',
-                style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 14,
-                  height: 1.4,
-                ),
-              ),
+              ],
             ],
           ),
         ),
-        const SizedBox(height: 28),
-        Text('HOW LONG NEW LINKS LAST', style: sectionStyle),
-        const SizedBox(height: 8),
-        for (final days in SharingPolicy.allExpiryDays)
-          _ExpiryOption(
-            color: color,
-            label: SharingPolicy.expiryLabel(days),
-            selected: days == selectedDays,
-            locked: !tier.expiryDays.contains(days),
-            onTap: () => _pickExpiry(days),
-          ),
         const SizedBox(height: 24),
+        const Spacer(),
         if (!tier.isPaid)
-          _PrimaryButton(
-            color: color,
-            label: 'See plans',
+          BigButton(
+            'See plans',
             onPressed: () => showPaywall(context, billing: _billing),
           )
         else if (manageUrl != null)
-          _PrimaryButton(
-            color: color,
-            label: 'Manage subscription',
+          BigButton(
+            'Manage subscription',
             onPressed: () => launchUrl(
               Uri.parse(manageUrl),
               mode: LaunchMode.externalApplication,
             ),
           ),
-        const SizedBox(height: 4),
-        TextButton(
-          onPressed: _restoring ? null : _restore,
-          style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
-          child: Text(
-            _restoring ? 'Restoring...' : 'Restore purchases',
-            style: GoogleFonts.inter(
-              color: color.secondaryOnBackground,
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
+        Wrap(
+          alignment: WrapAlignment.center,
+          children: [
+            SmallLink(
+              _restoring ? 'Restoring…' : 'Restore purchases',
+              onPressed: _restoring ? null : _restore,
             ),
-          ),
+            SupportLink(appUserId: _billing.appUserId),
+          ],
         ),
-        SupportLink(appUserId: _billing.appUserId),
-        const SizedBox(height: 24),
       ],
     );
   }
@@ -204,103 +149,62 @@ class _ProPageState extends State<ProPage> {
 
 class _ExpiryOption extends StatelessWidget {
   const _ExpiryOption({
-    required this.color,
     required this.label,
     required this.selected,
     required this.locked,
     required this.onTap,
   });
 
-  final OColor color;
   final String label;
   final bool selected;
   final bool locked;
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      selected: selected,
-      inMutuallyExclusiveGroup: true,
-      button: true,
-      label: locked ? '$label, needs Odin Pro' : label,
-      // excludeSemantics drops the InkWell's action, so give it back here.
+  Widget build(BuildContext context) => Semantics(
+    selected: selected,
+    inMutuallyExclusiveGroup: true,
+    button: true,
+    label: locked ? '$label, needs Odin Pro' : label,
+    // excludeSemantics drops the InkWell's action, so give it back here.
+    onTap: onTap,
+    excludeSemantics: true,
+    child: InkWell(
       onTap: onTap,
-      excludeSemantics: true,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 52),
-          child: Row(
-            children: [
-              Icon(
-                selected
-                    ? Icons.radio_button_checked_rounded
-                    : Icons.radio_button_unchecked_rounded,
-                color: selected ? color.primary : color.secondaryOnBackground,
-                size: 22,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  label,
-                  style: GoogleFonts.inter(
-                    color: locked
-                        ? color.secondaryOnBackground
-                        : color.secondary,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w500,
-                  ),
+      borderRadius: BorderRadius.circular(24),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 56),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          children: [
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: selected ? Colors.white : const Color(0x99FFFFFF),
+                  width: selected ? 7 : 2,
                 ),
               ),
-              if (locked)
-                Icon(
-                  Icons.lock_outline_rounded,
-                  size: 18,
-                  color: color.secondaryOnBackground,
+            ),
+            const SizedBox(width: 13),
+            Expanded(
+              child: Text(
+                label,
+                style: Look.text(
+                  16,
+                  weight: FontWeight.w600,
+                  color: locked ? Look.dim : Colors.white,
                 ),
-            ],
-          ),
+              ),
+            ),
+            if (locked)
+              const Icon(Icons.lock_outline_rounded, size: 20, color: Look.dim),
+          ],
         ),
       ),
-    );
-  }
-}
-
-class _PrimaryButton extends StatelessWidget {
-  const _PrimaryButton({
-    required this.color,
-    required this.label,
-    required this.onPressed,
-  });
-
-  final OColor color;
-  final String label;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      height: 52,
-      child: ElevatedButton(
-        onPressed: onPressed,
-        style: ElevatedButton.styleFrom(
-          backgroundColor: color.primary,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-          elevation: 0,
-        ),
-        child: Text(
-          label,
-          style: GoogleFonts.inter(
-            color: Colors.white,
-            fontSize: 15,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ),
-    );
-  }
+    ),
+  );
 }

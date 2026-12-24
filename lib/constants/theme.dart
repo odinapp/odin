@@ -1,7 +1,19 @@
 import 'package:flex_color_scheme/flex_color_scheme.dart';
+import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/colors.dart';
+import 'package:odin/design/design.dart';
 import 'package:odin/services/locator.dart';
+
+/// White snackbars, on phone layouts only.
+final phoneSnackBars = SnackBarThemeData(
+  behavior: SnackBarBehavior.floating,
+  backgroundColor: Colors.white,
+  actionTextColor: Look.mainButton,
+  contentTextStyle: Look.text(14.5, color: Look.ink, weight: FontWeight.w600),
+  insetPadding: const EdgeInsets.fromLTRB(22, 0, 22, 20),
+  shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(21)),
+);
 
 class OTheme {
   static final OColor _color = locator<OColor>();

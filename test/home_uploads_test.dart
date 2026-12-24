@@ -1,6 +1,11 @@
+import 'dart:async';
+
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/app.dart';
+import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/home/home_page.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
@@ -24,6 +29,22 @@ class _Storage implements core.OdinStorage {
 
   @override
   Future<void> savePendingUploads(List<core.PendingUpload> list) async {}
+}
+
+/// Deletes when [gate] says so, with [result].
+class _Repo extends Fake implements core.OdinRepository {
+  final gate = Completer<core.Result<void, core.OdinFailure>>();
+
+  @override
+  Future<core.Result<void, core.OdinFailure>> delete(
+    String id,
+    String ownerSecret, {
+    DateTime? createdAt,
+    CancelToken? cancelToken,
+  }) => gate.future;
+
+  @override
+  void close() {}
 }
 
 class _Router extends AppRouter {
@@ -73,6 +94,7 @@ void main() {
     WidgetTester tester, {
     List<core.PendingUpload> items = const [],
     BillingService? billing,
+    core.OdinRepository? repo,
     double textScale = 1,
     Size size = const Size(1170, 2532),
   }) async {
@@ -81,7 +103,10 @@ void main() {
     addTearDown(tester.view.reset);
     SharedPreferences.setMockInitialValues({});
     router = _Router();
-    notifier = OdinNotifier();
+    notifier = OdinNotifier(
+      repositoryFactory: repo == null ? null : (_) => repo,
+      appVersion: () => '2.4.0',
+    );
     locator.registerSingleton<EnvironmentService>(
       EnvironmentService()..setEnvironmentForTesting(
         core.OdinEnvironment(
@@ -123,31 +148,29 @@ void main() {
     await locator.reset();
   });
 
-  testWidgets('Home says what Odin is and shows paused and finished uploads', (
+  testWidgets('Home shows paused and finished uploads as cards', (
     tester,
   ) async {
     final done = _finished();
     await pumpHome(tester, items: [done, _paused()]);
 
-    expect(find.text('Send big files to anyone'), findsOneWidget);
     expect(find.text('Send files'), findsOneWidget);
-    expect(find.text('I have a link or 5 words'), findsOneWidget);
-    expect(find.text('Your links'), findsOneWidget);
-    expect(find.text('See all'), findsOneWidget);
+    expect(find.text('Receive'), findsOneWidget);
+    expect(find.text('See all 2'), findsOneWidget);
 
-    expect(find.text('Holiday.\u2060zip'), findsOneWidget);
-    expect(find.text('Link works 23 h more'), findsOneWidget);
+    expect(find.text('Holiday.zip'), findsOneWidget);
+    expect(find.text('23 h left'), findsOneWidget);
     expect(find.text('Share'), findsOneWidget);
-    expect(find.text('Trip.\u2060mov'), findsOneWidget);
+    expect(find.text('Trip.mov'), findsOneWidget);
     expect(find.text('Paused at 37%'), findsOneWidget);
     expect(find.text('Resume'), findsOneWidget);
 
-    // Tapping a finished row reopens the link, QR and the full code.
-    await tester.tap(find.text('Holiday.\u2060zip'));
+    // Tapping a finished card reopens the link, QR and the full code.
+    await tester.tap(find.text('Holiday.zip'));
     await tester.pumpAndSettle();
     expect(find.text('Share link'), findsOneWidget);
     expect(find.text('Copy link'), findsOneWidget);
-    expect(find.text('QR code'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('^QR code')), findsOneWidget);
     expect(find.text(done.code!.typed), findsOneWidget);
   });
 
@@ -156,7 +179,7 @@ void main() {
   ) async {
     await pumpHome(tester, textScale: 2, size: const Size(1125, 2001));
     expect(tester.takeException(), isNull);
-    expect(find.text('I have a link or 5 words'), findsOneWidget);
+    expect(find.text('Receive'), findsOneWidget);
   });
 
   testWidgets('delete asks by name and sits in the overflow menu', (
@@ -165,16 +188,128 @@ void main() {
     await pumpHome(tester, items: [_finished()]);
 
     expect(find.text('Delete'), findsNothing);
-    await tester.tap(find.byTooltip('More for Holiday.⁠zip'));
+    await tester.tap(find.byTooltip('More for Holiday.zip'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
-    expect(find.text('Delete Holiday.zip?'), findsOneWidget);
+    expect(find.text('delete Holiday.zip?'), findsOneWidget);
     expect(
       find.text(
         "The link stops working for everyone. Your own files aren't touched.",
       ),
       findsOneWidget,
+    );
+  });
+
+  testWidgets('with nothing sent yet, Home says what Odin is', (tester) async {
+    await pumpHome(tester);
+    expect(find.text('send big files to anyone'), findsOneWidget);
+    expect(find.text('See all'), findsNothing);
+  });
+
+  testWidgets('all links lists every card and fits large text', (tester) async {
+    await pumpHome(
+      tester,
+      items: [_finished(), _paused()],
+      textScale: 2,
+      size: const Size(1125, 2001),
+    );
+    await tester.ensureVisible(find.text('See all 2'));
+    await tester.tap(find.text('See all 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('your links'), findsOneWidget);
+    expect(find.byTooltip('Share Holiday.zip'), findsOneWidget);
+    expect(find.byTooltip('Resume Trip.mov'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  // The card drops its menu while it is being deleted, so the answer can't
+  // depend on the menu still being there.
+  for (final (failure, text) in const [
+    (null, 'Deleted. The link no longer works.'),
+    (
+      core.OdinFailure(core.OdinFailureReason.unknown),
+      'Could not delete. Check your connection and try again.',
+    ),
+  ]) {
+    testWidgets('deleting a link says "$text"', (tester) async {
+      final repo = _Repo();
+      await pumpHome(tester, items: [_finished()], repo: repo);
+      await tester.tap(find.byTooltip('More for Holiday.zip'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete the link'));
+      await tester.pumpAndSettle();
+      expect(find.text('Deleting…'), findsOneWidget);
+
+      repo.gate.complete(
+        failure == null ? const core.Success(null) : core.Failure(failure),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text(text), findsOneWidget);
+      await tester.pumpAndSettle();
+    });
+  }
+
+  testWidgets('a screen reader can open the large QR code', (tester) async {
+    await pumpHome(tester, items: [_finished()]);
+    await tester.tap(find.text('Holiday.zip'));
+    await tester.pumpAndSettle();
+    final node = tester.getSemantics(find.bySemanticsLabel(RegExp('^QR code')));
+    expect(
+      node.getSemanticsData().hasAction(SemanticsAction.tap),
+      isTrue,
+      reason: 'it is announced as a button',
+    );
+  });
+
+  testWidgets('opening all links drops the ones that expired meanwhile', (
+    tester,
+  ) async {
+    final items = [
+      _finished(),
+      core.PendingUpload(
+        id: 'E2QM3XPC',
+        code: core.ShareCode('E2QM3XPC', '7XK2QF9MPR4TW8ZDH3NV'),
+        ownerSecret: 'owner',
+        expiresAt: DateTime.now().add(const Duration(seconds: 1)),
+        createdAt: DateTime.now(),
+        fileSummary: 'Old.zip',
+      ),
+    ];
+    await pumpHome(tester, items: items);
+    expect(find.text('Old.zip'), findsOneWidget);
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 1100)),
+    );
+    await tester.tap(find.text('See all 2'));
+    await tester.pumpAndSettle();
+    expect(find.text('Holiday.zip'), findsOneWidget);
+    expect(find.text('Old.zip'), findsNothing);
+  });
+
+  testWidgets('Home does not rebuild its cards when a transfer that is not '
+      'theirs moves', (tester) async {
+    await pumpHome(tester, items: [_finished(), _paused()]);
+    final before = tester.widgetList(find.byType(ParcelCard)).toList();
+    notifier.notifyListeners(); // About 16 times a second during a transfer.
+    await tester.pump();
+    final after = tester.widgetList(find.byType(ParcelCard)).toList();
+    expect(after, hasLength(2));
+    for (final (i, card) in after.indexed) {
+      expect(identical(card, before[i]), isTrue);
+    }
+  });
+
+  testWidgets('the first card sits in the middle of the screen', (
+    tester,
+  ) async {
+    await pumpHome(tester, items: [_finished(), _paused()]);
+    expect(
+      tester.getCenter(find.byType(ParcelCard).first).dx,
+      closeTo(1170 / 3 / 2, .5),
     );
   });
 }

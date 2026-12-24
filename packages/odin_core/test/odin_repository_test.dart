@@ -343,6 +343,7 @@ void main() {
       ownerSecret: 'owner',
       expiresAt: DateTime.fromMillisecondsSinceEpoch(2000),
       createdAt: DateTime.fromMillisecondsSinceEpoch(1000),
+      size: 1234,
       job: job,
     );
     final back = PendingUpload.fromJson(
@@ -354,6 +355,9 @@ void main() {
     expect(back.job!.etags, {1: 'e1'});
     expect(back.job!.manifest, job.manifest);
     expect(back.isFinished, isFalse);
+    expect(back.size, 1234);
+    // Saved by an older version.
+    expect(PendingUpload.fromJson(back.toJson()..remove('size')).size, isNull);
   });
 
   test('safeFileName keeps only a base name', () {

@@ -64,7 +64,7 @@ void main() {
         ),
       ),
     );
-    await tester.tap(find.text('Update'));
+    await tester.tap(find.text('Update Odin'));
     await tester.pump();
     expect(find.textContaining("Couldn't open the store"), findsOneWidget);
     await tester.tap(find.text('Not now'));

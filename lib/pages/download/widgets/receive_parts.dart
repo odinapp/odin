@@ -1,9 +1,21 @@
 part of '../view.dart';
 
-// Pieces shared by the phone and desktop receive screens.
+// The stop question, and the pieces of the desktop receive screen.
 
 /// Asks before stopping a running download. True when the user wants to stop.
 Future<bool> confirmStopDownload(BuildContext context) async {
+  if (isMobileLayout(context)) {
+    return confirmSheet(
+      context,
+      hero: const Sticker(StickerArt.box, 100, angle: -6),
+      heroHeight: 100,
+      title: 'Stop downloading?',
+      body: 'You can resume later with the same link.',
+      yes: 'Stop',
+      no: 'Keep downloading',
+      danger: false,
+    );
+  }
   final stop = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
@@ -34,19 +46,12 @@ Future<bool> stopDownloadAfterConfirm(
   return true;
 }
 
-double _fs(bool desktop, double n) => desktop ? n.toAutoScaledFont : n;
-
 /// What the link opens: name, size, file count and when it expires.
 class _ReadyCard extends StatelessWidget {
-  const _ReadyCard({
-    required this.color,
-    required this.info,
-    this.desktop = false,
-  });
+  const _ReadyCard({required this.color, required this.info});
 
   final OColor color;
   final core.FileInfo info;
-  final bool desktop;
 
   @override
   Widget build(BuildContext context) {
@@ -58,14 +63,14 @@ class _ReadyCard extends StatelessWidget {
     final line = '$size · $count · ${expiryText(info.expiresAt)}';
     final names = info.fileCount == 1
         ? const <String>[]
-        : info.files.map((f) => f.path).take(desktop ? 5 : 3).toList();
+        : info.files.map((f) => f.path).take(5).toList();
     return Semantics(
       container: true,
       label: 'Ready to download. $title. $line',
       excludeSemantics: true,
       child: Container(
         width: double.infinity,
-        padding: EdgeInsets.all(_fs(desktop, 16)),
+        padding: EdgeInsets.all(16.toAutoScaledFont),
         decoration: BoxDecoration(
           color: color.cardOnBackground,
           borderRadius: BorderRadius.circular(12),
@@ -77,7 +82,7 @@ class _ReadyCard extends StatelessWidget {
             Icon(
               Icons.check_circle_rounded,
               color: color.primary,
-              size: _fs(desktop, 20),
+              size: 20.toAutoScaledFont,
             ),
             const SizedBox(width: 10),
             Expanded(
@@ -90,7 +95,7 @@ class _ReadyCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: color.textStyle(
                       color: color.secondary,
-                      fontSize: _fs(desktop, 16),
+                      fontSize: 16.toAutoScaledFont,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
@@ -99,7 +104,7 @@ class _ReadyCard extends StatelessWidget {
                     line,
                     style: color.textStyle(
                       color: color.secondaryOnBackground,
-                      fontSize: _fs(desktop, 14),
+                      fontSize: 14.toAutoScaledFont,
                     ),
                   ),
                   for (final name in names)
@@ -109,7 +114,7 @@ class _ReadyCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: color.textStyle(
                         color: color.secondaryOnBackground,
-                        fontSize: _fs(desktop, 13),
+                        fontSize: 13.toAutoScaledFont,
                       ),
                     ),
                   if (info.fileCount > names.length && names.isNotEmpty)
@@ -117,7 +122,7 @@ class _ReadyCard extends StatelessWidget {
                       '+${info.fileCount - names.length} more',
                       style: color.textStyle(
                         color: color.secondaryOnBackground,
-                        fontSize: _fs(desktop, 13),
+                        fontSize: 13.toAutoScaledFont,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
@@ -137,13 +142,11 @@ class _ReceiveProgress extends StatelessWidget {
     required this.color,
     required this.notifier,
     required this.onCancel,
-    this.desktop = false,
   });
 
   final OColor color;
   final OdinNotifier notifier;
   final VoidCallback onCancel;
-  final bool desktop;
 
   @override
   Widget build(BuildContext context) {
@@ -157,7 +160,7 @@ class _ReceiveProgress extends StatelessWidget {
       zipped: notifier.fileInfo?.zipped ?? false,
     );
     final stats = saving ? null : notifier.transferStats;
-    final small = _fs(desktop, 14);
+    final small = 14.toAutoScaledFont;
     final cancel = saving
         ? const SizedBox.shrink()
         : Align(
@@ -243,15 +246,10 @@ class _ReceiveProgress extends StatelessWidget {
 
 /// Why a download stopped, announced to screen readers.
 class _DownloadFailureNote extends StatelessWidget {
-  const _DownloadFailureNote({
-    required this.color,
-    required this.notifier,
-    this.desktop = false,
-  });
+  const _DownloadFailureNote({required this.color, required this.notifier});
 
   final OColor color;
   final OdinNotifier notifier;
-  final bool desktop;
 
   @override
   Widget build(BuildContext context) {
@@ -265,7 +263,7 @@ class _DownloadFailureNote extends StatelessWidget {
           downloadFailureMessage(failure, neededBytes: notifier.fileInfo?.size),
           style: color.textStyle(
             color: color.error,
-            fontSize: _fs(desktop, 14),
+            fontSize: 14.toAutoScaledFont,
             height: 1.4,
           ),
         ),

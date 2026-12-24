@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:auto_route/auto_route.dart'
     show OnNavigationFailure, PageRouteInfo;
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/cupertino.dart' show CupertinoActionSheet;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
@@ -190,22 +189,24 @@ void main() {
       expect(fake.calls, ['media', 'camera', 'files']);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-    testWidgets('iOS barrier tap dismisses sheet without calling FileService', (
-      tester,
-    ) async {
-      final open = await harness(tester);
+    testWidgets(
+      'iOS tap beside the options dismisses without calling FileService',
+      (tester) async {
+        final open = await harness(tester);
 
-      final dismissed = open();
-      await tester.pumpAndSettle();
-      expect(find.byType(CupertinoActionSheet), findsOneWidget);
+        final dismissed = open();
+        await tester.pumpAndSettle();
+        expect(find.text('what are we sending?'), findsOneWidget);
 
-      await tester.tapAt(const Offset(10, 10));
-      await tester.pumpAndSettle();
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
 
-      expect(await dismissed, isNull);
-      expect(find.byType(CupertinoActionSheet), findsNothing);
-      expect(fake.calls, isEmpty);
-    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+        expect(await dismissed, isNull);
+        expect(find.text('what are we sending?'), findsNothing);
+        expect(fake.calls, isEmpty);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
 
     testWidgets('iOS ignores a second call while the action sheet is open', (
       tester,
@@ -214,11 +215,11 @@ void main() {
 
       final first = open();
       await tester.pumpAndSettle();
-      expect(find.byType(CupertinoActionSheet), findsOneWidget);
+      expect(find.text('what are we sending?'), findsOneWidget);
 
       expect(await open(), isNull);
       await tester.pumpAndSettle();
-      expect(find.byType(CupertinoActionSheet), findsOneWidget);
+      expect(find.text('what are we sending?'), findsOneWidget);
       expect(fake.calls, isEmpty);
 
       await tester.tap(find.text('Cancel'));
@@ -241,7 +242,7 @@ void main() {
 
         expect(await open(), isNull);
         await tester.pump();
-        expect(find.byType(CupertinoActionSheet), findsNothing);
+        expect(find.text('what are we sending?'), findsNothing);
         expect(fake.calls, ['media']);
 
         pending.complete(FilePickResult(files: [File('/tmp/one.jpg')]));
@@ -258,7 +259,7 @@ void main() {
         fake.onPickMedia = null;
         final afterError = open();
         await tester.pumpAndSettle();
-        expect(find.byType(CupertinoActionSheet), findsOneWidget);
+        expect(find.text('what are we sending?'), findsOneWidget);
         await tester.tap(find.text('Photos and videos'));
         await tester.pumpAndSettle();
         expect((await afterError)?.files?.single.path, '/tmp/photo.jpg');
@@ -278,17 +279,17 @@ void main() {
         expect(result?.files?.single.path, '/tmp/a.bin');
         expect(fake.calls, ['files']);
         expect(find.text('Photos and videos'), findsNothing);
-        expect(find.byType(CupertinoActionSheet), findsNothing);
+        expect(find.text('what are we sending?'), findsNothing);
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
 
-    testWidgets('Android shows the same sheet as iOS', (tester) async {
+    testWidgets('Android shows the same page as iOS', (tester) async {
       final open = await harness(tester);
 
       final result = open();
       await tester.pumpAndSettle();
-      expect(find.text('What do you want to send?'), findsOneWidget);
+      expect(find.text('what are we sending?'), findsOneWidget);
       await tester.tap(find.text('Files'));
       await tester.pumpAndSettle();
       expect((await result)?.files, isNotEmpty);
@@ -401,7 +402,7 @@ void main() {
 
         await tester.tap(find.text('Send files'));
         await tester.pumpAndSettle();
-        expect(find.byType(CupertinoActionSheet), findsOneWidget);
+        expect(find.text('what are we sending?'), findsOneWidget);
 
         await tester.tap(find.text('Photos and videos'));
         await tester.pumpAndSettle();

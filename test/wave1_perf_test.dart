@@ -617,7 +617,7 @@ void main() {
           ),
         );
         await tester.pump();
-        await tester.tap(find.text('Send'));
+        await tester.tap(find.text('Send 5 MB'));
         await tester.pumpAndSettle();
 
         expect(billing.configureCalls, 0);

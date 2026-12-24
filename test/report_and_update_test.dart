@@ -200,15 +200,15 @@ void main() {
         );
         await tester.pumpAndSettle();
         // Nothing to report until a valid link is open.
-        expect(find.text('Report this file'), findsNothing);
+        expect(find.text(mobile ? 'Report' : 'Report this file'), findsNothing);
 
         await tester.enterText(find.byType(TextField), _link);
         await tester.pump(const Duration(milliseconds: 500));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Report this file'));
+        await tester.tap(find.text(mobile ? 'Report' : 'Report this file'));
         await tester.pumpAndSettle();
 
-        expect(find.text('Tell us what is wrong'), findsOneWidget);
+        expect(find.text('what’s wrong?'), findsOneWidget);
         for (final label in [
           'Illegal content',
           'Child sexual abuse material',
@@ -455,7 +455,7 @@ void main() {
         // The send screen's progress bar never settles: pump by time.
         await settle(tester);
         expect(find.byType(UpdateRequiredPage), findsOneWidget);
-        expect(find.text('Update Odin'), findsOneWidget);
+        expect(find.text('time to update'), findsOneWidget);
         unawaited(
           showDialog<void>(
             context: tester.element(find.byType(UploadPage)),
@@ -466,15 +466,61 @@ void main() {
         expect(find.text('Open dialog').hitTestable(), findsNothing);
         expect(find.byType(UpdateRequiredPage), findsOneWidget);
 
+        // So are full pages opened from it, like the paywall or the QR code.
+        unawaited(
+          Navigator.of(tester.element(find.byType(UploadPage))).push(
+            MaterialPageRoute<void>(
+              builder: (_) => const Scaffold(body: Text('Open page')),
+            ),
+          ),
+        );
+        await settle(tester);
+        expect(find.byType(UpdateRequiredPage), findsOneWidget);
+
         // Not now leaves the send screen in one tap.
         await tester.tap(find.text('Not now'));
+        await tester.tap(find.text('Not now')); // A double tap keeps Home.
         await settle(tester);
         expect(find.byType(UpdateRequiredPage), findsNothing);
         expect(find.byType(UploadPage), findsNothing);
         expect(find.text('Open dialog'), findsNothing);
+        expect(find.text('Open page'), findsNothing);
         expect(find.byType(HomePage).hitTestable(), findsOneWidget);
       },
     );
+
+    for (final (name, size, phone) in const [
+      ('phones get the white snackbar', Size(390, 844), true),
+      ('desktop keeps its dark snackbar', Size(1280, 800), false),
+    ]) {
+      testWidgets(name, (tester) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        final notifier = await _setup(_Repo(), registerTheme: true);
+        addTearDown(notifier.dispose);
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<OdinNotifier>.value(value: notifier),
+            ],
+            child: const MyApp(),
+          ),
+        );
+        await tester.pumpAndSettle();
+        showOdinHomeSnackBar(tester.element(find.byType(HomePage)), 'Hello');
+        await tester.pumpAndSettle();
+        final material = tester.widget<Material>(
+          find
+              .descendant(
+                of: find.byType(SnackBar),
+                matching: find.byType(Material),
+              )
+              .first,
+        );
+        expect(material.color == Colors.white, phone);
+      });
+    }
 
     testWidgets('a share queued during a transfer opens once the user leaves '
         'the upload screen', (tester) async {
@@ -507,7 +553,7 @@ void main() {
       final router = locator<AppRouter>();
       unawaited(router.push(UploadRoute(uploadFiles: [first])));
       await settle(tester);
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await settle(tester);
       expect(notifier.hasForegroundTransfer, isTrue);
 
@@ -532,7 +578,7 @@ void main() {
       expect(find.byType(UploadPage), findsOneWidget);
       expect(notifier.selectedFiles.single.path, shared.path);
       // It waits for Send like any other.
-      expect(find.text('Ready to send'), findsOneWidget);
+      expect(find.text('ready to send'), findsOneWidget);
 
       // Leaving that one opens nothing more.
       router.pop();
@@ -556,10 +602,10 @@ void main() {
           ),
         ),
       );
-      expect(find.text('Update Odin'), findsOneWidget);
+      expect(find.text('time to update'), findsOneWidget);
       expect(find.byType(ElevatedButton), findsOneWidget);
       expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isFalse);
-      await tester.tap(find.text('Update'));
+      await tester.tap(find.text('Update Odin'));
       expect(opened, 1);
     });
 
@@ -577,9 +623,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+      expect(find.text('time to update'), findsOneWidget);
+      await tester.ensureVisible(find.text('Update Odin'));
       expect(find.text('Update Odin'), findsOneWidget);
-      await tester.ensureVisible(find.text('Update'));
-      expect(find.text('Update'), findsOneWidget);
     });
 
     test('store links per platform', () {
