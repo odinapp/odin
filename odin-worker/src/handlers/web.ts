@@ -69,7 +69,8 @@ export async function handlePage(req: Request, env: Env, page = '/receive', stat
   out.headers.set('X-Content-Type-Options', 'nosniff');
   out.headers.set('X-Frame-Options', 'DENY');
   out.headers.set('Cross-Origin-Opener-Policy', 'same-origin');
-  out.headers.set('Cache-Control', 'no-store');
+  // no-transform: Cloudflare adds its analytics script to HTML pages on this domain unless the page says not to.
+  out.headers.set('Cache-Control', 'no-store, no-transform');
   return out;
 }
 
