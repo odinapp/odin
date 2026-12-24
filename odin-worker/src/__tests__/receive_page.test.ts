@@ -84,6 +84,19 @@ describe('GET / and /terms', () => {
   });
 });
 
+describe('HTML pages', () => {
+  it('all tell Cloudflare not to add its analytics script, on GET and HEAD', async () => {
+    for (const p of ['/', '/terms', '/privacy', '/d', '/d/', '/d/K7QM3XPA', '/nope']) {
+      for (const method of ['GET', 'HEAD']) {
+        const res = await SELF.fetch(`${BASE}${p}`, { method });
+        expect(res.headers.get('Content-Type'), `${method} ${p}`).toMatch(/^text\/html/);
+        expect(res.headers.get('Cache-Control'), `${method} ${p}`).toBe('no-store, no-transform');
+        await res.arrayBuffer();
+      }
+    }
+  });
+});
+
 describe('GET /privacy', () => {
   it('serves the privacy policy with the page headers and CSP-clean markup', async () => {
     const res = await SELF.fetch(`${BASE}/privacy`);
