@@ -36,14 +36,45 @@ const _words = 'tiger taco squad bunch latch';
 const _link = 'https://odin.prismwalls.com/d/K7QM3XPA#$_secret';
 const _lostConnection = core.OdinFailure(core.OdinFailureReason.unknown);
 
+Object? _firstError;
+
+void _recordError(Object error, StackTrace? stack) {
+  _firstError ??= stack == null ? error : '$error\n$stack';
+}
+
+void _checkErrors(String where) {
+  if (_firstError case final error?) {
+    throw StateError('Unhandled error during $where: $error');
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  final previousFlutterError = FlutterError.onError;
+  FlutterError.onError = (details) {
+    _recordError(details.exception, details.stack);
+    previousFlutterError?.call(details);
+  };
+  final previousPlatformError = ui.PlatformDispatcher.instance.onError;
+  ui.PlatformDispatcher.instance.onError = (error, stack) {
+    _recordError(error, stack);
+    return previousPlatformError?.call(error, stack) ?? false;
+  };
   try {
+    if (_out.isEmpty) {
+      throw StateError(
+        'Pass --dart-define=OUT=<dir> (or run tool/screens/run.sh).',
+      );
+    }
     useBundledFonts();
     // A tap that misses stops the run instead of saving the wrong screen.
     WidgetController.hitTestWarningShouldBeFatal = true;
     await _capture();
-    await File('$_out/index.html').writeAsString(_html());
+    _checkErrors('capture');
+    // Atomic swap so a partial write never looks like a finished run.
+    final tmp = File('$_out/index.html.tmp');
+    await tmp.writeAsString(_html());
+    await tmp.rename('$_out/index.html');
     // ignore: avoid_print
     print('Saved ${_shots.length} screens.');
     exit(0);
@@ -71,6 +102,7 @@ Future<void> _capture() async {
   await _shot('Home', 'Nothing sent yet');
   await _tap('Send files');
   await _shot('Home', 'Choose what to send');
+  await _tap('Cancel');
 
   await _start(links: _links());
   await _shot('Home', 'With links');
@@ -203,6 +235,8 @@ Future<void> _capture() async {
 final _screen = LiveWidgetController(WidgetsBinding.instance);
 final _shots = <(String group, String name, String file)>[];
 
+OdinNotifier? _activeNotifier;
+
 /// A fresh app with nothing left over from the scene before it.
 Future<OdinNotifier> _start({
   _Server? server,
@@ -210,6 +244,7 @@ Future<OdinNotifier> _start({
   List<core.PendingUpload> links = const [],
   bool firstRun = false,
 }) async {
+  final previousNotifier = _activeNotifier;
   // In memory, so a real Odin on this simulator keeps its data.
   // ignore: invalid_use_of_visible_for_testing_member
   SharedPreferences.setMockInitialValues(firstRun ? {} : {'used': true});
@@ -225,6 +260,7 @@ Future<OdinNotifier> _start({
     cachedCopyRoots: const [],
     directCopyRoots: const [],
   );
+  _activeNotifier = notifier;
   locator
     ..allowReassignment = true
     ..registerSingleton<AppRouter>(AppRouter())
@@ -251,6 +287,9 @@ Future<OdinNotifier> _start({
       child: const MyApp(),
     ),
   );
+  WidgetsBinding.instance.scheduleFrame();
+  await WidgetsBinding.instance.endOfFrame;
+  previousNotifier?.dispose();
   await _settle(700);
   return notifier;
 }
@@ -306,6 +345,7 @@ Future<void> _type(String text) async {
 }
 
 Future<void> _shot(String group, String name) async {
+  _checkErrors('"$group, $name"');
   if (find.byType(ErrorWidget).evaluate().isNotEmpty) {
     throw StateError('"$group, $name" did not build: see the error above.');
   }
@@ -316,10 +356,13 @@ Future<void> _shot(String group, String name) async {
   );
   final png = await image.toByteData(format: ui.ImageByteFormat.png);
   image.dispose();
+  if (png == null) {
+    throw StateError('"$group, $name" produced no PNG bytes.');
+  }
   final number = '${_shots.length + 1}'.padLeft(2, '0');
   final slug = '$group $name'.toLowerCase().replaceAll(RegExp('[^a-z]+'), '-');
   final file = '$number-$slug.png';
-  await File('$_out/$file').writeAsBytes(png!.buffer.asUint8List());
+  await File('$_out/$file').writeAsBytes(png.buffer.asUint8List());
   _shots.add((group, name, file));
 }
 
@@ -371,6 +414,7 @@ Future<File> _photo(String name, int bytes) async {
   );
   final image = await recorder.endRecording().toImage(400, 400);
   final png = await image.toByteData(format: ui.ImageByteFormat.png);
+  image.dispose();
   final file = await _file(name, bytes); // Decoders ignore the zeros after it.
   final raf = await file.open(mode: FileMode.append);
   await raf.setPosition(0);
@@ -382,21 +426,22 @@ Future<File> _photo(String name, int bytes) async {
 /// The encrypted size of the three sample files.
 final _jobSize = core.ctLen(418 * _mb + 400000);
 
-core.UploadJob _job({String? id, int parts = 0}) => core.UploadJob(
-  id: id,
-  sourcePath: '',
-  isTempZip: false,
-  sourceSize: 418 * _mb + 400000,
-  sourceMtimeMs: 0,
-  secret: _words.replaceAll(' ', '-'),
-  salt: List.filled(16, 1),
-  expiryDays: 1,
-  ctSize: _jobSize,
-  partCount: core.partCountFor(_jobSize),
-  manifest: const {},
-  fileSummary: '3 files',
-  etags: {for (var i = 1; i <= parts; i++) i: 'etag'},
-);
+core.UploadJob _job({String? id, int parts = 0, int expiryDays = 1}) =>
+    core.UploadJob(
+      id: id,
+      sourcePath: '',
+      isTempZip: false,
+      sourceSize: 418 * _mb + 400000,
+      sourceMtimeMs: 0,
+      secret: _words.replaceAll(' ', '-'),
+      salt: List.filled(16, 1),
+      expiryDays: expiryDays,
+      ctSize: _jobSize,
+      partCount: core.partCountFor(_jobSize),
+      manifest: const {},
+      fileSummary: '3 files',
+      etags: {for (var i = 1; i <= parts; i++) i: 'etag'},
+    );
 
 List<core.PendingUpload> _links() {
   final now = DateTime.now();
@@ -445,8 +490,12 @@ List<core.PendingUpload> _links() {
 
 // ── Fakes ────────────────────────────────────────────────────────────────────
 
-/// Never completes, so a screen stays where it is.
-Future<void> get _forever => Completer<void>().future;
+/// Stays pending until cancelled, so a screen stays where it is and cleans up
+/// when the next scene disposes the previous notifier.
+Future<void> _hold(CancelToken? cancelToken) =>
+    cancelToken?.whenCancel.then<void>((_) {}) ?? Completer<void>().future;
+
+const _cancelled = core.OdinFailure(core.OdinFailureReason.cancelled);
 
 class _Server extends Fake implements core.OdinRepository {
   _Server({
@@ -466,9 +515,24 @@ class _Server extends Fake implements core.OdinRepository {
   final int? freeMaxBytes;
   final core.OdinFailure? uploadFailure, lookUpFailure, downloadFailure;
 
+  static bool _isInitFailure(core.OdinFailureReason reason) => switch (reason) {
+    core.OdinFailureReason.tooLarge ||
+    core.OdinFailureReason.dailyLimit ||
+    core.OdinFailureReason.updateRequired ||
+    core.OdinFailureReason.billingUnavailable ||
+    core.OdinFailureReason.invalidRequest ||
+    core.OdinFailureReason.tooManyFiles => true,
+    _ => false,
+  };
+
   /// Up to 46%, slowly enough for the app to work out a speed.
-  Future<void> _progress(core.OdinProgress? report, int total) async {
+  Future<void> _progress(
+    core.OdinProgress? report,
+    int total,
+    CancelToken? cancelToken,
+  ) async {
     for (var percent = 40; percent <= 46; percent += 2) {
+      if (cancelToken?.isCancelled ?? false) return;
       report?.call(total * percent ~/ 100, total);
       await Future<void>.delayed(const Duration(milliseconds: 300));
     }
@@ -481,8 +545,11 @@ class _Server extends Fake implements core.OdinRepository {
     int expiryDays = 1,
     Directory? tempDirectory,
   }) async {
-    if (holdPrepare) await _forever;
-    return core.Success(_job());
+    if (holdPrepare) {
+      await _hold(cancelToken);
+      return const core.Failure(_cancelled);
+    }
+    return core.Success(_job(expiryDays: expiryDays));
   }
 
   @override
@@ -493,16 +560,29 @@ class _Server extends Fake implements core.OdinRepository {
     FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
     String? customerId,
   }) async {
-    job.id = 'E123456789ABCDEF';
+    // The worker rejects these on init, before an upload id or bytes exist.
+    if (uploadFailure case final failure? when _isInitFailure(failure.reason)) {
+      return core.Failure(failure);
+    }
+    job
+      ..id = 'E123456789ABCDEF'
+      ..ownerSecret = 'owner'
+      ..createdAt = DateTime.now();
     await onJobUpdate?.call(job);
-    await _progress(onProgress, job.ctSize);
-    if (holdUpload) await _forever;
+    await _progress(onProgress, job.ctSize, cancelToken);
+    if (holdUpload) {
+      await _hold(cancelToken);
+      return const core.Failure(_cancelled);
+    }
+    if (cancelToken?.isCancelled ?? false) {
+      return const core.Failure(_cancelled);
+    }
     if (uploadFailure case final failure?) return core.Failure(failure);
     return core.Success(
       core.UploadResult(
         code: core.ShareCode.restore(job.id!, _words),
-        ownerSecret: 'owner',
-        expiresAt: DateTime.now().add(const Duration(days: 1)),
+        ownerSecret: job.ownerSecret!,
+        expiresAt: DateTime.now().add(Duration(days: job.expiryDays)),
       ),
     );
   }
@@ -528,7 +608,10 @@ class _Server extends Fake implements core.OdinRepository {
     core.ShareCode code, {
     CancelToken? cancelToken,
   }) async {
-    if (holdLookUp) await _forever;
+    if (holdLookUp) {
+      await _hold(cancelToken);
+      return const core.Failure(_cancelled);
+    }
     if (lookUpFailure case final failure?) return core.Failure(failure);
     return core.Success(_info);
   }
@@ -541,8 +624,14 @@ class _Server extends Fake implements core.OdinRepository {
     CancelToken? cancelToken,
     bool autoExtract = true,
   }) async {
-    await _progress(onProgress, _info.ctSize);
-    if (holdDownload) await _forever;
+    await _progress(onProgress, _info.ctSize, cancelToken);
+    if (holdDownload) {
+      await _hold(cancelToken);
+      return const core.Failure(_cancelled);
+    }
+    if (cancelToken?.isCancelled ?? false) {
+      return const core.Failure(_cancelled);
+    }
     if (downloadFailure case final failure?) return core.Failure(failure);
     return core.Success(
       core.DownloadResult(
