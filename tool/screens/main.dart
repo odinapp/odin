@@ -210,6 +210,14 @@ Future<void> _capture() async {
   await _tap('Download', wait: 2200);
   await _shot('Receive', 'Download complete');
 
+  // Nearby. The other phone's side needs a second phone.
+  await _openUpload(three);
+  await _tap('Send to a nearby iPhone', wait: 1700);
+  await _shot('Nearby', 'Waiting for the other iPhone');
+  await _openReceive();
+  await _tap('From a nearby iPhone', wait: 1700);
+  await _shot('Nearby', 'Looking for a sender');
+
   // Pro
   await _start();
   await _tap('Get Pro');

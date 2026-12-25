@@ -391,7 +391,7 @@ class OdinRepositoryImpl implements OdinRepository {
       if (needsParts) {
         // Never re-encrypt changed bytes under the old secret: the nonces would
         // repeat with different plaintext.
-        if (await _sourceProblem(job) case final problem?) {
+        if (await sourceProblem(job) case final problem?) {
           return await _abortSource(job, problem, cancelToken);
         }
 
@@ -553,14 +553,14 @@ class OdinRepositoryImpl implements OdinRepository {
               ? failure
               : failure.reason == OdinFailureReason.cancelled
               ? null
-              : await _sourceProblem(job);
+              : await sourceProblem(job);
           if (problem != null) {
             return await _abortSource(job, problem, cancelToken);
           }
           return Failure(failure);
         }
 
-        if (await _sourceProblem(job) case final problem?) {
+        if (await sourceProblem(job) case final problem?) {
           return await _abortSource(job, problem, cancelToken);
         }
         await updates.catchError((_) {});
@@ -665,13 +665,13 @@ class OdinRepositoryImpl implements OdinRepository {
         throw StateError('Source file is no longer ${job.sourceSize} bytes.');
       }
     } on Object catch (e) {
-      if (await _sourceProblem(job) case final problem?) {
+      if (await sourceProblem(job) case final problem?) {
         return await _abortSource(job, problem, cancelToken);
       }
       return Failure(_failureFrom(e, cancelToken));
     }
 
-    if (await _sourceProblem(job) case final problem?) {
+    if (await sourceProblem(job) case final problem?) {
       return await _abortSource(job, problem, cancelToken);
     }
     if (cancelToken?.isCancelled ?? false) return const Failure(_cancelled);
@@ -1372,7 +1372,7 @@ class OdinRepositoryImpl implements OdinRepository {
             }
           } on Object catch (e) {
             failure ??=
-                await _sourceProblem(job) ?? _failureFrom(e, cancelToken);
+                await sourceProblem(job) ?? _failureFrom(e, cancelToken);
             if (!inner.isCancelled) inner.cancel();
             return;
           }
@@ -1387,7 +1387,7 @@ class OdinRepositoryImpl implements OdinRepository {
           // the whole upload.
           for (var attempt = 1; ; attempt++) {
             if (attempt > 1) {
-              if (await _sourceProblem(job) case final problem?) {
+              if (await sourceProblem(job) case final problem?) {
                 failure ??= problem;
                 break;
               }
@@ -1541,26 +1541,6 @@ class OdinRepositoryImpl implements OdinRepository {
   ) async {
     await abortUpload(job, cancelToken: cancelToken);
     return Failure(problem);
-  }
-
-  /// [_sourceMissing] or [_sourceChanged] when the bytes to send are not the
-  /// ones the job was made from; null when they are.
-  Future<OdinFailure?> _sourceProblem(UploadJob job) async {
-    if (job.virtualZip case final vzip?) {
-      return switch (await vzip.verifySources()) {
-        VirtualZipSourceStatus.ok => null,
-        VirtualZipSourceStatus.missing => _sourceMissing,
-        VirtualZipSourceStatus.changed => _sourceChanged,
-      };
-    }
-    final stat = await File(job.sourcePath).stat();
-    if (stat.type == FileSystemEntityType.notFound) return _sourceMissing;
-    if (stat.type != FileSystemEntityType.file ||
-        stat.size != job.sourceSize ||
-        stat.modified.millisecondsSinceEpoch != job.sourceMtimeMs) {
-      return _sourceChanged;
-    }
-    return null;
   }
 
   /// Sleeps [delay] through [_sleep]. False if [cancelToken] fires first.
@@ -3685,6 +3665,26 @@ const _sourceChanged = OdinFailure(
   OdinFailureReason.sourceChanged,
   message: 'The file changed during the upload. Start it again.',
 );
+
+/// [_sourceMissing] or [_sourceChanged] when the bytes to send are not the
+/// ones the job was made from; null when they are.
+Future<OdinFailure?> sourceProblem(UploadJob job) async {
+  if (job.virtualZip case final vzip?) {
+    return switch (await vzip.verifySources()) {
+      VirtualZipSourceStatus.ok => null,
+      VirtualZipSourceStatus.missing => _sourceMissing,
+      VirtualZipSourceStatus.changed => _sourceChanged,
+    };
+  }
+  final stat = await File(job.sourcePath).stat();
+  if (stat.type == FileSystemEntityType.notFound) return _sourceMissing;
+  if (stat.type != FileSystemEntityType.file ||
+      stat.size != job.sourceSize ||
+      stat.modified.millisecondsSinceEpoch != job.sourceMtimeMs) {
+    return _sourceChanged;
+  }
+  return null;
+}
 
 const _sourceMissing = OdinFailure(
   OdinFailureReason.sourceMissing,

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:auto_route/auto_route.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,6 +15,7 @@ import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
 import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/design/design.dart';
+import 'package:odin/design/nearby_parts.dart';
 import 'package:odin/design/stickers.dart';
 import 'package:odin/design/transfer_pages.dart';
 import 'package:odin/pages/home/home_page.dart'
@@ -25,6 +27,7 @@ import 'package:odin_core/odin_core.dart' as core;
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/nearby_host.dart';
 import 'package:odin/services/rating_prompt.dart';
 import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
@@ -38,6 +41,7 @@ import 'package:share_plus/share_plus.dart' as share_plus;
 
 part 'widgets/main_container.dart';
 part 'widgets/mobile_upload.dart';
+part 'widgets/nearby_send.dart';
 part 'widgets/back_button.dart';
 part 'widgets/cross_button.dart';
 part 'widgets/header_text.dart';
@@ -203,6 +207,9 @@ class _UploadPageState extends State<UploadPage> {
   bool _started = false;
   bool _busy = false;
   bool _measuring = true;
+
+  /// Handing the files straight to a phone next to this one, without a link.
+  bool _nearby = false;
 
   /// The link duration picked on this screen. Null: the user's default.
   int? _days;
@@ -375,6 +382,13 @@ class _UploadPageState extends State<UploadPage> {
   }
 
   Widget _ready(BuildContext context, OColor color, bool mobile) {
+    if (_nearby) {
+      return NearbySend(
+        files: _files,
+        onBack: () => setState(() => _nearby = false),
+        onDone: _cancel,
+      );
+    }
     final canBuy = (_billing?.isAvailable ?? false) && !_tier.isPaid;
     Widget body(BuildContext context) => mobile
         ? mobileClampedTextScale(
@@ -391,6 +405,9 @@ class _UploadPageState extends State<UploadPage> {
               onAdd: _add,
               onPickDays: _pickDays,
               onSend: _send,
+              onNearby: NearbyHost.supported && _total <= core.nearbyMaxBytes
+                  ? () => setState(() => _nearby = true)
+                  : null,
               onCancel: _cancel,
             ),
           )
