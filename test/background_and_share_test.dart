@@ -364,6 +364,20 @@ void main() {
       expect(host.calls.last, 'update:Sending · 60%:up');
     });
 
+    test(
+      'a transfer whose start failed still tells the host it ended',
+      () async {
+        final host = ScriptedTransferHost();
+        final tracker = TransferTracker(host);
+        final t = tracker.begin(upload: false);
+        host.starts.single.completeError(StateError('background'));
+        await pumpEventQueue();
+
+        tracker.end(t);
+        expect(host.calls, ['start:Receiving · 0%:down', 'stop']);
+      },
+    );
+
     test('a stale failed start does not clear a newer transfer', () async {
       final host = ScriptedTransferHost();
       final tracker = TransferTracker(host);

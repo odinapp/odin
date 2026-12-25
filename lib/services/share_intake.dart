@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/logger.dart';
 
-/// Android "Share -> Odin". `MainActivity` copies each shared file into the
+/// Android "Share -> Odin". `OdinActivity` copies each shared file into the
 /// cache and holds the results until Dart takes them, so a share that lands
 /// before Flutter is ready (cold start) waits instead of getting lost.
 class ShareIntake {

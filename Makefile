@@ -86,8 +86,8 @@ android-keystore: ## Create android/odin-release.keystore (interactive keytool; 
 
 # --- Assets / tooling ---
 
-icons: get ## Regenerate launcher icons (flutter_launcher_icons)
-	$(DART) run flutter_launcher_icons
+icons: ## Remake every launcher icon from tool/icons/*.svg (macOS, Xcode 26+)
+	tool/icons/make_icons.sh
 
 splash: get ## Regenerate native splash screens
 	$(DART) run flutter_native_splash:create

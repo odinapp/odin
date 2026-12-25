@@ -69,20 +69,10 @@ dependencies:
 dev_dependencies:
   auto_route_generator: ^10.5.0
   build_runner: ^2.2.0
-  flutter_launcher_icons: ^0.14.4
   flutter_lints: ^6.0.0
   flutter_native_splash: ^2.2.8
   flutter_test:
     sdk: flutter
-
-flutter_icons:
-  android: true
-  ios: true
-  image_path_android: assets/appicon/ic_launcher_xxxhdpi.png
-  image_path_ios: assets/appicon/ios.png
-  adaptive_icon_background: assets/appicon/ic_background.png
-  adaptive_icon_foreground: assets/appicon/ic_foreground.png
-  remove_alpha_ios: true
 
 flutter_native_splash:
   color: "#7D5DEC"

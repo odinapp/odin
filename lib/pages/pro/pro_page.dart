@@ -2,12 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/design/design.dart';
 import 'package:odin/pages/pro/paywall_sheet.dart';
+import 'package:odin/services/app_icon.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-/// The "Odin Pro" screen: current plan, default link duration, restore and
-/// manage. Mobile only; desktop and web have no billing UI.
+/// The "Odin Pro" screen: current plan, default link duration, app icon,
+/// restore and manage. Mobile only; desktop and web have no billing UI.
 class ProPage extends StatefulWidget {
   const ProPage({super.key, this.billing});
 
@@ -117,6 +118,7 @@ class _ProPageState extends State<ProPage> {
             ],
           ),
         ),
+        const AppIconPicker(),
         const SizedBox(height: 24),
         const Spacer(),
         if (!tier.isPaid)
@@ -202,6 +204,136 @@ class _ExpiryOption extends StatelessWidget {
             ),
             if (locked)
               const Icon(Icons.lock_outline_rounded, size: 20, color: Look.dim),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// The three app icons side by side. Shows nothing where the icon can't change.
+class AppIconPicker extends StatefulWidget {
+  const AppIconPicker({super.key});
+
+  @override
+  State<AppIconPicker> createState() => _AppIconPickerState();
+}
+
+class _AppIconPickerState extends State<AppIconPicker> {
+  AppIcon? _current;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    AppIcon.current().then((icon) {
+      if (mounted) setState(() => _current = icon);
+    });
+  }
+
+  Future<void> _pick(AppIcon icon) async {
+    if (_busy || icon == _current) return;
+    _busy = true;
+    final worked = await icon.use();
+    _busy = false;
+    if (!mounted) return;
+    if (worked) setState(() => _current = icon);
+    final message = !worked
+        ? 'Couldn’t change the icon. Try again.'
+        : Theme.of(context).platform == TargetPlatform.android
+        ? 'You’ll see the new icon after you leave Odin.'
+        : null;
+    if (message == null) return; // iOS says it itself.
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final current = _current;
+    if (current == null) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 22),
+        const Padding(
+          padding: EdgeInsets.only(left: 6, bottom: 8),
+          child: Body('App icon', size: 13.5, align: TextAlign.start),
+        ),
+        Panel(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final icon in AppIcon.values)
+                Expanded(
+                  child: _IconOption(
+                    icon: icon,
+                    selected: icon == current,
+                    onTap: () => _pick(icon),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _IconOption extends StatelessWidget {
+  const _IconOption({
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AppIcon icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    selected: selected,
+    inMutuallyExclusiveGroup: true,
+    button: true,
+    label: '${icon.label} app icon',
+    onTap: onTap,
+    excludeSemantics: true,
+    child: Press(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Column(
+          children: [
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              padding: const EdgeInsets.all(5),
+              decoration: ShapeDecoration(
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(24),
+                  side: BorderSide(
+                    color: selected ? Colors.white : Colors.transparent,
+                    width: 3,
+                  ),
+                ),
+              ),
+              child: Image.asset(icon.asset, width: 72, height: 72),
+            ),
+            const SizedBox(height: 6),
+            // Large text shrinks to the column instead of breaking the word.
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                icon.label,
+                style: Look.text(
+                  14,
+                  weight: FontWeight.w600,
+                  color: selected ? Colors.white : Look.dim,
+                ),
+              ),
+            ),
           ],
         ),
       ),
