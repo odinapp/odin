@@ -41,14 +41,14 @@ class TransferService : Service() {
         private var onActiveChanged: (() -> Unit)? = null
 
         // Native -> Dart: cancel, copyLink, timeout. Dart -> native: finished.
-        // Opened on the messenger MainActivity passes to attach().
+        // Opened on the messenger OdinActivity passes to attach().
         private var events: MethodChannel? = null
         private var eventsMessenger: BinaryMessenger? = null
         private var appContext: Context? = null
 
         private var attached: BinaryMessenger? = null
 
-        /** MainActivity hands over its engine's messenger for the events channel. */
+        /** OdinActivity hands over its engine's messenger for the events channel. */
         fun attach(messenger: BinaryMessenger) {
             attached = messenger
         }
@@ -80,7 +80,7 @@ class TransferService : Service() {
 
         private fun openApp(context: Context) = PendingIntent.getActivity(
             context, 0,
-            Intent(context, MainActivity::class.java),
+            Intent(context, OdinActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
@@ -140,6 +140,10 @@ class TransferService : Service() {
         /** True while Dart has a transfer going. */
         val active get() = wanted
 
+        /** Like [active], but stays true while Dart carries on after Android refused or ended the service. */
+        var busy = false
+            private set
+
         fun setActiveListener(listener: (() -> Unit)?) {
             onActiveChanged = listener
         }
@@ -155,6 +159,7 @@ class TransferService : Service() {
             this.text = text
             this.upload = upload
             setWanted(true)
+            busy = true
             if (running == null) {
                 val intent = Intent(context, TransferService::class.java)
                 try {
@@ -177,6 +182,7 @@ class TransferService : Service() {
 
         fun stop() {
             setWanted(false)
+            busy = false
             running?.finish()
         }
     }
@@ -222,6 +228,7 @@ class TransferService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         events?.invokeMethod("timeout", null)
         setWanted(false)
+        busy = false
         finish()
     }
 
