@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
+    "build:scene": "node scene/build.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "test": "vitest run && node --no-warnings src/__tests__/words_vectors.node.mjs",
@@ -11,6 +12,8 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.0",
     "@cloudflare/workers-types": "^4.20250321.0",
+    "esbuild": "0.28.2",
+    "three": "0.187.0",
     "typescript": "^5.4.5",
     "vitest": "^4.1.12",
     "wrangler": "^4.176.0"
