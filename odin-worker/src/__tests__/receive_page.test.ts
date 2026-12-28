@@ -27,7 +27,7 @@ import {
   validateFileMeta,
 } from '../../public/receive.js';
 import { TransferRate, formatBytes, formatTimeLeft, progressText, sanitizeDisplayText } from '../../public/format.js';
-import { limitLabel, receivePath } from '../../public/home.js';
+import { hashRedirect, limitLabel, receivePath } from '../../public/home.js';
 
 const run = (req: Request, e: typeof env) => worker.fetch(req, e, createExecutionContext());
 const BASE = 'https://odin.test';
@@ -59,6 +59,36 @@ describe('GET / and /terms', () => {
     }
   });
 
+  it('has what the 3D box needs: a canvas, five steps, its bundle and the events from send.js', async () => {
+    const html = await (await SELF.fetch(`${BASE}/`)).text();
+    expect(html).toContain('<canvas id="stage" aria-hidden="true">');
+    expect(html.match(/<section[^>]* data-scene/g)).toHaveLength(5);
+    expect(await (await SELF.fetch(`${BASE}/home.js`)).text()).toContain("import('./scene.js')");
+    const scene = await SELF.fetch(`${BASE}/scene.js`);
+    expect(scene.status).toBe(200);
+    const bundle = await scene.text();
+    const sent = [...(await (await SELF.fetch(`${BASE}/send.js`)).text()).matchAll(/tell\('([a-z-]+)'/g)].map((m) => m[1]);
+    expect(new Set(sent)).toEqual(new Set(['odin-files', 'odin-progress', 'odin-sent']));
+    for (const event of sent) expect(bundle).toContain(event);
+    for (const hook of ['webglcontextlost', 'webglcontextrestored', 'visibilitychange']) {
+      expect(bundle, hook).toContain(hook);
+    }
+    expect(bundle).not.toMatch(/\beval\(|new Function\(/); // the page policy would block them
+  });
+
+  it('serves the fonts that receive.css names, and lets the pages load them', async () => {
+    const css = await (await SELF.fetch(`${BASE}/receive.css`)).text();
+    const fonts = [...css.matchAll(/url\('(\/[^']+\.woff2)'\)/g)].map((m) => m[1]);
+    expect(fonts).toHaveLength(3);
+    for (const path of fonts) {
+      const res = await SELF.fetch(`${BASE}${path}`);
+      expect(res.status, path).toBe(200);
+      expect(res.headers.get('Content-Type')).toBe('font/woff2');
+      await res.arrayBuffer();
+    }
+    for (const csp of [HOME_CSP, PAGE_CSP]) expect(csp).toContain("font-src 'self'");
+  });
+
   it('serves the terms, and links them from the front page', async () => {
     const res = await SELF.fetch(`${BASE}/terms`);
     expect(res.status).toBe(200);
@@ -76,6 +106,12 @@ describe('GET / and /terms', () => {
     expect(receivePath('96W1SERA-E13M-YPW2-PMYQ-JGCK-6M27')).toBe('/d/96W1SERA#E13MYPW2PMYQJGCK6M27');
     for (const empty of ['', '   ', '!!', null]) expect(receivePath(empty)).toBeNull();
     expect(parseShareCode(new URL(receivePath('tiger taco squad bunch latch')!, BASE).href).secret).toBeTruthy();
+  });
+
+  it('redirects front-page word hashes to /d/ while leaving #receive alone', () => {
+    expect(hashRedirect('#tiger-taco-squad-bunch-latch')).toBe('/d/#tiger-taco-squad-bunch-latch');
+    expect(hashRedirect('#7XK2QF9MPR4TW8ZDH3NV')).toBe('/d/#7XK2QF9MPR4TW8ZDH3NV');
+    for (const stay of ['#receive', '#', '', null, undefined]) expect(hashRedirect(stay as string)).toBeNull();
   });
 
   it('labels the free limit and ignores nonsense', () => {
@@ -255,7 +291,7 @@ describe('GET /d/:id', () => {
 
   it('has page meta for link previews, never with a secret, and phone-friendly inputs', async () => {
     const html = await (await SELF.fetch(`${BASE}/d/`)).text();
-    expect(html).toContain('<meta name="theme-color" content="#151515">');
+    expect(html).toContain('<meta name="theme-color" content="#050407">');
     expect(html).toContain('<meta name="description"');
     expect(html).toContain('<meta property="og:title" content="Someone sent you files with Odin">');
     expect(html).toContain('<meta property="og:description"');
@@ -779,13 +815,21 @@ describe('static files and baseline headers', () => {
     expectBaselineHeaders(res);
     expect(res.headers.get('Cache-Control')).toBe('no-cache');
     const css = await res.text();
-    expect(css).toContain('border: 1px solid #6b6b6b;');
+    expect(css).toContain('border: 1.5px solid #ffffff73;'); // at least 3:1 against the page and the card
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*progress::-webkit-progress-value[\s\S]*\}/);
     expect(css).toContain('.doc p:not(.brand)');
     expect(css).not.toMatch(/\.doc p\s*,/);
     expect(css).toContain('[hidden] { display: none !important; }');
     expect(css).not.toMatch(/font: 1[0-5]px/); // iOS zooms into inputs under 16px
     expect(css).toMatch(/button\.link \{ min-height: 44px;/);
+    expect(css).toMatch(/\.button \{[^}]*border: 1\.5px solid #ffffff73;/);
+    expect(css).toMatch(/#report-form \.check \{[^}]*min-height: 44px;/);
+    expect(css).toMatch(/#report-form \.check input \{[^}]*min-height: 0;/);
+
+    const homeCss = await (await SELF.fetch(`${BASE}/home.css`)).text();
+    expect(homeCss).not.toMatch(/touch-action:\s*pan-y\s*;/); // pan-y alone blocks pinch-zoom
+    expect(homeCss).toContain('touch-action: pan-y pinch-zoom;');
+    expect(homeCss).toContain('.no-gl .home .intro { max-width: none; }');
   });
 
   it('sets baseline security headers on /api/v3/config', async () => {

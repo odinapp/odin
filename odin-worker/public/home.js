@@ -23,12 +23,33 @@ export function limitLabel(bytes) {
   return bytes >= 1024 ** 3 ? `${+(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.floor(bytes / 1024 ** 2)} MB`;
 }
 
+/** The 3D box behind the page (scene/scene.js). Without it the page is the same, minus the space kept for the box. */
+async function startScene() {
+  try {
+    if (navigator.connection?.saveData) throw new Error('saving data');
+    const { start } = await import('./scene.js');
+    await start(document.getElementById('stage'));
+  } catch {
+    document.documentElement.classList.add('no-gl');
+  }
+}
+
+/** Front-page hashes other than the page's own #receive carry words or a secret for /d/. */
+export function hashRedirect(hash) {
+  return typeof hash === 'string' && hash.length > 1 && hash !== '#receive' ? `/d/${hash}` : null;
+}
+
 function main() {
-  // Old bookmarks and hand-typed links can carry the words on the front page.
-  if (location.hash.length > 1) {
-    location.replace(`/d/${location.hash}`);
+  // Old bookmarks and hand-typed links can carry the words on the front page. #receive is the page's own link.
+  const redirect = hashRedirect(location.hash);
+  if (redirect) {
+    location.replace(redirect);
     return;
   }
+  addEventListener('hashchange', () => {
+    const to = hashRedirect(location.hash);
+    if (to) location.replace(to);
+  });
   document.getElementById('receive-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
     const path = receivePath(document.getElementById('receive-code').value);
@@ -36,6 +57,7 @@ function main() {
     else document.getElementById('receive-status').textContent = 'Paste the link or type the 5 words first.';
   });
   startSender();
+  startScene();
   fetch('/api/v3/config')
     .then((r) => r.json())
     .then((c) => {

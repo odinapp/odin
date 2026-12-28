@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#151515">
+  <meta name="theme-color" content="#050407">
   <title>Odin · Send big files, end-to-end encrypted</title>
   <meta name="description" content="Send big files with a link or 5 words. Encrypted on your device, no account, no ads. The other person opens them in any browser.">
   <meta property="og:site_name" content="Odin">
@@ -17,22 +17,28 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/png" href="/icon.png">
   <link rel="canonical" href="https://odin.prismwalls.com/">
+  <link rel="preload" href="/archivo-800.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/onest-500.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/receive.css">
   <link rel="stylesheet" href="/home.css">
   <script defer src="/argon2.js"></script>
   <script type="module" src="/home.js"></script>
 </head>
-<body>
-  <main class="home">
-    <p class="brand">odin</p>
+<body class="home">
+  <canvas id="stage" aria-hidden="true"></canvas>
+  <main>
+    <header>
+      <p class="brand"><a href="/">Odin</a></p>
+      <a class="button" href="#receive">Open files</a>
+    </header>
 
-    <section class="hero">
-      <div>
-        <h1>Send big files.<br>Only they can open them.</h1>
-        <p class="lede">Odin encrypts your files before they leave your device. Share a link, or read out 5 words. No account and no ads.</p>
-        <p class="muted small">Send up to <span id="free-max">1 GB</span> free with the app:</p>
+    <!-- Each data-scene section is one step of the 3D box: scene/scene.js. -->
+    <section class="hero" data-scene>
+      <h1>Send <em>big files</em><br>to anyone</h1>
+      <div class="intro">
+        <p class="lede">Put them in the box. Odin locks it on your device and gives you a link, or 5 words to read out. No account and no ads.</p>
         <div class="stores">
-          <a class="button" href="https://apps.apple.com/app/id6761715226" rel="noopener">Get it for iPhone</a>
+          <a class="button filled" href="https://apps.apple.com/app/id6761715226" rel="noopener">Get it for iPhone</a>
           <a class="button" href="https://play.google.com/store/apps/details?id=com.odin.odin" rel="noopener">Get it for Android</a>
         </div>
       </div>
@@ -93,41 +99,42 @@
       </div>
     </section>
 
-    <section class="card" aria-labelledby="receive-title">
-      <h2 id="receive-title">Got a link or 5 words?</h2>
-      <form id="receive-form">
-        <label for="receive-code">Paste the link or type the words</label>
-        <div class="row">
-          <input id="receive-code" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
-                 enterkeyhint="go" placeholder="tiger taco squad bunch latch" aria-describedby="receive-status">
-          <button type="submit" class="primary">Open</button>
+    <section class="beat" data-scene aria-labelledby="locked-title">
+      <h2 id="locked-title">Taped shut before it leaves</h2>
+      <p>Your files are locked with AES-256 on your own device. Our server only ever holds a closed box. The key is in the link or the words, and it never reaches us, so we can't look inside.</p>
+    </section>
+
+    <section class="beat right" data-scene aria-labelledby="words-title">
+      <h2 id="words-title">5 words <em>open it</em></h2>
+      <p>Send the link in any chat. On a call, just say the words, like “tiger taco squad bunch latch”. Only share them with people who should have the files.</p>
+    </section>
+
+    <section class="beat" data-scene aria-labelledby="browser-title">
+      <h2 id="browser-title">It opens in a browser</h2>
+      <p>The other person needs no app and no account. They open the link, and the files unlock on their side.</p>
+    </section>
+
+    <section id="receive" class="end" data-scene aria-labelledby="receive-title">
+      <h2 id="receive-title">Someone sent you a box?</h2>
+      <div class="cols">
+        <div>
+          <form id="receive-form">
+            <label for="receive-code">Paste the link or type the 5 words</label>
+            <div class="row">
+              <input id="receive-code" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
+                     enterkeyhint="go" placeholder="tiger taco squad bunch latch" aria-describedby="receive-status">
+              <button type="submit" class="primary">Open files</button>
+            </div>
+            <p id="receive-status" role="status" aria-live="polite"></p>
+          </form>
+          <noscript><p class="error">This needs JavaScript. You can also open the link you were sent.</p></noscript>
         </div>
-        <p id="receive-status" role="status" aria-live="polite"></p>
-      </form>
-      <noscript><p class="error">This needs JavaScript. You can also open the link you were sent.</p></noscript>
-    </section>
-
-    <section aria-labelledby="how-title">
-      <h2 id="how-title">How it works</h2>
-      <ol class="steps">
-        <li><strong>Pick your files.</strong> Here or in the app. Photos, videos, documents, or many files at once.</li>
-        <li><strong>Share the link or the 5 words.</strong> Send it in any chat, or say the words on a call, like “tiger taco squad bunch latch”.</li>
-        <li><strong>They open it in a browser.</strong> They don't need the app or an account.</li>
-      </ol>
-    </section>
-
-    <section aria-labelledby="why-title">
-      <h2 id="why-title">Why people can trust it</h2>
-      <dl class="facts">
-        <div><dt>We can't read your files</dt><dd>They are locked with AES-256 on your device. The key is in the link or the words, and it never reaches our server.</dd></div>
-        <div><dt>Links end by themselves</dt><dd>Free links stop working after 24 hours. You can delete one sooner.</dd></div>
-        <div><dt>Anyone can check the code</dt><dd>The apps, the server and this page are <a href="https://github.com/odinapp/odin" rel="noopener">open source</a>.</dd></div>
-      </dl>
-    </section>
-
-    <section class="card" aria-labelledby="pro-title">
-      <h2 id="pro-title">Need more?</h2>
-      <p class="muted">Odin Pro sends files up to 5 GB, with links that last up to 30 days. You can get it inside the iPhone and Android apps.</p>
+        <dl class="facts">
+          <div><dt>Links end by themselves</dt><dd>Free links stop working after 24 hours. You can delete one sooner.</dd></div>
+          <div><dt>Free up to <span id="free-max">1 GB</span> in the app</dt><dd>Odin Pro sends up to 5 GB, with links that last up to 30 days. You can get it inside the iPhone and Android apps.</dd></div>
+          <div><dt>Anyone can check the code</dt><dd>The apps, the server and this page are <a href="https://github.com/odinapp/odin" rel="noopener">open source</a>.</dd></div>
+        </dl>
+      </div>
     </section>
 
     <footer>

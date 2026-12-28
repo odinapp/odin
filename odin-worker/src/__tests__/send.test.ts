@@ -16,7 +16,7 @@ import {
 } from '../../public/odin-v3.js';
 import { fromB64url, validateFileMeta } from '../../public/receive.js';
 import { WORDS } from '../../public/words.js';
-import { BROWSER_MAX, crc32, prepare, sendError, sendSize, tooBig, uniqueNames, uploadShare } from '../../public/send.js';
+import { BROWSER_MAX, crc32, fileKinds, prepare, sendError, sendSize, tooBig, uniqueNames, uploadShare } from '../../public/send.js';
 
 const BASE = 'https://odin.test';
 const hex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
@@ -370,6 +370,26 @@ describe('the send card', () => {
     for (const id of [...ids, 'send-pick', 'send-ready', 'send-sending', 'send-done']) {
       expect(html.match(new RegExp(`id="${id}"`, 'g')), id).toHaveLength(1);
     }
+  });
+
+  it('passes only MIME types (never file names) and non-zero active progress to the 3D scene', async () => {
+    const picked = Array.from({ length: 12 }, (_, i) =>
+      new File(['secret'], `private-${i}.pdf`, { type: i === 0 ? 'image/png' : 'application/pdf' }),
+    );
+    const kinds = fileKinds(picked);
+    expect(kinds).toHaveLength(8);
+    expect(kinds[0]).toEqual({ type: 'image/png' });
+    for (const k of kinds) {
+      expect(Object.keys(k)).toEqual(['type']);
+      expect(k).not.toBeInstanceOf(File);
+      expect(JSON.stringify(k)).not.toContain('private');
+    }
+    expect(fileKinds([{}])).toEqual([{ type: '' }]);
+
+    const js = await (await SELF.fetch(`${BASE}/send.js`)).text();
+    expect(js).toContain("tell('odin-files', fileKinds(list))");
+    expect(js).not.toContain("tell('odin-files', list)");
+    expect(js).toContain("tell('odin-progress', Math.max(0.01, done / total))");
   });
 
   it('serves every module the pages import', async () => {

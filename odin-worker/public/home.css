@@ -1,64 +1,108 @@
-.home { max-width: 960px; padding-bottom: 32px; }
-.home section { margin-bottom: 56px; }
-.home h1 { font-size: clamp(2.25rem, 6vw, 3.5rem); font-weight: 800; text-wrap: balance; }
-.home h2 { margin-bottom: 12px; }
-.home .lede { margin-top: 16px; }
-.home a:not(.button) { color: var(--primary-text); }
-.home .brand { font-weight: 900; font-size: 1.25rem; }
-.small { font-size: 0.9rem; }
+/* The front page. receive.css has the shared look; the 3D box is scene/scene.js. */
+html { scroll-behavior: smooth; }
+#stage { position: fixed; inset: 0 0 auto; width: 100%; height: 100lvh; opacity: 0; transition: opacity 500ms; touch-action: pan-y pinch-zoom; }
+/* iOS Safari draws nothing fixed behind its bars, only the page colour: fade into that instead of a hard edge. */
+@supports (-webkit-touch-callout: none) {
+  .gl { background: #24153f; }
+  .gl .home { background: none; }
+  #stage { -webkit-mask-image: linear-gradient(transparent, #000 5%, #000 78%, transparent); mask-image: linear-gradient(transparent, #000 5%, #000 78%, transparent); }
+}
+.gl #stage { opacity: 1; }
+.no-gl #stage { display: none; }
+.turning { user-select: none; -webkit-user-select: none; cursor: grabbing; }
 
-.hero { display: grid; gap: 40px; align-items: center; }
-.stores { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.stores > * { flex: 1 1 140px; }
+.home { touch-action: pan-y pinch-zoom; }
+.home main {
+  position: relative;
+  max-width: 1360px;
+  padding: 0 max(20px, env(safe-area-inset-right)) 0 max(20px, env(safe-area-inset-left));
+}
+.home header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-block: 18px; }
+.home .brand { margin: 0; }
+.home h1, .home h2 { margin: 0; font-family: var(--title); font-weight: 800; text-transform: lowercase; text-wrap: balance; }
+.home em {
+  font-style: normal;
+  background: linear-gradient(90deg, #2fe6a0, #ff5fa8 92%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.home section { min-height: 100svh; display: grid; align-content: center; padding-block: 90px; }
+.small { font-size: 0.9rem; line-height: 1.4; }
+.stores { display: flex; flex-wrap: wrap; gap: 10px; }
 
-#send { min-width: 0; padding: 24px; }
-#send.over { border-color: var(--primary); background: #2a2340; }
-#send .wide { margin-top: 12px; min-height: 52px; }
+.home .hero { min-height: calc(100svh - 80px); grid-template: auto 1fr / minmax(0, 1fr) min(400px, 46vw); align-content: stretch; gap: 40px; padding-block: 2vh 72px; }
+.home h1 { grid-column: 1 / -1; font-size: clamp(2.2rem, min(7.2vw, 11.6svh), 6.6rem); line-height: 0.95; letter-spacing: -0.035em; }
+.intro, #send { align-self: end; }
+.intro { max-width: 27vw; } /* the box stands next to it */
+.intro .lede { max-width: 25em; margin-bottom: 22px; font-size: 1.15rem; }
+.intro .button { min-height: 52px; padding-inline: 22px; }
+
+.beat { justify-items: start; }
+.beat > * { width: min(44vw, 500px); }
+.beat.right { justify-items: end; }
+.beat h2 { font-size: clamp(2.4rem, 4.8vw, 4.3rem); line-height: 1.02; letter-spacing: -0.03em; }
+.beat p { margin: 20px 0 0; color: var(--muted); font-size: 1.15rem; text-wrap: pretty; }
+
+.home .end { align-content: end; gap: 56px; padding-bottom: 48px; }
+.end h2 { max-width: 10em; font-size: clamp(2.4rem, 5.4vw, 5rem); line-height: 1.02; letter-spacing: -0.03em; }
+.cols { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 40px 72px; }
+#receive-form .row { flex-wrap: wrap; }
+#receive-form input { flex: 1 1 240px; background: #17141dcc; }
+#receive-form button { flex: 0 1 auto; }
+#receive-status { min-height: 1.5em; margin: 10px 0 0; }
+.facts { display: grid; gap: 18px; margin: 0; }
+.facts dt { font-weight: 700; }
+.facts dd { margin: 2px 0 0; color: var(--muted); }
+footer { display: flex; flex-wrap: wrap; gap: 0 26px; padding-block: 8px max(24px, env(safe-area-inset-bottom)); color: var(--muted); }
+footer a { display: inline-flex; align-items: center; min-height: 44px; }
+
+#send { min-width: 0; background: #17141de6; -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); }
+#send.over { outline: 3px dashed #a78fff; outline-offset: 5px; }
+#send h2 { font-size: 1.4rem; line-height: 1.1; letter-spacing: -0.02em; }
+#send .wide { margin-top: 14px; }
 #send .small { margin-top: 12px; }
 #send input[type='text'] { width: 100%; margin-top: 12px; }
+#send .stores { margin-top: 10px; }
+#send .stores > * { flex: 1 1 130px; }
 #send .note p { margin: 0; }
-#send .words { margin-top: 12px; }
-#send .words li:last-child { grid-column: 1 / -1; }
+#send progress { display: block; margin-top: 18px; }
 #send-title:focus-visible { outline: none; } /* Focused by script, to be read out. */
 #send-status { margin: 12px 0 0; }
 #send-status:empty { margin: 0; }
-.files { max-height: 280px; margin: 12px 0 0; padding: 0; overflow-y: auto; list-style: none; font-size: 0.9rem; }
-.files li { display: flex; gap: 12px; align-items: center; border-top: 1px solid #2a2a2a; }
+.files { max-height: 232px; margin: 12px 0 0; padding: 0; overflow-y: auto; list-style: none; font-size: 0.95rem; }
+.files li { display: flex; gap: 12px; align-items: center; min-height: 44px; border-top: 1px solid var(--border); }
 .files li:first-child { border-top: 0; }
-.files li:last-child { min-height: 44px; }
 .files span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.files span:nth-child(2) { color: var(--muted); white-space: nowrap; }
+.files span:nth-child(2) { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.words { display: flex; flex-wrap: wrap; gap: 7px; margin: 14px 0 0; padding: 0; list-style: none; }
+.words li { padding: 7px 13px 9px; border-radius: 13px; color: var(--ink); font: 800 1.1rem/1.1 var(--title); letter-spacing: -0.02em; }
+.words li:nth-child(1) { background: #ffd84d; }
+.words li:nth-child(2) { background: #7ce7ff; }
+.words li:nth-child(3) { background: #ff9ccb; }
+.words li:nth-child(4) { background: #9dffb0; }
+.words li:nth-child(5) { background: #c9b5ff; }
 
-.words { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0; padding: 0; list-style: none; counter-reset: word; }
-.words li {
-  counter-increment: word;
-  padding: 10px 16px;
-  border: 1px solid #4a3f7a;
-  border-radius: 12px;
-  background: var(--card);
-  font-size: 1.375rem;
-  font-weight: 800;
-}
-@media (max-width: 380px) { .words { grid-template-columns: 1fr; } } /* Two columns split a long word from its number. */
-.words li::before {
-  content: counter(word);
-  display: inline-block;
-  width: 1.75rem;
-  color: var(--muted);
-  font-size: 0.8rem;
-  font-weight: 600;
+/* Taller than wide: one column, with the box above the copy. scene.js uses the same query. */
+@media (max-aspect-ratio: 1/1) {
+  .home .hero { min-height: 0; grid-template: none / minmax(0, 1fr); gap: 32px; }
+  .home h1 { margin-bottom: 41svh; font-size: 11.2vw; } /* the box stands under it */
+  #send { order: 1; width: 100%; max-width: 560px; }
+  .intro { order: 2; max-width: none; }
+  .home .beat { align-content: end; padding-bottom: 10svh; }
+  .beat > * { width: min(100%, 500px); }
+  .beat.right { justify-items: start; }
+  .cols { grid-template-columns: minmax(0, 1fr); }
+  .home .end { padding-top: 60svh; }
 }
 
-#receive-status:not(:empty) { margin: 12px 0 0; }
-#receive-status { margin: 0; }
-.steps { display: grid; gap: 12px; margin: 0; padding-left: 20px; color: var(--muted); }
-.steps strong, .facts dt { color: var(--text); font-weight: 600; }
-.facts { display: grid; gap: 20px; margin: 0; }
-.facts dd { margin: 4px 0 0; color: var(--muted); }
-footer { display: flex; flex-wrap: wrap; gap: 4px 24px; }
-footer a { display: inline-flex; align-items: center; min-height: 44px; }
-
-@media (min-width: 760px) {
-  .hero { grid-template-columns: 1fr 1fr; align-items: start; }
-  .facts { grid-template-columns: repeat(3, 1fr); }
+/* No 3D: no space kept for the box. */
+.no-gl .home h1 { margin-bottom: 0; }
+.no-gl .home .intro { max-width: none; }
+.no-gl .home section[data-scene] { min-height: 0; padding-block: 56px; }
+@media (scripting: none) {
+  .home h1 { margin-bottom: 0; }
+  .home .intro { max-width: none; }
+  .home section[data-scene] { min-height: 0; padding-block: 56px; }
 }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

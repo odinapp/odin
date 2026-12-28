@@ -22,7 +22,7 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 | `GET` | `/api/v3/config` | none | `{tiers, chunkSize, partSize, minAppVersion}` (`minAppVersion` is `null` when unset) |
 | `GET` | `/d/:id` | none | The receive page (`public/receive.html`). 404 unless `:id` is 8 letters or digits |
 | `GET`, `HEAD` | `/privacy` | none | The privacy policy (`public/privacy.html`), with the same headers as the receive page |
-| `GET` | `/receive.js`, `/receive.css`, `/odin-v3.js` | none | The page's script, style and decrypter. Nothing else in `public/` is served |
+| `GET` | the files in `STATIC_FILES` (`src/handlers/web.ts`) | none | Scripts, styles, fonts and images. Nothing else in `public/` is served. `scene.js` is built from `scene/` with `npm run build:scene` |
 | `GET` | `/.well-known/assetlinks.json` | none | Android App Links for `com.odin.odin`, from `ANDROID_CERT_SHA256`. 404 when no valid fingerprints are configured |
 
 - `id` is 8 Crockford base32 symbols. `salt` is 16 bytes and `manifest` is the sealed manifest (at most 64 KiB), both base64url without padding. `expiresAt` is an ISO 8601 string.

@@ -347,6 +347,18 @@ let ctrl = null; // Set while sending.
 let sent = null;
 let wakeLock = null;
 
+/** Only the MIME types of up to 8 files, never their names, for the decorative 3D box. */
+export function fileKinds(list) {
+  return list.slice(0, 8).map((f) => ({ type: String(f?.type ?? '') }));
+}
+
+/** Tells the 3D box (scene/scene.js) what is going on. Nothing here depends on it. */
+const tell = (type, detail) => {
+  try {
+    $('send')?.dispatchEvent(new CustomEvent(type, { detail }));
+  } catch {}
+};
+
 function show(state) {
   for (const s of ['pick', 'ready', 'sending', 'done']) $(`send-${s}`).hidden = s !== state;
   $('send-title').textContent = { pick: 'Send files', ready: 'Ready to send', sending: 'Sending', done: 'Ready to share' }[state];
@@ -416,6 +428,7 @@ function addFiles(list) {
   files.push(...list);
   say('');
   renderFiles();
+  tell('odin-files', fileKinds(list));
   $('send-title').focus();
 }
 
@@ -425,6 +438,7 @@ function reset() {
   store(null);
   say('');
   show('pick');
+  tell('odin-progress', 0);
 }
 
 function showDone() {
@@ -482,6 +496,7 @@ async function send() {
   $('send-progress-text').textContent = 'Encrypting…';
   say('');
   show('sending');
+  tell('odin-progress', 0.01);
   $('send-title').focus();
   keepAwake();
   const timer = setInterval(draw, 1000); // Shows "Waiting for the network" when nothing moves.
@@ -497,6 +512,7 @@ async function send() {
         total = all;
         rate.add(done);
         bar.value = done / total;
+        tell('odin-progress', Math.max(0.01, done / total));
         draw();
       },
     });
@@ -504,8 +520,10 @@ async function send() {
     files = [];
     store(share);
     showDone();
+    tell('odin-sent');
   } catch (e) {
     renderFiles();
+    tell('odin-progress', 0);
     if (signal.aborted) say('Cancelled. Nothing was shared.');
     else say(sendError(e), true);
   } finally {
