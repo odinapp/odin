@@ -189,6 +189,7 @@ class TransferTracker {
     if (t.upload) {
       activity?.changed(
         _uploads,
+        ending: (name: t.name, done: t.done, total: t.total),
         outcome: outcome == TransferOutcome.none ? null : outcome.name,
       );
     }

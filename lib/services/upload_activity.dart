@@ -23,8 +23,9 @@ class UploadActivity {
     this.tick = const Duration(seconds: 1),
     DateTime Function()? clock,
   }) : _now = clock ?? DateTime.now {
+    _handlerOwner = this;
     _channel.setMethodCallHandler((call) async {
-      if (call.method != 'keepsSending' || _timer == null) return;
+      if (_disposed || call.method != 'keepsSending' || _timer == null) return;
       keepsSending = call.arguments == true;
       onChanged?.call();
     });
@@ -34,6 +35,7 @@ class UploadActivity {
       !kIsWeb && Platform.isIOS ? UploadActivity() : null;
 
   static const _channel = MethodChannel('com.odin.odin/upload_activity');
+  static UploadActivity? _handlerOwner;
 
   /// No progress for this long shows as waiting for the network.
   static const _stallAfter = Duration(seconds: 10);
@@ -51,6 +53,7 @@ class UploadActivity {
   bool keepsSending = false;
   VoidCallback? onChanged;
 
+  bool _disposed = false;
   Timer? _timer;
   Iterable<UploadSnapshot> Function()? _read;
   Map<String, Object?> _shown = const {};
@@ -61,15 +64,26 @@ class UploadActivity {
   String? _outcome;
   late TransferRate _rate;
 
-  /// An upload began or ended. [read] returns the ones running now; [outcome]
-  /// is `done`, `paused` or `failed` when one ended.
-  void changed(Iterable<UploadSnapshot> Function() read, {String? outcome}) {
+  /// An upload began or ended. [read] returns the ones running now; [ending]
+  /// is the upload that just left [read], if any; [outcome] is `done`,
+  /// `paused` or `failed` when one ended.
+  void changed(
+    Iterable<UploadSnapshot> Function() read, {
+    UploadSnapshot? ending,
+    String? outcome,
+  }) {
+    if (_disposed) return;
     _read = read;
     if (outcome != null) _outcome = outcome;
-    if (read().isEmpty) {
+    final current = read().toList();
+    if (current.isEmpty) {
       if (_timer == null) return;
-      dispose();
-      _call('end', {..._shown, 'phase': _outcome ?? 'paused'});
+      final hadCard = _shown.isNotEmpty;
+      final last = hadCard ? _finalCard(ending) : null;
+      _stop();
+      if (last != null) {
+        _call('end', {...last, 'phase': _outcome ?? 'paused', 'left': null});
+      }
       return;
     }
     if (_timer == null) {
@@ -77,19 +91,55 @@ class UploadActivity {
       _shown = const {};
       _lastTotal = 0;
       _timer = Timer.periodic(tick, (_) => _show());
+    } else if (_shown.isNotEmpty &&
+        ending != null &&
+        _isReal(ending) &&
+        !current.any(_isReal)) {
+      // The last real upload in a batch just ended; keep its final bytes for
+      // when the batch wrapper itself closes.
+      _shown = _finalCard(ending);
     }
     _show();
   }
 
-  void dispose() {
+  void _stop() {
     _timer?.cancel();
     _timer = null;
     keepsSending = false;
   }
 
+  void dispose() {
+    _disposed = true;
+    _stop();
+    onChanged = null;
+    if (identical(_handlerOwner, this)) {
+      _handlerOwner = null;
+      _channel.setMethodCallHandler(null);
+    }
+  }
+
+  static bool _isReal(UploadSnapshot u) => u.name != null || u.total > 0;
+
+  Map<String, Object?> _finalCard(UploadSnapshot? ending) {
+    if (ending == null || !_isReal(ending)) return _shown;
+    final name = ending.name ?? 'Your files';
+    return {
+      ..._shown,
+      'name': name,
+      'kind': ParcelKind.of(name).name,
+      'done': ending.done,
+      'total': ending.total,
+      'detail': ending.total == 0
+          ? null
+          : '${core.formatBytes(ending.done, 0)} of '
+                '${core.formatBytes(ending.total, 0)}',
+    };
+  }
+
   void _show() {
+    if (_disposed) return;
     final now = _now();
-    final all = _read!().where((u) => u.name != null || u.total > 0).toList();
+    final all = _read!().where(_isReal).toList();
     // Only the handle that holds a batch together, before its next upload.
     if (all.isEmpty) return;
     // One that is still getting ready adds nothing to a running one.
