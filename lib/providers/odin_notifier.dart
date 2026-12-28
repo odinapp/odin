@@ -1081,6 +1081,11 @@ class OdinNotifier with ChangeNotifier {
           await _resumePendingOnce(
             () => batch ??= transfers.begin(upload: true),
           );
+          // Android's service starts again only after every transfer ended.
+          if (batch case final ended? when transfers.timedOut) {
+            batch = null;
+            transfers.end(ended);
+          }
         } while (_resumeAgain && !_disposed);
       } finally {
         if (batch case final batch?) transfers.end(batch);

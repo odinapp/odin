@@ -133,6 +133,10 @@ class TransferTracker {
 
   int get activeCount => _active.length;
 
+  /// Android ended the service for time; it stays off until every transfer
+  /// has ended.
+  bool get timedOut => _timedOut;
+
   /// Odin is in the background and iOS keeps it running for the upload.
   bool get keepsSendingInBackground =>
       (activity?.keepsSending ?? false) && _isBackground();

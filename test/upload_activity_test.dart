@@ -29,6 +29,21 @@ void main() {
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
+  void setUpStorage() {
+    SharedPreferences.setMockInitialValues({});
+    locator.registerSingleton<EnvironmentService>(
+      EnvironmentService()..setEnvironmentForTesting(
+        core.OdinEnvironment(
+          apiUrl: 'https://odin.prismwalls.com/',
+          apiVersion: 'v3',
+          successfulStatusCode: 200,
+        ),
+      ),
+    );
+    locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
+    addTearDown(locator.reset);
+  }
+
   void run(
     String name,
     Future<void> Function(WidgetTester time, TransferTracker tracker) body,
@@ -303,44 +318,7 @@ void main() {
   testWidgets(
     'resumePendingUploads keeps one card across a second pass and shows nameless jobs',
     (time) async {
-      SharedPreferences.setMockInitialValues({});
-      locator.registerSingleton<EnvironmentService>(
-        EnvironmentService()..setEnvironmentForTesting(
-          core.OdinEnvironment(
-            apiUrl: 'https://odin.prismwalls.com/',
-            apiVersion: 'v3',
-            successfulStatusCode: 200,
-          ),
-        ),
-      );
-      locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
-      addTearDown(locator.reset);
-
-      core.PendingUpload pending(String id, {String? summary}) =>
-          core.PendingUpload(
-            id: id,
-            code: core.ShareCode(id, '7XK2QF9MPR4TW8ZDH3NV'),
-            ownerSecret: 'owner',
-            expiresAt: DateTime.now().add(const Duration(hours: 12)),
-            createdAt: DateTime.now(),
-            fileSummary: summary,
-            job: core.UploadJob(
-              sourcePath: '/nonexistent/$id.txt',
-              isTempZip: false,
-              sourceSize: 128,
-              sourceMtimeMs: 1700000000000,
-              secret: '7XK2QF9MPR4TW8ZDH3NV',
-              salt: List<int>.filled(16, 7),
-              expiryDays: 1,
-              ctSize: 160,
-              partCount: 1,
-              manifest: const {'name': 'a.txt', 'size': 128},
-              fileSummary: summary,
-              id: id,
-              ownerSecret: 'owner',
-              uploadToken: 'tok',
-            ),
-          );
+      setUpStorage();
 
       final first = Completer<void>();
       final releaseFirst = Completer<void>();
@@ -371,7 +349,7 @@ void main() {
 
       // Pending upload has no fileSummary (legacy item).
       await locator<core.OdinStorage>().savePendingUploads([
-        pending('K7QM3XPA'),
+        _pending('K7QM3XPA'),
       ]);
       await notifier.refreshPendingUploads();
 
@@ -395,6 +373,97 @@ void main() {
       expect(calls.last.$2['phase'], 'done');
     },
   );
+
+  for (final timeout in [false, true]) {
+    testWidgets(
+      timeout
+          ? 'Android: a pass after the service timed out starts it again'
+          : 'Android: the service stays up between two passes',
+      (time) async {
+        setUpStorage();
+        final host = _EventHost();
+        final first = Completer<void>();
+        final releaseFirst = Completer<void>();
+        var runs = 0;
+        final notifier = OdinNotifier(
+          transferHost: host,
+          repositoryFactory: (_) => _FakeRepo((job) async {
+            if (++runs == 1) {
+              first.complete();
+              await releaseFirst.future;
+            }
+            return const core.Failure(
+              core.OdinFailure(core.OdinFailureReason.unknown),
+            );
+          }),
+          keepScreenOn: (_) async {},
+          appVersion: () => '9.9.9',
+        );
+        addTearDown(notifier.dispose);
+        await locator<core.OdinStorage>().savePendingUploads([
+          _pending('K7QM3XPA'),
+        ]);
+        await notifier.refreshPendingUploads();
+
+        final pass = notifier.resumePendingUploads();
+        await first.future;
+        if (timeout) host.listener!('timeout');
+        final second = notifier.resumePendingUploads(); // Odin was opened.
+        releaseFirst.complete();
+        await Future.wait([pass, second]);
+
+        expect(runs, 2);
+        expect(
+          host.calls,
+          timeout ? ['start', 'start', 'stop'] : ['start', 'stop'],
+        );
+        expect(notifier.transfers.activeCount, 0);
+      },
+    );
+  }
+}
+
+core.PendingUpload _pending(String id) => core.PendingUpload(
+  id: id,
+  code: core.ShareCode(id, '7XK2QF9MPR4TW8ZDH3NV'),
+  ownerSecret: 'owner',
+  expiresAt: DateTime.now().add(const Duration(hours: 12)),
+  createdAt: DateTime.now(),
+  job: core.UploadJob(
+    sourcePath: '/nonexistent/$id.txt',
+    isTempZip: false,
+    sourceSize: 128,
+    sourceMtimeMs: 1700000000000,
+    secret: '7XK2QF9MPR4TW8ZDH3NV',
+    salt: List<int>.filled(16, 7),
+    expiryDays: 1,
+    ctSize: 160,
+    partCount: 1,
+    manifest: const {'name': 'a.txt', 'size': 128},
+    id: id,
+    ownerSecret: 'owner',
+    uploadToken: 'tok',
+  ),
+);
+
+class _EventHost implements TransferHostEvents {
+  final calls = <String>[];
+  void Function(String event)? listener;
+  @override
+  set onEvent(void Function(String event)? l) => listener = l;
+  @override
+  Future<void> start(String text, {required bool upload}) async =>
+      calls.add('start');
+  @override
+  Future<void> update(String text, {required bool upload}) async {}
+  @override
+  Future<void> stop() async => calls.add('stop');
+  @override
+  Future<void> finished(
+    String text, {
+    required bool upload,
+    required bool canCopy,
+  }) async {}
 }
 
 class _FakeRepo implements core.OdinRepository {
