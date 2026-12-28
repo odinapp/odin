@@ -1072,40 +1072,46 @@ class OdinNotifier with ChangeNotifier {
       return running;
     }
     return _resumingAll = () async {
+      Object? batch;
       try {
         do {
           _resumeAgain = false;
-          await _resumePendingOnce();
+          // One handle for all passes, so the card and the background time
+          // don't end between them.
+          await _resumePendingOnce(
+            () => batch ??= transfers.begin(upload: true),
+          );
+          // Android's service starts again only after every transfer ended.
+          if (batch case final ended? when transfers.timedOut) {
+            batch = null;
+            transfers.end(ended);
+          }
         } while (_resumeAgain && !_disposed);
       } finally {
+        if (batch case final batch?) transfers.end(batch);
         _resumingAll = null;
       }
     }();
   }
 
-  Future<void> _resumePendingOnce() async {
+  Future<void> _resumePendingOnce(void Function() beginBatch) async {
     await _ensurePendingLoaded();
-    Object? batch;
-    try {
-      for (final u in List.of(_pendingItems)) {
-        if (_disposed) return;
-        final current = _pendingById(u.id);
-        if (current == null ||
-            current.job == null ||
-            _userPaused.contains(current.id) ||
-            _deletedIds.contains(current.id) ||
-            isDeleting(current) ||
-            isUploading(current)) {
-          continue;
-        }
-        batch ??= transfers.begin(upload: true);
-        final failure = await resumeUpload(current);
-        if (failure?.reason == core.OdinFailureReason.notFound && !_disposed) {
-          _expiredController.add([current]);
-        }
+    for (final u in List.of(_pendingItems)) {
+      if (_disposed) return;
+      final current = _pendingById(u.id);
+      if (current == null ||
+          current.job == null ||
+          _userPaused.contains(current.id) ||
+          _deletedIds.contains(current.id) ||
+          isDeleting(current) ||
+          isUploading(current)) {
+        continue;
       }
-    } finally {
-      if (batch != null) transfers.end(batch);
+      beginBatch();
+      final failure = await resumeUpload(current);
+      if (failure?.reason == core.OdinFailureReason.notFound && !_disposed) {
+        _expiredController.add([current]);
+      }
     }
   }
 
@@ -1186,7 +1192,7 @@ class OdinNotifier with ChangeNotifier {
     notifyListeners();
     final transfer = transfers.begin(
       upload: true,
-      name: u.fileSummary,
+      name: u.fileSummary ?? (transfers.activity == null ? null : 'Your files'),
       onCancel: () => unawaited(pauseUpload(u)),
       onPause: cancel.cancel,
     );

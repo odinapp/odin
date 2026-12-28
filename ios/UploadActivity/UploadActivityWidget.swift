@@ -249,7 +249,7 @@ private struct Liquid: Shape {
 
   func path(in rect: CGRect) -> Path {
     var path = Path()
-    guard level > 0 else { return path }
+    guard level > 0, rect.width > 0, rect.height > 0 else { return path }
     let top = rect.height * (1 - level)
     let wave = level >= 1 ? 0 : rect.height * 0.03
     path.move(to: CGPoint(x: 0, y: rect.height))

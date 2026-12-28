@@ -31,10 +31,17 @@ final class UploadActivityHost {
   /// A `BGContinuedProcessingTask`, which can't be named before iOS 26.
   private var longTask: BGTask?
   private var longTaskID: String?
+  private var submittingLongTaskID: String?
+  /// Odin was opened while a request was still going out. If iOS refuses that
+  /// one (Odin wasn't in front yet), ask once more.
+  private var askAgain = false
 
   /// An `Activity<UploadActivityAttributes>`.
   private var activity: Any?
   private var mayRequestActivity = true
+  /// Bumped when an upload starts or ends, so a long task that launches late
+  /// is never taken for a later upload.
+  private var session: UInt64 = 0
   /// Activity updates run one after another, so an old one can't land last.
   private var updates: Task<Void, Never>?
 
@@ -83,6 +90,7 @@ final class UploadActivityHost {
     let first = state == nil
     state = new
     if first {
+      session &+= 1
       mayRequestActivity = true
       // A late `true` for the upload before this one may have just gone out.
       channel.invokeMethod("keepsSending", arguments: false)
@@ -99,6 +107,7 @@ final class UploadActivityHost {
     guard state != nil else { return }
     state = nil
     expired = false
+    session &+= 1
     let away = UIApplication.shared.applicationState != .active
     finishActivity(last, keep: away)
     let (short, long) = (shortTask, longTask)
@@ -122,14 +131,20 @@ final class UploadActivityHost {
   @objc private func didBecomeActive() {
     expired = false
     endShortTask()
-    guard let state else { return dismissAll() }
-    if activity == nil { mayRequestActivity = true }
+    // Also while uploading: the result of an earlier upload may still be there.
+    dismissAll()
+    guard let state else { return }
+    mayRequestActivity = true
     push(state)
     // Still not launched, though `.fail` means now or never: iOS dropped it
     // (`submit` doesn't report every error), so ask again.
     if longTask == nil, let id = longTaskID {
-      BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
-      longTaskID = nil
+      if submittingLongTaskID == id {
+        askAgain = true
+      } else {
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
+        longTaskID = nil
+      }
     }
     requestLongTask()
   }
@@ -150,16 +165,21 @@ final class UploadActivityHost {
 
   private func beginShortTask() {
     guard shortTask == .invalid else { return }
-    shortTask = UIApplication.shared.beginBackgroundTask(withName: "upload") { [weak self] in
+    var id = UIBackgroundTaskIdentifier.invalid
+    id = UIApplication.shared.beginBackgroundTask(withName: "upload") { [weak self] in
       MainActor.assumeIsolated {
-        guard let self else { return }
+        guard let self else {
+          if id != .invalid { UIApplication.shared.endBackgroundTask(id) }
+          return
+        }
+        // Ignore if `end(_:)` or a newer upload already took ownership.
+        guard self.shortTask == id else { return }
         if self.longTask != nil { return self.endShortTask() }
-        // Taken now, so this can't end the short task of a later upload.
-        let short = self.shortTask
         self.shortTask = .invalid
-        self.pause { UIApplication.shared.endBackgroundTask(short) }
+        self.pause { UIApplication.shared.endBackgroundTask(id) }
       }
     }
+    shortTask = id
   }
 
   private func endShortTask() {
@@ -177,17 +197,26 @@ final class UploadActivityHost {
     else { return }
     // Each identifier can be registered only once.
     let id = "\(bundle).upload.\(UUID().uuidString)"
+    let session = self.session
     let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: .main) {
       [weak self] task in
       MainActor.assumeIsolated {
-        guard let self, self.state != nil, self.longTaskID == id else {
+        guard let self, self.state != nil, self.longTask == nil, self.session == session else {
           return task.setTaskCompleted(success: true)
         }
+        // `didBecomeActive` gave up on this one just before it launched. Take
+        // it: iOS may refuse the request that replaced it.
+        if let other = self.longTaskID, other != id {
+          BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: other)
+        }
+        self.longTaskID = id
         self.longTaskStarted(task)
       }
     }
     guard registered else { return }
     longTaskID = id
+    submittingLongTaskID = id
+    askAgain = false
     let request = BGContinuedProcessingTaskRequest(
       identifier: id, title: "Sending \(state.name)", subtitle: "Getting ready")
     request.strategy = .fail
@@ -195,8 +224,10 @@ final class UploadActivityHost {
     // task of the upload before this one ends there, and may hold the only slot.
     Task.detached { [weak self, updates] in
       await updates?.value
+      guard await self?.canSubmitLongTask(id) == true else { return }
       do {
         try BGTaskScheduler.shared.submit(request)
+        await self?.longTaskSubmitted(id)
       } catch {
         NSLog("[upload] no continued processing: \(error)")
         await self?.longTaskRefused(id)
@@ -204,14 +235,36 @@ final class UploadActivityHost {
     }
   }
 
+  private func canSubmitLongTask(_ id: String) -> Bool {
+    guard state != nil, longTaskID == id else {
+      if submittingLongTaskID == id { submittingLongTaskID = nil }
+      return false
+    }
+    return true
+  }
+
+  private func longTaskSubmitted(_ id: String) {
+    if submittingLongTaskID == id { submittingLongTaskID = nil }
+    // `end(_:)` ran while `submit` was blocking on the background thread.
+    if state == nil || longTaskID != id {
+      BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
+    }
+  }
+
   private func longTaskRefused(_ id: String) {
-    if longTaskID == id { longTaskID = nil }
+    if submittingLongTaskID == id { submittingLongTaskID = nil }
+    guard longTaskID == id else { return }
+    longTaskID = nil
+    if askAgain { requestLongTask() }
   }
 
   private func longTaskStarted(_ task: BGTask) {
     longTask = task
     task.expirationHandler = { [weak self] in
-      DispatchQueue.main.async { self?.longTaskExpired(task) }
+      DispatchQueue.main.async {
+        guard let self else { return task.setTaskCompleted(success: false) }
+        self.longTaskExpired(task)
+      }
     }
     endShortTask()
     reportToSystem()
@@ -237,10 +290,12 @@ final class UploadActivityHost {
     guard #available(iOS 26.0, *), let state,
       let task = longTask as? BGContinuedProcessingTask
     else { return }
-    if state.total > 0 {
+    // Back to 0 before a new total: more done than total counts as finished.
+    if task.progress.totalUnitCount != state.total {
+      task.progress.completedUnitCount = 0
       task.progress.totalUnitCount = state.total
-      task.progress.completedUnitCount = state.done
     }
+    task.progress.completedUnitCount = min(state.done, state.total)
     let subtitle: String
     switch state.phase {
     case .preparing: subtitle = "Getting ready"
@@ -264,11 +319,18 @@ final class UploadActivityHost {
     let content = ActivityContent(
       state: state,
       staleDate: state.phase == .paused ? nil : Date(timeIntervalSinceNow: Self.staleAfter))
-    if let activity = activity as? Activity<UploadActivityAttributes> {
-      return enqueue { await activity.update(content) }
+    // iOS ends a card after 8 hours. Opening Odin allows a new one.
+    if let activity = activity as? Activity<UploadActivityAttributes>,
+      activity.activityState != .ended
+    {
+      return enqueue {
+        // The user swiped it away: it stays away for this upload.
+        if activity.activityState != .dismissed { await activity.update(content) }
+      }
     }
-    // Only a visible app can start one. Asked once: the user may have turned
-    // Live Activities off.
+    // Only a visible app can start one, so not in the queue: the user may leave
+    // before its turn comes. Asked once: the user may have turned Live
+    // Activities off.
     guard mayRequestActivity, UIApplication.shared.applicationState != .background else { return }
     mayRequestActivity = false
     do {
