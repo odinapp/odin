@@ -92,8 +92,23 @@ Future<void> _init(
   await onJobUpdate?.call(job);
 }
 
+class _FlakyStorage implements core.OdinStorage {
+  _FlakyStorage(this._load);
+
+  final List<core.PendingUpload> Function() _load;
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<List<core.PendingUpload>> loadPendingUploads() async => _load();
+
+  @override
+  Future<void> savePendingUploads(List<core.PendingUpload> list) async {}
+}
+
 class _Repo implements core.OdinRepository {
-  _Repo(this.calls, {this.run, this.download_});
+  _Repo(this.calls, {this.run, this.download_, this.delete_});
 
   final List<String> calls;
   final _Run? run;
@@ -102,6 +117,8 @@ class _Repo implements core.OdinRepository {
     CancelToken? cancel,
   )?
   download_;
+  final Future<core.Result<void, core.OdinFailure>> Function(String id)?
+  delete_;
 
   @override
   Future<core.Result<core.UploadJob, core.OdinFailure>> prepareUpload(
@@ -158,7 +175,8 @@ class _Repo implements core.OdinRepository {
     String ownerSecret, {
     DateTime? createdAt,
     CancelToken? cancelToken,
-  }) async => const core.Success(null);
+  }) async =>
+      delete_?.call(id) ?? const core.Success<void, core.OdinFailure>(null);
 
   @override
   Future<core.Result<void, core.OdinFailure>> reportFile({
@@ -855,6 +873,26 @@ void main() {
       expect(calls, ['run:$_id']);
     });
 
+    test('a finished link remembers the files on a computer, not the copies '
+        'a phone makes', () async {
+      final picked = file();
+      final computer = make();
+      await computer.upload([picked]);
+      expect(computer.pendingItems.single.sources, [picked.path]);
+
+      SharedPreferences.setMockInitialValues({});
+      final phone = OdinNotifier(
+        repositoryFactory: (_) => _Repo(calls),
+        transferHost: _Host(),
+        cachedCopyRoots: [tmp.path],
+        appVersion: () => '9.9.9',
+        keepScreenOn: (_) async {},
+      );
+      addTearDown(phone.dispose);
+      await phone.upload([picked]);
+      expect(phone.pendingItems.first.sources, isNull);
+    });
+
     test('tells the UI when an upload expired', () async {
       await savePending(
         _pending(expiresAt: DateTime.now().subtract(const Duration(hours: 1))),
@@ -864,6 +902,152 @@ void main() {
       await n.refreshPendingUploads();
       expect((await expired).single.id, _id);
       expect(n.pendingItems, isEmpty);
+    });
+
+    test('forgetEndedLink before load keeps live links in storage', () async {
+      final live = core.PendingUpload(
+        id: 'K2QM3XPA',
+        code: core.ShareCode('K2QM3XPA', _secret),
+        ownerSecret: 'owner',
+        expiresAt: DateTime.now().add(const Duration(hours: 12)),
+        createdAt: DateTime.now(),
+        fileSummary: 'live.txt',
+      );
+      final ended = core.PendingUpload(
+        id: 'E2QM3XPB',
+        expiresAt: DateTime.now().subtract(const Duration(hours: 2)),
+        createdAt: DateTime.now().subtract(const Duration(days: 1)),
+        fileSummary: 'ended.txt',
+      );
+      await OdinStorageImpl().savePendingUploads([live, ended]);
+
+      final n = make();
+      await n.forgetEndedLink(ended);
+      expect(n.pendingItems.map((u) => u.id), ['K2QM3XPA']);
+      expect(n.yourLinks.map((u) => u.id), ['K2QM3XPA']);
+      final stored = await OdinStorageImpl().loadPendingUploads();
+      expect(stored.map((u) => u.id), ['K2QM3XPA']);
+    });
+
+    test('forgetEndedLink removes a link that expired before refresh and '
+        'scrubs its secrets from storage', () async {
+      var now = DateTime.now();
+      final expiring = core.PendingUpload(
+        id: 'X2QM3XPC',
+        code: core.ShareCode('X2QM3XPC', _secret),
+        ownerSecret: 'owner',
+        expiresAt: now.add(const Duration(minutes: 5)),
+        createdAt: now,
+        fileSummary: 'expiring.txt',
+      );
+      await OdinStorageImpl().savePendingUploads([expiring]);
+
+      final n = OdinNotifier(
+        repositoryFactory: (_) => _Repo(calls),
+        saveDirProvider: () async => tmp.path,
+        transferHost: _Host(),
+        cachedCopyRoots: const [],
+        appVersion: () => '9.9.9',
+        keepScreenOn: (_) async {},
+        clock: () => now,
+      );
+      addTearDown(n.dispose);
+      await n.refreshPendingUploads();
+      expect(n.pendingItems.single.id, 'X2QM3XPC');
+
+      now = now.add(const Duration(minutes: 10));
+      await n.forgetEndedLink(expiring);
+      expect(n.pendingItems, isEmpty);
+      expect(n.yourLinks, isEmpty);
+      expect(await OdinStorageImpl().loadPendingUploads(), isEmpty);
+    });
+
+    test('delete while ending does not resurrect the link as ended', () async {
+      final gate = Completer<core.Result<void, core.OdinFailure>>();
+      final u = core.PendingUpload(
+        id: 'D2QM3XPD',
+        code: core.ShareCode('D2QM3XPD', _secret),
+        ownerSecret: 'owner',
+        expiresAt: DateTime.now().add(const Duration(milliseconds: 50)),
+        createdAt: DateTime.now(),
+        fileSummary: 'dying.txt',
+      );
+      await OdinStorageImpl().savePendingUploads([u]);
+
+      final n = OdinNotifier(
+        repositoryFactory: (_) => _Repo(calls, delete_: (_) => gate.future),
+        saveDirProvider: () async => tmp.path,
+        transferHost: _Host(),
+        cachedCopyRoots: const [],
+        appVersion: () => '9.9.9',
+        keepScreenOn: (_) async {},
+      );
+      addTearDown(n.dispose);
+      await n.refreshPendingUploads();
+
+      final deleting = n.deletePendingUpload(u);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      await n.refreshPendingUploads();
+      gate.complete(const core.Success(null));
+      expect(await deleting, isTrue);
+
+      expect(n.yourLinks, isEmpty);
+      expect(await OdinStorageImpl().loadPendingUploads(), isEmpty);
+    });
+
+    test(
+      'load deduplicates ended links and retries cleanly after a failure',
+      () async {
+        final ended = core.PendingUpload(
+          id: 'E2QM3XPE',
+          expiresAt: DateTime.now().subtract(const Duration(hours: 1)),
+          createdAt: DateTime.now().subtract(const Duration(days: 1)),
+          fileSummary: 'dup.txt',
+        );
+        final live = core.PendingUpload(
+          id: 'K2QM3XPF',
+          code: core.ShareCode('K2QM3XPF', _secret),
+          ownerSecret: 'owner',
+          expiresAt: DateTime.now().add(const Duration(hours: 6)),
+          createdAt: DateTime.now(),
+          fileSummary: 'ok.txt',
+        );
+        var failOnce = true;
+        await locator.unregister<core.OdinStorage>();
+        locator.registerSingleton<core.OdinStorage>(
+          _FlakyStorage(() {
+            if (failOnce) {
+              failOnce = false;
+              throw StateError('disk busy');
+            }
+            return [live, ended, ended];
+          }),
+        );
+
+        final n = make();
+        await expectLater(n.refreshPendingUploads(), throwsStateError);
+        await n.refreshPendingUploads();
+        expect(n.pendingItems.map((u) => u.id), ['K2QM3XPF']);
+        expect(n.yourLinks.map((u) => u.id), ['K2QM3XPF', 'E2QM3XPE']);
+      },
+    );
+
+    test('PendingUpload.fromJson tolerates malformed sources', () {
+      final now = DateTime.now();
+      final u1 = core.PendingUpload.fromJson({
+        'id': 'M1QM3XPG',
+        'expiresAt': now.millisecondsSinceEpoch,
+        'createdAt': now.millisecondsSinceEpoch,
+        'sources': ['/ok.txt', 42, null],
+      });
+      expect(u1.sources, ['/ok.txt']);
+      final u2 = core.PendingUpload.fromJson({
+        'id': 'M2QM3XPH',
+        'expiresAt': now.millisecondsSinceEpoch,
+        'createdAt': now.millisecondsSinceEpoch,
+        'sources': 'not-a-list',
+      });
+      expect(u2.sources, isNull);
     });
   });
 

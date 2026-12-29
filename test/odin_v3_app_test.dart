@@ -22,6 +22,7 @@ import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/share_intake.dart';
 import 'package:odin/services/environment_service.dart';
+import 'package:odin/services/link_reminders.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
 import 'package:odin/services/odin_storage_impl.dart';
@@ -358,6 +359,7 @@ void main() {
       locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
       locator.registerSingleton<OdinNotifier>(notifier);
       locator.registerSingleton<BillingService>(NoBillingService());
+      locator.registerSingleton<LinkReminders>(LinkReminders());
 
       var booted = false;
       final bootFuture = ConfigBooter.instance.bootUp().then(

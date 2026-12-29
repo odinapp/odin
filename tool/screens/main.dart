@@ -111,7 +111,7 @@ Future<void> _capture() async {
   await _tap('Delete');
   await _shot('Home', 'Delete a link');
   await _tap('Keep it');
-  await _tap('See all 4');
+  await _tap('See all 5');
   await _shot('Home', 'All links');
   await _tapFinder(find.byTooltip('Share Goa beach.mov'));
   await _shot('Home', 'One link');
@@ -493,6 +493,7 @@ List<core.PendingUpload> _links() {
       const Duration(minutes: 42),
       words: 'carry ebay juicy pulp rogue',
     ),
+    link('E123456789ABCDEF', 'Birthday.jpg', const Duration(hours: -3)),
   ];
 }
 

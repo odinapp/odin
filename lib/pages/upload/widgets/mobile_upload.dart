@@ -107,7 +107,7 @@ class _MobileReady extends StatelessWidget {
             spacing: 10,
             children: [
               Text('Link lasts', style: Look.text(14, weight: FontWeight.w700)),
-              Body('until ${_until(days)}', size: 14),
+              Body('expires ${_expires(days)}', size: 14),
             ],
           ),
           const SizedBox(height: 12),
@@ -197,7 +197,7 @@ class _MobileReady extends StatelessWidget {
     );
   }
 
-  String _until(int days) =>
+  String _expires(int days) =>
       linkExpiryLabel(DateTime.now().add(Duration(days: days)));
 
   String _line({required bool over, required bool sellable}) {
@@ -365,7 +365,7 @@ class _MobileDaysOption extends StatelessWidget {
                       const SizedBox(height: 2),
                       Body(
                         days == 1
-                            ? linkExpiryLabel(ends)
+                            ? 'Tomorrow'
                             : DateFormat('MMM d').format(ends),
                         size: 12,
                       ),

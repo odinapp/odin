@@ -105,7 +105,7 @@ Future<({List<String> recursive, List<String> direct})> defaultCopyRoots({
 /// [apiStatus], [uploadPhase], [progress], [transferStats], [transferDone],
 /// [transferTotal], [uploadResult] and [uploadFailure].
 ///
-/// Your uploads: [pendingItems], [isUploading], [uploadProgressOf],
+/// Your links: [yourLinks] ([pendingItems], then the ended ones), [isUploading], [uploadProgressOf],
 /// [resumeUpload], [pauseUpload], [deletePendingUpload], and
 /// [expiredUploads] for rows that were dropped because they expired. A paused
 /// upload is never resumed on its own; [autoResume] resumes the rest when the
@@ -450,6 +450,17 @@ class OdinNotifier with ChangeNotifier {
   final _deletingIds = <String>{};
   List<core.PendingUpload> get pendingItems => List.unmodifiable(_pendingItems);
 
+  /// Links that ended, newest first. They keep the name but not the code or
+  /// the owner secret: nothing is left on the server to open or delete.
+  final List<core.PendingUpload> _endedItems = [];
+
+  /// How long an ended link stays in [yourLinks].
+  static const endedKept = Duration(days: 14);
+
+  /// [pendingItems], then the links that ended lately.
+  List<core.PendingUpload> get yourLinks =>
+      List.unmodifiable([..._pendingItems, ..._endedItems]);
+
   /// Server id to the cancel token of an upload running now.
   final _running = <String, CancelToken>{};
   final _runningProgress = <String, double>{};
@@ -767,6 +778,7 @@ class OdinNotifier with ChangeNotifier {
             transfer: transfer,
             createdAt: resume?.createdAt,
             runFuture: done.future,
+            sources: files,
             onUploadId: (id) => fg.id = id,
             onProgress: (sent, total) {
               if (cancel == _cancelToken) {
@@ -868,6 +880,7 @@ class OdinNotifier with ChangeNotifier {
     required Object transfer,
     DateTime? createdAt,
     Future<void>? runFuture,
+    List<File> sources = const [],
     void Function(String id)? onUploadId,
     void Function(int done, int total)? onProgress,
   }) async {
@@ -962,6 +975,7 @@ class OdinNotifier with ChangeNotifier {
               createdAt: job.createdAt ?? created,
               fileSummary: job.fileSummary,
               size: job.sourceSize,
+              sources: await _ownPaths(sources),
             ),
           );
         case core.Failure(:final value):
@@ -1386,6 +1400,17 @@ class OdinNotifier with ChangeNotifier {
       temporaryDir: () async => (await getTemporaryDirectory()).path,
       systemTempPath: () => Directory.systemTemp.path,
     );
+  }
+
+  /// The paths of [files] when all are the user's own, not Odin's copies.
+  Future<List<String>?> _ownPaths(List<File> files) async {
+    if (kIsWeb || Platform.isAndroid || Platform.isIOS || files.isEmpty) {
+      return null;
+    }
+    final roots = await _copyRoots();
+    // Phones hand out copies, wherever those are.
+    if (roots.recursive.isNotEmpty || roots.direct.isNotEmpty) return null;
+    return [for (final f in files) f.path];
   }
 
   Future<Set<String>> _referencedUploadPaths() async {
@@ -2015,6 +2040,14 @@ class OdinNotifier with ChangeNotifier {
       }
       final existingIds = {for (final u in _pendingItems) u.id};
       for (final u in stored) {
+        if (u.isFinished && u.code == null && u.ownerSecret == null) {
+          if (!_deletedIds.contains(u.id) &&
+              !existingIds.contains(u.id) &&
+              !_endedItems.any((e) => e.id == u.id)) {
+            _endedItems.add(u);
+          }
+          continue;
+        }
         if (!_deletedIds.contains(u.id) && !existingIds.contains(u.id)) {
           _pendingItems.add(u);
         }
@@ -2033,7 +2066,7 @@ class OdinNotifier with ChangeNotifier {
     final storage = locator<core.OdinStorage>();
     final next = _saveQueue.then((_) async {
       await storage.init();
-      await storage.savePendingUploads(List.of(_pendingItems));
+      await storage.savePendingUploads(yourLinks);
     });
     _saveQueue = next.catchError((_) {});
     return next;
@@ -2082,13 +2115,17 @@ class OdinNotifier with ChangeNotifier {
     }
   }
 
-  /// Loads the saved uploads once, then drops expired ones. After the first
+  /// Loads the saved uploads once, then ends expired links and drops expired
+  /// unfinished uploads. After the first
   /// load the in-memory list is the source of truth: every change saves it.
   Future<void> refreshPendingUploads() async {
     await _ensurePendingLoaded();
     final now = DateTime.now();
     final expired = <core.PendingUpload>[];
     final stale = <core.UploadJob>[];
+    final kept = _endedItems.length;
+    _endedItems.removeWhere((u) => now.difference(u.expiresAt) > endedKept);
+    final forgot = _endedItems.length < kept;
     for (final u in _pendingItems) {
       if (!u.expiresAt.isAfter(now)) {
         expired.add(u);
@@ -2097,6 +2134,23 @@ class OdinNotifier with ChangeNotifier {
     }
     if (expired.isNotEmpty) {
       _pendingItems.removeWhere(expired.contains);
+      _endedItems
+        ..addAll([
+          for (final u in expired)
+            if (u.isFinished &&
+                !_deletedIds.contains(u.id) &&
+                now.difference(u.expiresAt) <= endedKept &&
+                !_endedItems.any((e) => e.id == u.id))
+              core.PendingUpload(
+                id: u.id,
+                expiresAt: u.expiresAt,
+                createdAt: u.createdAt,
+                fileSummary: u.fileSummary,
+                size: u.size,
+                sources: u.sources,
+              ),
+        ])
+        ..sort((a, b) => b.expiresAt.compareTo(a.expiresAt));
       for (final u in expired) {
         unawaited(_setUserPaused(u.id, false));
       }
@@ -2109,7 +2163,22 @@ class OdinNotifier with ChangeNotifier {
       }
     } else {
       notifyListeners();
+      if (forgot) await _enqueueSave();
     }
+  }
+
+  /// Takes an ended link off the list.
+  Future<void> forgetEndedLink(core.PendingUpload u) async {
+    await _ensurePendingLoaded();
+    final now = _now();
+    final before = _endedItems.length + _pendingItems.length;
+    _endedItems.removeWhere((e) => e.id == u.id);
+    _pendingItems.removeWhere(
+      (e) => e.id == u.id && e.isFinished && !e.expiresAt.isAfter(now),
+    );
+    if (_endedItems.length + _pendingItems.length == before) return;
+    notifyListeners();
+    await _enqueueSave();
   }
 
   Future<void> _upsertPending(core.PendingUpload upload) async {

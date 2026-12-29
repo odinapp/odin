@@ -28,7 +28,7 @@ class _MobileBodyState extends State<_MobileBody> {
   @override
   Widget build(BuildContext context) {
     final (items, sending) = context.select<OdinNotifier, (int, bool)>(
-      (n) => (n.pendingItems.length, n.pendingItems.any(n.isUploading)),
+      (n) => (n.yourLinks.length, n.pendingItems.any(n.isUploading)),
     );
     final send = BigButton(
       'Send files',
