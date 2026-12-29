@@ -208,31 +208,6 @@ void main() {
     );
   });
 
-  testWidgets(
-    'says before buying where Pro works, and names no rival on iOS',
-    (tester) async {
-      await _open(tester, _Billing());
-      expect(find.textContaining('computers or the web'), findsOneWidget);
-      final ios = defaultTargetPlatform == TargetPlatform.iOS;
-      expect(
-        find.textContaining(
-          ios
-              ? 'Pro is for iPhone and iPad,'
-              : 'Pro is for Android, not iPhone,',
-        ),
-        findsOneWidget,
-      );
-      if (ios) {
-        expect(find.textContaining('Android'), findsNothing);
-        expect(find.textContaining('Google'), findsNothing);
-      }
-    },
-    variant: const TargetPlatformVariant({
-      TargetPlatform.iOS,
-      TargetPlatform.android,
-    }),
-  );
-
   testWidgets('without neededBytes the top line is plain', (tester) async {
     await _open(tester, _Billing());
     expect(find.textContaining('Your files are'), findsNothing);
@@ -253,7 +228,6 @@ void main() {
     expect(find.text('Try again'), findsOneWidget);
     expect(find.text('Restore purchases'), findsOneWidget);
     expect(find.text('Privacy'), findsOneWidget);
-    expect(find.textContaining('computers or the web'), findsOneWidget);
 
     await tester.tap(find.text('Send anyway'));
     await tester.pumpAndSettle();

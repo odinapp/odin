@@ -79,7 +79,7 @@ class _ProPageState extends State<ProPage> {
     return LookPage(
       leading: IconTile.back(onPressed: () => Navigator.of(context).pop()),
       children: [
-        const Center(child: CrownedParcel(size: 98)),
+        const Center(child: CrownedParcel(size: 116)),
         const SizedBox(height: 18),
         BigTitle(tier.isPaid ? 'You’re Pro' : 'Odin Pro', size: 42),
         const SizedBox(height: 7),
@@ -88,8 +88,6 @@ class _ProPageState extends State<ProPage> {
           '${SharingPolicy.expiryLabel(tier.expiryDays.last)}.',
           strong: '$plan.',
         ),
-        const SizedBox(height: 4),
-        const ProReach(),
         const SizedBox(height: 24),
         const Padding(
           padding: EdgeInsets.only(left: 6, bottom: 8),

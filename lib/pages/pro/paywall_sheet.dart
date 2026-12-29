@@ -252,8 +252,6 @@ class _PaywallSheetState extends State<PaywallSheet> {
           Body(_reason, color: Colors.white),
           const SizedBox(height: 20),
           const _FreeAndPro(),
-          const SizedBox(height: 10),
-          const ProReach(),
           const SizedBox(height: 20),
           const Spacer(),
           BigButton('Try again', onPressed: _busy ? null : _load),
@@ -303,8 +301,6 @@ class _PaywallSheetState extends State<PaywallSheet> {
         Body(_reason),
         const SizedBox(height: 14),
         const _FreeAndPro(),
-        const SizedBox(height: 10),
-        const ProReach(),
         const SizedBox(height: 20),
         if (plans == null)
           const Padding(
@@ -407,20 +403,6 @@ class _FreeAndPro extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Where Pro works and where it doesn't, said before anyone pays.
-class ProReach extends StatelessWidget {
-  const ProReach({super.key});
-
-  @override
-  Widget build(BuildContext context) => Body(
-    // App Review rejects iOS apps that name other phone platforms.
-    defaultTargetPlatform == TargetPlatform.iOS
-        ? 'Pro is for iPhone and iPad, not computers or the web.'
-        : 'Pro is for Android, not iPhone, computers or the web.',
-    size: 13,
-  );
 }
 
 /// What happens to the user's money, right above the button.
