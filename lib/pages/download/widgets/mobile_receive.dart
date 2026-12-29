@@ -825,7 +825,6 @@ class _DeliveredState extends State<_Delivered> {
   );
   bool _savingPhotos = false;
   bool _photosSaved = false;
-  bool _picking = false;
 
   @override
   void initState() {
@@ -963,15 +962,7 @@ class _DeliveredState extends State<_Delivered> {
         BigButton(
           'Send something back',
           kind: ButtonKind.soft,
-          busy: _picking,
-          onPressed: _picking
-              ? null
-              : () => sendSomethingBack(
-                  context,
-                  onBusy: (busy) {
-                    if (mounted) setState(() => _picking = busy);
-                  },
-                ),
+          onPressed: () => sendSomethingBack(context),
         ),
         if (widget.canReport)
           BigButton(

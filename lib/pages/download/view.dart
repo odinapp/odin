@@ -304,11 +304,8 @@ Future<void> shareDownload(
 }
 
 /// "Send something back": the picker from Home, then the send page.
-Future<void> sendSomethingBack(
-  BuildContext context, {
-  ValueChanged<bool>? onBusy,
-}) async {
-  final pick = await pickFilesToSend(context, onBusy: onBusy);
+Future<void> sendSomethingBack(BuildContext context) async {
+  final pick = await pickFilesToSend(context);
   if (pick == null || !context.mounted) return;
   if (pick.errorMessage case final message?) {
     return showOdinHomeSnackBar(context, message);
