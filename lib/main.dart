@@ -11,7 +11,8 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/theme.dart';
 import 'package:odin/design/design.dart';
 import 'package:odin/design/stickers.dart';
-import 'package:odin/pages/upload/view.dart' show addToReadySend;
+import 'package:odin/pages/upload/view.dart'
+    show addToReadySend, isSendingNearby;
 import 'package:odin/pages/update/update_required_page.dart';
 import 'package:odin/providers/booter_notifier.dart';
 import 'package:odin/providers/odin_notifier.dart';
@@ -177,7 +178,8 @@ class _MyAppState extends State<MyApp> {
       openUpload: (files) {
         openSharedUpload(
           files: files,
-          hasForegroundTransfer: locator<OdinNotifier>().hasForegroundTransfer,
+          hasForegroundTransfer:
+              isSendingNearby || locator<OdinNotifier>().hasForegroundTransfer,
           isOnUploadRoute: router.current.name == UploadRoute.name,
           pushUpload: (f) => router.push(sharedUploadRoute(f)),
           replaceUpload: (f) => router.replace(sharedUploadRoute(f)),
