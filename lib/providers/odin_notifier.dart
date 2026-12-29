@@ -1806,6 +1806,7 @@ class OdinNotifier with ChangeNotifier {
       if (cancel != _cancelToken || cancel.isCancelled) return;
 
       final Uri? phone = await nearby?.call();
+      if (cancel != _cancelToken || cancel.isCancelled) return;
       final core.OdinRepository repo;
       core.OdinFailure? unreachable;
       if (phone == null) {

@@ -28,6 +28,7 @@ class _NearbySendState extends State<NearbySend> {
   String _name = 'iPhone';
   String? _error;
   bool _denied = false;
+  bool _listenerFailed = false;
 
   @override
   void initState() {
@@ -35,8 +36,15 @@ class _NearbySendState extends State<NearbySend> {
     _host
       ..onDenied = (() => setState(() => _denied = true))
       ..onFailed = (() {
-        // A running transfer has its own connections.
-        if (_sender?.phase == core.NearbyPhase.waiting) _fail('listener');
+        _listenerFailed = true;
+        final phase = _sender?.phase;
+        // A running transfer has its own connections; waiting and confirming
+        // still need the listener so the receiver can connect.
+        if (phase == core.NearbyPhase.waiting ||
+            phase == core.NearbyPhase.confirming) {
+          _sender?.decline();
+          _fail('listener');
+        }
       })
       ..onAdvertised = ((name) => setState(() => _name = name));
     // iOS closes the sockets of an app it stopped.
@@ -62,7 +70,24 @@ class _NearbySendState extends State<NearbySend> {
         cancelToken: _cancel,
       );
       if (!mounted) return unawaited(sender.close());
-      sender.onChanged = () => setState(() => _rate.add(sender.done));
+      sender.onChanged = () {
+        if (!mounted) return;
+        if (sender.phase == core.NearbyPhase.waiting && _listenerFailed) {
+          _fail('listener');
+          return;
+        }
+        if (sender.phase == core.NearbyPhase.done ||
+            sender.phase == core.NearbyPhase.failed) {
+          _host.stop();
+        }
+        setState(() {
+          if (sender.phase == core.NearbyPhase.waiting) {
+            _rate = core.TransferRate();
+          } else {
+            _rate.add(sender.done);
+          }
+        });
+      };
       setState(() => _sender = sender);
       await _offer();
     } on Object catch (e) {
@@ -78,7 +103,11 @@ class _NearbySendState extends State<NearbySend> {
     try {
       final port = await sender.listen();
       if (!mounted) return;
-      setState(() => _denied = false);
+      _listenerFailed = false;
+      setState(() {
+        _denied = false;
+        _error = null;
+      });
       await _host.advertise(sender.name, port);
     } on Object catch (e) {
       _fail(e);
@@ -86,6 +115,7 @@ class _NearbySendState extends State<NearbySend> {
   }
 
   void _fail(Object e) {
+    _host.stop();
     if (!mounted) return;
     setState(
       () => _error = switch (e) {
@@ -101,6 +131,7 @@ class _NearbySendState extends State<NearbySend> {
 
   void _again() {
     unawaited(_sender?.close());
+    _listenerFailed = false;
     setState(() {
       _sender = null;
       _error = null;
@@ -119,7 +150,9 @@ class _NearbySendState extends State<NearbySend> {
       yes: 'Stop',
       no: 'Keep sending',
     );
-    if (sure && mounted) widget.onBack();
+    if (sure && mounted && _sender?.phase == core.NearbyPhase.sending) {
+      widget.onBack();
+    }
   }
 
   @override

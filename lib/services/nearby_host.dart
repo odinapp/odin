@@ -12,6 +12,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 /// [advertise] and [browse] end what ran before.
 class NearbyHost {
   NearbyHost() {
+    _owner = this;
     _channel.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'found':
@@ -38,6 +39,9 @@ class NearbyHost {
 
   static const _channel = MethodChannel('com.odin.odin/nearby');
   static final _unprintable = RegExp(r'\p{C}', unicode: true);
+  static NearbyHost? _owner;
+
+  bool _disposed = false;
 
   /// The phones offering files right now.
   ValueChanged<List<String>>? onFound;
@@ -79,12 +83,36 @@ class NearbyHost {
   /// Where the phone called [name] answers.
   Future<Uri> connect(String name) async {
     final port = await _channel.invokeMethod<int>('connect', {'name': name});
+    if (port == null || port <= 0) {
+      throw PlatformException(code: 'listen', message: 'No port returned');
+    }
     return Uri.parse('http://127.0.0.1:$port/');
+  }
+
+  /// Stops advertising or browsing without clearing callbacks, so the same
+  /// screen can start again.
+  void stop() {
+    if (_disposed || !identical(_owner, this)) return;
+    _keepAwake(false);
+    unawaited(_channel.invokeMethod<void>('stop').catchError((Object _) {}));
+  }
+
+  /// Stops delivering callbacks to a closing screen while a final cancel
+  /// request still uses the tunnel; follow with [dispose].
+  void detach() {
+    onFound = onAdvertised = null;
+    onDenied = onFailed = null;
+    if (identical(_owner, this)) _channel.setMethodCallHandler(null);
   }
 
   void dispose() {
     onFound = onAdvertised = null;
     onDenied = onFailed = null;
+    if (_disposed) return;
+    _disposed = true;
+    if (!identical(_owner, this)) return;
+    _owner = null;
+    _channel.setMethodCallHandler(null);
     _keepAwake(false);
     unawaited(_channel.invokeMethod<void>('stop').catchError((Object _) {}));
   }

@@ -10,6 +10,7 @@ import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/transfer_tracker.dart';
+import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 
@@ -261,5 +262,385 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     }
     debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets(
+    'cancelling on the words screen tells the sender before closing the tunnel',
+    (tester) async {
+      final previousOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = previousOverrides);
+
+      final file = File('${tmp.path}/a.bin')..writeAsBytesSync([1, 2, 3]);
+      final (sender, senderPort) = (await tester.runAsync(() async {
+        final s = await core.NearbySender.prepare([
+          file.path,
+        ], name: 'iPhone 17 Pro');
+        return (s, await s.listen());
+      }))!;
+      addTearDown(() => tester.runAsync(sender.close));
+
+      // A loopback proxy that drops immediately on browse/stop, like Swift's
+      // NearbyHost.closeListener().
+      ServerSocket? proxy;
+      final sockets = <Socket>[];
+      void closeTunnel() {
+        final p = proxy;
+        proxy = null;
+        unawaited(p?.close());
+        for (final s in List.of(sockets)) {
+          s.destroy();
+        }
+        sockets.clear();
+      }
+
+      addTearDown(closeTunnel);
+      Future<int> openTunnel() async {
+        closeTunnel();
+        final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        proxy = server;
+        server.listen((client) async {
+          sockets.add(client);
+          try {
+            final target = await Socket.connect('127.0.0.1', senderPort);
+            sockets.add(target);
+            client.listen(
+              target.add,
+              onDone: target.close,
+              onError: (_) => target.destroy(),
+            );
+            target.listen(
+              client.add,
+              onDone: client.close,
+              onError: (_) => client.destroy(),
+            );
+          } on Object {
+            client.destroy();
+          }
+        });
+        return server.port;
+      }
+
+      final calls = <String>[];
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        calls.add(call.method);
+        switch (call.method) {
+          case 'connect':
+            return openTunnel();
+          case 'browse':
+          case 'stop':
+            closeTunnel();
+            return null;
+          default:
+            return null;
+        }
+      });
+
+      Future<void> waitFor(bool Function() check) async {
+        for (var i = 0; !check(); i++) {
+          if (i > 200) fail('timed out in ${sender.phase}');
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump();
+        }
+      }
+
+      await show(tester, NearbyReceive(onBack: () {}));
+      await native('found', ['iPhone 17 Pro']);
+      await tester.pump();
+
+      // Cancel button on the words screen.
+      await tester.tap(find.text('iPhone 17 Pro'));
+      await waitFor(() => sender.phase == core.NearbyPhase.confirming);
+      await tester.pump();
+      expect(find.text('same words there?'), findsOneWidget);
+
+      await tester.tap(find.text('Cancel'));
+      await waitFor(() => sender.phase == core.NearbyPhase.waiting);
+      await waitFor(() => calls.last == 'browse');
+
+      // Disposing the screen while on the words screen.
+      await tester.tap(find.text('iPhone 17 Pro'));
+      await waitFor(() => sender.phase == core.NearbyPhase.confirming);
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      await waitFor(() => sender.phase == core.NearbyPhase.waiting);
+      await waitFor(() => calls.last == 'stop');
+    },
+  );
+
+  testWidgets(
+    'cancelling a nearby download uses nearby copy and shows Download stopped at 0%',
+    (tester) async {
+      messenger.setMockMethodCallHandler(_channel, (call) async => null);
+      await show(tester, NearbyReceive(onBack: () {}));
+      await native('found', ['iPhone 17 Pro']);
+      await tester.pump();
+
+      // Pick a phone that never answers connect, then start a nearby download.
+      final way = Completer<Uri>();
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        if (call.method == 'connect') return Completer<int>().future;
+        return null;
+      });
+      await tester.tap(find.text('iPhone 17 Pro'));
+      await tester.pump();
+      unawaited(
+        notifier.downloadNearby(core.ShareCode.random(), () => way.future),
+      );
+      await tester.pump();
+
+      // Tap Cancel -> confirm sheet must not mention a link.
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('link'), findsNothing);
+      await tester.tap(find.text('Stop'));
+      way.completeError(PlatformException(code: 'cancelled'));
+      await tester.pumpAndSettle();
+      expect(find.text('download stopped'), findsOneWidget);
+      expect(find.textContaining('You stopped it'), findsOneWidget);
+
+      // If the download finishes while the Back confirm sheet is open,
+      // tapping Stop must keep the Delivered screen instead of resetting it.
+      final way2 = Completer<Uri>();
+      unawaited(
+        notifier.downloadNearby(core.ShareCode.random(), () => way2.future),
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pumpAndSettle();
+      // Finish the download while the sheet is open.
+      final saved = File('${tmp.path}/done.txt')..writeAsStringSync('ok');
+      notifier
+        ..downloadResult = core.DownloadResult(
+          path: saved.path,
+          extracted: false,
+          info: core.FileInfo(
+            name: 'done.txt',
+            size: 2,
+            ctSize: core.ctLen(2),
+            zipped: false,
+            fileCount: 1,
+            files: const [core.FileEntry(path: 'done.txt', size: 2)],
+            expiresAt: DateTime.now().add(const Duration(days: 1)),
+          ),
+        )
+        ..apiStatus = ApiStatus.init;
+      await tester.pump();
+      await tester.tap(find.text('Stop'));
+      await tester.pumpAndSettle();
+      expect(find.text('delivered!'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+      way2.completeError(PlatformException(code: 'done'));
+      await tester.pump();
+    },
+  );
+
+  testWidgets('NearbyReceive clears a browser error after restart', (
+    tester,
+  ) async {
+    messenger.setMockMethodCallHandler(_channel, (_) async => null);
+    await show(tester, NearbyReceive(onBack: () {}));
+    await native('failed', 'gone');
+    await tester.pump();
+    expect(find.textContaining('Something went wrong'), findsOneWidget);
+
+    for (final state in const [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await tester.pump();
+    expect(find.textContaining('Something went wrong'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'NearbySend fails on listener error during confirming, recovers on restart, and stops advertising on done',
+    (tester) async {
+      final previousOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = previousOverrides);
+
+      final file = File('${tmp.path}/a.bin')..writeAsBytesSync([1, 2, 3, 4]);
+      final calls = <String>[];
+      int? port;
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'advertise') {
+          port = (call.arguments as Map)['port'] as int;
+        }
+        return null;
+      });
+
+      await show(
+        tester,
+        NearbySend(files: [file], onBack: () {}, onDone: () {}),
+      );
+      for (var i = 0; port == null; i++) {
+        if (i > 200) fail('never advertised');
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+
+      // Listener fails during waiting, then recovers on app restart.
+      await native('failed', 'gone');
+      await tester.pump();
+      expect(find.text('that didn’t work'), findsOneWidget);
+      port = null;
+      for (final state in const [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      for (var i = 0; port == null; i++) {
+        if (i > 200) fail('never re-advertised after restart');
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(find.text('waiting for the other iphone'), findsOneWidget);
+
+      Future<T> drive<T>(Future<T> future) async {
+        T? value;
+        Object? error;
+        StackTrace? stack;
+        var done = false;
+        unawaited(
+          future.then(
+            (v) {
+              value = v;
+              done = true;
+            },
+            onError: (Object e, StackTrace s) {
+              error = e;
+              stack = s;
+              done = true;
+            },
+          ),
+        );
+        for (var i = 0; !done; i++) {
+          if (i > 200) fail('timed out driving future');
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump();
+        }
+        if (error != null) Error.throwWithStackTrace(error!, stack!);
+        return value as T;
+      }
+
+      // Listener fails during confirming -> shows error and declines pairing.
+      final pairing = await drive(
+        core.NearbyPairing.start(
+          Uri.parse('http://127.0.0.1:$port/'),
+          name: 'iPhone Air',
+        ),
+      );
+      for (var i = 0; find.text('same words there?').evaluate().isEmpty; i++) {
+        if (i > 200) fail('never reached confirming');
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      await native('failed', 'gone');
+      await tester.pump();
+      expect(find.text('that didn’t work'), findsOneWidget);
+      await expectLater(
+        drive(pairing.code),
+        throwsA(isA<core.NearbyException>()),
+      );
+
+      // Tap Try again, pair, finish transfer -> stops advertising on done.
+      port = null;
+      await tester.tap(find.text('Try again'));
+      await tester.pump();
+      for (var i = 0; port == null; i++) {
+        if (i > 200) fail('never re-advertised');
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      final base = Uri.parse('http://127.0.0.1:$port/');
+      final second = await drive(
+        core.NearbyPairing.start(base, name: 'iPhone Air'),
+      );
+      for (var i = 0; find.text('same words there?').evaluate().isEmpty; i++) {
+        if (i > 200) fail('never reached confirming (2)');
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      await tester.tap(find.text('They match, send'));
+      await tester.pump();
+      final code = await drive(second.code);
+      calls.clear();
+      await drive(core.NearbyPairing.finished(base, code));
+      await tester.pump();
+      expect(find.text('delivered!'), findsOneWidget);
+      expect(calls, contains('stop'));
+
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('addToReadySend returns false while NearbySend is open', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(780, 1688);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    messenger.setMockMethodCallHandler(_channel, (_) async => null);
+
+    final a = File('${tmp.path}/a.txt')..writeAsStringSync('hello');
+    final b = File('${tmp.path}/b.txt')..writeAsStringSync('world');
+    await show(tester, UploadPage(uploadFiles: [a]));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Send to a nearby iPhone'));
+    await tester.pump();
+    expect(addToReadySend([b]), isFalse);
+    await tester.pumpWidget(const SizedBox());
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  test('leaving nearby while connecting skips creating a repository', () async {
+    var created = 0;
+    final n = OdinNotifier(
+      repositoryFactory: (config) {
+        created++;
+        return core.OdinRepositoryImpl(config: config);
+      },
+      saveDirProvider: () async => '${tmp.path}/out',
+      transferHost: _NoHost(),
+      keepScreenOn: (_) async {},
+      appVersion: () => '1.0.0',
+    );
+    addTearDown(n.dispose);
+    final way = Completer<Uri>();
+    unawaited(n.downloadNearby(core.ShareCode.random(), () => way.future));
+    await Future<void>.delayed(Duration.zero);
+    n.leaveNearby();
+    way.complete(Uri.parse('http://127.0.0.1:1/'));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(created, 0);
   });
 }

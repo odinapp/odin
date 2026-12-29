@@ -443,9 +443,15 @@ ParcelKind _kind(core.FileInfo info) =>
     info.fileCount == 1 ? ParcelKind.of(_title(info)) : ParcelKind.many;
 
 class _MobileDownloading extends StatelessWidget {
-  const _MobileDownloading({required this.onBack, this.trailing, this.warning});
+  const _MobileDownloading({
+    required this.onBack,
+    this.onCancel,
+    this.trailing,
+    this.warning,
+  });
 
   final VoidCallback onBack;
+  final VoidCallback? onCancel;
   final Widget? trailing;
   final String? warning;
 
@@ -472,7 +478,9 @@ class _MobileDownloading extends StatelessWidget {
       warning: warning,
       trailing: trailing,
       onBack: onBack,
-      onCancel: saving ? null : () => stopDownloadAfterConfirm(context, n),
+      onCancel: saving
+          ? null
+          : onCancel ?? () => stopDownloadAfterConfirm(context, n),
     );
   }
 }

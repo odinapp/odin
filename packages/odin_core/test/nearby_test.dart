@@ -331,6 +331,11 @@ void main() {
     var got = 0;
     var paused = false;
     final ended = Completer<void>();
+    void finish([Object? _]) {
+      if (!ended.isCompleted) ended.complete();
+    }
+
+    addTearDown(socket.destroy);
     late final StreamSubscription<Uint8List> reading;
     reading = socket.listen(
       (piece) {
@@ -339,8 +344,8 @@ void main() {
         paused = true;
         reading.pause();
       },
-      onDone: ended.complete,
-      onError: (Object _) => ended.complete(),
+      onDone: finish,
+      onError: finish,
     );
     socket.write(
       'GET /api/v3/files/${code.id}/payload HTTP/1.1\r\n'
@@ -356,5 +361,176 @@ void main() {
     socket.destroy();
     expect(got, lessThan(sender.total));
     expect(sender.phase, NearbyPhase.failed);
+  });
+
+  test('a payload or done request cancels the silence timer', () async {
+    await offer([write('a.bin', 100)]);
+    sender.answerWait = const Duration(milliseconds: 50);
+    final code = await pair();
+    expect((await payload(code)).$1, 200);
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(sender.phase, NearbyPhase.sending);
+
+    await sender.close();
+    await offer([write('b.bin', 100)]);
+    sender.answerWait = const Duration(milliseconds: 50);
+    final second = await pair();
+    await NearbyPairing.finished(base, second);
+    expect(sender.phase, NearbyPhase.done);
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(sender.phase, NearbyPhase.done);
+  });
+
+  test('done and info are rejected once the sender has failed', () async {
+    final file = write('a.bin', 100);
+    await offer([file]);
+    final code = await pair();
+    file.writeAsBytesSync(List.filled(101, 1));
+    expect((await payload(code)).$1, 410);
+    expect(sender.phase, NearbyPhase.failed);
+
+    await NearbyPairing.finished(base, code);
+    expect(sender.phase, NearbyPhase.failed);
+
+    final http = HttpClient();
+    addTearDown(() => http.close(force: true));
+    final req = await http.getUrl(base.resolve('/api/v3/files/${code.id}'));
+    final res = await req.close();
+    await res.drain<void>();
+    expect(res.statusCode, 410);
+  });
+
+  test('truncating the file mid-stream marks the sender as failed', () async {
+    const size = 48 << 20;
+    final file = File(p.join(tmp.path, 'a.bin'))
+      ..writeAsBytesSync(Uint8List(size));
+    await offer([file]);
+    final code = await pair();
+    final socket = await Socket.connect('127.0.0.1', base.port);
+    addTearDown(socket.destroy);
+    var got = 0;
+    var paused = false;
+    final ended = Completer<void>();
+    void finish([Object? _]) {
+      if (!ended.isCompleted) ended.complete();
+    }
+
+    late final StreamSubscription<Uint8List> reading;
+    reading = socket.listen(
+      (piece) {
+        got += piece.length;
+        if (paused || got < 2 << 20) return;
+        paused = true;
+        reading.pause();
+      },
+      onDone: finish,
+      onError: finish,
+    );
+    socket.write(
+      'GET /api/v3/files/${code.id}/payload HTTP/1.1\r\n'
+      'host: odin\r\nconnection: close\r\n\r\n',
+    );
+    await socket.flush();
+    await until(() => paused && sender.done > 0);
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    file.writeAsBytesSync(Uint8List(1024));
+    reading.resume();
+    await ended.future;
+    expect(sender.phase, NearbyPhase.failed);
+    expect(sender.failure?.reason, OdinFailureReason.sourceChanged);
+  });
+
+  test('a cancel before reveal never asks the user', () async {
+    await offer([write('a.bin', 100)]);
+    final phases = <NearbyPhase>[];
+    sender.onChanged = () => phases.add(sender.phase);
+
+    final key = (await (await X25519().newKeyPair()).extractPublicKey()).bytes;
+    final nonce = List.filled(16, 3);
+    const name = 'iPhone Air';
+    final commit = await Sha256().hash([
+      ...ascii.encode('odin/nearby/v1'),
+      ...key,
+      ...nonce,
+      ...utf8.encode(name),
+    ]);
+    final (status, hello) = await post('/nearby/v1/hello', {
+      'commit': base64.encode(commit.bytes),
+    });
+    expect(status, 200);
+    expect(
+      (await post('/nearby/v1/cancel', {'session': hello['session']})).$1,
+      200,
+    );
+    final (refused, _) = await post('/nearby/v1/reveal', {
+      'session': hello['session'],
+      'key': base64.encode(key),
+      'nonce': base64.encode(nonce),
+      'name': name,
+    });
+    expect(refused, 403);
+    expect(phases, isNot(contains(NearbyPhase.confirming)));
+    expect(sender.phase, NearbyPhase.waiting);
+  });
+
+  test('a concurrent hello does not strand a confirming session', () async {
+    await offer([write('a.bin', 100)]);
+    final key = (await (await X25519().newKeyPair()).extractPublicKey()).bytes;
+    final nonce = List.filled(16, 5);
+    const name = 'iPhone Air';
+    final commit = await Sha256().hash([
+      ...ascii.encode('odin/nearby/v1'),
+      ...key,
+      ...nonce,
+      ...utf8.encode(name),
+    ]);
+
+    Future<String> rawPost(Socket s, String path, Object body) async {
+      final bytes = utf8.encode(jsonEncode(body));
+      s.write(
+        'POST $path HTTP/1.1\r\n'
+        'host: odin\r\n'
+        'content-length: ${bytes.length}\r\n'
+        'connection: close\r\n\r\n',
+      );
+      s.add(bytes);
+      await s.flush();
+      return utf8.decodeStream(s);
+    }
+
+    var confirmed = false;
+    for (var attempt = 0; attempt < 6 && !confirmed; attempt++) {
+      final (status, hello) = await post('/nearby/v1/hello', {
+        'commit': base64.encode(commit.bytes),
+      });
+      expect(status, 200);
+      final revealSock = await Socket.connect('127.0.0.1', base.port);
+      final helloSock = await Socket.connect('127.0.0.1', base.port);
+      addTearDown(revealSock.destroy);
+      addTearDown(helloSock.destroy);
+      final revealRes = rawPost(revealSock, '/nearby/v1/reveal', {
+        'session': hello['session'],
+        'key': base64.encode(key),
+        'nonce': base64.encode(nonce),
+        'name': name,
+      });
+      // Send hello right behind reveal so it can enter _Identity.create while
+      // reveal is finishing _Secrets.derive.
+      final helloRes = rawPost(helloSock, '/nearby/v1/hello', {
+        'commit': base64.encode(List.filled(32, attempt)),
+      });
+      final helloText = await helloRes;
+      if (sender.phase == NearbyPhase.confirming) {
+        confirmed = true;
+        sender.accept();
+        final revealText = await revealRes.timeout(const Duration(seconds: 2));
+        expect(revealText, startsWith('HTTP/1.1 200'));
+        expect(sender.phase, NearbyPhase.sending);
+        expect(helloText, startsWith('HTTP/1.1 409'));
+      } else {
+        // Hello won the race before reveal entered confirming: reveal gets 409.
+        expect(await revealRes, startsWith('HTTP/1.1 409'));
+      }
+    }
   });
 }

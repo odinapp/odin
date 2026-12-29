@@ -66,21 +66,27 @@ final class NearbyHost {
       let listener = try? NWListener(using: Self.tcp(peerToPeer: true))
     else { return result(FlutterError(code: "listen", message: nil, details: nil)) }
     listener.service = NWListener.Service(name: name, type: Self.service)
-    listener.newConnectionHandler = { [weak self] remote in
+    listener.newConnectionHandler = { [weak self, weak listener] remote in
+      guard let self, let listener, self.listener === listener else {
+        remote.cancel()
+        return
+      }
       let dart = NWConnection(host: "127.0.0.1", port: local, using: Self.tcp(peerToPeer: false))
-      self?.join(remote, dart)
+      self.join(remote, dart)
     }
-    listener.stateUpdateHandler = { [weak self] state in
+    listener.stateUpdateHandler = { [weak self, weak listener] state in
+      guard let self, let listener, self.listener === listener else { return }
       switch state {
-      case .waiting(let error): self?.report(error, as: "waiting")
-      case .failed(let error): self?.report(error, as: "failed")
+      case .waiting(let error): self.report(error, as: "waiting")
+      case .failed(let error): self.report(error, as: "failed")
       default: break
       }
     }
     // iOS adds " (2)" when the name is taken nearby: show what others see.
-    listener.serviceRegistrationUpdateHandler = { [weak self] change in
+    listener.serviceRegistrationUpdateHandler = { [weak self, weak listener] change in
+      guard let self, let listener, self.listener === listener else { return }
       if case .add(.service(let shown, _, _, _)) = change {
-        self?.channel.invokeMethod("advertised", arguments: shown)
+        self.channel.invokeMethod("advertised", arguments: shown)
       }
     }
     self.listener = listener
@@ -94,17 +100,19 @@ final class NearbyHost {
     stop()
     let browser = NWBrowser(
       for: .bonjour(type: Self.service, domain: nil), using: Self.tcp(peerToPeer: true))
-    browser.browseResultsChangedHandler = { [weak self] results, _ in
+    browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+      guard let self, let browser, self.browser === browser else { return }
       let names = results.compactMap { found -> String? in
         if case .service(let name, _, _, _) = found.endpoint { return name }
         return nil
       }
-      self?.channel.invokeMethod("found", arguments: Array(Set(names)).sorted())
+      self.channel.invokeMethod("found", arguments: Array(Set(names)).sorted())
     }
-    browser.stateUpdateHandler = { [weak self] state in
+    browser.stateUpdateHandler = { [weak self, weak browser] state in
+      guard let self, let browser, self.browser === browser else { return }
       switch state {
-      case .waiting(let error): self?.report(error, as: "waiting")
-      case .failed(let error): self?.report(error, as: "failed")
+      case .waiting(let error): self.report(error, as: "waiting")
+      case .failed(let error): self.report(error, as: "failed")
       default: break
       }
     }
@@ -122,14 +130,22 @@ final class NearbyHost {
     }
     let phone = NWEndpoint.service(
       name: name, type: Self.service, domain: "local", interface: nil)
-    listener.newConnectionHandler = { [weak self] dart in
-      self?.join(dart, NWConnection(to: phone, using: Self.tcp(peerToPeer: true)))
+    listener.newConnectionHandler = { [weak self, weak listener] dart in
+      guard let self, let listener, self.listener === listener else {
+        dart.cancel()
+        return
+      }
+      self.join(dart, NWConnection(to: phone, using: Self.tcp(peerToPeer: true)))
     }
     var answer: FlutterResult? = result
     listener.stateUpdateHandler = { [weak listener] state in
       switch state {
       case .ready:
-        answer?(listener?.port.map { Int($0.rawValue) })
+        if let port = listener?.port {
+          answer?(Int(port.rawValue))
+        } else {
+          answer?(FlutterError(code: "listen", message: nil, details: nil))
+        }
         answer = nil
       case .failed, .cancelled:
         answer?(FlutterError(code: "listen", message: nil, details: nil))
@@ -162,7 +178,9 @@ final class NearbyHost {
   private func closeListener() {
     listener?.cancel()
     listener = nil
-    pipes.values.forEach { $0.close() }
+    let active = Array(pipes.values)
+    pipes.removeAll()
+    active.forEach { $0.close() }
   }
 
   private func stop() {
@@ -177,7 +195,7 @@ private final class Pipe {
   private let a: NWConnection
   private let b: NWConnection
   private var open = 2
-  private var ready = 0
+  private var ready = Set<ObjectIdentifier>()
   private var onClose: (() -> Void)?
 
   init(_ a: NWConnection, _ b: NWConnection) {
@@ -188,9 +206,10 @@ private final class Pipe {
   func start(onClose: @escaping () -> Void) {
     self.onClose = onClose
     for connection in [a, b] {
+      let id = ObjectIdentifier(connection)
       connection.stateUpdateHandler = { [weak self] state in
         switch state {
-        case .ready: self?.ready += 1
+        case .ready: self?.ready.insert(id)
         case .failed: self?.close()
         default: break
         }
@@ -199,7 +218,7 @@ private final class Pipe {
     }
     // A phone that is gone keeps a connection "waiting" forever.
     DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-      if let self, self.ready < 2 { self.close() }
+      if let self, self.ready.count < 2 { self.close() }
     }
     pump(from: a, to: b)
     pump(from: b, to: a)
@@ -223,7 +242,7 @@ private final class Pipe {
       to.send(
         content: data, contentContext: last ? .finalMessage : .defaultMessage, isComplete: true,
         completion: .contentProcessed { [weak self] error in
-          guard let self else { return }
+          guard let self, self.onClose != nil else { return }
           if error != nil { return self.close() }
           guard last else { return self.pump(from: from, to: to) }
           self.open -= 1

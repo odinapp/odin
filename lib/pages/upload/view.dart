@@ -188,7 +188,7 @@ _UploadPageState? _readyPage;
 /// when there is none, or its upload already started.
 bool addToReadySend(List<File> files) {
   final page = _readyPage;
-  if (page == null || page._started) return false;
+  if (page == null || page._started || page._nearby) return false;
   unawaited(page._addFiles(files));
   return true;
 }

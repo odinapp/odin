@@ -51,15 +51,24 @@ class _NearbyReceiveState extends State<NearbyReceive> {
   @override
   void dispose() {
     _lifecycle.dispose();
-    unawaited(_pairing?.cancel());
-    _host.dispose();
+    final pairing = _pairing;
+    _pairing = null;
+    if (pairing == null) {
+      _host.dispose();
+    } else {
+      _host.detach();
+      unawaited(pairing.cancel().whenComplete(_host.dispose));
+    }
     // After this frame: it tells the widgets that listen.
     scheduleMicrotask(_notifier.leaveNearby);
     super.dispose();
   }
 
   Future<void> _browse() async {
-    setState(() => _denied = false);
+    setState(() {
+      _denied = false;
+      _error = null;
+    });
     try {
       await _host.browse();
     } on Object {
@@ -100,18 +109,45 @@ class _NearbyReceiveState extends State<NearbyReceive> {
 
   /// Back to the list of phones.
   void _unpick() {
-    unawaited(_pairing?.cancel());
+    final pairing = _pairing;
     _try = null;
     _notifier.resetDownload();
     setState(() {
       _picked = null;
       _pairing = null;
     });
-    unawaited(_browse());
+    if (pairing == null) {
+      unawaited(_browse());
+    } else {
+      // Keep the tunnel open until the sender hears the cancel.
+      unawaited(
+        pairing.cancel().whenComplete(() {
+          if (mounted && _picked == null) unawaited(_browse());
+        }),
+      );
+    }
+  }
+
+  Future<bool> _confirmStop(OdinNotifier n, {required bool leaving}) async {
+    final sure = await confirmSheet(
+      context,
+      hero: const Sticker(StickerArt.box, 100, angle: -6),
+      heroHeight: 100,
+      title: 'Stop downloading?',
+      body: leaving
+          ? 'You’ll need to pair again to get the rest.'
+          : 'You can tap Try again while the other iPhone stays open.',
+      yes: 'Stop',
+      no: 'Keep downloading',
+      danger: false,
+    );
+    if (!sure || !mounted || n.apiStatus != ApiStatus.loading) return false;
+    n.cancelCurrentRequest();
+    return true;
   }
 
   Future<void> _stop(OdinNotifier n) async {
-    if (await stopDownloadAfterConfirm(context, n) && mounted) _unpick();
+    if (await _confirmStop(n, leaving: true) && mounted) _unpick();
   }
 
   @override
@@ -124,6 +160,7 @@ class _NearbyReceiveState extends State<NearbyReceive> {
     if (n.apiStatus == ApiStatus.loading) {
       return _MobileDownloading(
         onBack: () => _stop(n),
+        onCancel: () => unawaited(_confirmStop(n, leaving: false)),
         warning: 'Keep Odin open on both phones',
       );
     }
@@ -208,6 +245,7 @@ class _NearbyReceiveState extends State<NearbyReceive> {
     final info = n.fileInfo;
     final percent = n.progressPercentage;
     final full = isDiskFull(failure);
+    final cancelled = failure.reason == core.OdinFailureReason.cancelled;
     return OopsPage(
       art: ParcelCard(
         info == null ? ParcelKind.many : _kind(info),
@@ -215,10 +253,14 @@ class _NearbyReceiveState extends State<NearbyReceive> {
         progress: percent > 0 ? n.progress : null,
         off: true,
       ),
-      title: percent > 0 ? 'Paused at $percent%' : 'That didn’t work',
+      title: percent > 0
+          ? 'Paused at $percent%'
+          : cancelled
+          ? 'Download stopped'
+          : 'That didn’t work',
       body: full
           ? downloadFailureMessage(failure, neededBytes: info?.size)
-          : failure.reason == core.OdinFailureReason.cancelled
+          : cancelled
           ? 'You stopped it. Try again to get the rest.'
           : 'Lost the other iPhone. Keep both close with Odin open, then try '
                 'again.',

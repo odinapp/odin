@@ -199,6 +199,7 @@ final class NearbySender {
   }
 
   void _fail(OdinFailure problem) {
+    _silence?.cancel();
     failure = problem;
     _set(NearbyPhase.failed);
   }
@@ -213,7 +214,8 @@ final class NearbySender {
         case ('POST', '$_path/reveal'):
           await _reveal(req);
         case ('POST', '$_path/cancel'):
-          if ((await _readJson(req))['session'] == _session?.id) decline();
+          final body = await _readJson(req);
+          if (_session != null && body['session'] == _session!.id) decline();
         // Nothing about the files leaves before the user said yes, or after
         // they arrived.
         case _
@@ -221,16 +223,31 @@ final class NearbySender {
                 phase == NearbyPhase.done:
           res.statusCode = HttpStatus.notFound;
         case ('GET', final path) when path == file:
-          _silence?.cancel();
-          res.write(_info);
+          if (phase == NearbyPhase.failed) {
+            res.statusCode = HttpStatus.gone;
+          } else {
+            _silence?.cancel();
+            res.write(_info);
+          }
         case ('GET', final path) when path == '$file/payload':
           await _payload(req);
         case ('POST', final path) when path == '$file/done':
-          final proof = _bytes(await _readJson(req), 'proof', 32);
-          if (_same(proof, await _doneProof(_code))) {
-            _set(NearbyPhase.done);
+          if (phase == NearbyPhase.failed) {
+            res.statusCode = HttpStatus.gone;
           } else {
-            res.statusCode = HttpStatus.forbidden;
+            final proof = _bytes(await _readJson(req), 'proof', 32);
+            if (_same(proof, await _doneProof(_code))) {
+              if (_closed || phase != NearbyPhase.sending) {
+                res.statusCode = phase == NearbyPhase.failed
+                    ? HttpStatus.gone
+                    : HttpStatus.notFound;
+              } else {
+                _silence?.cancel();
+                _set(NearbyPhase.done);
+              }
+            } else {
+              res.statusCode = HttpStatus.forbidden;
+            }
           }
         default:
           res.statusCode = HttpStatus.notFound;
@@ -266,7 +283,12 @@ final class NearbySender {
       return;
     }
     // Fresh for every pairing, so an abandoned one teaches nothing.
-    final session = _Session(await _Identity.create(name), commit);
+    final me = await _Identity.create(name);
+    if (phase != NearbyPhase.waiting || _closed) {
+      req.response.statusCode = HttpStatus.conflict;
+      return;
+    }
+    final session = _Session(me, commit);
     _session = session;
     req.response.write(
       jsonEncode({'session': session.id, ...session.me.toJson()}),
@@ -280,6 +302,7 @@ final class NearbySender {
     if (session == null ||
         phase != NearbyPhase.waiting ||
         body['session'] != session.id ||
+        session.decision.isCompleted ||
         !_same(await _commitment(peer), session.commit)) {
       req.response.statusCode = HttpStatus.forbidden;
       return;
@@ -291,9 +314,13 @@ final class NearbySender {
       sender: session.me,
       receiver: peer,
     );
-    // Another request may have got here first.
-    if (phase != NearbyPhase.waiting || !identical(session, _session)) {
-      req.response.statusCode = HttpStatus.conflict;
+    // Another request may have got here first, or the receiver cancelled.
+    if (phase != NearbyPhase.waiting ||
+        !identical(session, _session) ||
+        session.decision.isCompleted) {
+      req.response.statusCode = session.decision.isCompleted
+          ? HttpStatus.forbidden
+          : HttpStatus.conflict;
       return;
     }
     peerName = peer.name;
@@ -311,7 +338,10 @@ final class NearbySender {
     }
     _set(NearbyPhase.sending);
     // Nothing tells this side that the other one hung up before the yes.
-    _silence = Timer(answerWait, _wait);
+    _silence?.cancel();
+    _silence = Timer(answerWait, () {
+      if (!_closed && phase == NearbyPhase.sending) _wait();
+    });
     final box = await AesGcm.with256bits().encrypt(
       utf8.encode(jsonEncode({'id': _code.id, 'secret': _code.secret})),
       secretKey: secrets.key,
@@ -329,6 +359,7 @@ final class NearbySender {
 
   Future<void> _payload(HttpRequest req) async {
     final res = req.response;
+    _silence?.cancel();
     // Sealing other bytes under the same key and nonce would break AES-GCM.
     // Once it has failed it stays failed: some chunks are of the old bytes.
     if (failure ?? await sourceProblem(_job) case final problem?) {
@@ -370,9 +401,11 @@ final class NearbySender {
     );
 
     final zip = _job.virtualZip?.openReader();
-    final raf = zip == null ? await File(_job.sourcePath).open() : null;
+    RandomAccessFile? raf;
     try {
+      if (zip == null) raf = await File(_job.sourcePath).open();
       for (var i = start ~/ chunkCt; i <= end ~/ chunkCt; i++) {
+        if (gone || _closed || phase != NearbyPhase.sending) return;
         final offset = i * chunkPt;
         final length = min(chunkPt, _job.sourceSize - offset);
         final Uint8List plain;
@@ -384,7 +417,7 @@ final class NearbySender {
         }
         if (plain.length != length) throw StateError('source changed');
         final ct = await _pool.sealChunk(_key, plain, i, i == _chunks - 1);
-        if (gone || _closed) return;
+        if (gone || _closed || phase != NearbyPhase.sending) return;
         // The source can change after the check above, and anyone in reach
         // can ask for a chunk again. So a chunk that differs from the one
         // sealed before is never sent, and a request ends short when its
@@ -398,12 +431,20 @@ final class NearbySender {
         if (problem != null) return _fail(problem);
         res.add(ct);
         await res.flush();
-        if (gone || _closed) return;
+        if (gone || _closed || phase != NearbyPhase.sending) return;
         if (!_sent[i]) {
           _sent[i] = true;
           done += ct.length;
           onChanged?.call();
         }
+      }
+    } on FileSystemException {
+      _fail(await sourceProblem(_job) ?? _changed);
+      _status(res, HttpStatus.gone);
+    } on StateError {
+      if (!_closed) {
+        _fail(await sourceProblem(_job) ?? _changed);
+        _status(res, HttpStatus.gone);
       }
     } finally {
       await zip?.close();
