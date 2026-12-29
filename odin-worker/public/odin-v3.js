@@ -50,6 +50,12 @@ export function planRanges(ctSize, plainSize, streams = PARALLEL_STREAMS) {
 
 // ---- Share code ----------------------------------------------------------
 
+/** `text` and `vars` let the receive page say it in another language. An array in `vars` is a choice. */
+function codeError(text, vars = {}) {
+  const message = text.replace(/\{(\w+)\}/g, (_, k) => (Array.isArray(vars[k]) ? vars[k].join(' or ') : vars[k]));
+  return Object.assign(new Error(message), { text, vars });
+}
+
 function normalize(s) {
   // Strip before uppercasing: 'ß' and 'ı' uppercase into ASCII letters, and
   // Dart and JavaScript disagree on which ones do.
@@ -58,12 +64,12 @@ function normalize(s) {
     .toUpperCase()
     .replace(/O/g, '0')
     .replace(/[IL]/g, '1');
-  if (out.includes('U')) throw new Error('Codes never contain the letter U.');
+  if (out.includes('U')) throw codeError('Codes never contain the letter U.');
   return out;
 }
 
 function fromSymbols(id, secret) {
-  if (id.length !== 8 || secret.length !== 20) throw new Error('That link is not valid.');
+  if (id.length !== 8 || secret.length !== 20) throw codeError('That link is not valid.');
   return { id, secret };
 }
 
@@ -87,19 +93,42 @@ function word(token) {
   if (WORD_SET.has(token)) return token;
   const near = WORDS.filter((w) => oneEditApart(w, token));
   if (near.length === 1) return near[0];
-  if (near.length === 0) throw new Error(`"${token}" is not one of the code words.`);
-  throw new Error(`"${token}": did you mean ${near.slice(0, 3).join(' or ')}?`);
+  if (near.length === 0) throw codeError('"{word}" is not one of the code words.', { word: token });
+  throw codeError('"{word}": did you mean {options}?', { word: token, options: near.slice(0, 3) });
+}
+
+// Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not here, so only ASCII letters count.
+const wordTokens = (input) =>
+  input
+    .split(/[^A-Za-z]+/)
+    .filter(Boolean)
+    .map((t) => t.toLowerCase());
+
+/** True when `input` has digits other than the numbers of a list ("1 tiger 2 taco"). */
+const hasCodeDigits = (input) => /[0-9]/.test(input.replace(/\b[0-9]{1,2}\b/g, ''));
+
+/**
+ * The five code words in a row inside `input`. Null when there are none, or when more than one five
+ * fits: some code words ("send", "open") are also everyday words, and a wrong guess would look like
+ * an ended link.
+ */
+export function codeWordsIn(input) {
+  const tokens = wordTokens(input);
+  const found = new Set();
+  for (let i = 0; i + WORD_COUNT <= tokens.length; i++) {
+    const five = tokens.slice(i, i + WORD_COUNT);
+    if (five.every((w) => WORD_SET.has(w))) found.add(five.join('-'));
+  }
+  return found.size === 1 ? [...found][0].split('-') : null;
 }
 
 /** Typed or pasted words to the canonical "a-b-c-d-e". */
 function canonicalWords(input) {
-  // Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not here, so only ASCII letters count.
-  const tokens = input
-    .split(/[^A-Za-z]+/)
-    .filter(Boolean)
-    .map((t) => t.toLowerCase());
-  if (tokens.length === 0) throw new Error('Type the 5 words, or paste the link.');
-  if (tokens.length !== WORD_COUNT) throw new Error(`A code is ${WORD_COUNT} words. This has ${tokens.length}.`);
+  const five = codeWordsIn(input);
+  if (five) return five.join('-');
+  const tokens = wordTokens(input);
+  if (tokens.length === 0) throw codeError('Type the 5 words, or paste the link.');
+  if (tokens.length !== WORD_COUNT) throw codeError('A code is {count} words. This has {found}.', { count: WORD_COUNT, found: tokens.length });
   return tokens.map(word).join('-');
 }
 
@@ -114,26 +143,26 @@ export function parseShareCode(input) {
   if (m) {
     const rest = input.slice(m.index + 3).trim();
     const hash = rest.indexOf('#');
-    if (hash < 0) throw new Error('That link is missing its secret.');
+    if (hash < 0) throw codeError('That link is missing its secret.');
     const id = rest.slice(0, hash).split(/[/?]/)[0];
     // A link pasted from a chat often has more text after it.
     const fragment = rest.slice(hash + 1).split(/\s/)[0];
     if (id === '') return { id: null, secret: canonicalWords(fragment) };
     return fromSymbols(normalize(id), normalize(fragment));
   }
-  // v3 codes almost always have a digit; words never do.
-  if (!/[0-9]/.test(input)) {
+  // v3 codes almost always have a digit; words only have the numbers of a list.
+  if (codeWordsIn(input) || !hasCodeDigits(input)) {
     try {
       return { id: null, secret: canonicalWords(input) };
     } catch (e) {
       // The rare all-letter v3 code: 28 symbols and no U. Five words with a slip each can also be 28
       // letters, so words get the first try.
-      const letters = input.replace(/[^A-Za-z]/g, '');
-      if (letters.length !== 28 || /u/i.test(letters)) throw e;
+      const all = input.replace(/[^0-9A-Za-z]/g, '');
+      if (all.length !== 28 || /u/i.test(all)) throw e;
     }
   }
   const symbols = normalize(input);
-  if (symbols.length !== 28) throw new Error('That code is not complete.');
+  if (symbols.length !== 28) throw codeError('That code is not complete.');
   return fromSymbols(symbols.slice(0, 8), symbols.slice(8));
 }
 
@@ -466,4 +495,212 @@ export function decryptStream(
       if (i !== limit) throw new Error('The download is truncated.');
     },
   });
+}
+
+// ---- Download ------------------------------------------------------------
+
+const MAX_TRIES = 8;
+const MAX_OFFLINE_TRIES = 20;
+const MAX_429_TRIES = 2;
+const MAX_RETRY_AFTER_S = 60;
+const PROGRESS_RESET_BYTES = 64 * 1024;
+const STALL_MS = 60_000;
+
+const cancelled = () => new DOMException('Cancelled', 'AbortError');
+const networkError = () => Object.assign(new Error('network'), { name: 'NetworkError' });
+
+const wait = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const listenOnline = globalThis.navigator?.onLine === false && typeof globalThis.addEventListener === 'function';
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      if (listenOnline) globalThis.removeEventListener('online', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done);
+    if (listenOnline) globalThis.addEventListener('online', done);
+  });
+
+/** The server's short word for what went wrong, or undefined. */
+export async function errorCode(res) {
+  try {
+    const body = await res.json();
+    return typeof body?.error === 'string' ? body.error : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function rangeMatches(res, r, ctSize) {
+  return res.status === 206 && res.headers?.get?.('Content-Range') === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
+}
+
+/**
+ * Fetches a share's ciphertext, or one of its planRanges. When the connection drops, the body asks for the bytes
+ * that are still missing and goes on, so the reader never notices. It gives up after MAX_TRIES in a row without
+ * meaningful progress; tries while offline wait separately and wake on reconnect. Fails with a NetworkError, or
+ * with the server's `status` and `code`. `token` tells a one-download link that this is still the same downloader.
+ * @param {string} id
+ * @param {number} ctSize
+ * @param {{ range?: { byteStart: number, byteEnd: number }, token?: string | null, signal?: AbortSignal, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>, stallMs?: number }} [options]
+ */
+export async function fetchPayload(id, ctSize, { range, token, signal, sleep = wait, stallMs = STALL_MS } = {}) {
+  const streamCtrl = new AbortController();
+  let ctrl = new AbortController(); // The request that is running now.
+  let closed = false;
+  let tries = 0;
+  let offlineTries = 0;
+  let rateLimits = 0;
+  let sinceResume = 0;
+  const onAbort = () => {
+    streamCtrl.abort();
+    ctrl.abort();
+  };
+  const detachSignal = () => signal?.removeEventListener('abort', onAbort);
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
+
+  function alive(promise, running = ctrl) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        running.abort();
+        reject(cancelled());
+      }, stallMs);
+      promise.then(
+        (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      );
+    });
+  }
+
+  async function beforeRetry(error, retryAfter = 0) {
+    if (closed || streamCtrl.signal.aborted) throw cancelled();
+    const offline = !error.status && globalThis.navigator?.onLine === false;
+    if (offline) {
+      if (++offlineTries >= MAX_OFFLINE_TRIES) throw error;
+      const backoff = Math.min(30_000, 1000 * 2 ** Math.min(5, offlineTries - 1)) * (0.5 + Math.random() / 2);
+      await sleep(backoff, streamCtrl.signal);
+    } else {
+      if (retryAfter > MAX_RETRY_AFTER_S || (error.status === 429 && ++rateLimits > MAX_429_TRIES)) throw error;
+      if (++tries >= MAX_TRIES) throw error;
+      const backoff = Math.min(30_000, 1000 * 2 ** (tries - 1)) * (0.5 + Math.random() / 2);
+      const jitter = range && retryAfter > 0 ? Math.floor(Math.random() * 1000) : 0;
+      await sleep(Math.max(retryAfter * 1000 + jitter, backoff), streamCtrl.signal);
+    }
+    if (closed || streamCtrl.signal.aborted) throw cancelled();
+  }
+
+  async function request(r) {
+    if (closed || streamCtrl.signal.aborted) throw cancelled();
+    for (;;) {
+      ctrl = new AbortController();
+      let res;
+      try {
+        res = await alive(
+          fetch(`/api/v3/files/${id}/payload`, {
+            cache: 'no-store',
+            headers: {
+              ...(r && { Range: `bytes=${r.byteStart}-${r.byteEnd}` }),
+              ...(token && { 'X-Odin-Download': token }),
+            },
+            signal: ctrl.signal,
+          }),
+          ctrl,
+        );
+      } catch {
+        await beforeRetry(networkError());
+        continue;
+      }
+      if (res.ok && res.body) return res;
+      const code = await alive(errorCode(res), ctrl).catch(() => undefined);
+      await res.body?.cancel().catch(() => {});
+      const refused = Object.assign(new Error('http'), { status: res.status, ...(code && { code }) });
+      // Someone else has a one-download link: say so now instead of waiting for them.
+      if (code === 'in_use' || (res.status !== 429 && res.status < 500)) throw refused;
+      const ra = Number(res.headers?.get?.('Retry-After'));
+      await beforeRetry(refused, Number.isFinite(ra) && ra > 0 ? ra : 0);
+    }
+  }
+
+  let first;
+  try {
+    first = await request(range);
+  } catch (e) {
+    detachSignal();
+    throw e;
+  }
+  const partial = range !== undefined && rangeMatches(first, range, ctSize);
+  const badInitial = first.status !== 200 && !partial;
+  let at = partial ? range.byteStart : 0;
+  const byteEnd = partial ? range.byteEnd : ctSize - 1;
+  let reader = first.body.getReader();
+  const body = new ReadableStream(
+    {
+      async pull(controller) {
+        if (badInitial) {
+          detachSignal();
+          reader.cancel().catch(() => {});
+          controller.error(networkError());
+          return;
+        }
+        try {
+          for (;;) {
+            const piece = await alive(reader.read(), ctrl).catch(() => null);
+            if (piece?.value?.length) {
+              sinceResume += piece.value.length;
+              if (sinceResume >= PROGRESS_RESET_BYTES) {
+                tries = 0;
+                offlineTries = 0;
+                rateLimits = 0;
+              }
+              at += piece.value.length;
+              return controller.enqueue(piece.value);
+            }
+            if (piece?.done === false) continue;
+            if (at > byteEnd) {
+              detachSignal();
+              return controller.close();
+            }
+            const dropped = piece === null;
+            reader.cancel().catch(() => {});
+            await beforeRetry(networkError());
+            const missing = at === 0 && !partial ? undefined : { byteStart: at, byteEnd };
+            const res = await request(missing);
+            sinceResume = 0;
+            reader = res.body.getReader();
+            const ok = missing ? rangeMatches(res, missing, ctSize) : res.status === 200;
+            if (!ok) {
+              reader.cancel().catch(() => {});
+              if (!dropped) {
+                detachSignal();
+                return controller.close();
+              }
+              throw networkError();
+            }
+          }
+        } catch (e) {
+          detachSignal();
+          if (!closed) controller.error(e);
+        }
+      },
+      cancel() {
+        closed = true;
+        detachSignal();
+        streamCtrl.abort();
+        ctrl.abort();
+        return reader.cancel().catch(() => {});
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { status: first.status, headers: first.headers, body };
 }

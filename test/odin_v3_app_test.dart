@@ -22,6 +22,7 @@ import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/share_intake.dart';
 import 'package:odin/services/environment_service.dart';
+import 'package:odin/services/link_reminders.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
 import 'package:odin/services/odin_storage_impl.dart';
@@ -365,6 +366,7 @@ void main() {
       locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
       locator.registerSingleton<OdinNotifier>(notifier);
       locator.registerSingleton<BillingService>(NoBillingService());
+      locator.registerSingleton<LinkReminders>(LinkReminders());
 
       var booted = false;
       final bootFuture = ConfigBooter.instance.bootUp().then(
@@ -592,6 +594,45 @@ void main() {
         final page = tester.widget<DownloadPage>(find.byType(DownloadPage));
         expect(page.initialCode, _sampleLink);
         expect(fetchedCodes, [core.ShareCode(_id1, _secret1)]);
+      },
+    );
+
+    testWidgets(
+      'cold-start odin-share://open lands on HomePage without opening DownloadPage',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        final (router, notifier, fetchedCodes) = await setUpRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+
+        final provider = _TestRouteInformationProvider(
+          RouteInformation(uri: Uri.parse('odin-share://open')),
+        );
+        addTearDown(provider.dispose);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerDelegate: router.delegate(
+                deepLinkBuilder: shareLinkDeepLink,
+              ),
+              routeInformationParser: router.defaultRouteParser(),
+              routeInformationProvider: provider,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(HomePage), findsOneWidget);
+        expect(find.byType(DownloadPage), findsNothing);
+        expect(fetchedCodes, isEmpty);
       },
     );
   });
@@ -1596,7 +1637,7 @@ void main() {
         extracted: true,
         info: _sampleFileInfo(zipped: true),
       );
-      expect(downloadedFiles(missingExtracted), isEmpty);
+      expect(downloadedFiles(missingExtracted.path, extracted: true), isEmpty);
     });
 
     testWidgets('the upload failure button says Back to home', (tester) async {
@@ -1949,7 +1990,7 @@ void main() {
         final notifier = OdinNotifier(
           repositoryFactory: (_) => _FakeOdinRepository(
             onRunUpload: (job, _, _, _) async => const core.Failure(
-              core.OdinFailure(core.OdinFailureReason.rateLimited),
+              core.OdinFailure(core.OdinFailureReason.dailyLimit),
             ),
           ),
         );
@@ -1976,7 +2017,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(
-          find.textContaining('Too many uploads from this network'),
+          find.textContaining('Everyone on this network shares one free limit'),
           findsOneWidget,
         );
       },
@@ -3356,7 +3397,8 @@ void main() {
           '/data/user/0/com.odin.odin/cache/file_picker',
           '/data/user/0/com.odin.odin/cache/shared',
         ]);
-        expect(android.direct, isEmpty);
+        // Camera captures land right in the cache folder.
+        expect(android.direct, ['/data/user/0/com.odin.odin/cache']);
 
         final ios = await defaultCopyRoots(
           isWeb: false,
@@ -3365,10 +3407,120 @@ void main() {
           temporaryDir: fakeTemp,
           systemTempPath: () => '/private/var/mobile/tmp',
         );
-        expect(ios.recursive, isEmpty);
+        expect(ios.recursive, [
+          '/private/var/mobile/tmp/picked',
+          '/private/var/mobile/tmp/shared',
+        ]);
         expect(ios.direct, ['/private/var/mobile/tmp']);
       },
     );
+
+    test('cached folders are deleted recursively unless an upload still needs '
+        'them or a file inside them', () async {
+      final root = tempDir('odin_picked_');
+      final picked = Directory('${root.path}/picked')..createSync();
+      final free = Directory('${picked.path}/uuid1/Holiday')
+        ..createSync(recursive: true);
+      File('${free.path}/a.jpg').writeAsStringSync('photo');
+      final kept = Directory('${picked.path}/uuid2/Trip')
+        ..createSync(recursive: true);
+      final keptChild = File('${kept.path}/b.jpg')..writeAsStringSync('pic');
+      final keptExact = Directory('${picked.path}/uuid3/Docs')
+        ..createSync(recursive: true);
+      File('${keptExact.path}/c.pdf').writeAsStringSync('pdf');
+      final outside = Directory('${root.path}/UserDocs')..createSync();
+      File('${outside.path}/keep.txt').writeAsStringSync('user');
+
+      final storage = locator<core.OdinStorage>();
+      await storage.savePendingUploads([
+        core.PendingUpload(
+          id: _id1,
+          code: core.ShareCode(_id1, _secret1),
+          ownerSecret: 'owner',
+          expiresAt: DateTime.now().add(const Duration(hours: 12)),
+          createdAt: DateTime.now(),
+          fileSummary: 'Trip',
+          job: core.UploadJob(
+            sourcePath: keptChild.path,
+            isTempZip: false,
+            sourceSize: 3,
+            sourceMtimeMs: 0,
+            secret: _secret1,
+            salt: List.filled(16, 1),
+            expiryDays: 1,
+            ctSize: 35,
+            partCount: 1,
+            manifest: const {},
+            id: _id1,
+            ownerSecret: 'owner',
+            uploadToken: 'tok',
+          ),
+        ),
+        core.PendingUpload(
+          id: _id2,
+          code: core.ShareCode(_id2, _secret2),
+          ownerSecret: 'owner',
+          expiresAt: DateTime.now().add(const Duration(hours: 12)),
+          createdAt: DateTime.now(),
+          fileSummary: 'Docs',
+          job: core.UploadJob(
+            sourcePath: keptExact.path,
+            isTempZip: false,
+            sourceSize: 3,
+            sourceMtimeMs: 0,
+            secret: _secret2,
+            salt: List.filled(16, 2),
+            expiryDays: 1,
+            ctSize: 35,
+            partCount: 1,
+            manifest: const {},
+            id: _id2,
+            ownerSecret: 'owner',
+            uploadToken: 'tok',
+          ),
+        ),
+      ]);
+
+      final notifier = OdinNotifier(
+        cachedCopyRoots: [picked.path],
+        directCopyRoots: const [],
+      );
+      addTearDown(notifier.dispose);
+
+      await notifier.discardSharedCopies([
+        File(free.path),
+        File(kept.path),
+        File(keptExact.path),
+        File(outside.path),
+      ]);
+
+      expect(free.existsSync(), isFalse);
+      expect(kept.existsSync(), isTrue);
+      expect(keptExact.existsSync(), isTrue);
+      expect(outside.existsSync(), isTrue);
+
+      // A successful upload deletes its cached folder copy too.
+      final sent = Directory('${picked.path}/uuid4/SentFolder')
+        ..createSync(recursive: true);
+      File('${sent.path}/file.txt').writeAsStringSync('done');
+      final uploader = OdinNotifier(
+        cachedCopyRoots: [picked.path],
+        directCopyRoots: const [],
+        repositoryFactory: (_) => _FakeOdinRepository(
+          onRunUpload: (job, _, _, _) async => core.Success(
+            core.UploadResult(
+              code: core.ShareCode(_id1, _secret1),
+              ownerSecret: 'owner',
+              expiresAt: DateTime.now().add(const Duration(hours: 24)),
+            ),
+          ),
+        ),
+      );
+      addTearDown(uploader.dispose);
+      await uploader.upload([File(sent.path)]);
+      await pumpEventQueue();
+      expect(sent.existsSync(), isFalse);
+    });
 
     test(
       'a download stays put when publish returns the same path or empty string',

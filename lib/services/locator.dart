@@ -7,6 +7,7 @@ import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/file_service.dart';
+import 'package:odin/services/link_reminders.dart';
 import 'package:odin/services/odin_storage_impl.dart';
 import 'package:odin/services/toast_service.dart';
 import 'package:odin_core/odin_core.dart' as core;
@@ -22,6 +23,7 @@ void setupLocator() {
   locator.registerSingleton<AppRouter>(AppRouter());
   locator.registerLazySingleton<EnvironmentService>(() => EnvironmentService());
   locator.registerLazySingleton<FileService>(() => FileService());
+  locator.registerLazySingleton<LinkReminders>(() => LinkReminders());
   locator.registerLazySingleton<ToastService>(() => ToastService());
   locator.registerLazySingleton<core.OdinStorage>(() => OdinStorageImpl());
   locator.registerLazySingleton<BillingService>(

@@ -654,6 +654,7 @@ void main() {
       await tester.pumpWidget(_app(notifier, const LinksFeed()));
       await tester.pumpAndSettle();
       expect(find.text('Downloaded, link closed'), findsOneWidget);
+      expect(find.text('Send again'), findsOneWidget);
       expect(find.text('Share'), findsNothing);
       expect(find.byTooltip('Copy link'), findsNothing);
     });

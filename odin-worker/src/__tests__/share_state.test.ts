@@ -400,7 +400,7 @@ describe('one-download links', () => {
     const reader2 = out2.getReader();
     ctrl2.enqueue(new Uint8Array(20));
     expect((await reader2.read()).value?.byteLength).toBe(20);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 60)); // Well past the last report, also on a busy machine.
     owned = false;
     ctrl2.enqueue(new Uint8Array(80));
     await expect(reader2.read()).rejects.toThrow();

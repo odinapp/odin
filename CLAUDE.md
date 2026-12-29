@@ -43,7 +43,7 @@ metadata/            Store listing copy and screenshots (play/, app-store/)
   - `GET /api/v3/config` returns only `{tiers, chunkSize, partSize, singleUploadMaxBytes, minAppVersion, oneDownload}`; the app keeps its UI copy locally.
   - `MIN_APP_VERSION` (optional var, semver) is the forced-update floor. `POST /api/v3/uploads` returns 426 `{error: "update_required", minAppVersion}` for an `X-App-Version` below it. The CLI (`odin-cli/...`) and a missing header are never blocked. The app checks `getConfig()` at boot (`ConfigBooter`) and on a 426, then shows a full-screen `UpdateRequiredPage` (`lib/pages/update/`).
   - `GET /d/:id` serves the browser receive page (`public/receive.{html,css,js}`, static assets with `run_worker_first`). It decrypts in the browser: it streams to disk through `showSaveFilePicker` where that exists, and otherwise uses an in-memory Blob up to 250 MiB.
-  - `GET /` serves the front page (`public/home.{html,css,js}`), `GET /terms` the terms of use. All pages share the look in `public/receive.css`. The 3D box behind the front page is `odin-worker/scene/scene.js` (three.js), bundled into `public/scene.js` by `npm run build:scene`: commit the result, deploying does not build it. The page must work without it. The front page also sends files: `public/send.js` zips, encrypts and uploads in the browser with the app's own calls, up to `BROWSER_MAX` (100 MiB) or the free limit if that is lower, always for 1 day. Every file in `public/` must also be in `STATIC_FILES` (`src/handlers/web.ts`).
+  - `GET /` serves the front page (`public/home.{html,css,js}`), `GET /terms` the terms of use. All pages share the look in `public/receive.css`. The 3D box behind the front page is `odin-worker/scene/scene.js` (three.js), bundled into `public/scene.js` by `npm run build:scene`: commit the result, deploying does not build it. The page must work without it. The front page also sends files: `public/send.js` zips, encrypts and uploads in the browser with the app's own calls, up to `BROWSER_MAX` (1 GiB) or the free limit if that is lower, always for 1 day. It remembers sent links in `localStorage` until they end. Every file in `public/` must also be in `STATIC_FILES` (`src/handlers/web.ts`).
   - `GET /privacy` serves the privacy policy (`public/privacy.html`) with the receive page's headers; store listings link to it.
   - `GET /.well-known/assetlinks.json` lists `com.odin.odin` with the fingerprints in the `ANDROID_CERT_SHA256` var (comma-separated). Fingerprints are normalized and validated (invalid entries dropped; 404 when none remain).
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
@@ -87,7 +87,7 @@ lib/
   painters/    Custom painters
   providers/   BooterNotifier, OdinNotifier
   router/      auto_route (router.gr.dart is generated)
-  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, upload_activity, billing
+  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, upload_activity, link_reminders, billing, received_files (names and places only, never a code), photo_library (iOS)
   utilities/   byte_formatter, debounce, mobile_a11y, networking, responsive, persistent_storage
   widgets/     Shared UI
 ```
@@ -103,6 +103,8 @@ Use `locator<T>()`.
 
 - `OdinNotifier` (`ChangeNotifier`) owns upload, download, progress, cancellation, API status streams, and pending uploads. It builds a `core.OdinRepository` and calls the worker through it.
 - `BooterNotifier` owns the boot lifecycle.
+- `OdinNotifier.yourLinks` is what the link lists show: `pendingItems` (still on the server), then links that ended in the last 14 days. An ended link keeps its name, never its code or owner secret.
+- `LinkReminders` follows the notifier and schedules one local notification 3 hours before each link ends. The text never names a file, code or link.
 
 ### Boot
 
@@ -130,6 +132,20 @@ Phones use Archivo Expanded (titles) and Onest (text) from `assets/fonts/`, decl
 ### Phone design
 
 Phone layouts (`isMobileLayout`) live in `widgets/mobile_*.dart` and are built from `lib/design/`; desktop and tablets keep their own bodies. Looping motion goes through `Loop`, which rests when the system asks for less motion and in tests (`test/flutter_test_config.dart`). After a visual change run `tool/screens/run.sh` and look at every screen.
+
+### Choosing what to send (phones)
+
+`pickFilesToSend` (`lib/pages/home/home_page.dart`) asks for a source, then shows a page with progress and Cancel until the files are ready. The native side is the `com.odin.odin/picker` channel: `ios/Runner/PickerHost.swift` (photos, videos, folders) and `FolderPicker.kt` (Android folders). Don't swap these for the plugins: `image_picker` can't cancel on iOS and gives an old pick's files to the next one, and `file_picker` returns a folder path that phones don't let Odin read. Copies go to `tmp/picked` (iOS) and `cache/shared` (Android), which `defaultCopyRoots` cleans up.
+
+A 429 on upload init makes `OdinNotifier` wait and try again by itself (`uploadTurnIn` is the countdown). The daily limit does not wait.
+
+### Share menu (iOS)
+
+`ios/ShareExtension/` puts Odin in the share menu, for files, photos and videos only (bundle id `com.hash.odin.ShareExtension`). It copies what was shared into the App Group `group.com.hash.odin` (`ShareInbox.swift`, built into the extension and the app), then opens `odin-share://open`. `ios/Runner/ShareIntakeHost.swift` moves the files to `tmp/shared/` and answers the channel Android uses, so `lib/services/share_intake.dart` serves both.
+
+- Share extensions have no official way to open their app. If iOS refuses, the sheet says to open Odin, which takes waiting files whenever it comes to the front.
+- `SceneDelegate` keeps `odin-share` links away from Flutter: its deep linking would close open sheets and change the screen.
+- The app takes only finished shares: a folder with a leading dot is still being written.
 
 ### Live Activity (iOS)
 

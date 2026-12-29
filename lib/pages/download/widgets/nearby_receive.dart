@@ -259,7 +259,7 @@ class _NearbyReceiveState extends State<NearbyReceive> {
           ? 'Download stopped'
           : 'That didn’t work',
       body: full
-          ? downloadFailureMessage(failure, neededBytes: info?.size)
+          ? downloadFailureMessage(failure, neededBytes: n.roomNeeded)
           : cancelled
           ? 'You stopped it. Try again to get the rest.'
           : 'Lost the other iPhone. Keep both close with Odin open, then try '

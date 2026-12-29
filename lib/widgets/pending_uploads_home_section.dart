@@ -1,11 +1,13 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/pages/links/link_seen.dart';
+import 'package:odin/pages/links/links.dart' show linkEnded, sendAgain;
 import 'package:odin/pages/upload/view.dart'
-    show ShareDetails, uploadFailureMessage;
+    show ShareDetails, copiedMessage, uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
@@ -17,8 +19,7 @@ String pendingUploadFileLabel(String name) {
   return '${name.substring(0, dot)}.\u2060${name.substring(dot + 1)}';
 }
 
-/// The desktop list of uploads that can still be deleted on the server. Phones
-/// use `LinksFeed`.
+/// The desktop list of links, ended ones last. Phones use `LinksFeed`.
 class PendingUploadsHomeSection extends StatefulWidget {
   const PendingUploadsHomeSection({
     super.key,
@@ -61,7 +62,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
         backgroundColor: color.cardOnBackground,
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        duration: const Duration(seconds: 3),
+        duration: const Duration(seconds: 4),
       ),
     );
   }
@@ -150,7 +151,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
 
     return Consumer<OdinNotifier>(
       builder: (context, pending, _) {
-        final items = pending.pendingItems;
+        final items = pending.yourLinks;
         if (items.isEmpty) return const SizedBox.shrink();
         Widget buildRow(BuildContext context, int index) {
           final u = items[index];
@@ -160,14 +161,16 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
           final progress = pending.uploadProgressOf(u);
           final percent = ((running ? progress ?? 0 : uploadedShare(u)) * 100)
               .floor();
+          final now = DateTime.now();
+          final ended = linkEnded(u, now);
           final status = deleting
               ? 'Deleting…'
               : u.isFinished
-              ? pendingLinkLeftLabel(u)
+              ? pendingLinkLeftLabel(u, now)
               : running
               ? 'Sending… $percent%'
               : 'Paused at $percent%';
-          final canOpen = u.isFinished && u.code != null && !deleting;
+          final canOpen = u.isFinished && u.code != null && !ended && !deleting;
           final closed = u.isFinished && isLinkClosed(u);
           return Semantics(
             container: true,
@@ -217,7 +220,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
-                            if (u.isFinished && u.code != null) ...[
+                            if (u.isFinished && u.code != null && !ended) ...[
                               const SizedBox(height: 4),
                               Text(
                                 u.code!.typed,
@@ -267,6 +270,13 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                           onPressed: () =>
                               showUploadDetailsSheet(context, color, u),
                         ),
+                      if ((ended || closed) && !deleting)
+                        _RowButton(
+                          color: color,
+                          label: 'Send again',
+                          size: bodySize,
+                          onPressed: () => unawaited(sendAgain(context, u)),
+                        ),
                       if (!deleting)
                         PopupMenuButton<String>(
                           tooltip: 'More for $title',
@@ -286,25 +296,51 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                                       .toString(),
                                 ),
                               );
-                              _showFeedback(context, 'Link copied');
+                              _showFeedback(
+                                context,
+                                copiedMessage('Link', u.expiresAt),
+                              );
+                            } else if (v == 'again') {
+                              unawaited(sendAgain(context, u));
+                            } else if (v == 'remove') {
+                              unawaited(pending.forgetEndedLink(u));
                             } else if (v == 'delete') {
                               _confirmDelete(context, u);
                             }
                           },
-                          itemBuilder: (_) => [
-                            if (u.isFinished && u.code != null && !closed)
-                              const PopupMenuItem(
-                                value: 'copy',
-                                child: Text('Copy link'),
-                              ),
-                            PopupMenuItem(
-                              value: 'delete',
-                              child: Text(
-                                'Delete',
-                                style: TextStyle(color: color.error),
-                              ),
-                            ),
-                          ],
+                          itemBuilder: (_) {
+                            final endedNow = linkEnded(u);
+                            final canOpenNow =
+                                u.isFinished &&
+                                u.code != null &&
+                                !endedNow &&
+                                !deleting;
+                            return [
+                              if (canOpenNow && !closed)
+                                const PopupMenuItem(
+                                  value: 'copy',
+                                  child: Text('Copy link'),
+                                ),
+                              if (canOpenNow)
+                                const PopupMenuItem(
+                                  value: 'again',
+                                  child: Text('Send again'),
+                                ),
+                              if (endedNow)
+                                const PopupMenuItem(
+                                  value: 'remove',
+                                  child: Text('Remove from list'),
+                                )
+                              else
+                                PopupMenuItem(
+                                  value: 'delete',
+                                  child: Text(
+                                    'Delete',
+                                    style: TextStyle(color: color.error),
+                                  ),
+                                ),
+                            ];
+                          },
                         ),
                     ],
                   ),
@@ -330,7 +366,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              'Your links (${pending.pendingItems.length})',
+              'Your links (${items.length})',
               style: GoogleFonts.inter(
                 color: color.secondary,
                 fontSize: titleSize,
@@ -340,7 +376,8 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
             ),
             SizedBox(height: 8),
             Text(
-              'Share a link again, or delete it before it expires.',
+              'Share a link again, or delete it early. Ended links stay here '
+              'for 2 weeks.',
               style: GoogleFonts.inter(
                 color: color.secondaryOnBackground,
                 fontSize: tokenSize,
@@ -363,8 +400,10 @@ double uploadedShare(core.PendingUpload u) {
   return job.etags.length / job.partCount;
 }
 
-/// "Opened · 23 h left" (or "Downloaded, link closed") for a finished upload.
-String pendingLinkLeftLabel(core.PendingUpload u) => linkStatusLabel(u);
+/// "Opened · 23 h left", "Downloaded, link closed" or "Ended" for a finished
+/// upload.
+String pendingLinkLeftLabel(core.PendingUpload u, [DateTime? now]) =>
+    linkStatusLabel(u, now);
 
 class _RowButton extends StatelessWidget {
   const _RowButton({

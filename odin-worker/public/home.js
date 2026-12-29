@@ -34,6 +34,14 @@ async function startScene() {
   }
 }
 
+/**
+ * Whether Cloudflare's /cdn-cgi/trace says the visitor is in a country where the App Store doesn't have Odin.
+ * Keep the list the same as the app's availability in App Store Connect.
+ */
+export function noAppStore(trace) {
+  return /^loc=(CN|FR)$/m.test(trace);
+}
+
 /** Front-page hashes other than the page's own #receive carry words or a secret for /d/. */
 export function hashRedirect(hash) {
   return typeof hash === 'string' && hash.length > 1 && hash !== '#receive' ? `/d/${hash}` : null;
@@ -50,11 +58,28 @@ function main() {
     const to = hashRedirect(location.hash);
     if (to) location.replace(to);
   });
-  document.getElementById('receive-form').addEventListener('submit', (ev) => {
+  const box = document.getElementById('words-box');
+  for (const form of document.querySelectorAll('.open-form')) {
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const path = receivePath(form.querySelector('input').value);
+      form.querySelector('[role="status"]').textContent = path ? '' : 'Paste the link or type the 5 words first.';
+      if (!path) return;
+      if (box.open) box.close(); // The back button brings the page back as it was left.
+      location.assign(path);
+    });
+  }
+  document.getElementById('words-open').addEventListener('click', (ev) => {
+    if (!box.showModal) return; // An old browser follows the link to the form at the end of the page.
     ev.preventDefault();
-    const path = receivePath(document.getElementById('receive-code').value);
-    if (path) location.assign(path);
-    else document.getElementById('receive-status').textContent = 'Paste the link or type the 5 words first.';
+    box.showModal();
+  });
+  document.getElementById('words-close').addEventListener('click', () => box.close());
+  // The form fills the box, so a press on the box itself is outside it. Selecting text can start inside and end outside.
+  let pressed = null;
+  box.addEventListener('pointerdown', (ev) => (pressed = ev.target));
+  box.addEventListener('click', (ev) => {
+    if (ev.target === box && pressed === box) box.close();
   });
   startSender();
   startScene();
@@ -65,6 +90,14 @@ function main() {
       setOneDownload(c?.oneDownload === true);
       const label = limitLabel(c?.tiers?.free?.maxBytes);
       if (label) document.getElementById('free-max').textContent = label;
+    })
+    .catch(() => {});
+  fetch('/cdn-cgi/trace')
+    .then((r) => r.text())
+    .then((trace) => {
+      if (!noAppStore(trace)) return;
+      for (const el of document.querySelectorAll('.app-store, a[href^="https://apps.apple.com/"]')) el.hidden = true;
+      document.getElementById('no-app-store').hidden = false;
     })
     .catch(() => {});
 }

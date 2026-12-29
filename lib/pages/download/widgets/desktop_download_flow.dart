@@ -532,6 +532,35 @@ class _DesktopDownloadSuccessCardState
                               Expanded(
                                 child: SizedBox(
                                   height: 76.toAutoScaledHeight,
+                                  child: OutlinedButton(
+                                    onPressed: () => sendSomethingBack(context),
+                                    style: OutlinedButton.styleFrom(
+                                      side: BorderSide(
+                                        color: color.borderSubtleOnBackground,
+                                      ),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(
+                                          20.toAutoScaledWidth,
+                                        ),
+                                      ),
+                                    ),
+                                    child: Text(
+                                      'Send something back',
+                                      textAlign: TextAlign.center,
+                                      style: color.textStyle(
+                                        color: color.secondaryOnBackground,
+                                        fontSize: 20.toAutoScaledFont,
+                                        fontWeight: FontWeight.w600,
+                                        height: 1.1,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              SizedBox(width: 12.toAutoScaledWidth),
+                              Expanded(
+                                child: SizedBox(
+                                  height: 76.toAutoScaledHeight,
                                   child: TextButton(
                                     onPressed: () =>
                                         locator<AppRouter>().popUntilRoot(),

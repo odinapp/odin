@@ -165,6 +165,53 @@
     {
       "input": "acİd acorn acre acts afar",
       "error": true
+    },
+    {
+      "input": "1 acid 2 acorn 3 acre 4 acts 5 afar",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "1. Acid\n2. Acorn\n3. Acre\n4. Acts\n5. Afar",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "1acid 2acorn 3acre 4acts 5afar",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "1 acid 2 acorrn 3 acre 4 acts 5 afra",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "The code is acid acorn acre acts afar. Enjoy!",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "Here are the 5 words: acid acorn acre acts afar (ends in 24 hours)",
+      "id": "X15TE2ZAVB6C688G",
+      "secret": "acid-acorn-acre-acts-afar"
+    },
+    {
+      "input": "1 acid 2 acorn 3 acre 4 acts",
+      "error": true
+    },
+    {
+      "input": "1 acid 2 acorn 3 acre 4 acts 5 qqqqq",
+      "error": true
+    },
+    {
+      "input": "send acid acorn acre acts afar",
+      "error": true
+    },
+    {
+      "input": "K 7 Q M 3 X P A 7 X K 2 Q F 9 M P R 4 T W 8 Z D H 3 N V",
+      "id": "K7QM3XPA",
+      "secret": "7XK2QF9MPR4TW8ZDH3NV"
     }
   ],
   "words": {

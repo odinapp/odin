@@ -1,10 +1,23 @@
 part of '../view.dart';
 
-/// "Thu 3:45 PM", or "Dec 28, 3:45 PM" when it is more than 5 days away.
+/// When a link that still works expires, to put after "expires": "in 40
+/// minutes", "in 5 hours", "tomorrow" or "in 7 days", by this device's
+/// calendar. The website's endText (send.js) follows the same rules.
 String linkExpiryLabel(DateTime expiresAt, [DateTime? now]) {
-  final local = expiresAt.toLocal();
-  final near = local.difference(now ?? DateTime.now()).inDays < 5;
-  return DateFormat(near ? 'E h:mm a' : 'MMM d, h:mm a').format(local);
+  final today = (now ?? DateTime.now()).toLocal();
+  final end = expiresAt.toLocal();
+  String within(int n, String unit) => 'in $n $unit${n == 1 ? '' : 's'}';
+  final minutes = math.max(1, (end.difference(today).inSeconds / 60).round());
+  if (minutes < 60) return within(minutes, 'minute');
+  final hours = (minutes / 60).round();
+  // UTC, because a local day is 23 or 25 hours long when the clocks change.
+  final days = DateTime.utc(
+    end.year,
+    end.month,
+    end.day,
+  ).difference(DateTime.utc(today.year, today.month, today.day)).inDays;
+  if (days < 1 || hours < 12) return within(hours, 'hour');
+  return days == 1 ? 'tomorrow' : within(days, 'day');
 }
 
 /// What the OS share sheet sends along with the link.
@@ -13,10 +26,23 @@ String shareMessage(
   DateTime expiresAt, [
   DateTime? now,
   bool once = false,
-]) =>
-    'I sent you files with Odin. Open the link on any phone or computer, no '
-    'app needed. ${once ? 'It works for one download. ' : ''}'
-    'It works until ${linkExpiryLabel(expiresAt, now)}:\n$link';
+]) {
+  final t = now ?? DateTime.now();
+  final expiry = expiresAt.isAfter(t)
+      ? 'The link expires ${linkExpiryLabel(expiresAt, t)}'
+      : 'The link has expired';
+  return 'I sent you files with Odin. Open the link on any phone or computer, '
+      'no app needed. ${once ? 'It works for one download. ' : ''}$expiry:\n$link';
+}
+
+/// Said after copying: the copied text itself has no end time.
+String copiedMessage(String what, DateTime expiresAt, [DateTime? now]) {
+  final t = now ?? DateTime.now();
+  return expiresAt.isAfter(t)
+      ? '$what copied. The link expires ${linkExpiryLabel(expiresAt, t)}. '
+            'Tell them soon.'
+      : '$what copied. This link has expired.';
+}
 
 /// The finished upload: share and copy the link, the words to read out, a QR
 /// code, and how long it all works.
@@ -51,9 +77,9 @@ class ShareDetails extends StatelessWidget {
     final link = result.code.link(linkBase).toString();
     final typed = result.code.typed;
     final words = result.code.isWords;
-    final until = result.once
-        ? 'link works for one download, until ${linkExpiryLabel(result.expiresAt)}'
-        : 'link works until ${linkExpiryLabel(result.expiresAt)}';
+    final until =
+        '${result.once ? 'link works for one download, ' : 'link '}'
+        'expires ${linkExpiryLabel(result.expiresAt)}';
     final count = fileCount ?? 0;
     final summary = count > 0
         ? '$count ${count == 1 ? 'file' : 'files'}'
@@ -133,7 +159,8 @@ class ShareDetails extends StatelessWidget {
                 color: color,
                 label: 'Copy link',
                 icon: Icons.copy_rounded,
-                onPressed: () => _copy(context, color, link, 'Link'),
+                onPressed: () =>
+                    _copy(context, color, link, 'Link', result.expiresAt),
               ),
             ),
             if (!wide) ...[
@@ -163,13 +190,15 @@ class ShareDetails extends StatelessWidget {
           _WordTiles(
             color: color,
             typed: typed,
-            onCopy: () => _copy(context, color, typed, 'Words'),
+            onCopy: () =>
+                _copy(context, color, typed, 'Words', result.expiresAt),
           )
         else
           _CodeBox(
             color: color,
             code: typed,
-            onCopy: () => _copy(context, color, typed, 'Code'),
+            onCopy: () =>
+                _copy(context, color, typed, 'Code', result.expiresAt),
           ),
         const SizedBox(height: 8),
         Text(
@@ -413,10 +442,18 @@ class _CodeBox extends StatelessWidget {
   }
 }
 
-void _copy(BuildContext context, OColor color, String value, String what) {
+void _copy(
+  BuildContext context,
+  OColor color,
+  String value,
+  String what,
+  DateTime expiresAt,
+) {
   Clipboard.setData(ClipboardData(text: value));
   final messenger = ScaffoldMessenger.maybeOf(context);
-  if (messenger != null) _snack(messenger, color, '$what copied');
+  if (messenger != null) {
+    _snack(messenger, color, copiedMessage(what, expiresAt));
+  }
 }
 
 class _BigButton extends StatelessWidget {

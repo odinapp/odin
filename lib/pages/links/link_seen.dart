@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:odin/design/design.dart';
-import 'package:odin/pages/links/links.dart' show linkTimeLeft;
+import 'package:odin/pages/links/links.dart' show linkEnded, linkTimeLeft;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
@@ -13,6 +13,7 @@ bool isLinkClosed(core.PendingUpload u) =>
 
 /// Activity-first status line for a finished link card.
 String linkStatusLabel(core.PendingUpload u, [DateTime? now]) {
+  if (linkEnded(u, now)) return 'Ended';
   if (isLinkClosed(u)) return 'Downloaded, link closed';
   final left = linkTimeLeft(u, now);
   return switch (u.activity) {

@@ -83,7 +83,7 @@ class _ReadyBody extends StatelessWidget {
       fontSize: 13,
       height: 1.4,
     );
-    final count = files.length == 1 ? '1 file' : '${files.length} files';
+    final count = _countText(files);
 
     final header = Row(
       children: [
@@ -193,11 +193,7 @@ class _ReadyBody extends StatelessWidget {
                 ? '$count. Checking the size…'
                 : over
                 ? "That's ${_sizeLabel(_total)}. "
-                      '${tier.isPaid ? 'Odin Pro' : 'Free'} sends up to '
-                      '${tier.maxLabel}.'
-                      '${canBuy && !sellable ? ' Odin Pro sends up to '
-                                '${SharingPolicy.month.maxLabel}.' : ''}'
-                      '${sellable ? '' : ' Remove some files to send the rest.'}'
+                      '${_overLimitText(files: files, total: _total, tier: tier, canBuy: canBuy, sellable: sellable)}'
                 : '$count${_total > 0 ? ', ${_sizeLabel(_total)}' : ''}. '
                       'Encrypted on this device first.',
             textAlign: TextAlign.center,
@@ -325,11 +321,14 @@ class _FileRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final name = _fileBaseName(file.path);
+    final folder = _isFolder(file);
     final bytes = size;
     final icon = ColoredBox(
       color: color.background,
       child: Icon(
-        _video.hasMatch(name)
+        folder
+            ? Icons.folder_outlined
+            : _video.hasMatch(name)
             ? Icons.movie_outlined
             : _image.hasMatch(name)
             ? Icons.image_outlined
@@ -354,7 +353,7 @@ class _FileRow extends StatelessWidget {
                 borderRadius: BorderRadius.circular(8),
                 child: SizedBox.square(
                   dimension: 44,
-                  child: _image.hasMatch(name)
+                  child: !folder && _image.hasMatch(name)
                       ? Image.file(
                           file,
                           fit: BoxFit.cover,

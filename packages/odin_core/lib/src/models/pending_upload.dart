@@ -17,6 +17,7 @@ class PendingUpload {
     this.job,
     this.once = false,
     this.activity,
+    this.sources,
   });
 
   final String id;
@@ -47,7 +48,12 @@ class PendingUpload {
     job: job,
     once: once,
     activity: activity,
+    sources: sources,
   );
+
+  /// The sender's own files and folders, to send them again. Null when Odin
+  /// only had copies of them (phones).
+  final List<String>? sources;
 
   bool get isFinished => job == null;
 
@@ -62,11 +68,13 @@ class PendingUpload {
     'job': ?job?.toJson(),
     if (once) 'once': true,
     'activity': ?activity?.name,
+    'sources': ?sources,
   };
 
   factory PendingUpload.fromJson(Map<String, dynamic> j) {
     final code = j['code'] as String?;
     final job = j['job'] as Map?;
+    final rawSources = j['sources'];
     return PendingUpload(
       id: j['id'] as String,
       code: code == null ? null : ShareCode.restore(j['id'] as String, code),
@@ -78,6 +86,9 @@ class PendingUpload {
       job: job == null ? null : UploadJob.fromJson(job.cast<String, dynamic>()),
       once: j['once'] == true,
       activity: LinkActivity.values.asNameMap()[j['activity']],
+      sources: rawSources is List
+          ? rawSources.whereType<String>().toList()
+          : null,
     );
   }
 

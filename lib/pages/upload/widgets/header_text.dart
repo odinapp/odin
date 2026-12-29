@@ -7,6 +7,8 @@ class _HeaderText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final notifier = Provider.of<OdinNotifier>(context);
+    final turnIn = notifier.uploadTurnIn;
     return Padding(
       padding: EdgeInsets.fromLTRB(
         60.toAutoScaledWidth,
@@ -15,7 +17,9 @@ class _HeaderText extends StatelessWidget {
         24.toAutoScaledHeight,
       ),
       child: Text(
-        uploadPhaseText(Provider.of<OdinNotifier>(context).uploadPhase),
+        turnIn != null
+            ? _turnText(turnIn)
+            : uploadPhaseText(notifier.uploadPhase),
         style: color.textStyle(
           color: color.secondary,
           fontSize: 48.toAutoScaledFont,

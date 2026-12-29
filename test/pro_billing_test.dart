@@ -330,6 +330,7 @@ void main() {
 
       await tester.tap(find.text('Monthly'));
       await tester.pump();
+      await tester.ensureVisible(find.textContaining('Subscribe'));
       await tester.tap(find.textContaining('Subscribe'));
       await tester.pumpAndSettle();
 
@@ -694,6 +695,7 @@ void main() {
       // Buying monthly there makes 30 days the default.
       await tester.tap(find.text('Monthly'));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.textContaining('Subscribe'));
       await tester.tap(find.textContaining('Subscribe'));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('Let’s go'));
