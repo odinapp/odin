@@ -49,8 +49,9 @@ not even the server.
 - **Resumable.** Interrupted uploads and downloads continue where they stopped.
 - **Expiry and delete.** Free shares hold up to 1 GB and expire after 24 hours. Delete them sooner from
   "Your links".
-- **Android extras.** Share files into Odin from any app, transfers keep going in the background with a
-  progress notification, and Odin links open in the app.
+- **In the share menu.** On Android and iPhone, share photos or files from any app straight into Odin.
+- **Android extras.** Transfers keep going in the background with a progress notification, and Odin links
+  open in the app.
 - **iPhone Live Activity.** An upload shows on the Lock Screen and in the Dynamic Island. On iOS 26 and
   later it keeps going after you leave Odin; before that, iOS pauses it after about 30 seconds and it goes
   on when you come back.

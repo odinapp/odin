@@ -164,11 +164,11 @@ class _MyAppState extends State<MyApp> {
         const SnackBar(content: Text("That isn't an Odin link.")),
       ),
     ).run().catchError((Object e) => logger.d('clipboard pickup: $e'));
-    // Only Android queues shares; listening everywhere keeps this testable.
+    // Only phones queue shares; listening everywhere keeps this testable.
     locator<OdinNotifier>().addListener(_openQueuedShares);
     // The router doesn't notify on pop; its history does.
     router.navigationHistory.addListener(_openQueuedShares);
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !Platform.isIOS) return;
     void showMessage(String message) {
       _messenger.currentState?.showSnackBar(SnackBar(content: Text(message)));
     }

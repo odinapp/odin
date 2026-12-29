@@ -3,6 +3,7 @@ import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private var shareIntake: ShareIntakeHost?
   private var uploadActivity: UploadActivityHost?
 
   override func application(
@@ -15,6 +16,7 @@ import UIKit
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let messenger = engineBridge.applicationRegistrar.messenger()
+    shareIntake = ShareIntakeHost(messenger: messenger)
     uploadActivity = UploadActivityHost(messenger: messenger)
     FlutterMethodChannel(name: "com.odin.odin/app_icon", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleAppIcon)
