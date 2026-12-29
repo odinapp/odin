@@ -41,8 +41,12 @@ export function crc32(bytes, crc = 0) {
   return ~c >>> 0;
 }
 
-/** Receivers read "\" and "/" in a name as a folder, so "a\" is lost and "..\a" stops the unpacking. */
-const cleanName = (name) => name.replace(/[\\/]/g, '_');
+/** Keeps each path segment inside the unpack folder: no slashes, NULs, drive prefix, ".", ".." or empty segments. */
+function cleanName(name) {
+  const s = String(name ?? '').replace(/[\\/\0]/g, '_');
+  if (!s || s === '.' || s === '..') return '_';
+  return /^[A-Za-z]:$/.test(s) ? `${s[0]}_` : s;
+}
 
 /** "a.txt", then "a (1).txt" when the name is taken. Same as _uniqueName in upload_preparation.dart. */
 function unique(paths, isFolder = () => false) {
@@ -70,7 +74,7 @@ export function folderPicks(files) {
   const folders = new Map();
   const picks = [];
   for (const file of files) {
-    const [name, ...path] = (file.webkitRelativePath || '').split('/');
+    const [name, ...path] = (file.webkitRelativePath || '').split('/').filter(Boolean);
     if (path.length === 0) {
       picks.push(filePick(file));
       continue;
@@ -89,17 +93,16 @@ export async function readFolder(root) {
   const files = [];
   const walk = async (dir, path) => {
     const reader = dir.createReader();
-    const entries = [];
     for (;;) {
+      if (files.length > MAX_FILES) return;
       const batch = await new Promise((ok, no) => reader.readEntries(ok, no)); // Chrome gives 100 at a time.
       if (batch.length === 0) break;
-      entries.push(...batch);
-    }
-    for (const entry of entries) {
-      if (files.length > MAX_FILES) return;
-      const at = [...path, entry.name];
-      if (entry.isDirectory) await walk(entry, at);
-      else files.push({ file: await new Promise((ok, no) => entry.file(ok, no)), path: at });
+      for (const entry of batch) {
+        if (files.length > MAX_FILES) return;
+        const at = [...path, entry.name];
+        if (entry.isDirectory) await walk(entry, at);
+        else if (typeof entry.file === 'function') files.push({ file: await new Promise((ok, no) => entry.file(ok, no)), path: at });
+      }
     }
   };
   await walk(root, []);
@@ -227,7 +230,7 @@ function xhrRequest({ method, url, headers = {}, body, signal, onProgress }) {
       try {
         json = JSON.parse(xhr.responseText);
       } catch {}
-      resolve({ status: xhr.status, json, retryAfter: Number(xhr.getResponseHeader('Retry-After')) || 0 });
+      resolve({ status: xhr.status, json, retryAfter: Math.max(0, Number(xhr.getResponseHeader('Retry-After')) || 0) });
     };
     xhr.onerror = () => reject(new Error('network'));
     xhr.onabort = () => reject(signal?.aborted ? signal.reason : new Error('network'));
@@ -281,6 +284,7 @@ export async function uploadShare({ source, manifest, signal, onProgress, onTurn
     let errors = 0;
     let turns = 0;
     for (;;) {
+      stop.signal.throwIfAborted();
       let res = null;
       try {
         res = await request({ ...options, signal: stop.signal });
@@ -288,9 +292,11 @@ export async function uploadShare({ source, manifest, signal, onProgress, onTurn
         if (stop.signal.aborted) throw e;
       }
       if (res && res.status >= 200 && res.status < 300 && res.json) return res.json;
-      const after = res?.retryAfter ?? 0;
+      if (res?.json?.error === 'daily_limit') throw sendFailure(res);
+      const after = Math.max(0, res?.retryAfter ?? 0);
       if (after > MAX_WAIT_S) throw sendFailure(res);
-      if (res?.status === 429 && after > 0 && turns < MAX_TURNS) {
+      if (res?.status === 429 && after > 0) {
+        if (turns >= MAX_TURNS) throw sendFailure(res);
         turns++;
         onTurn?.(after * 1000);
         await sleep(after * 1000, stop.signal);
@@ -306,84 +312,86 @@ export async function uploadShare({ source, manifest, signal, onProgress, onTurn
     }
   }
 
-  const ctSize = ctLen(source.size);
-  const partCount = partCountFor(ctSize);
-  let words;
-  let keys;
-  let job;
-  for (let tries = 1; !job; tries++) {
-    words = newWords();
-    const salt = crypto.getRandomValues(new Uint8Array(16));
-    keys = await deriveKeys(words, salt);
-    const body = {
-      id: await wordsId(words),
-      ctSize,
-      expiryDays: 1,
-      salt: b64url(salt),
-      manifest: b64url(await sealManifest(keys, manifest)),
-    };
-    signal?.throwIfAborted();
-    try {
-      job = await call(
-        {
-          method: 'POST',
-          url: '/api/v3/uploads',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-        MAX_TRIES, // Nothing is uploaded yet, so say soon that there is no connection.
-      );
-    } catch (e) {
-      // Another share already uses these words: take new ones, and so a new key.
-      if (e?.status !== 409 || tries >= 3) throw e;
-    }
-  }
-
-  const base = `/api/v3/uploads/${job.id}`;
-  const auth = { Authorization: `Bearer ${job.uploadToken}` };
   try {
-    if (job.partCount !== partCount || job.partSize !== PART_SIZE) throw sendFailure(null);
-    const parts = [];
-    const sent = new Array(partCount).fill(0);
-    let next = 1;
-    const report = (n, bytes) => {
-      sent[n - 1] = bytes;
-      onProgress?.(sent.reduce((a, b) => a + b, 0), ctSize);
-    };
-    const worker = async () => {
-      while (next <= partCount && !stop.signal.aborted) {
-        const n = next++;
-        const body = await sealPart(keys, source, n);
-        const { etag } = await call({
-          method: 'PUT',
-          url: `${base}/parts/${n}`,
-          headers: { ...auth, 'Content-Type': 'application/octet-stream' },
-          body,
-          onProgress: (bytes) => report(n, Math.min(bytes, body.length)),
-        });
-        report(n, body.length);
-        parts[n - 1] = { n, etag };
+    const ctSize = ctLen(source.size);
+    const partCount = partCountFor(ctSize);
+    let words;
+    let keys;
+    let job;
+    for (let tries = 1; !job; tries++) {
+      words = newWords();
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      keys = await deriveKeys(words, salt);
+      const body = {
+        id: await wordsId(words),
+        ctSize,
+        expiryDays: 1,
+        salt: b64url(salt),
+        manifest: b64url(await sealManifest(keys, manifest)),
+      };
+      signal?.throwIfAborted();
+      try {
+        job = await call(
+          {
+            method: 'POST',
+            url: '/api/v3/uploads',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          },
+          MAX_TRIES, // Nothing is uploaded yet, so say soon that there is no connection.
+        );
+      } catch (e) {
+        // Another share already uses these words: take new ones, and so a new key.
+        if (e?.status !== 409 || tries >= 3) throw e;
       }
-    };
-    await Promise.all(
-      Array.from({ length: Math.min(PARALLEL_PARTS, partCount) }, () =>
-        worker().catch((e) => {
-          stop.abort();
-          throw e;
-        }),
-      ),
-    );
-    const { expiresAt } = await call({
-      method: 'POST',
-      url: `${base}/complete`,
-      headers: { ...auth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ parts }),
-    });
-    return { id: job.id, words, ownerSecret: job.ownerSecret, expiresAt };
-  } catch (e) {
-    // Best effort: the server drops an unfinished upload after a day anyway.
-    request(deleteRequest(job)).catch(() => {});
-    throw e;
+    }
+
+    const base = `/api/v3/uploads/${job.id}`;
+    const auth = { Authorization: `Bearer ${job.uploadToken}` };
+    try {
+      if (job.partCount !== partCount || job.partSize !== PART_SIZE) throw sendFailure(null);
+      const parts = [];
+      const sent = new Array(partCount).fill(0);
+      let next = 1;
+      const report = (n, bytes) => {
+        sent[n - 1] = bytes;
+        onProgress?.(sent.reduce((a, b) => a + b, 0), ctSize);
+      };
+      const worker = async () => {
+        while (next <= partCount && !stop.signal.aborted) {
+          const n = next++;
+          const body = await sealPart(keys, source, n);
+          const { etag } = await call({
+            method: 'PUT',
+            url: `${base}/parts/${n}`,
+            headers: { ...auth, 'Content-Type': 'application/octet-stream' },
+            body,
+            onProgress: (bytes) => report(n, Math.min(bytes, body.length)),
+          });
+          report(n, body.length);
+          parts[n - 1] = { n, etag };
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(PARALLEL_PARTS, partCount) }, () =>
+          worker().catch((e) => {
+            stop.abort();
+            throw e;
+          }),
+        ),
+      );
+      const { expiresAt } = await call({
+        method: 'POST',
+        url: `${base}/complete`,
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parts }),
+      });
+      return { id: job.id, words, ownerSecret: job.ownerSecret, expiresAt };
+    } catch (e) {
+      // Best effort: the server drops an unfinished upload after a day anyway.
+      request(deleteRequest(job)).catch(() => {});
+      throw e;
+    }
   } finally {
     signal?.removeEventListener('abort', cancel);
   }
@@ -434,9 +442,26 @@ export const wordsMessage = (words, host, link) => `${words.replaceAll('-', ' ')
 /** The remembered shares in `raw` that still work. */
 export function liveLinks(raw, now = Date.now()) {
   try {
-    return JSON.parse(raw ?? '[]').filter(
-      (v) => typeof v?.id === 'string' && typeof v.words === 'string' && Date.parse(v.expiresAt) > now,
-    );
+    const parsed = JSON.parse(raw ?? '[]');
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    return parsed.filter((v) => {
+      if (
+        typeof v?.id !== 'string' ||
+        !v.id ||
+        seen.has(v.id) ||
+        typeof v.words !== 'string' ||
+        !v.words ||
+        typeof v.ownerSecret !== 'string' ||
+        !v.ownerSecret ||
+        typeof v.expiresAt !== 'string' ||
+        !(Date.parse(v.expiresAt) > now)
+      ) {
+        return false;
+      }
+      seen.add(v.id);
+      return true;
+    });
   } catch {
     return [];
   }
@@ -456,6 +481,7 @@ let ctrl = null; // Set while sending.
 let sent = null;
 let kept = true; // Whether this browser remembers `sent`.
 let wakeLock = null;
+const deleting = new Set(); // Share ids with an in-flight DELETE.
 
 /** Only the MIME types of up to 8 files, never their names, for the decorative 3D box. */
 export function fileKinds(list) {
@@ -525,15 +551,14 @@ function linkButton(text, label, onClick) {
   return button;
 }
 
-function renderLinks() {
-  const links = readLinks();
+function renderLinks(links = readLinks()) {
   $('send-links').hidden = links.length === 0;
   $('send-links-list').replaceChildren(
     ...links.map((share) => {
       const li = document.createElement('li');
       const what = document.createElement('span');
       const until = document.createElement('small');
-      const name = sanitizeDisplayText(share.name) || 'Your files';
+      const name = (typeof share.name === 'string' ? sanitizeDisplayText(share.name) : '') || 'Your files';
       until.textContent = `Until ${endText(share.expiresAt)}`;
       what.append(name, until);
       li.append(
@@ -550,14 +575,28 @@ function renderLinks() {
 }
 
 /** Another tab may have deleted or forgotten a share, and a page kept open must not show one that has ended. */
-function syncLinks() {
-  renderLinks();
+function syncLinks(ev) {
+  if (ev?.type === 'storage' && ev.key !== null && ev.key !== LINKS_KEY) return;
+  let raw = null;
+  let unreadable = false;
+  try {
+    raw = localStorage.getItem(LINKS_KEY);
+  } catch {
+    unreadable = true;
+  }
+  const links = unreadable ? [] : liveLinks(raw);
+  if (!unreadable && ev?.type !== 'storage' && raw !== null && raw !== (links.length ? JSON.stringify(links) : '')) {
+    saveLinks(links);
+  }
+  renderLinks(links);
   if (!sent) return;
-  const gone = kept ? !readLinks().some((v) => v.id === sent.id) : !(Date.parse(sent.expiresAt) > Date.now());
+  const gone =
+    kept && !unreadable ? !links.some((v) => v.id === sent.id) : !(Date.parse(sent.expiresAt) > Date.now());
   if (gone) reset();
 }
 
 function forget(share) {
+  if (!share) return;
   if (!confirm('Forget this link in this browser? It works until it ends, but you can no longer see it or delete the files here.')) return;
   dropLink(share.id);
   reset();
@@ -595,7 +634,9 @@ function renderFiles() {
   const problem = count > MAX_FILES ? 'That is more than 10,000 files. Send them in smaller groups.' : tooBig(size, freeMax);
   $('send-over').hidden = problem === null;
   $('send-over-text').textContent = problem ?? '';
-  $('send-go').disabled = problem !== null;
+  const stores = $('send-over').querySelector?.('.stores');
+  if (stores) stores.hidden = count > MAX_FILES;
+  $('send-go').disabled = reading || problem !== null;
   show('ready');
 }
 
@@ -603,36 +644,42 @@ const countText = (n) => (n === 1 ? '1 file' : `${n.toLocaleString('en')} files`
 
 /** @param {Pick[]} added */
 function addPicks(added) {
-  if (ctrl || added.length === 0) return;
+  if (ctrl || reading || added.length === 0) return;
   if (sent && !kept) return say('Choose “Send more files” first. This browser can’t keep this link.');
-  if (sent) reset();
   const full = added.filter((p) => p.files.length > 0);
+  if (full.length === 0) return say('That folder is empty. Choose a folder with files in it.', true);
+  if (sent) reset();
   const list = full.flatMap((p) => p.files.map((f) => f.file));
   picks.push(...full);
-  say(full.length < added.length ? 'That folder is empty. Choose a folder with files in it.' : '', true);
+  const empty = full.length < added.length;
+  say(empty ? 'That folder is empty. Choose a folder with files in it.' : '', empty);
   renderFiles();
-  if (list.length === 0) return;
   tell('odin-files', fileKinds(list));
   $('send-title').focus();
 }
 
 /** Files and folders from a drop. */
 async function addDropped(items) {
-  if (reading) return;
+  if (ctrl || reading) return;
+  if (sent && !kept) return say('Choose “Send more files” first. This browser can’t keep this link.');
   // Both are gone after this event.
   const dropped = items
     .map((i) => ({ entry: i.webkitGetAsEntry?.(), file: i.getAsFile() }))
     .filter((d) => d.entry?.isDirectory || d.file);
   if (!dropped.some((d) => d.entry?.isDirectory)) return addPicks(dropped.map((d) => filePick(d.file)));
   reading = true;
+  if (picks.length) $('send-go').disabled = true;
   say('Reading the folder…');
+  let added = null;
   try {
-    addPicks(await Promise.all(dropped.map((d) => (d.entry?.isDirectory ? readFolder(d.entry) : filePick(d.file)))));
+    added = await Promise.all(dropped.map((d) => (d.entry?.isDirectory ? readFolder(d.entry) : filePick(d.file))));
   } catch {
     say('This browser could not read that folder. Zip it, then choose the zip.', true);
   } finally {
     reading = false;
   }
+  if (added) addPicks(added);
+  else if (!ctrl && !sent && picks.length) renderFiles();
 }
 
 function reset() {
@@ -640,6 +687,9 @@ function reset() {
   kept = true;
   picks = [];
   setShown(null);
+  $('send-words').replaceChildren();
+  $('send-link').value = '';
+  $('send-qr-path').setAttribute('d', '');
   say('');
   renderLinks();
   show('pick');
@@ -648,7 +698,7 @@ function reset() {
 
 function openShare(share) {
   sent = share;
-  setShown(share.id);
+  setShown(kept ? share.id : null);
   say('');
   showDone();
 }
@@ -666,12 +716,14 @@ function showDone() {
   $('send-link').value = link;
   $('send-host').textContent = location.host;
   $('send-qr').toggleAttribute('hidden', qr === null); // An SVG has no `hidden` property.
+  $('send-scan-note').hidden = qr === null;
   $('send-qr-path').setAttribute('d', qr ?? '');
   $('send-expiry').textContent = `The link and the words work until ${endText(sent.expiresAt)}.`;
   $('send-kept').textContent = kept
     ? 'This browser keeps the link until it ends.'
     : 'This browser can’t keep the link. Copy it before you close this page.';
   $('send-forget').hidden = !kept;
+  $('send-delete').disabled = deleting.has(sent.id);
   show('done');
 }
 
@@ -770,10 +822,16 @@ async function send() {
 
 async function deleteSent() {
   const share = sent;
-  if (!share || !confirm('Delete these files now? The link and the words will stop working.')) return;
+  if (!share || deleting.has(share.id) || !confirm('Delete these files now? The link and the words will stop working.')) return;
+  deleting.add(share.id);
   $('send-delete').disabled = true;
-  const { status } = await xhrRequest(deleteRequest(share)).catch(() => ({ status: 0 }));
-  $('send-delete').disabled = false;
+  let status = 0;
+  try {
+    ({ status } = await xhrRequest(deleteRequest(share)).catch(() => ({ status: 0 })));
+  } finally {
+    deleting.delete(share.id);
+    $('send-delete').disabled = sent ? deleting.has(sent.id) : false;
+  }
   const deleted = status === 204 || status === 404;
   if (deleted) dropLink(share.id);
   if (sent?.id !== share.id) return renderLinks(); // Something else is on the screen by now: leave it alone.
@@ -787,7 +845,7 @@ async function deleteSent() {
 }
 
 export function setFreeMax(bytes) {
-  if (!Number.isSafeInteger(bytes)) return;
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) return;
   freeMax = bytes;
   $('send-max').textContent = limitText(Math.min(BROWSER_MAX, freeMax));
   if (!ctrl && !sent && picks.length) renderFiles();
@@ -821,6 +879,7 @@ export function startSender() {
   $('send-delete').addEventListener('click', deleteSent);
   $('send-forget').addEventListener('click', () => forget(sent));
   $('send-again').addEventListener('click', () => {
+    if (sent && !kept && !confirm('Leave this link? This browser did not save it, so you will not be able to see it or delete the files again.')) return;
     reset();
     $('send-choose').focus();
   });
@@ -830,8 +889,9 @@ export function startSender() {
   addEventListener('dragover', (ev) => {
     if (!hasFiles(ev)) return;
     ev.preventDefault();
-    ev.dataTransfer.dropEffect = ctrl ? 'none' : 'copy';
-    $('send').classList.toggle('over', !ctrl);
+    const busy = Boolean(ctrl || reading);
+    ev.dataTransfer.dropEffect = busy ? 'none' : 'copy';
+    $('send').classList.toggle('over', !busy);
   });
   addEventListener('dragleave', (ev) => {
     if (ev.relatedTarget === null) $('send').classList.remove('over');
@@ -840,8 +900,10 @@ export function startSender() {
     if (!hasFiles(ev)) return;
     ev.preventDefault();
     $('send').classList.remove('over');
-    if (ctrl) return;
-    addDropped([...ev.dataTransfer.items].filter((i) => i.kind === 'file'));
+    if (ctrl || reading) return;
+    const items = [...(ev.dataTransfer.items ?? [])].filter((i) => i.kind === 'file');
+    if (items.length) addDropped(items);
+    else addPicks([...(ev.dataTransfer.files ?? [])].map(filePick));
   });
   addEventListener('beforeunload', (ev) => {
     if (ctrl || (sent && !kept)) ev.preventDefault();

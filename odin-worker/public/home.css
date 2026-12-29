@@ -78,7 +78,7 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 .files small { display: block; color: var(--muted); }
 #send h3 { margin: 18px 0 0; font-size: 1rem; }
 .scan { display: flex; gap: 16px; align-items: center; margin-top: 14px; }
-.scan svg { flex: none; width: 132px; border-radius: 14px; background: #fff; fill: var(--ink); shape-rendering: crispEdges; }
+.scan svg { flex: none; width: 132px; height: 132px; border-radius: 14px; background: #fff; fill: var(--ink); shape-rendering: crispEdges; }
 #send .scan p { margin: 0; }
 #send-forget { min-height: 0; padding: 0; }
 .words { display: flex; flex-wrap: wrap; gap: 7px; margin: 14px 0 0; padding: 0; list-style: none; }

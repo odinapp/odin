@@ -88,7 +88,7 @@
         <div id="send-done" hidden>
           <p class="muted small">Say these 5 words. They type them at <strong id="send-host">odin.prismwalls.com</strong>.</p>
           <ol id="send-words" class="words" aria-label="The 5 words"></ol>
-          <input id="send-link" type="text" readonly aria-label="Link to your files">
+          <input id="send-link" type="text" readonly autocomplete="off" aria-label="Link to your files">
           <button id="send-copy" type="button" class="primary wide">Copy link</button>
           <div class="stores">
             <button id="send-copy-words" type="button" class="button">Copy words</button>
@@ -96,7 +96,7 @@
           </div>
           <div class="scan">
             <svg id="send-qr" viewBox="0 0 45 45" role="img" aria-label="QR code of the link"><path id="send-qr-path"/></svg>
-            <p class="muted small">Scan it to open the files on a phone. <span id="send-expiry"></span></p>
+            <p class="muted small"><span id="send-scan-note">Scan it to open the files on a phone. </span><span id="send-expiry"></span></p>
           </div>
           <p class="muted small">Anyone with the link, the words or the code can open your files. <span id="send-kept"></span> <button id="send-forget" type="button" class="link">Forget it</button></p>
           <div class="row between">
