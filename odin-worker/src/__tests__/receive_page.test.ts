@@ -1,13 +1,17 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import worker from '../index';
 import { ARGON2_WORKER_CSP, HOME_CSP, PAGE_CSP, STATIC_FILES, WORKER_CSP, parseFingerprints } from '../handlers/web';
-import { CHUNK_PT, PARALLEL_MIN_BYTES, ctLen, decryptStream, deriveKeys, parseShareCode } from '../../public/odin-v3.js';
+import { CHUNK_PT, PARALLEL_MIN_BYTES, ctLen, decryptStream, deriveKeys, fetchPayload, parseShareCode } from '../../public/odin-v3.js';
 import { WORDS } from '../../public/words.js';
+import { TEXT } from '../../public/receive-text.js';
+import { zipFiles } from '../../public/send.js';
 import {
   APP_STORE,
   BLOB_MAX,
   BLOB_MAX_IOS,
+  LANGUAGES,
+  MISSING_SECRET,
   OPFS_MARGIN,
   PLAY_STORE,
   appLinks,
@@ -18,13 +22,21 @@ import {
   fromB64url,
   httpError,
   isInAppBrowser,
+  notFound,
+  onlyMedia,
+  pickLanguage,
   pipeDecrypted,
   platformOf,
   safeName,
+  saveName,
   savePath,
   saveToBlob,
+  setLanguage,
+  t,
+  translateProgress,
   userError,
   validateFileMeta,
+  zipMedia,
 } from '../../public/receive.js';
 import { TransferRate, formatBytes, formatTimeLeft, progressText, sanitizeDisplayText } from '../../public/format.js';
 import { hashRedirect, limitLabel, receivePath } from '../../public/home.js';
@@ -298,7 +310,7 @@ describe('GET /d/:id', () => {
     expect(html).not.toContain('og:url');
     expect(html).toContain('<label for="code">Paste the link or type the 5 words</label>');
     expect(html).toMatch(/<button id="retry" type="button" class="primary" hidden>Try again<\/button>/);
-    for (const id of ['open-app', 'get-app', 'copy-link', 'note']) expect(html).toContain(`id="${id}"`);
+    for (const id of ['open-app', 'get-app', 'copy-link', 'note', 'photos-zip']) expect(html).toContain(`id="${id}"`);
   });
 
   it('returns 500 with security headers when ASSETS is missing or returns non-200', async () => {
@@ -338,7 +350,7 @@ describe('GET /d/:id', () => {
 });
 
 describe('static files and baseline headers', () => {
-  for (const path of ['/receive.js', '/odin-v3.js', '/words.js', '/argon2.js']) {
+  for (const path of ['/receive.js', '/receive-text.js', '/odin-v3.js', '/words.js', '/argon2.js']) {
     it(`${path} is JavaScript with security headers and no-cache`, async () => {
       const res = await SELF.fetch(`${BASE}${path}`);
       expect(res.status).toBe(200);
@@ -1151,7 +1163,7 @@ describe('receive.js helpers', () => {
 
   it('maps API errors to the page copy', () => {
     expect(httpError(200)).toBeNull();
-    expect(httpError(404)).toMatch(/^We couldn't find this file\. It may have expired/);
+    expect(httpError(404)).toMatch(/^This link has ended/);
     expect(httpError(429)).toBe('Too many tries, wait a minute.');
     expect(httpError(500)).toMatch(/Try again/);
   });
@@ -1161,6 +1173,621 @@ describe('receive.js helpers', () => {
     for (const bad of [null, undefined, 123, {}, 'not!valid', 'A']) {
       expect(() => fromB64url(bad)).toThrow(Error);
     }
+  });
+});
+
+describe('a download over a bad connection', () => {
+  const CT = Uint8Array.from({ length: 5000 }, (_, i) => i % 251);
+  const noWait = async () => {};
+  const read = async (body: ReadableStream<Uint8Array>) => new Uint8Array(await new Response(body).arrayBuffer());
+
+  /** Serves CT, ranges included. `drops`: how many bytes each answer gives before the connection dies (null: all). */
+  function server(drops: (number | null)[], status?: () => number) {
+    const ranges: (string | null)[] = [];
+    const fetch = async (_url: unknown, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get('Range');
+      ranges.push(range);
+      const code = status?.() ?? 200;
+      if (code !== 200) return new Response(null, { status: code, headers: { 'Retry-After': '7' } });
+      const [from, to] = range ? range.slice(6).split('-').map(Number) : [0, CT.length - 1];
+      const keep = drops.length ? drops.shift()! : null;
+      const bytes = CT.slice(from, to + 1);
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(c) {
+          if (!sent && keep !== 0) c.enqueue(keep === null ? bytes : bytes.slice(0, keep));
+          else if (keep === null) c.close();
+          else c.error(new TypeError('network error'));
+          sent = true;
+        },
+      });
+      return new Response(body, {
+        status: range ? 206 : 200,
+        headers: range ? { 'Content-Range': `bytes ${from}-${to}/${CT.length}` } : {},
+      });
+    };
+    return { ranges, fetch };
+  }
+
+  async function withFetch<T>(fetch: unknown, run: () => Promise<T>): Promise<T> {
+    const g = globalThis as Record<string, unknown>;
+    const real = g.fetch;
+    g.fetch = fetch;
+    try {
+      return await run();
+    } finally {
+      g.fetch = real;
+    }
+  }
+
+  it('asks only for the missing bytes after each drop', async () => {
+    const s = server([1000, 0, 500]);
+    const got = await withFetch(s.fetch, async () => read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body));
+    expect(got).toEqual(CT);
+    expect(s.ranges).toEqual([null, 'bytes=1000-4999', 'bytes=1000-4999', 'bytes=1500-4999']);
+  });
+
+  it('stays inside its own range', async () => {
+    const s = server([100]);
+    const range = { byteStart: 2000, byteEnd: 2999 };
+    const got = await withFetch(s.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { range, sleep: noWait })).body),
+    );
+    expect(got).toEqual(CT.slice(2000, 3000));
+    expect(s.ranges).toEqual(['bytes=2000-2999', 'bytes=2100-2999']);
+  });
+
+  it('gives up with a connection error when nothing more arrives', async () => {
+    const s = server([1000, ...Array(50).fill(0)]);
+    const failed = await withFetch(s.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body).catch((e) => e),
+    );
+    expect(downloadError(failed)).toMatch(/^The connection dropped/);
+    expect(s.ranges.length).toBeLessThan(12);
+  });
+
+  it('waits as long as a busy server asks, and stops at once when the file is gone', async () => {
+    const waits: number[] = [];
+    let code = 429;
+    const s = server([], () => code);
+    const got = await withFetch(s.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: async (ms) => (waits.push(ms), void (code = 200)) })).body),
+    );
+    expect(got).toEqual(CT);
+    expect(waits).toEqual([7000]);
+
+    s.ranges.length = 0;
+    code = 404;
+    const gone = await withFetch(s.fetch, () => fetchPayload('K7QM3XPA', CT.length, { sleep: noWait }).catch((e) => e));
+    expect(downloadError(gone)).toBe(httpError(404));
+    expect(s.ranges).toHaveLength(1);
+  });
+
+  it('stops when the person cancels while it waits', async () => {
+    const ctrl = new AbortController();
+    const s = server([1000]);
+    const failed = await withFetch(s.fetch, async () =>
+      read(
+        (await fetchPayload('K7QM3XPA', CT.length, { signal: ctrl.signal, sleep: async () => ctrl.abort() })).body,
+      ).catch((e) => e),
+    );
+    expect(failed.name).toBe('AbortError');
+    expect(s.ranges).toHaveLength(1);
+  });
+
+  it('wakes immediately when the body is cancelled during a long retry wait', async () => {
+    let calls = 0;
+    const mockFetch = async () => {
+      calls++;
+      if (calls === 1) {
+        let sent = false;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (!sent) c.enqueue(CT.slice(0, 500));
+              else c.error(new TypeError('network error'));
+              sent = true;
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+    };
+    const started = Date.now();
+    await withFetch(mockFetch, async () => {
+      const res = await fetchPayload('K7QM3XPA', CT.length);
+      const reader = res.body.getReader();
+      expect((await reader.read()).value).toEqual(CT.slice(0, 500));
+      const pendingRead = reader.read().catch(() => null);
+      await new Promise((r) => setTimeout(r, 20));
+      await reader.cancel();
+      await pendingRead;
+    });
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('stops a tiny-progress drop loop instead of retrying endlessly', async () => {
+    const s = server(Array(50).fill(100));
+    const failed = await withFetch(s.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body).catch((e) => e),
+    );
+    expect(failed.name).toBe('NetworkError');
+    expect(s.ranges.length).toBeLessThan(12);
+  });
+
+  it('caps 429 retries and rejects unreasonable Retry-After waits', async () => {
+    const waits: number[] = [];
+    const huge = async () => new Response(null, { status: 429, headers: { 'Retry-After': '3600' } });
+    const errHuge = await withFetch(huge, () =>
+      fetchPayload('K7QM3XPA', CT.length, { sleep: async (ms) => void waits.push(ms) }).catch((e) => e),
+    );
+    expect(errHuge.status).toBe(429);
+    expect(waits).toEqual([]);
+
+    let calls = 0;
+    const always429 = async () => (calls++, new Response(null, { status: 429, headers: { 'Retry-After': '5' } }));
+    const errCap = await withFetch(always429, () =>
+      fetchPayload('K7QM3XPA', CT.length, { sleep: async (ms) => void waits.push(ms) }).catch((e) => e),
+    );
+    expect(errCap.status).toBe(429);
+    expect(calls).toBe(3); // initial + 2 retries
+    expect(waits).toEqual([5000, 5000]);
+  });
+
+  it('handles 404 and 5xx in the middle of a resumed download', async () => {
+    let midCode = 404;
+    let reqs = 0;
+    const s = server([1000], () => (++reqs === 1 ? 200 : midCode));
+    const gone = await withFetch(s.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body).catch((e) => e),
+    );
+    expect(gone.status).toBe(404);
+    expect(downloadError(gone)).toBe(httpError(404));
+    expect(reqs).toBe(2);
+
+    midCode = 503;
+    reqs = 0;
+    const s5 = server([1000], () => (++reqs === 1 ? 200 : reqs === 2 ? midCode : 200));
+    const recovered = await withFetch(s5.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body),
+    );
+    expect(recovered).toEqual(CT);
+  });
+
+  it('errors instead of truncating when a server ignores Range on mid-stream resume, and recovers at byte 0', async () => {
+    let calls = 0;
+    const ignoreRangeMid = async () => {
+      calls++;
+      if (calls === 1) {
+        let sent = false;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (!sent) c.enqueue(CT.slice(0, 1000));
+              else c.error(new TypeError('drop'));
+              sent = true;
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      // Server ignores Range and sends 200 from byte 0.
+      return new Response(CT, { status: 200 });
+    };
+    const err = await withFetch(ignoreRangeMid, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body).catch((e) => e),
+    );
+    expect(err.name).toBe('NetworkError');
+
+    // Drop before any byte arrived: retries without Range and accepts 200.
+    calls = 0;
+    const ranges: (string | null)[] = [];
+    const ignoreRangeAtZero = async (_url: unknown, init?: RequestInit) => {
+      ranges.push(new Headers(init?.headers).get('Range'));
+      calls++;
+      if (calls === 1) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              c.error(new TypeError('drop'));
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(CT, { status: 200 });
+    };
+    const got = await withFetch(ignoreRangeAtZero, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body),
+    );
+    expect(got).toEqual(CT);
+    expect(ranges).toEqual([null, null]);
+  });
+
+  it('recovers from a stalled stream after stallMs without unhandled rejections', async () => {
+    let calls = 0;
+    const mockFetch = async (_url: unknown, init?: RequestInit) => {
+      calls++;
+      if (calls === 1) {
+        let sent = false;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (!sent) {
+                sent = true;
+                c.enqueue(CT.slice(0, 1200));
+                return;
+              }
+              return new Promise(() => {}); // Stalls forever unless aborted.
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      const range = new Headers(init?.headers).get('Range')!;
+      const [from, to] = range.slice(6).split('-').map(Number);
+      return new Response(CT.slice(from, to + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${from}-${to}/${CT.length}` },
+      });
+    };
+    const got = await withFetch(mockFetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait, stallMs: 25 })).body),
+    );
+    expect(got).toEqual(CT);
+    expect(calls).toBe(2);
+  });
+
+  it('bounds offline retries instead of looping forever, and recovers when back online', async () => {
+    const nav = (globalThis as Record<string, unknown>).navigator as Record<string, unknown>;
+    const origDesc = Object.getOwnPropertyDescriptor(nav, 'onLine');
+    const setOnline = (v: boolean) => Object.defineProperty(nav, 'onLine', { configurable: true, get: () => v });
+    try {
+      setOnline(false);
+      let calls = 0;
+      const alwaysDown = async () => (calls++, Promise.reject(new TypeError('offline')));
+      const err = await withFetch(alwaysDown, () =>
+        fetchPayload('K7QM3XPA', CT.length, { sleep: noWait }).catch((e) => e),
+      );
+      expect(err.name).toBe('NetworkError');
+      expect(calls).toBe(20);
+
+      // Coming back online after 10 offline failures still has a full online retry budget.
+      calls = 0;
+      const flaky = async () => {
+        calls++;
+        if (calls <= 10) throw new TypeError('offline');
+        if (calls === 11) setOnline(true);
+        if (calls <= 14) throw new TypeError('transient');
+        return new Response(CT, { status: 200 });
+      };
+      const got = await withFetch(flaky, async () =>
+        read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body),
+      );
+      expect(got).toEqual(CT);
+    } finally {
+      if (origDesc) Object.defineProperty(nav, 'onLine', origDesc);
+      else delete nav.onLine;
+    }
+  });
+
+  it('cancels already-open sibling range bodies when one parallel range fails with 404', async () => {
+    const plain = new Uint8Array(16 * CHUNK_PT);
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16).fill(9));
+    const ctSize = ctLen(plain.length);
+    const cancelledRanges: string[] = [];
+    let idx = 0;
+    const mockFetch = async (_url: unknown, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get('Range')!;
+      const n = idx++;
+      if (n === 3) return new Response(null, { status: 404 });
+      const [from, to] = range.slice(6).split('-').map(Number);
+      const body = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelledRanges.push(range);
+        },
+      });
+      return new Response(body, {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${from}-${to}/${ctSize}` },
+      });
+    };
+    const shareObj = { id: 'K7QM3XPA', info: { ctSize }, keys, manifest: { size: plain.length } };
+    const err = await withFetch(mockFetch, () =>
+      saveToBlob(shareObj, () => {}, new AbortController().signal).catch((e) => e),
+    );
+    expect(err.status).toBe(404);
+    expect(cancelledRanges).toHaveLength(3);
+  });
+
+  it('rejects reading a mismatched 206 Content-Range instead of returning wrong bytes', async () => {
+    const mockFetch = async () =>
+      new Response(CT.slice(0, 500), {
+        status: 206,
+        headers: { 'Content-Range': `bytes 0-499/${CT.length}` },
+      });
+    const err = await withFetch(mockFetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { range: { byteStart: 1000, byteEnd: 1999 }, sleep: noWait })).body).catch(
+        (e) => e,
+      ),
+    );
+    expect(err.name).toBe('NetworkError');
+  });
+});
+
+describe('a big download when one of its ranges is refused', () => {
+  it('reports the refusal, not the ranges it cancelled because of it', async () => {
+    const plainSize = 16 * CHUNK_PT;
+    const ctSize = ctLen(plainSize);
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16));
+    const g = globalThis as Record<string, unknown>;
+    const realFetch = g.fetch;
+    const posted: Record<string, unknown>[] = [];
+    // The last range is gone. The others never answer, until they are cancelled.
+    g.fetch = (_url: unknown, init: RequestInit) =>
+      new Headers(init.headers).get('Range')!.endsWith(`-${ctSize - 1}`)
+        ? Promise.resolve(new Response(null, { status: 404 }))
+        : new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    g.postMessage = (m: Record<string, unknown>) => posted.push(m);
+    const access = { truncate() {}, close() {} };
+    Object.defineProperty(g.navigator as object, 'storage', {
+      configurable: true,
+      value: { getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle: async () => access }) }) },
+    });
+    try {
+      const share = { id: 'K7QM3XPA', info: { ctSize }, keys, manifest: { size: plainSize } };
+      const failed = await saveToBlob(share, () => {}, new AbortController().signal).catch((e) => e);
+      expect(downloadError(failed)).toBe(httpError(404));
+
+      vi.resetModules(); // The worker sets onmessage when it loads, and an earlier test removed it.
+      g.onmessage = null;
+      await import('../../public/save-worker.js');
+      await (g.onmessage as unknown as (e: unknown) => Promise<void>)({
+        data: { id: 'K7QM3XPA', key: keys.payload, ctSize, plainSize, file: 'f' },
+      });
+      expect(posted.at(-1)).toMatchObject({ status: 404 });
+    } finally {
+      g.fetch = realFetch;
+      delete g.postMessage;
+      delete g.onmessage;
+      delete (g.navigator as Record<string, unknown>).storage;
+    }
+  });
+});
+
+describe('photos in a share', () => {
+  const day = new Date(2026, 11, 9);
+  const zipOf = (names: string[], extra = {}) => ({
+    name: 'Odin files.zip',
+    zipped: true,
+    fileCount: names.length,
+    files: names.map((path) => ({ path, size: 1 })),
+    ...extra,
+  });
+
+  it('names the stock zip after what is in it and the date, and keeps any other name', () => {
+    expect(saveName(zipOf(['a.jpg', 'b.HEIC', 'c.png']), day)).toBe('3 photos 2026-12-09.zip');
+    expect(saveName(zipOf(['a.jpg', 'b.mov']), day)).toBe('2 files 2026-12-09.zip');
+    expect(saveName(zipOf(['a.jpg', 'b.pdf']), day)).toBe('2 files 2026-12-09.zip');
+    expect(saveName(zipOf(['a.jpg', 'b.jpg'], { name: 'Holiday.zip' }), day)).toBe('Holiday.zip');
+    expect(saveName({ name: 'a.jpg', zipped: false }, day)).toBe('a.jpg');
+  });
+
+  it('treats a share as photos only when every file is one', () => {
+    expect(onlyMedia(zipOf(['a.jpg', 'b.mp4']))).toBe(true);
+    expect(onlyMedia(zipOf(['a.jpg', 'b.pdf']))).toBe(false);
+    expect(onlyMedia(zipOf(['a.jpg', 'b.svg']))).toBe(false); // SVG can hold scripts.
+    expect(onlyMedia(zipOf(['a.jpg'], { fileCount: 900 }))).toBe(false); // The list was cut short.
+    expect(onlyMedia({ name: 'a.jpg', zipped: false })).toBe(true);
+    expect(onlyMedia({ name: 'jpg', zipped: false })).toBe(false);
+  });
+
+  it('takes the photos out of a zip the front page made, byte for byte', async () => {
+    const files = [
+      new File(['first photo'], 'été.jpg'),
+      new File(['some notes'], 'notes.txt'),
+      new File([''], 'empty.png'),
+      new File(['a video'], 'clip.MOV'),
+    ];
+    const media = await zipMedia(await zipFiles(files, files.map((f) => f.name)));
+    expect(media.map((f: File) => [f.name, f.type])).toEqual([
+      ['été.jpg', 'image/jpeg'],
+      ['empty.png', 'image/png'],
+      ['clip.MOV', 'video/quicktime'],
+    ]);
+    expect(await Promise.all(media.map((f: File) => f.text()))).toEqual(['first photo', '', 'a video']);
+  });
+
+  it('finds nothing in a file that is not a whole zip', async () => {
+    const zip = await zipFiles([new File(['x'], 'a.jpg'), new File(['y'], 'b.jpg')], ['a.jpg', 'b.jpg']);
+    expect(await zipMedia(new Blob(['not a zip']))).toEqual([]);
+    expect(await zipMedia(new Blob([]))).toEqual([]);
+    expect(await zipMedia(zip.slice(60))).toEqual([]);
+  });
+
+  it('rejects hostile zips: huge directory, zip64 sentinels, overlap bombs, encrypted/mismatched entries and spoofed dirs', async () => {
+    // 1. Huge dirSize (> 16 MiB) must bail without allocating the central directory.
+    const eocdHuge = new Uint8Array(22);
+    const dvHuge = new DataView(eocdHuge.buffer);
+    dvHuge.setUint32(0, 0x06054b50, true);
+    dvHuge.setUint16(8, 1, true);
+    dvHuge.setUint16(10, 1, true);
+    dvHuge.setUint32(12, 64 * 1024 * 1024, true); // 64 MiB dirSize
+    dvHuge.setUint32(16, 0, true);
+    const fakeGiantZip = {
+      size: 100 * 1024 * 1024,
+      slice(from: number, to: number) {
+        if (to - from > 1024 * 1024) throw new Error('tried to allocate huge central directory');
+        return new Blob([eocdHuge]);
+      },
+    };
+    expect(await zipMedia(fakeGiantZip as unknown as Blob)).toEqual([]);
+
+    // 2. Overlapping-entry zip bomb: 20 entries all pointing to the same 100-byte payload (2000 > dirAt).
+    const payload = new Uint8Array(100).fill(0xab);
+    const nameBytes = new TextEncoder().encode('bomb.jpg');
+    const local = new Uint8Array(30 + nameBytes.length + payload.length);
+    const ldv = new DataView(local.buffer);
+    ldv.setUint32(0, 0x04034b50, true);
+    ldv.setUint32(18, payload.length, true);
+    ldv.setUint32(22, payload.length, true);
+    ldv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    local.set(payload, 30 + nameBytes.length);
+
+    const cdParts: Uint8Array[] = [];
+    for (let i = 0; i < 20; i++) {
+      const cd = new Uint8Array(46 + nameBytes.length);
+      const cdv = new DataView(cd.buffer);
+      cdv.setUint32(0, 0x02014b50, true);
+      cdv.setUint32(20, payload.length, true);
+      cdv.setUint32(24, payload.length, true);
+      cdv.setUint16(28, nameBytes.length, true);
+      cdv.setUint32(42, 0, true); // all point at offset 0
+      cd.set(nameBytes, 46);
+      cdParts.push(cd);
+    }
+    const cdSize = cdParts.reduce((n, p) => n + p.length, 0);
+    const eocdBomb = new Uint8Array(22);
+    const edv = new DataView(eocdBomb.buffer);
+    edv.setUint32(0, 0x06054b50, true);
+    edv.setUint16(8, 20, true);
+    edv.setUint16(10, 20, true);
+    edv.setUint32(12, cdSize, true);
+    edv.setUint32(16, local.length, true);
+    expect(await zipMedia(new Blob([local, ...cdParts, eocdBomb]))).toEqual([]);
+
+    // 3. Encrypted entry, compSize mismatch, directory entry "dir.jpg/", duplicate names, and EOCD signature in comment.
+    const makeEntry = (name: string, data: Uint8Array, { flags = 0, compSize = data.length, uncompSize = data.length } = {}) => {
+      const nb = new TextEncoder().encode(name);
+      const lh = new Uint8Array(30 + nb.length + data.length);
+      const ld = new DataView(lh.buffer);
+      ld.setUint32(0, 0x04034b50, true);
+      ld.setUint16(6, flags, true);
+      ld.setUint32(18, compSize, true);
+      ld.setUint32(22, uncompSize, true);
+      ld.setUint16(26, nb.length, true);
+      lh.set(nb, 30);
+      lh.set(data, 30 + nb.length);
+      return { nb, lh, flags, compSize, uncompSize };
+    };
+    const specs = [
+      makeEntry('a/pic.jpg', new TextEncoder().encode('one')),
+      makeEntry('b/pic.jpg', new TextEncoder().encode('two')),
+      makeEntry('secret.jpg', new TextEncoder().encode('enc'), { flags: 1 }),
+      makeEntry('mismatch.jpg', new TextEncoder().encode('bad'), { compSize: 1, uncompSize: 3 }),
+      makeEntry('folder.jpg/', new Uint8Array(0)),
+    ];
+    let offset = 0;
+    const locals: Uint8Array[] = [];
+    const cds: Uint8Array[] = [];
+    for (const s of specs) {
+      locals.push(s.lh);
+      const cd = new Uint8Array(46 + s.nb.length);
+      const cdv = new DataView(cd.buffer);
+      cdv.setUint32(0, 0x02014b50, true);
+      cdv.setUint16(8, s.flags, true);
+      cdv.setUint32(20, s.compSize, true);
+      cdv.setUint32(24, s.uncompSize, true);
+      cdv.setUint16(28, s.nb.length, true);
+      cdv.setUint32(42, offset, true);
+      cd.set(s.nb, 46);
+      cds.push(cd);
+      offset += s.lh.length;
+    }
+    const comment = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0, 0]); // fake EOCD bytes inside zip comment
+    const eocd = new Uint8Array(22 + comment.length);
+    const eodv = new DataView(eocd.buffer);
+    eodv.setUint32(0, 0x06054b50, true);
+    eodv.setUint16(8, specs.length, true);
+    eodv.setUint16(10, specs.length, true);
+    eodv.setUint32(12, cds.reduce((n, p) => n + p.length, 0), true);
+    eodv.setUint32(16, offset, true);
+    eodv.setUint16(20, comment.length, true);
+    eocd.set(comment, 22);
+
+    const media = await zipMedia(new Blob([...locals, ...cds, eocd]));
+    expect(media.map((f: File) => f.name)).toEqual(['pic.jpg', 'pic (1).jpg']);
+    expect(await Promise.all(media.map((f: File) => f.text()))).toEqual(['one', 'two']);
+  });
+});
+
+describe('a code with no files behind it', () => {
+  const secret = 'tiger-taco-squad-bunch-latch';
+
+  it('asks people to read typed words back, and shows the words', () => {
+    const message = notFound(secret, 'Tiger taco squad bunch latch');
+    expect(message).toContain('“tiger taco squad bunch latch”');
+    expect(message).toMatch(/Read them back to the sender first/);
+    expect(notFound('7XK2QF9MPR4TW8ZDH3NV', 'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV')).toMatch(/Check it with the sender first/);
+  });
+
+  it('says the same for words typed on the front page, which arrive as a link', () => {
+    expect(notFound(secret, `https://odin.prismwalls.com/d/#${secret}`)).toBe(notFound(secret, 'tiger taco squad bunch latch'));
+  });
+
+  it('says a link with an id has ended, because nobody types those', () => {
+    expect(notFound('7XK2QF9MPR4TW8ZDH3NV', 'https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV')).toBe(httpError(404));
+  });
+});
+
+describe('languages', () => {
+  const table = TEXT as Record<string, Record<string, string>>;
+  const holes = (s: string) => (s.match(/\{\w+\}/g) ?? []).sort();
+
+  it('picks the first browser language the page has, else English', () => {
+    expect(pickLanguage(['de-DE', 'es-MX', 'en'])).toBe('es');
+    expect(pickLanguage(['en-GB', 'hi'])).toBe('en');
+    expect(pickLanguage(['pt-BR'])).toBe('pt');
+    expect(pickLanguage(['de', 'ja'])).toBe('en');
+    expect(pickLanguage(undefined)).toBe('en');
+  });
+
+  it('has every text of the page in every language, with the same blanks', async () => {
+    const get = async (path: string) => (await SELF.fetch(`${BASE}${path}`)).text();
+    const literal = `('(?:[^'\\\\]|\\\\.)*'|"[^"]*")`;
+    const used = new Set([MISSING_SECRET, "That code doesn't match this file.", 'almost done', 'Waiting for the network…']);
+    for (const [path, call] of [
+      ['/receive.js', '\\bt'],
+      ['/odin-v3.js', 'codeError'],
+    ]) {
+      for (const m of (await get(path)).matchAll(new RegExp(`${call}\\(\\s*${literal}`, 'g'))) used.add(m[1].slice(1, -1));
+    }
+    const html = (await get('/d/')).replace(/<!--[\s\S]*?-->|<noscript>[\s\S]*?<\/noscript>/g, '');
+    for (const m of html.matchAll(/>([^<]+)<|aria-label="([^"]+)"/g)) used.add((m[1] ?? m[2]).trim());
+    used.delete('');
+    used.delete('Odin');
+    expect(used.size).toBeGreaterThan(80);
+
+    expect(Object.keys(table).sort()).toEqual([...LANGUAGES].sort());
+    for (const [code, texts] of Object.entries(table)) {
+      expect([...used].filter((text) => !texts[text]), code).toEqual([]);
+      for (const [english, text] of Object.entries(texts)) expect(holes(text), `${code}: ${english}`).toEqual(holes(english));
+    }
+  });
+
+  it('speaks the chosen language in messages, times and progress', () => {
+    const now = Date.parse('2026-12-15T00:00:00Z');
+    try {
+      setLanguage('es', table.es);
+      expect(t('{n} photos', { n: 3 })).toBe('3 fotos');
+      expect(t('toString')).toBe('toString');
+      expect(t('constructor', { toString: 'ignored' })).toBe('constructor');
+      expect(expiresIn('2026-12-15T03:00:00Z', now)).toContain('dentro de 3 horas');
+      expect(translateProgress('1.0 MB of 2.0 MB · 1.0 MB/s · about 2 min left')).not.toMatch(/ of |about|left/);
+      expect(downloadError(new TypeError('Load failed'))).toBe(
+        table.es['The connection dropped. Keep this page open and tap Download to try again.'],
+      );
+    } finally {
+      setLanguage('en');
+    }
+    expect(translateProgress('1.0 MB of 2.0 MB · 1.0 MB/s · about 2 min left')).toBe(
+      '1.0 MB of 2.0 MB · 1.0 MB/s · about 2 min left',
+    );
+    expect(t('"{word}": did you mean {options}?', { word: 'tigr', options: ['tiger', 'timer'] })).toBe(
+      '"tigr": did you mean tiger or timer?',
+    );
   });
 });
 
