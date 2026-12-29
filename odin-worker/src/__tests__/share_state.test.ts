@@ -406,6 +406,19 @@ describe('one-download links', () => {
     await expect(reader2.read()).rejects.toThrow();
     await waitOnExecutionContext(ctx2);
   });
+
+  it('says again that all bytes went out when the first report fails', async () => {
+    const ctx = createExecutionContext();
+    const reported: number[] = [];
+    const out = reportServed(new Response(new Uint8Array(100)).body!, ctx, 100, async (n) => {
+      reported.push(n);
+      if (reported.length === 1) throw new Error('network');
+      return true;
+    });
+    expect((await new Response(out).arrayBuffer()).byteLength).toBe(100);
+    await waitOnExecutionContext(ctx);
+    expect(reported).toEqual([100, 100]);
+  });
 });
 
 describe('a group on one network', () => {

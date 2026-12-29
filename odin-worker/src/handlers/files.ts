@@ -123,6 +123,7 @@ export function reportServed(
   const stop = new AbortController();
 
   async function sendReport(bytes: number, abortOnLoss: boolean): Promise<boolean> {
+    const before = reported;
     reported = Math.max(reported, bytes);
     lastCheckAt = Date.now();
     try {
@@ -134,6 +135,7 @@ export function reportServed(
       return ok;
     } catch (e) {
       console.error('share state', e);
+      reported = before; // Say it again: bytes nobody counted would leave a used link open.
       return true;
     }
   }
@@ -171,7 +173,7 @@ export function reportServed(
         await sendReport(sent, true);
       }
       // Final bytes may arrive while a periodic report is in flight.
-      if (!lost && sent > reported) await sendReport(sent, false);
+      for (let tries = 0; tries < 3 && !lost && sent > reported; tries++) await sendReport(sent, false);
     })(),
   );
   return out.readable;
