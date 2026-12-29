@@ -24,15 +24,11 @@ String? odinShareFromText(String? text, Set<String> hosts) {
 /// iOS can tell that the clipboard holds a web link without reading it, so it
 /// shows no paste prompt. Elsewhere any text counts.
 Future<bool> clipboardMayHoldLink() async {
-  try {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) {
-      return await Clipboard.hasStrings();
-    }
-    const channel = MethodChannel('com.odin.odin/clipboard');
-    return await channel.invokeMethod<bool>('hasLink') ?? false;
-  } on Object {
-    return false;
+  if (defaultTargetPlatform != TargetPlatform.iOS) {
+    return Clipboard.hasStrings();
   }
+  const channel = MethodChannel('com.odin.odin/clipboard');
+  return await channel.invokeMethod<bool>('hasLink') ?? false;
 }
 
 /// On the first launch after install, offers to open a share link the person
@@ -78,15 +74,7 @@ class ClipboardPickup {
   Future<void> run() async {
     if (!await isFirstRun()) return;
     await markDone();
-    if (!canPrompt()) return;
-    final hasLink = await () async {
-      try {
-        return await mayHoldLink();
-      } on Object {
-        return false;
-      }
-    }();
-    if (!hasLink || !await ask()) return;
+    if (!canPrompt() || !await mayHoldLink() || !await ask()) return;
     String? text;
     try {
       text = await readText();

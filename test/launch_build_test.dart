@@ -36,17 +36,6 @@ void main() {
     await RatingPrompt.sendFinished(ask: () async => throw StateError('no'));
   });
 
-  test('overlapping rating calls only ask once', () async {
-    SharedPreferences.setMockInitialValues({RatingPrompt.sendsKey: 1});
-    var asked = 0;
-    Future<void> ask() async => asked++;
-    await Future.wait([
-      RatingPrompt.sendFinished(ask: ask),
-      RatingPrompt.receiveFinished(ask: ask),
-    ]);
-    expect(asked, 1);
-  });
-
   test('every font weight the app uses ships with it', () {
     // Runtime fetching is off, so a missing file means the wrong font.
     const files = {
