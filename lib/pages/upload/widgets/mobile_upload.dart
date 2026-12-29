@@ -707,61 +707,68 @@ class _MobileSent extends StatelessWidget {
     final closed = notifier.pendingItems.any(
       (u) => u.id == result.code.id && isLinkClosed(u),
     );
-    return LookPage(
-      full: true,
-      overlay: const Confetti(),
-      leading: IconTile.close(onPressed: () => _leave(context)),
-      trailing: PillButton('Done', onPressed: () => _leave(context)),
-      children: [
-        const SizedBox(height: 4),
-        const BigTitle('Your link is ready', live: true),
-        const Spacer(),
-        const SizedBox(height: 28),
-        LinkTicket(
-          result: result,
-          name: files.isEmpty ? 'Your files' : _filesName(files),
-          bytes: notifier.selectedFilesSize,
-          stickers: const [
-            Positioned(
-              left: -14,
-              top: -20,
-              child: Enter(
-                order: 4,
-                slap: 1.7,
-                child: Sticker(StickerArt.photo, 60, angle: -14),
-              ),
+    return ExpiryClock(
+      builder: (context) {
+        final now = DateTime.now();
+        final ended = !result.expiresAt.isAfter(now);
+        return LookPage(
+          full: true,
+          overlay: const Confetti(),
+          leading: IconTile.close(onPressed: () => _leave(context)),
+          trailing: PillButton('Done', onPressed: () => _leave(context)),
+          children: [
+            const SizedBox(height: 4),
+            const BigTitle('Your link is ready', live: true),
+            const Spacer(),
+            const SizedBox(height: 28),
+            LinkTicket(
+              result: result,
+              name: files.isEmpty ? 'Your files' : _filesName(files),
+              bytes: notifier.selectedFilesSize,
+              now: now,
+              stickers: const [
+                Positioned(
+                  left: -14,
+                  top: -20,
+                  child: Enter(
+                    order: 4,
+                    slap: 1.7,
+                    child: Sticker(StickerArt.photo, 60, angle: -14),
+                  ),
+                ),
+                Positioned(
+                  right: -14,
+                  top: 34,
+                  child: Enter(
+                    order: 6,
+                    slap: 1.7,
+                    child: Sticker(StickerArt.film, 58, angle: 13),
+                  ),
+                ),
+                Positioned(
+                  left: -12,
+                  bottom: 100,
+                  child: Enter(
+                    order: 8,
+                    slap: 1.7,
+                    child: Sticker(StickerArt.heart, 46, angle: -10),
+                  ),
+                ),
+              ],
             ),
-            Positioned(
-              right: -14,
-              top: 34,
-              child: Enter(
-                order: 6,
-                slap: 1.7,
-                child: Sticker(StickerArt.film, 58, angle: 13),
-              ),
-            ),
-            Positioned(
-              left: -12,
-              bottom: 100,
-              child: Enter(
-                order: 8,
-                slap: 1.7,
-                child: Sticker(StickerArt.heart, 46, angle: -10),
-              ),
+            const SizedBox(height: 14),
+            LinkSeen(result.code.id),
+            const SizedBox(height: 14),
+            const Spacer(),
+            if (!closed && !ended) LinkButtons(result),
+            BigButton(
+              'Send more files',
+              kind: ButtonKind.quiet,
+              onPressed: () => locator<AppRouter>().pop(),
             ),
           ],
-        ),
-        const SizedBox(height: 14),
-        LinkSeen(result.code.id),
-        const SizedBox(height: 14),
-        const Spacer(),
-        if (!closed) LinkButtons(result),
-        BigButton(
-          'Send more files',
-          kind: ButtonKind.quiet,
-          onPressed: () => locator<AppRouter>().pop(),
-        ),
-      ],
+        );
+      },
     );
   }
 }

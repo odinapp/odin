@@ -634,6 +634,7 @@ void main() {
             once: true,
             activity: core.LinkActivity.downloaded,
           ),
+          now,
         ),
         'Downloaded, link closed',
       );

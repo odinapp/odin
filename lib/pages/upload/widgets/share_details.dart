@@ -44,6 +44,44 @@ String copiedMessage(String what, DateTime expiresAt, [DateTime? now]) {
       : '$what copied. This link has expired.';
 }
 
+/// Rebuilds [builder] when the app comes back or a minute passes, so relative
+/// expiry text like "tomorrow" is never left stale overnight.
+class ExpiryClock extends StatefulWidget {
+  const ExpiryClock({super.key, required this.builder});
+
+  final WidgetBuilder builder;
+
+  @override
+  State<ExpiryClock> createState() => _ExpiryClockState();
+}
+
+class _ExpiryClockState extends State<ExpiryClock> {
+  static const _tick = Duration(minutes: 1);
+  AppLifecycleListener? _lifecycle;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(onResume: _refresh);
+    _timer = Timer.periodic(_tick, (_) => _refresh());
+  }
+
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _lifecycle?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context);
+}
+
 /// The finished upload: share and copy the link, the words to read out, a QR
 /// code, and how long it all works.
 class ShareDetails extends StatelessWidget {
@@ -73,195 +111,199 @@ class ShareDetails extends StatelessWidget {
   final VoidCallback? onSendMore;
 
   @override
-  Widget build(BuildContext context) {
-    final link = result.code.link(linkBase).toString();
-    final typed = result.code.typed;
-    final words = result.code.isWords;
-    final until =
-        '${result.once ? 'link works for one download, ' : 'link '}'
-        'expires ${linkExpiryLabel(result.expiresAt)}';
-    final count = fileCount ?? 0;
-    final summary = count > 0
-        ? '$count ${count == 1 ? 'file' : 'files'}'
-              '${(totalBytes ?? 0) > 0 ? ', ${formatBytes(totalBytes!, 0)}' : ''}'
-              ' · $until'
-        : '${until[0].toUpperCase()}${until.substring(1)}';
+  Widget build(BuildContext context) => ExpiryClock(
+    builder: (context) {
+      final now = DateTime.now();
+      final link = result.code.link(linkBase).toString();
+      final typed = result.code.typed;
+      final words = result.code.isWords;
+      final until = !result.expiresAt.isAfter(now)
+          ? 'link has expired'
+          : '${result.once ? 'link works for one download, ' : 'link '}'
+                'expires ${linkExpiryLabel(result.expiresAt, now)}';
+      final count = fileCount ?? 0;
+      final summary = count > 0
+          ? '$count ${count == 1 ? 'file' : 'files'}'
+                '${(totalBytes ?? 0) > 0 ? ', ${formatBytes(totalBytes!, 0)}' : ''}'
+                ' · $until'
+          : '${until[0].toUpperCase()}${until.substring(1)}';
 
-    final qr = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        _ShareLabel(color: color, text: 'QR code'),
-        const SizedBox(height: 4),
-        Text(
-          'Let them scan this with a phone camera.',
-          style: GoogleFonts.inter(
-            color: color.secondaryOnBackground,
-            fontSize: 13,
-          ),
-        ),
-        const SizedBox(height: 12),
-        Semantics(
-          label: 'QR code of the share link',
-          child: Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: QrImageView(
-              data: link,
-              size: wide ? 196 : 260,
-              padding: EdgeInsets.zero,
-              semanticsLabel: '',
+      final qr = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _ShareLabel(color: color, text: 'QR code'),
+          const SizedBox(height: 4),
+          Text(
+            'Let them scan this with a phone camera.',
+            style: GoogleFonts.inter(
+              color: color.secondaryOnBackground,
+              fontSize: 13,
             ),
           ),
-        ),
-      ],
-    );
-
-    final details = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          summary,
-          style: GoogleFonts.inter(
-            color: color.secondaryOnBackground,
-            fontSize: 14,
-            height: 1.4,
-          ),
-        ),
-        const SizedBox(height: 6),
-        LinkSeen(
-          result.code.id,
-          color: color.secondaryOnBackground,
-          align: TextAlign.start,
-        ),
-        const SizedBox(height: 14),
-        Builder(
-          builder: (btnContext) => _BigButton(
-            color: color,
-            label: 'Share link',
-            icon: Icons.ios_share_rounded,
-            filled: true,
-            onPressed: () => _shareLink(
-              btnContext,
-              shareMessage(link, result.expiresAt, null, result.once),
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _BigButton(
-                color: color,
-                label: 'Copy link',
-                icon: Icons.copy_rounded,
-                onPressed: () =>
-                    _copy(context, color, link, 'Link', result.expiresAt),
+          const SizedBox(height: 12),
+          Semantics(
+            label: 'QR code of the share link',
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: QrImageView(
+                data: link,
+                size: wide ? 196 : 260,
+                padding: EdgeInsets.zero,
+                semanticsLabel: '',
               ),
             ),
-            if (!wide) ...[
-              const SizedBox(width: 12),
+          ),
+        ],
+      );
+
+      final details = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            summary,
+            style: GoogleFonts.inter(
+              color: color.secondaryOnBackground,
+              fontSize: 14,
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 6),
+          LinkSeen(
+            result.code.id,
+            color: color.secondaryOnBackground,
+            align: TextAlign.start,
+          ),
+          const SizedBox(height: 14),
+          Builder(
+            builder: (btnContext) => _BigButton(
+              color: color,
+              label: 'Share link',
+              icon: Icons.ios_share_rounded,
+              filled: true,
+              onPressed: () => _shareLink(
+                btnContext,
+                shareMessage(link, result.expiresAt, null, result.once),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
               Expanded(
                 child: _BigButton(
                   color: color,
-                  label: 'QR code',
-                  icon: Icons.qr_code_rounded,
-                  onPressed: () => _showQr(context, qr),
+                  label: 'Copy link',
+                  icon: Icons.copy_rounded,
+                  onPressed: () =>
+                      _copy(context, color, link, 'Link', result.expiresAt),
+                ),
+              ),
+              if (!wide) ...[
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _BigButton(
+                    color: color,
+                    label: 'QR code',
+                    icon: Icons.qr_code_rounded,
+                    onPressed: () => _showQr(context, qr),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 28),
+          Text(
+            words ? 'Or read out these 5 words' : 'Or read out this code',
+            style: GoogleFonts.inter(
+              color: color.secondary,
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (words)
+            _WordTiles(
+              color: color,
+              typed: typed,
+              onCopy: () =>
+                  _copy(context, color, typed, 'Words', result.expiresAt),
+            )
+          else
+            _CodeBox(
+              color: color,
+              code: typed,
+              onCopy: () =>
+                  _copy(context, color, typed, 'Code', result.expiresAt),
+            ),
+          const SizedBox(height: 8),
+          Text(
+            'They type them in the Odin app, or at ${linkBase.host}.',
+            style: GoogleFonts.inter(
+              color: color.secondaryOnBackground,
+              fontSize: 13,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 20),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.lock_outline_rounded, color: color.primary, size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  result.once
+                      ? 'The first person who downloads with the link or the '
+                            'words gets the files. Then it stops. Odin can\'t '
+                            'open them.'
+                      : 'Anyone with the link or the words can open it until it '
+                            'expires. Odin can\'t.',
+                  style: GoogleFonts.inter(
+                    color: color.secondaryOnBackground,
+                    fontSize: 13,
+                    height: 1.45,
+                  ),
                 ),
               ),
             ],
-          ],
-        ),
-        const SizedBox(height: 28),
-        Text(
-          words ? 'Or read out these 5 words' : 'Or read out this code',
-          style: GoogleFonts.inter(
-            color: color.secondary,
-            fontSize: 15,
-            fontWeight: FontWeight.w600,
           ),
-        ),
-        const SizedBox(height: 8),
-        if (words)
-          _WordTiles(
-            color: color,
-            typed: typed,
-            onCopy: () =>
-                _copy(context, color, typed, 'Words', result.expiresAt),
-          )
-        else
-          _CodeBox(
-            color: color,
-            code: typed,
-            onCopy: () =>
-                _copy(context, color, typed, 'Code', result.expiresAt),
-          ),
-        const SizedBox(height: 8),
-        Text(
-          'They type them in the Odin app, or at ${linkBase.host}.',
-          style: GoogleFonts.inter(
-            color: color.secondaryOnBackground,
-            fontSize: 13,
-            height: 1.45,
-          ),
-        ),
-        const SizedBox(height: 20),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.lock_outline_rounded, color: color.primary, size: 20),
-            const SizedBox(width: 10),
-            Expanded(
+          if (onSendMore != null) ...[
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: onSendMore,
+              style: TextButton.styleFrom(minimumSize: const Size(44, 48)),
               child: Text(
-                result.once
-                    ? 'The first person who downloads with the link or the '
-                          'words gets the files. Then it stops. Odin can\'t '
-                          'open them.'
-                    : 'Anyone with the link or the words can open it until it '
-                          'expires. Odin can\'t.',
+                'Send more files',
                 style: GoogleFonts.inter(
-                  color: color.secondaryOnBackground,
-                  fontSize: 13,
-                  height: 1.45,
+                  color: color.primary,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ),
           ],
-        ),
-        if (onSendMore != null) ...[
-          const SizedBox(height: 12),
-          TextButton(
-            onPressed: onSendMore,
-            style: TextButton.styleFrom(minimumSize: const Size(44, 48)),
-            child: Text(
-              'Send more files',
-              style: GoogleFonts.inter(
-                color: color.primary,
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-
-    if (wide) {
-      return Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(child: details),
-          const SizedBox(width: 32),
-          qr,
         ],
       );
-    }
-    return details;
-  }
+
+      if (wide) {
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: details),
+            const SizedBox(width: 32),
+            qr,
+          ],
+        );
+      }
+      return details;
+    },
+  );
 
   Future<void> _showQr(BuildContext context, Widget qr) =>
       showModalBottomSheet<void>(
