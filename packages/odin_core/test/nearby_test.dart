@@ -533,4 +533,42 @@ void main() {
       }
     }
   });
+
+  test('a lost connection or a restart does not end the offer', () async {
+    final file = File(p.join(tmp.path, 'a.bin'))
+      ..writeAsBytesSync(Uint8List(48 << 20));
+    await offer([file]);
+    final code = await pair();
+
+    /// Asks for everything, takes a little and then nothing.
+    Future<Socket> stalled() async {
+      final socket = await Socket.connect('127.0.0.1', base.port);
+      addTearDown(socket.destroy);
+      final stuck = Completer<void>();
+      var got = 0;
+      late final StreamSubscription<Uint8List> reading;
+      reading = socket.listen((piece) {
+        got += piece.length;
+        if (stuck.isCompleted || got < 2 << 20) return;
+        stuck.complete();
+        reading.pause();
+      }, onError: (Object _) {});
+      socket.write(
+        'GET /api/v3/files/${code.id}/payload HTTP/1.1\r\n'
+        'host: odin\r\nconnection: close\r\n\r\n',
+      );
+      await stuck.future;
+      return socket;
+    }
+
+    (await stalled()).destroy();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(sender.phase, NearbyPhase.sending);
+
+    await stalled();
+    base = Uri.parse('http://127.0.0.1:${await sender.listen()}/');
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(sender.phase, NearbyPhase.sending);
+    expect((await payload(code, 'bytes=0-${(1 << 20) + 15}')).$1, 206);
+  });
 }
