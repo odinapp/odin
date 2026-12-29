@@ -644,7 +644,7 @@ const countText = (n) => (n === 1 ? '1 file' : `${n.toLocaleString('en')} files`
 
 /** @param {Pick[]} added */
 function addPicks(added) {
-  if (ctrl || reading || added.length === 0) return;
+  if (ctrl || added.length === 0) return;
   if (sent && !kept) return say('Choose “Send more files” first. This browser can’t keep this link.');
   const full = added.filter((p) => p.files.length > 0);
   if (full.length === 0) return say('That folder is empty. Choose a folder with files in it.', true);
@@ -798,7 +798,7 @@ async function send() {
       },
       onTurn(ms) {
         turnAt = Date.now() + ms;
-        if (total === 0) say('Other people on this network are sending too. Yours starts by itself, so keep this page open.');
+        if (total === 0) say('Other people on this network are sending too. Yours starts by itself.');
         draw();
       },
     });

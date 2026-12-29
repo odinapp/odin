@@ -852,6 +852,31 @@ describe('sender browser state', () => {
     }
   });
 
+  it('keeps files that are chosen while a dropped folder is still being read, and sends nothing before it is', async () => {
+    const ctx = await mount();
+    try {
+      let finish = () => {};
+      const slow = droppedFolder('Trip', { 'a.txt': 'one' });
+      const { readEntries } = slow.createReader();
+      slow.createReader = () => ({ readEntries: (ok: any) => void (finish = () => ((finish = () => ok([])), readEntries(ok))) });
+      ctx.emitWin('drop', {
+        dataTransfer: { types: ['Files'], items: [{ kind: 'file', webkitGetAsEntry: () => slow, getAsFile: () => null }] },
+      });
+      ctx.els.get('send-input').files = [file('b.txt', 'hi')];
+      ctx.els.get('send-input').dispatchEvent({ type: 'change' });
+      expect(ctx.els.get('send-total').textContent).toMatch(/^1 file,/);
+      expect(ctx.els.get('send-go').disabled).toBe(true);
+      for (let i = 0; i < 3; i++) {
+        finish();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(ctx.els.get('send-total').textContent).toMatch(/^2 files,/);
+      expect(ctx.els.get('send-go').disabled).toBe(false);
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
   it('warns before leaving an unkept link on Send more files and refuses folder drops without reading them', async () => {
     let confirmCalls = 0;
     let allowLeave = false;
