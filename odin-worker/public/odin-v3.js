@@ -91,13 +91,36 @@ function word(token) {
   throw new Error(`"${token}": did you mean ${near.slice(0, 3).join(' or ')}?`);
 }
 
-/** Typed or pasted words to the canonical "a-b-c-d-e". */
-function canonicalWords(input) {
-  // Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not here, so only ASCII letters count.
-  const tokens = input
+// Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not here, so only ASCII letters count.
+const wordTokens = (input) =>
+  input
     .split(/[^A-Za-z]+/)
     .filter(Boolean)
     .map((t) => t.toLowerCase());
+
+/** True when `input` has digits other than the numbers of a list ("1 tiger 2 taco"). */
+const hasCodeDigits = (input) => /[0-9]/.test(input.replace(/\b[0-9]{1,2}\b/g, ''));
+
+/**
+ * The five code words in a row inside `input`. Null when there are none, or when more than one five
+ * fits: some code words ("send", "open") are also everyday words, and a wrong guess would look like
+ * an ended link.
+ */
+export function codeWordsIn(input) {
+  const tokens = wordTokens(input);
+  const found = new Set();
+  for (let i = 0; i + WORD_COUNT <= tokens.length; i++) {
+    const five = tokens.slice(i, i + WORD_COUNT);
+    if (five.every((w) => WORD_SET.has(w))) found.add(five.join('-'));
+  }
+  return found.size === 1 ? [...found][0].split('-') : null;
+}
+
+/** Typed or pasted words to the canonical "a-b-c-d-e". */
+function canonicalWords(input) {
+  const five = codeWordsIn(input);
+  if (five) return five.join('-');
+  const tokens = wordTokens(input);
   if (tokens.length === 0) throw new Error('Type the 5 words, or paste the link.');
   if (tokens.length !== WORD_COUNT) throw new Error(`A code is ${WORD_COUNT} words. This has ${tokens.length}.`);
   return tokens.map(word).join('-');
@@ -121,15 +144,15 @@ export function parseShareCode(input) {
     if (id === '') return { id: null, secret: canonicalWords(fragment) };
     return fromSymbols(normalize(id), normalize(fragment));
   }
-  // v3 codes almost always have a digit; words never do.
-  if (!/[0-9]/.test(input)) {
+  // v3 codes almost always have a digit; words only have the numbers of a list.
+  if (codeWordsIn(input) || !hasCodeDigits(input)) {
     try {
       return { id: null, secret: canonicalWords(input) };
     } catch (e) {
       // The rare all-letter v3 code: 28 symbols and no U. Five words with a slip each can also be 28
       // letters, so words get the first try.
-      const letters = input.replace(/[^A-Za-z]/g, '');
-      if (letters.length !== 28 || /u/i.test(letters)) throw e;
+      const all = input.replace(/[^0-9A-Za-z]/g, '');
+      if (all.length !== 28 || /u/i.test(all)) throw e;
     }
   }
   const symbols = normalize(input);

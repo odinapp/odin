@@ -4,6 +4,7 @@ import {
   CHUNK_PT,
   PARALLEL_MIN_BYTES,
   PARALLEL_STREAMS,
+  codeWordsIn,
   ctLen,
   decryptStream,
   deriveKeys,
@@ -14,7 +15,6 @@ import {
   wordsRoot,
 } from './odin-v3.js';
 import { TransferRate, formatBytes, progressText, sanitizeDisplayText } from './format.js';
-import { WORDS } from './words.js';
 
 /** Largest file the in-memory Blob fallback saves (no showSaveFilePicker and no OPFS). */
 export const BLOB_MAX = 250 * 1024 * 1024;
@@ -27,7 +27,6 @@ export const PLAY_STORE = 'https://play.google.com/store/apps/details?id=com.odi
 export const MISSING_SECRET =
   'This link is missing the part after the # that unlocks the file. Ask the sender to send the whole link again, or paste it below.';
 const SHOWN_FILES = 5;
-const WORD_SET = new Set(WORDS);
 const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)/i;
 const UTF8 = new TextEncoder();
 
@@ -205,14 +204,7 @@ export function extractShareInput(text) {
   if (link) return link[0];
   const v3 = /\b[0-9A-Za-z]{8}(?:[-\s][0-9A-Za-z]{4}){5}\b/.exec(t);
   if (v3) return v3[0];
-  const tokens = t.toLowerCase().match(/[a-z]+/g) ?? [];
-  if (tokens.length > 5) {
-    for (let i = 0; i + 5 <= tokens.length; i++) {
-      const five = tokens.slice(i, i + 5);
-      if (five.every((w) => WORD_SET.has(w))) return five.join(' ');
-    }
-  }
-  return t;
+  return codeWordsIn(t)?.join(' ') ?? t;
 }
 
 /** An error whose message is already written for people. */
