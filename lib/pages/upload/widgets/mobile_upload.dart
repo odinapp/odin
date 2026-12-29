@@ -9,6 +9,7 @@ String _filesName(List<File> files) => files.length == 1
     files.length == 1 ? _fileArt(files.first) : (ParcelKind.many, null);
 
 (ParcelKind, ImageProvider?) _fileArt(File file) {
+  if (_isFolder(file)) return (ParcelKind.many, null);
   final name = _fileBaseName(file.path);
   return (
     ParcelKind.of(name),
@@ -188,15 +189,16 @@ class _MobileReady extends StatelessWidget {
       linkExpiryLabel(DateTime.now().add(Duration(days: days)));
 
   String _line({required bool over, required bool sellable}) {
-    final count = files.length == 1 ? '1 file' : '${files.length} files';
+    final count = _countText(files);
     if (measuring) return '$count. Checking the size…';
     if (!over) return '$count. Encrypted on this phone first.';
-    final sends =
-        '${tier.isPaid ? 'Odin Pro' : 'Free'} sends up to ${tier.maxLabel}.';
-    if (sellable) return sends;
-    return '$sends${canBuy ? ' Odin Pro sends up to '
-                  '${SharingPolicy.month.maxLabel}.' : ''}'
-        ' Remove some files to send the rest.';
+    return _overLimitText(
+      files: files,
+      total: _total,
+      tier: tier,
+      canBuy: canBuy,
+      sellable: sellable,
+    );
   }
 }
 
@@ -260,7 +262,12 @@ class _MobileFileRow extends StatelessWidget {
           constraints: const BoxConstraints(minHeight: 50),
           child: Row(
             children: [
-              Sticker(ParcelKind.of(name).sticker, 36),
+              Sticker(
+                _isFolder(file)
+                    ? StickerArt.folder
+                    : ParcelKind.of(name).sticker,
+                36,
+              ),
               const SizedBox(width: 13),
               Expanded(
                 child: Column(
@@ -498,6 +505,10 @@ class _MobileSending extends StatelessWidget {
   Widget build(BuildContext context) {
     final notifier = Provider.of<OdinNotifier>(context);
     final files = notifier.selectedFiles;
+    final turnIn = notifier.uploadTurnIn;
+    if (turnIn != null) {
+      return _waiting(context, turnIn, keepsSending: notifier.keepsSending);
+    }
     if (notifier.uploadPhase == UploadPhase.preparing || files.isEmpty) {
       return _packing(context, files);
     }
@@ -533,8 +544,48 @@ class _MobileSending extends StatelessWidget {
     );
   }
 
+  Widget _waiting(
+    BuildContext context,
+    Duration turnIn, {
+    required bool keepsSending,
+  }) {
+    final keepOpen =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS && !keepsSending;
+    return LookPage(
+      leading: IconTile.back(onPressed: () => _leave(context)),
+      children: [
+        const Spacer(),
+        Center(
+          child: Sticker(
+            StickerArt.clock,
+            Look.fit(context, 176),
+            angle: -6,
+            float: true,
+          ),
+        ),
+        const Spacer(),
+        const SizedBox(height: 20),
+        BigTitle(_turnText(turnIn), size: Look.fit(context, 42)),
+        const SizedBox(height: 10),
+        Body(
+          'Several people on this network are sending right now. '
+          'Odin sends yours by itself when it’s your turn.'
+          '${keepOpen ? ' Keep Odin open until then.' : ''}',
+          live: true,
+        ),
+        const SizedBox(height: 28),
+        BigButton(
+          'Cancel',
+          kind: ButtonKind.soft,
+          onPressed: () => _confirmCancel(context),
+        ),
+      ],
+    );
+  }
+
   Widget _packing(BuildContext context, List<File> files) {
     final many = files.length > 1;
+    final folder = files.length == 1 && _isFolder(files.single);
     return LookPage(
       leading: IconTile.back(onPressed: () => _leave(context)),
       children: [
@@ -577,7 +628,11 @@ class _MobileSending extends StatelessWidget {
         const SizedBox(height: 10),
         Body(
           'Encrypting them on this phone. '
-          '${many ? 'They go as one ZIP, and the link' : 'The link'} lasts '
+          '${many
+              ? 'They go as one ZIP, and the link'
+              : folder
+              ? 'It goes as one ZIP, and the link'
+              : 'The link'} lasts '
           '${_linkLife()}.',
         ),
         Padding(
@@ -689,7 +744,9 @@ class _MobileNotSent extends StatelessWidget {
     final canRetry = uploadCanRetry(failure);
     final tooBig = reason == core.OdinFailureReason.tooLarge;
     final limited = reason == core.OdinFailureReason.dailyLimit;
-    final offerPro = (tooBig || limited) && _canBuyPro();
+    final single = notifier.selectedFiles.length == 1;
+    final overMax = notifier.selectedFilesSize > SharingPolicy.month.maxBytes;
+    final offerPro = ((tooBig && !overMax) || limited) && _canBuyPro();
     final gone =
         reason == core.OdinFailureReason.sourceMissing ||
         reason == core.OdinFailureReason.invalidRequest ||
@@ -698,11 +755,12 @@ class _MobileNotSent extends StatelessWidget {
       failure,
       percent: percent,
       bytes: notifier.selectedFilesSize,
+      single: single,
     );
     final offline = message.startsWith('Lost connection');
 
     final (String title, Widget art) = switch (reason) {
-      _ when limited => ('That’s it for today', const _Asleep()),
+      _ when limited => ('This network is done for today', const _Asleep()),
       _ when tooBig => (
         uploadFailureTitle(failure),
         Sticker(StickerArt.box, Look.fit(context, 210), angle: -5, float: true),
@@ -739,7 +797,7 @@ class _MobileNotSent extends StatelessWidget {
       strong: percent > 0 && message.contains('saved at')
           ? 'saved at $percent%'
           : limited
-          ? 'tomorrow'
+          ? 'mobile data'
           : null,
       onBack: home,
       actions: [
@@ -756,10 +814,14 @@ class _MobileNotSent extends StatelessWidget {
               }
             },
           ),
-        if (tooBig) action('Choose fewer files', onEdit),
+        if (tooBig)
+          action(
+            single ? 'Pick another file' : 'Choose fewer files',
+            single ? onPickAgain : onEdit,
+          ),
         if (gone) action('Pick it again', onPickAgain),
         if (canRetry)
-          action('Try again', () {
+          action(limited ? 'I switched, try again' : 'Try again', () {
             // A second tap before the screen changes must not start twice.
             if (notifier.apiStatus != ApiStatus.failed) return;
             unawaited(notifier.retryUpload());

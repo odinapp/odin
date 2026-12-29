@@ -16,11 +16,16 @@ class _TransferInfo extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final notifier = Provider.of<OdinNotifier>(context);
+    final waiting = notifier.uploadTurnIn != null;
     final uploading =
+        !waiting &&
         notifier.uploadPhase == UploadPhase.uploading &&
         notifier.transferTotal > 0;
     final stats = uploading ? notifier.transferStats : null;
     final lines = <String>[
+      if (waiting)
+        'Several people on this network are sending right now. '
+            'Odin sends yours by itself.',
       if (uploading)
         '${notifier.progressPercentage}%  ·  '
             '${formatBytes(notifier.transferDone, 0)} of '
@@ -28,7 +33,7 @@ class _TransferInfo extends StatelessWidget {
       ?stats,
       if (notifier.selectedFiles.length > 1)
         'These will be sent together as one ZIP.',
-      if (notifier.uploadPhase == UploadPhase.preparing)
+      if (!waiting && notifier.uploadPhase == UploadPhase.preparing)
         'Link lasts ${_linkLife()}.',
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS)
         notifier.keepsSending

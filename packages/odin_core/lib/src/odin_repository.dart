@@ -471,7 +471,8 @@ class OdinRepositoryImpl implements OdinRepository {
             cancelToken: cancelToken,
           );
           var r = await init();
-          if (r.statusCode == 429 || r.statusCode == 503) {
+          if (r.statusCode == 503 ||
+              (r.statusCode == 429 && _config.waitOutRateLimit)) {
             // Busy or rate limited: wait as told, once, before giving up.
             final wait = _httpFailure(r).retryAfter;
             if (wait != null && wait <= _maxRetryWait) {
@@ -958,6 +959,10 @@ class OdinRepositoryImpl implements OdinRepository {
           }
           continue;
         }
+        return Failure(f);
+      }
+      if (!_config.waitOutRateLimit &&
+          f.reason == OdinFailureReason.rateLimited) {
         return Failure(f);
       }
       if (attempt >= _singleAttempts ||

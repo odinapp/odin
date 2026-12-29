@@ -296,6 +296,67 @@ void main() {
       expect(sleeps, isEmpty);
     });
 
+    test(
+      'waitOutRateLimit false hands 429 back at once while 503 still waits',
+      () async {
+        final noWait = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: worker.baseUri.toString(),
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+            appVersion: '2.0.1',
+            waitOutRateLimit: false,
+          ),
+          sleep: (d) async => sleeps.add(d),
+        );
+        addTearDown(noWait.close);
+
+        expect(
+          OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: worker.baseUri.toString(),
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ).waitOutRateLimit,
+          isTrue,
+        );
+
+        // Single-shot upload: 429 comes back at once with retryAfter.
+        sleeps.clear();
+        worker
+          ..supportSingleUpload = true
+          ..forceNextStatus = 429
+          ..forceNextHeaders = {'Retry-After': '12'};
+        final single = fail_(await noWait.runUpload(await job()));
+        expect(single.reason, OdinFailureReason.rateLimited);
+        expect(single.retryAfter, const Duration(seconds: 12));
+        expect(sleeps, isEmpty);
+
+        // Multipart init: 429 comes back at once with retryAfter.
+        sleeps.clear();
+        worker
+          ..supportSingleUpload = false
+          ..forceNextStatus = 429
+          ..forceNextHeaders = {'Retry-After': '15'};
+        final multipart = fail_(await noWait.runUpload(await job()));
+        expect(multipart.reason, OdinFailureReason.rateLimited);
+        expect(multipart.retryAfter, const Duration(seconds: 15));
+        expect(sleeps, isEmpty);
+
+        // Multipart init: 503 still waits and retries.
+        sleeps.clear();
+        worker
+          ..supportSingleUpload = false
+          ..forceNextStatus = 503
+          ..forceNextHeaders = {'Retry-After': '7'};
+        expect((await noWait.runUpload(await job())).isSuccess(), isTrue);
+        expect(sleeps, [const Duration(seconds: 7)]);
+      },
+    );
+
     test('any other 503 stays unknown', () async {
       void r2Down() => worker
         ..forceNextStatus = 503

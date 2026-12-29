@@ -48,13 +48,17 @@ class _ForegroundUpload {
 
   /// The user stopped it (not Back): never auto-resume it.
   bool stopped = false;
+
+  /// Wall-clock time when a rate-limit wait ends, or null when not waiting.
+  DateTime? turnAt;
 }
 
 /// Returns the folders holding app-made copies of picked or shared files.
 ///
 /// Only Android (`<cache>/file_picker`, `<cache>/shared`) and iOS
-/// (`Directory.systemTemp`, top-level only) make copies; desktop platforms
-/// return direct user paths and must never treat temp folders as copy roots.
+/// (`Directory.systemTemp` top-level, `<systemTemp>/picked` recursively) make
+/// copies; desktop platforms return direct user paths and must never treat
+/// temp folders as copy roots.
 Future<({List<String> recursive, List<String> direct})> defaultCopyRoots({
   required bool isWeb,
   required bool isAndroid,
@@ -90,7 +94,9 @@ Future<({List<String> recursive, List<String> direct})> defaultCopyRoots({
     }
   }
   if (isIOS) {
-    await addWithResolved(direct, systemTempPath());
+    final temp = systemTempPath();
+    await addWithResolved(direct, temp);
+    await addWithResolved(recursive, p.join(temp, 'picked'));
   }
   return (recursive: recursive, direct: direct);
 }
@@ -100,8 +106,8 @@ Future<({List<String> recursive, List<String> direct})> defaultCopyRoots({
 /// Upload page: [upload], [retryUpload] (Try again: resumes the saved job when
 /// the server already has it), [leaveUpload] (Back: keeps sending in the
 /// background, under Your uploads), [cancelUpload] (deletes it). It reads
-/// [apiStatus], [uploadPhase], [progress], [transferStats], [transferDone],
-/// [transferTotal], [uploadResult] and [uploadFailure].
+/// [apiStatus], [uploadPhase], [uploadTurnIn], [progress], [transferStats],
+/// [transferDone], [transferTotal], [uploadResult] and [uploadFailure].
 ///
 /// Your uploads: [pendingItems], [isUploading], [uploadProgressOf],
 /// [resumeUpload], [pauseUpload], [deletePendingUpload], and
@@ -351,6 +357,15 @@ class OdinNotifier with ChangeNotifier {
       ? UploadPhase.finishing
       : UploadPhase.uploading;
 
+  /// Time left while waiting for a turn after a rate limit, or null when not
+  /// waiting.
+  Duration? get uploadTurnIn {
+    final at = _foregroundUpload?.turnAt;
+    if (at == null) return null;
+    final left = at.difference(_now());
+    return left.isNegative ? Duration.zero : left;
+  }
+
   DateTime? _lastProgressNotifyAt;
   Timer? _progressNotifyTimer;
 
@@ -572,7 +587,11 @@ class OdinNotifier with ChangeNotifier {
     if (isIdle) {
       existing?.close();
     }
-    final config = core.OdinClientConfig(environment: env, appVersion: version);
+    final config = core.OdinClientConfig(
+      environment: env,
+      appVersion: version,
+      waitOutRateLimit: false,
+    );
     final created =
         _repositoryFactory?.call(config) ??
         core.OdinRepositoryImpl(config: config);
@@ -722,6 +741,9 @@ class OdinNotifier with ChangeNotifier {
         } else {
           var sum = 0;
           for (final file in files) {
+            if (!kIsWeb && FileSystemEntity.isDirectorySync(file.path)) {
+              continue;
+            }
             sum += await file.length();
           }
           totalSize = sum;
@@ -763,6 +785,7 @@ class OdinNotifier with ChangeNotifier {
             createdAt: resume?.createdAt,
             runFuture: done.future,
             onUploadId: (id) => fg.id = id,
+            onTurnAt: (at) => fg.turnAt = at,
             onProgress: (sent, total) {
               if (cancel == _cancelToken) {
                 _updateProgressState(sent, total);
@@ -864,6 +887,7 @@ class OdinNotifier with ChangeNotifier {
     DateTime? createdAt,
     Future<void>? runFuture,
     void Function(String id)? onUploadId,
+    void Function(DateTime? at)? onTurnAt,
     void Function(int done, int total)? onProgress,
   }) async {
     final created = createdAt ?? DateTime.now();
@@ -924,15 +948,38 @@ class OdinNotifier with ChangeNotifier {
             },
           );
       var result = await attempt();
-      // The network dropped while iOS keeps Odin running in the background.
-      // Ending here would let iOS stop Odin, and nothing could resume the
-      // upload until the user opens it, so keep trying as long as iOS allows.
-      while (!_disposed && transfers.keepsSendingInBackground) {
+      while (!_disposed) {
         final failure = switch (result) {
           core.Failure(:final value) => value,
           core.Success() => null,
         };
-        if (failure == null || !core.isRetryableFailure(failure)) break;
+        if (failure == null) break;
+        if (failure.reason == core.OdinFailureReason.rateLimited) {
+          if (cancel.isCancelled) break;
+          await _waitForTurn(
+            failure.retryAfter ?? const Duration(seconds: 60),
+            cancel,
+            onTurnAt: onTurnAt,
+          );
+          if (cancel.isCancelled || _disposed) {
+            result = const core.Failure(
+              core.OdinFailure(
+                core.OdinFailureReason.cancelled,
+                message: 'Cancelled',
+              ),
+            );
+            break;
+          }
+          result = await attempt();
+          continue;
+        }
+        // The network dropped while iOS keeps Odin running in the background.
+        // Ending here would let iOS stop Odin, and nothing could resume the
+        // upload until the user opens it, so keep trying as long as iOS allows.
+        if (!transfers.keepsSendingInBackground ||
+            !core.isRetryableFailure(failure)) {
+          break;
+        }
         final asked = failure.retryAfter ?? Duration.zero;
         await _waitInBackground(
           asked > _backgroundRetryWait ? asked : _backgroundRetryWait,
@@ -997,6 +1044,52 @@ class OdinNotifier with ChangeNotifier {
       if (ownCompleter != null && !ownCompleter.isCompleted) {
         ownCompleter.complete();
       }
+      notifyListeners();
+    }
+  }
+
+  /// Waits [delay] against the wall clock (so iOS suspension counts toward
+  /// it), ticking once a second for the countdown until [cancel] or dispose.
+  Future<void> _waitForTurn(
+    Duration delay,
+    CancelToken cancel, {
+    void Function(DateTime? at)? onTurnAt,
+  }) async {
+    final until = _now().add(delay);
+    onTurnAt?.call(until);
+    notifyListeners();
+    final over = Completer<void>();
+    void end() {
+      if (!over.isCompleted) over.complete();
+    }
+
+    Timer? timer;
+    void schedule() {
+      final left = until.difference(_now());
+      if (left <= Duration.zero || cancel.isCancelled || _disposed) {
+        end();
+        return;
+      }
+      final step = left < const Duration(seconds: 1)
+          ? left
+          : const Duration(seconds: 1);
+      timer = Timer(step, () {
+        if (cancel.isCancelled || _disposed || !_now().isBefore(until)) {
+          end();
+          return;
+        }
+        notifyListeners();
+        schedule();
+      });
+    }
+
+    unawaited(cancel.whenCancel.then((_) => end()));
+    schedule();
+    try {
+      await over.future;
+    } finally {
+      timer?.cancel();
+      onTurnAt?.call(null);
       notifyListeners();
     }
   }
@@ -1417,6 +1510,23 @@ class OdinNotifier with ChangeNotifier {
     }
   }
 
+  Future<bool> _isKeptDir(Directory dir, Set<String> keep) async {
+    if (keep.isEmpty) return false;
+    final candidates = <String>[p.normalize(dir.path)];
+    try {
+      final resolved = p.normalize(await dir.resolveSymbolicLinks());
+      if (resolved != candidates.first) candidates.add(resolved);
+    } on FileSystemException {
+      // Directory may not exist anymore.
+    }
+    for (final c in candidates) {
+      if (keep.any((k) => p.equals(k, c) || p.isWithin(c, k))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Deletes app-made copies among [files]; user files and copies still needed
   /// by another unfinished upload are kept.
   /// Deletes Odin's cached copies of shared [files] (for example after the
@@ -1442,8 +1552,14 @@ class OdinNotifier with ChangeNotifier {
       )) {
         continue;
       }
-      if (await _isKeptFile(file, keep)) continue;
-      await file.delete().catchError((Object _) => file);
+      if (await FileSystemEntity.isDirectory(file.path)) {
+        final dir = Directory(file.path);
+        if (await _isKeptDir(dir, keep)) continue;
+        await dir.delete(recursive: true).catchError((Object _) => dir);
+      } else {
+        if (await _isKeptFile(file, keep)) continue;
+        await file.delete().catchError((Object _) => file);
+      }
     }
   }
 
