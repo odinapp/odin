@@ -456,7 +456,8 @@ export function httpError(status, code) {
  * What to say when the server has no files for a code. Words may be misheard, also in a link: the front page turns
  * typed words into one.
  */
-export function notFound(secret, raw) {
+export function notFound(secret, raw, code) {
+  if (code === 'used') return httpError(404, code);
   if (!isWordsSecret(secret)) {
     if (/\/d\//i.test(raw ?? '')) return httpError(404);
     return t('Nothing was found for this code. Check it with the sender first. If it is right, the link has ended: ask them to send the files again.');
@@ -569,8 +570,10 @@ async function getJson(url, token) {
   } catch {
     throw userError(t("Couldn't reach Odin. Check your connection and try again."), { retry: true });
   }
-  const err = res.ok ? null : httpError(res.status, await errorCode(res));
-  if (err) throw userError(err, { retry: res.status !== 404, status: res.status });
+  if (!res.ok) {
+    const code = await errorCode(res);
+    throw userError(httpError(res.status, code), { retry: res.status !== 404, status: res.status, code });
+  }
   return res.json();
 }
 
@@ -664,7 +667,7 @@ async function open(code, raw) {
     form.hidden = false;
     $('code').value = e.status === 404 && isWordsSecret(code.secret) ? code.secret.replaceAll('-', ' ') : (raw ?? '');
     $('code').setAttribute('aria-invalid', 'true');
-    setStatus(e.status === 404 ? notFound(code.secret, raw) : explain(e), { error: true });
+    setStatus(e.status === 404 ? notFound(code.secret, raw, e.code) : explain(e), { error: true });
     if (e.retry) {
       $('retry').hidden = false;
       $('retry').onclick = () => open(code, raw);

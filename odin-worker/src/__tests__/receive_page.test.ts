@@ -1871,6 +1871,9 @@ describe('a code with no files behind it', () => {
 
   it('says a link with an id has ended, because nobody types those', () => {
     expect(notFound('7XK2QF9MPR4TW8ZDH3NV', 'https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV')).toBe(httpError(404));
+    // A used one-download link was found, so its words are right.
+    expect(notFound(secret, 'tiger taco squad bunch latch', 'used')).toBe(httpError(404, 'used'));
+    expect(notFound(secret, 'tiger taco squad bunch latch', 'not found')).toContain('tiger taco squad bunch latch');
   });
 });
 
