@@ -8,12 +8,16 @@
   <meta name="theme-color" content="#050407">
   <title>Receive files · Odin</title>
   <!-- Fixed text only: the server never sees the secret, and link previews must not show a file name. -->
-  <meta name="description" content="Someone sent you files with Odin. They are private and end-to-end encrypted. Open the link to download them.">
+  <meta name="description" content="Odin sends big files privately. They are end-to-end encrypted, so only people with this link can open them.">
   <meta property="og:site_name" content="Odin">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Someone sent you files with Odin">
-  <meta property="og:description" content="Private and end-to-end encrypted. Open the link to download them.">
-  <meta name="twitter:card" content="summary">
+  <meta property="og:description" content="Odin sends big files privately. They are end-to-end encrypted, so only people with this link can open them.">
+  <meta property="og:image" content="https://odin.prismwalls.com/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="A cardboard box with photos, a video and documents flying into it, and the words: send big files to anyone">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/receive.css">
   <script src="/argon2.js"></script>
@@ -36,9 +40,15 @@
 
     <section id="card" class="card" hidden aria-labelledby="name">
       <h2 id="name"></h2>
+      <div id="sender" class="sender" hidden>
+        <p id="sender-from" hidden></p>
+        <blockquote id="sender-note" hidden></blockquote>
+        <p id="sender-disclaimer" class="muted"></p>
+      </div>
       <p id="meta" class="muted"></p>
       <ul id="files"></ul>
       <p id="expiry" class="muted"></p>
+      <p id="once-note" class="muted" hidden>This link works for one download. After that it stops.</p>
       <p id="note" class="note" hidden></p>
       <button id="download" type="button" class="primary wide">Download</button>
       <div id="progress-row" hidden>

@@ -197,7 +197,8 @@ void main() {
   });
 
   test(
-    'skips links ending within 3 h, unfinished uploads, and missing code',
+    'skips links ending within 3 h or used up, unfinished uploads, and missing '
+    'code',
     () async {
       final base = DateTime.now();
       await setUpApp([
@@ -210,6 +211,15 @@ void main() {
           'N2QM3XPC',
           expiresAt: base.add(const Duration(hours: 10)),
           withCode: false,
+        ),
+        core.PendingUpload(
+          id: 'C2QM3XPF',
+          code: core.ShareCode('C2QM3XPF', '7XK2QF9MPR4TW8ZDH3NV'),
+          ownerSecret: 'owner',
+          expiresAt: base.add(const Duration(hours: 10)),
+          createdAt: base,
+          once: true,
+          activity: core.LinkActivity.downloaded,
         ),
         _finished('G2QM3XPD', expiresAt: base.add(const Duration(hours: 10))),
       ]);

@@ -524,6 +524,16 @@ const wait = (ms, signal) =>
     if (listenOnline) globalThis.addEventListener('online', done);
   });
 
+/** The server's short word for what went wrong, or undefined. */
+export async function errorCode(res) {
+  try {
+    const body = await res.json();
+    return typeof body?.error === 'string' ? body.error : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function rangeMatches(res, r, ctSize) {
   return res.status === 206 && res.headers?.get?.('Content-Range') === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
 }
@@ -532,12 +542,12 @@ export function rangeMatches(res, r, ctSize) {
  * Fetches a share's ciphertext, or one of its planRanges. When the connection drops, the body asks for the bytes
  * that are still missing and goes on, so the reader never notices. It gives up after MAX_TRIES in a row without
  * meaningful progress; tries while offline wait separately and wake on reconnect. Fails with a NetworkError, or
- * with the server's `status`.
+ * with the server's `status` and `code`. `token` tells a one-download link that this is still the same downloader.
  * @param {string} id
  * @param {number} ctSize
- * @param {{ range?: { byteStart: number, byteEnd: number }, signal?: AbortSignal, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>, stallMs?: number }} [options]
+ * @param {{ range?: { byteStart: number, byteEnd: number }, token?: string | null, signal?: AbortSignal, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>, stallMs?: number }} [options]
  */
-export async function fetchPayload(id, ctSize, { range, signal, sleep = wait, stallMs = STALL_MS } = {}) {
+export async function fetchPayload(id, ctSize, { range, token, signal, sleep = wait, stallMs = STALL_MS } = {}) {
   const streamCtrl = new AbortController();
   let ctrl = new AbortController(); // The request that is running now.
   let closed = false;
@@ -598,7 +608,10 @@ export async function fetchPayload(id, ctSize, { range, signal, sleep = wait, st
         res = await alive(
           fetch(`/api/v3/files/${id}/payload`, {
             cache: 'no-store',
-            headers: r ? { Range: `bytes=${r.byteStart}-${r.byteEnd}` } : {},
+            headers: {
+              ...(r && { Range: `bytes=${r.byteStart}-${r.byteEnd}` }),
+              ...(token && { 'X-Odin-Download': token }),
+            },
             signal: ctrl.signal,
           }),
           ctrl,
@@ -608,9 +621,11 @@ export async function fetchPayload(id, ctSize, { range, signal, sleep = wait, st
         continue;
       }
       if (res.ok && res.body) return res;
+      const code = await alive(errorCode(res), ctrl).catch(() => undefined);
       await res.body?.cancel().catch(() => {});
-      const refused = Object.assign(new Error('http'), { status: res.status });
-      if (res.status !== 429 && res.status < 500) throw refused;
+      const refused = Object.assign(new Error('http'), { status: res.status, ...(code && { code }) });
+      // Someone else has a one-download link: say so now instead of waiting for them.
+      if (code === 'in_use' || (res.status !== 429 && res.status < 500)) throw refused;
       const ra = Number(res.headers?.get?.('Retry-After'));
       await beforeRetry(refused, Number.isFinite(ra) && ra > 0 ? ra : 0);
     }

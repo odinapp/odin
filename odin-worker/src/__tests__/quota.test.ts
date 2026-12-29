@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
+import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
 import { handleInit, handleSingleUpload } from '../handlers/uploads';
 import { handlePayload } from '../handlers/files';
 import { bytesVar } from '../lib/quota';
@@ -149,6 +149,7 @@ describe('totals', () => {
           headers: { 'CF-Connecting-IP': address, ...(range ? { Range: range } : {}) },
         }),
         e,
+        createExecutionContext(),
         id,
       ).then((r) => r.arrayBuffer());
     await get('bytes=0-49');

@@ -80,6 +80,12 @@ String downloadFailureMessage(core.OdinFailure? failure, {int? neededBytes}) {
     core.OdinFailureReason.notFound =>
       'This file is no longer available. It may have expired, or the sender '
           'deleted it.',
+    core.OdinFailureReason.linkUsed =>
+      'It was for one download, and it has been used. Ask the sender to send '
+          'the files again.',
+    core.OdinFailureReason.linkInUse =>
+      'Someone is already downloading these files. If they stop, you can try '
+          'again in about 2 minutes.',
     core.OdinFailureReason.rateLimited =>
       'Too many requests from this network. Wait a minute, then resume. '
           'Your progress is saved.',
@@ -94,6 +100,8 @@ String downloadFailureMessage(core.OdinFailure? failure, {int? neededBytes}) {
 String downloadButtonLabel(core.OdinFailure? failure) {
   if (failure == null) return 'Download';
   return switch (failure.reason) {
+    core.OdinFailureReason.linkUsed => 'Use a different link',
+    core.OdinFailureReason.linkInUse ||
     core.OdinFailureReason.notFound ||
     core.OdinFailureReason.corrupted => 'Try again',
     _ => 'Resume download',
@@ -123,6 +131,12 @@ String lookupFailureMessage(
           : 'No file uses ${words == null ? 'this code' : '“$words”'}. Read '
                 'it back to the sender first. If it matches, the file has '
                 'expired or was deleted, so ask them to send it again.',
+    core.OdinFailureReason.linkUsed =>
+      'It was for one download, and it has been used. Ask the sender to send '
+          'the files again.',
+    core.OdinFailureReason.linkInUse =>
+      'Someone is already downloading these files. If they stop, you can try '
+          'again in about 2 minutes.',
     core.OdinFailureReason.rateLimited =>
       'Too many tries from this network. Wait a minute and try again.',
     core.OdinFailureReason.corrupted =>
@@ -135,7 +149,8 @@ String lookupFailureMessage(
 bool lookupRetryable(core.OdinFailure? failure) =>
     failure != null &&
     (failure.reason == core.OdinFailureReason.unknown ||
-        failure.reason == core.OdinFailureReason.rateLimited);
+        failure.reason == core.OdinFailureReason.rateLimited ||
+        failure.reason == core.OdinFailureReason.linkInUse);
 
 /// The helper line under the input: a word counter while typing words,
 /// "Unlocking…" during the slow key step, or the lookup error. Null for none.

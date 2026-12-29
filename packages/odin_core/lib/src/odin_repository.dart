@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart' show Hmac, SecretKey;
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:path/path.dart' as p;
@@ -125,6 +126,13 @@ abstract class OdinRepository {
   });
 
   /// Releases underlying HTTP clients owned by this repository.
+  /// Whether the link was opened and downloaded. Null: this server doesn't say.
+  Future<Result<LinkActivity?, OdinFailure>> linkActivity(
+    String id,
+    String ownerSecret, {
+    CancelToken? cancelToken,
+  });
+
   void close();
 }
 
@@ -186,6 +194,17 @@ class OdinRepositoryImpl implements OdinRepository {
   /// decrypt.
   final _openCache =
       <ShareCode, ({V3Keys keys, FileInfo info, DateTime cachedAt})>{};
+
+  late final _deviceKey = SecretKey(_config.deviceKey ?? _randomBytes(32));
+
+  /// Tells a one-download link that all these requests are one downloader. Made
+  /// from the id, so two links can't be tied to one device.
+  Future<String> _downloadToken(String id) async => _b64(
+    (await Hmac.sha256().calculateMac(
+      utf8.encode(id),
+      secretKey: _deviceKey,
+    )).bytes,
+  );
 
   static const _openCacheTtl = Duration(seconds: 60);
   static const _openCacheMaxEntries = 16;
@@ -383,6 +402,7 @@ class OdinRepositoryImpl implements OdinRepository {
             code: ShareCode(job.id!, job.secret),
             ownerSecret: job.ownerSecret!,
             expiresAt: job.completedExpiresAt!,
+            once: job.once,
           ),
         );
       }
@@ -398,6 +418,22 @@ class OdinRepositoryImpl implements OdinRepository {
         final keys = await V3Keys.derive(job.secret, job.salt);
 
         if (job.id == null) {
+          if (job.once) {
+            // An older server ignores `once` and would make a normal link.
+            switch (await getConfig(cancelToken: cancelToken)) {
+              case Failure(:final value):
+                return Failure(value);
+              case Success(:final value) when !value.oneDownload:
+                return const Failure(
+                  OdinFailure(
+                    OdinFailureReason.oneDownloadUnavailable,
+                    message:
+                        "This server can't stop a link after one download.",
+                  ),
+                );
+              case Success():
+            }
+          }
           final wordsId = ShareCode.isWordsSecret(job.secret)
               ? await ShareCode.wordsIdFor(job.secret)
               : null;
@@ -420,6 +456,7 @@ class OdinRepositoryImpl implements OdinRepository {
                   'expiryDays': job.expiryDays,
                   'salt': _b64(job.salt),
                   'manifest': sealed,
+                  if (job.once) 'once': true,
                   'ownerSecret': pendingOwnerSecret,
                 }),
               ),
@@ -457,6 +494,7 @@ class OdinRepositoryImpl implements OdinRepository {
               'expiryDays': job.expiryDays,
               'salt': _b64(job.salt),
               'manifest': sealed,
+              if (job.once) 'once': true,
             },
             // Use `<dynamic>` so Dio preserves `ResponseType.plain` instead of
             // forcing `ResponseType.json` (which Dio does for any non-dynamic,
@@ -932,6 +970,7 @@ class OdinRepositoryImpl implements OdinRepository {
                 code: ShareCode(id, job.secret),
                 ownerSecret: ownerSecret,
                 expiresAt: expiresAt,
+                once: job.once,
               ),
             );
           } on Object catch (e) {
@@ -1489,6 +1528,7 @@ class OdinRepositoryImpl implements OdinRepository {
             code: ShareCode(job.id!, job.secret),
             ownerSecret: job.ownerSecret!,
             expiresAt: expiresAt,
+            once: job.once,
           ),
         );
       }
@@ -1611,15 +1651,26 @@ class OdinRepositoryImpl implements OdinRepository {
       _openCache.remove(code);
     }
 
-    final r = await _dio.get<dynamic>(
+    Future<Response<dynamic>> get([String? token]) => _dio.get<dynamic>(
       OdinEndPoint.info(code.id),
       options: Options(
         responseType: ResponseType.plain,
         receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
+        headers: {'X-Odin-Download': ?token},
       ),
       cancelToken: cancelToken,
     );
-    if (r.statusCode != 200) return Failure(_httpFailure(r));
+    var r = await get();
+    if (r.statusCode != 200) {
+      final failure = _httpFailure(r);
+      if (failure.reason != OdinFailureReason.linkUsed &&
+          failure.reason != OdinFailureReason.linkInUse) {
+        return Failure(failure);
+      }
+      // Perhaps by this device, which holds the claim or lost the last bytes.
+      r = await get(await _downloadToken(code.id));
+      if (r.statusCode != 200) return Failure(_httpFailure(r));
+    }
     final body = _map(r);
 
     final V3Keys keys;
@@ -1671,6 +1722,7 @@ class OdinRepositoryImpl implements OdinRepository {
         manifest,
         ctSize: ctSize,
         expiresAt: expiresAt,
+        once: body['once'] == true,
       );
     } on Object {
       return const Failure(
@@ -1724,6 +1776,7 @@ class OdinRepositoryImpl implements OdinRepository {
     String id, {
     int? rangeStart,
     int? rangeEnd,
+    String? token,
     CancelToken? cancelToken,
   }) async {
     if (cancelToken?.cancelError case final e?) throw e;
@@ -1749,6 +1802,7 @@ class OdinRepositoryImpl implements OdinRepository {
     }
     cancelToken?.whenCancel.then((_) => abortReq());
     activeReq.headers.set('X-App-Version', _config.appVersion);
+    if (token != null) activeReq.headers.set('X-Odin-Download', token);
     // Ciphertext is incompressible; never negotiate content-encoding on payload
     // streams so Range byte offsets stay exact and no CPU is wasted.
     activeReq.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
@@ -1855,6 +1909,48 @@ class OdinRepositoryImpl implements OdinRepository {
     CancelToken? cancelToken,
     bool autoExtract = true,
   }) async {
+    final result = await _download(
+      code,
+      saveDir,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+      autoExtract: autoExtract,
+    );
+    if (result case Success(:final value)) {
+      await _sayReceived(code, once: value.info.once);
+    }
+    return result;
+  }
+
+  /// Lets the sender see "Downloaded", and closes a one-download link. Best
+  /// effort: the files are saved, so nothing here may fail the download.
+  Future<void> _sayReceived(ShareCode code, {required bool once}) async {
+    if (once) _openCache.remove(code);
+    const patience = Duration(seconds: 5);
+    try {
+      await _dio
+          .post<dynamic>(
+            OdinEndPoint.received(code.id),
+            options: Options(
+              responseType: ResponseType.plain,
+              headers: {
+                if (once) 'X-Odin-Download': await _downloadToken(code.id),
+              },
+            ),
+          )
+          .timeout(patience);
+    } on Object {
+      // The sender keeps seeing "Opened".
+    }
+  }
+
+  Future<Result<DownloadResult, OdinFailure>> _download(
+    ShareCode code,
+    String saveDir, {
+    required OdinProgress? onProgress,
+    required CancelToken? cancelToken,
+    required bool autoExtract,
+  }) async {
     File? partFile;
     File? mapFile;
     try {
@@ -1932,6 +2028,7 @@ class OdinRepositoryImpl implements OdinRepository {
         }
         if (f == null) break;
         if (f.reason == OdinFailureReason.notFound ||
+            f.reason == OdinFailureReason.linkUsed ||
             f.reason == OdinFailureReason.wrongCode ||
             f.reason == OdinFailureReason.corrupted) {
           _openCache.remove(code);
@@ -2095,6 +2192,7 @@ class OdinRepositoryImpl implements OdinRepository {
       final resp = await _openPayloadStream(
         id,
         rangeStart: effectiveStart > 0 ? effectiveStart * chunkCt : null,
+        token: info.once ? await _downloadToken(id) : null,
         cancelToken: cancelToken,
       );
       if (resp.statusCode == 200) {
@@ -2135,6 +2233,12 @@ class OdinRepositoryImpl implements OdinRepository {
           errBody = await _readErrorBody(resp, timeout: _stallTimeout);
           consumed = true;
           if (cancelToken?.isCancelled ?? false) return _cancelled;
+          final parsed = _statusFailure(
+            resp.statusCode,
+            body: errBody,
+            retryAfterHeader: resp.retryAfterHeader,
+          );
+          if (parsed.reason == OdinFailureReason.linkUsed) return parsed;
           gone = await _isGone(id, cancelToken);
           if (cancelToken?.isCancelled ?? false) return _cancelled;
         }
@@ -2303,6 +2407,7 @@ class OdinRepositoryImpl implements OdinRepository {
 
     final chunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
     final keyBytes = Uint8List.fromList(keys.payload.bytes);
+    final token = info.once ? await _downloadToken(id) : null;
     final workRanges = _partitionMissingRanges(
       bitmap.missingRuns(),
       targetStreams: targetStreams,
@@ -2410,6 +2515,7 @@ class OdinRepositoryImpl implements OdinRepository {
           id,
           rangeStart: startByte,
           rangeEnd: endByte,
+          token: token,
           cancelToken: workerCancel,
         );
         if (resp.statusCode == 200) {
@@ -2459,6 +2565,16 @@ class OdinRepositoryImpl implements OdinRepository {
             if (workerCancel.isCancelled ||
                 inner.isCancelled ||
                 (cancelToken?.isCancelled ?? false)) {
+              return;
+            }
+            final parsed = _statusFailure(
+              resp.statusCode,
+              body: errBody,
+              retryAfterHeader: resp.retryAfterHeader,
+            );
+            if (parsed.reason == OdinFailureReason.linkUsed) {
+              failure ??= parsed;
+              if (!inner.isCancelled) inner.cancel();
               return;
             }
             gone = await (goneCheck ??= _isGone(id, inner));
@@ -2959,8 +3075,36 @@ class OdinRepositoryImpl implements OdinRepository {
         RemoteConfig(
           minAppVersion: min is String ? min : null,
           freeMaxBytes: free,
+          oneDownload: body['oneDownload'] == true,
         ),
       );
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  @override
+  Future<Result<LinkActivity?, OdinFailure>> linkActivity(
+    String id,
+    String ownerSecret, {
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      final r = await _dio.get<dynamic>(
+        OdinEndPoint.upload(id),
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: {'Authorization': 'Bearer $ownerSecret'},
+        ),
+        cancelToken: cancelToken,
+      );
+      if (r.statusCode != 200) return Failure(_httpFailure(r));
+      return Success(switch (_map(r)) {
+        {'downloaded': true} => LinkActivity.downloaded,
+        {'opened': true} => LinkActivity.opened,
+        {'opened': false} => LinkActivity.notOpened,
+        _ => null,
+      });
     } on Object catch (e) {
       return Failure(_failureFrom(e, cancelToken));
     }
@@ -3627,14 +3771,18 @@ OdinFailure _statusFailure(
     message = 'The upload expired. Start it again.';
   }
   final reason = switch (statusCode) {
+    404 when message == 'used' => OdinFailureReason.linkUsed,
     // 401 is an expired upload token: the upload is gone.
     401 || 404 => OdinFailureReason.notFound,
+    400 when message == 'one-download links are not available' =>
+      OdinFailureReason.oneDownloadUnavailable,
     400 || 411 => OdinFailureReason.invalidRequest,
     403 => OdinFailureReason.wrongCode,
     413 => OdinFailureReason.tooLarge,
     426 => OdinFailureReason.updateRequired,
     422 => OdinFailureReason.corrupted,
     429 when message == 'daily_limit' => OdinFailureReason.dailyLimit,
+    429 when message == 'in_use' => OdinFailureReason.linkInUse,
     429 => OdinFailureReason.rateLimited,
     503 when message == 'billing_unavailable' =>
       OdinFailureReason.billingUnavailable,
@@ -3706,7 +3854,8 @@ bool isRetryableFailure(OdinFailure f) => switch (f.statusCode) {
   null => f.reason == OdinFailureReason.unknown,
   408 || 429 || 500 || 502 || 503 || 504 =>
     f.reason != OdinFailureReason.billingUnavailable &&
-        f.reason != OdinFailureReason.dailyLimit,
+        f.reason != OdinFailureReason.dailyLimit &&
+        f.reason != OdinFailureReason.linkInUse,
   _ => false,
 };
 

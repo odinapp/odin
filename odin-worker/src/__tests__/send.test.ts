@@ -20,6 +20,7 @@ import { WORDS } from '../../public/words.js';
 import {
   BROWSER_MAX,
   MAX_FILES,
+  cleanSenderText,
   crc32,
   endText,
   fileKinds,
@@ -605,10 +606,30 @@ describe('uploadShare', { timeout: 60000 }, () => {
     await expect(uploadShare({ ...(await prepare([file('a', 'hi')])), request, sleep })).rejects.toMatchObject({ status: 0 });
     expect(calls).toBe(6);
   });
+
+  it('sends once in the init body only when asked for, and seals from and note into the manifest', async () => {
+    const initBodies: any[] = [];
+    const { request } = client((r, go) => {
+      if (r.url === '/api/v3/uploads') initBodies.push(JSON.parse(r.body as string));
+      return go();
+    });
+    const normal = await prepare([file('normal.txt', 'hi')]);
+    await uploadShare({ ...normal, request, sleep });
+    expect('once' in initBodies[0]).toBe(false);
+
+    const withNote = await prepare([file('note.txt', 'hi')]);
+    const manifest = { ...withNote.manifest, from: 'Sam', note: 'Here are the photos' };
+    const share = await uploadShare({ source: withNote.source, manifest, once: true, request, sleep });
+    expect(initBodies[1].once).toBe(true);
+    const got = await receive(share.id, share.words);
+    expect(got.manifest.from).toBe('Sam');
+    expect(got.manifest.note).toBe('Here are the photos');
+  });
 });
 
 describe('sendError', () => {
   it('explains each failure in plain words', () => {
+    expect(sendError({ status: 400, code: 'one-download links are not available' })).toMatch(/Untick/);
     expect(sendError({ status: 429, code: 'daily_limit' })).toMatch(/starts again tomorrow/);
     expect(sendError({ status: 429, code: 'too many requests' })).toMatch(/Wait a minute/);
     expect(sendError({ status: 413, code: '' })).toMatch(/too big/);
@@ -617,6 +638,13 @@ describe('sendError', () => {
     expect(sendError(new DOMException('x', 'NotReadableError'))).toMatch(/changed or was moved/);
     expect(sendError(new Error('The file changed.'))).toMatch(/changed or was moved/);
     expect(sendError(new TypeError('boom'))).toMatch(/in this browser/);
+  });
+
+  it('cleanSenderText strips invisible/bidi chars, trims line ends and caps code points', () => {
+    expect(cleanSenderText('  \u200b\u202e  ', 40)).toBeNull();
+    expect(cleanSenderText('  Zoë\u202e\nX  ', 40)).toBe('ZoëX');
+    expect(cleanSenderText('a  \r\nb\u200b  \nc', 300, true)).toBe('a\nb\nc');
+    expect(Array.from(cleanSenderText('🦉'.repeat(60), 40)!)).toHaveLength(40);
   });
 });
 
@@ -670,6 +698,7 @@ describe('sender browser state', () => {
     'send-max', 'send-links', 'send-links-list', 'send-ready', 'send-list', 'send-total', 'send-more',
     'send-over', 'send-over-text', 'send-go', 'send-sending', 'send-bar', 'send-progress-text', 'send-cancel',
     'send-done', 'send-host', 'send-words', 'send-link', 'send-copy', 'send-copy-words', 'send-share',
+    'send-seen', 'send-from', 'send-note', 'send-once', 'send-once-row',
     'send-qr', 'send-qr-path', 'send-scan-note', 'send-expiry', 'send-kept', 'send-forget', 'send-again',
     'send-delete', 'send-status',
   ];
@@ -970,6 +999,62 @@ describe('sender browser state', () => {
       expect(ctx.els.get('send-link').value).toBe('');
     } finally {
       ctx.cleanup();
+    }
+  });
+
+  it('refreshes expiry text overnight while visible and guards expired Show/Copy clicks', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date(2026, 11, 29, 14, 0).getTime();
+      vi.setSystemTime(start);
+      const share = {
+        id: 'OVERNT01',
+        words: 'tiger-taco-squad-bunch-latch',
+        ownerSecret: 'sec1',
+        expiresAt: new Date(2026, 11, 30, 14, 0).toISOString(),
+        name: 'photo.jpg',
+      };
+      const ctx = await mount({ links: [share], shown: share.id });
+      const copied: string[] = [];
+      const g = globalThis as any;
+      const savedClipboard = g.navigator?.clipboard;
+      Object.defineProperty(g.navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: (t: string) => (copied.push(t), Promise.resolve()) },
+      });
+      try {
+        expect(ctx.els.get('send-expiry').textContent).toBe('The link and the words expire tomorrow.');
+        expect(ctx.els.get('send-links-list').children[0].children[0].children[1].textContent).toBe('Expires tomorrow');
+
+        // Left visible overnight (no visibilitychange or pageshow): ticks to next morning.
+        vi.setSystemTime(new Date(2026, 11, 30, 9, 0).getTime());
+        vi.advanceTimersByTime(60_000);
+        expect(ctx.els.get('send-expiry').textContent).toBe('The link and the words expire in 5 hours.');
+        expect(ctx.els.get('send-links-list').children[0].children[0].children[1].textContent).toBe('Expires in 5 hours');
+
+        // Expires right before clicking Copy link (before the next tick): resets instead of saying "in 1 minute".
+        vi.setSystemTime(new Date(2026, 11, 30, 14, 0, 1).getTime());
+        ctx.els.get('send-copy').click();
+        expect(copied).toEqual([]);
+        expect(ctx.els.get('send-done').hidden).toBe(true);
+        expect(ctx.els.get('send-status').textContent).toBe('This link has ended.');
+
+        // A remembered link that expires while visible is dropped when Show is clicked.
+        const fresh = { ...share, id: 'OVERNT02', expiresAt: new Date(2026, 11, 30, 15, 0).toISOString() };
+        ctx.ls.map.set('odin-links', JSON.stringify([fresh]));
+        ctx.emitWin('storage', { key: 'odin-links' });
+        expect(ctx.els.get('send-links').hidden).toBe(false);
+        vi.setSystemTime(new Date(2026, 11, 30, 15, 0, 1).getTime());
+        ctx.els.get('send-links-list').children[0].children[1].click(); // Show
+        expect(ctx.els.get('send-done').hidden).toBe(true);
+        expect(ctx.els.get('send-links').hidden).toBe(true);
+      } finally {
+        if (savedClipboard === undefined) delete g.navigator.clipboard;
+        else Object.defineProperty(g.navigator, 'clipboard', { configurable: true, value: savedClipboard });
+        ctx.cleanup();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 

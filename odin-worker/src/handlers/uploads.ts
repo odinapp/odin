@@ -5,7 +5,8 @@ import { takeFreeQuota } from '../lib/quota';
 import { count } from '../lib/metrics';
 import { fromB64url, hashSecret, hex, newId, newOwnerSecret, randomBytes, secretMatches } from '../lib/code';
 import { signUploadToken, verifyUploadToken, type UploadClaims } from '../lib/upload_token';
-import { rateLimited } from '../lib/ratelimit';
+import { downloadLimited, rateLimited } from '../lib/ratelimit';
+import { shareState } from '../lib/share_state';
 import { jsonError } from '../lib/response';
 import { isBelowMin } from '../lib/version';
 import { minAppVersion } from './config';
@@ -24,6 +25,7 @@ interface ValidatedMeta {
   salt: string;
   manifest: string;
   ownerSecret: string | undefined;
+  once: boolean;
 }
 
 // Checked before req.json(), which would otherwise buffer up to the platform's 100 MB limit.
@@ -93,18 +95,20 @@ async function checkUploadEntry(req: Request, env: Env): Promise<Response | null
 
 function validateMeta(
   raw: unknown,
+  oneDownload: boolean,
   singleMaxBytes?: number,
 ): { ok: true; meta: ValidatedMeta } | { ok: false; res: Response } {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { ok: false, res: jsonError(400, 'invalid JSON') };
   }
-  const { id: wantedId, ctSize, expiryDays, salt, manifest, ownerSecret } = raw as {
+  const { id: wantedId, ctSize, expiryDays, salt, manifest, ownerSecret, once } = raw as {
     id?: unknown;
     ctSize?: unknown;
     expiryDays?: unknown;
     salt?: unknown;
     manifest?: unknown;
     ownerSecret?: unknown;
+    once?: unknown;
   };
   // Words codes: the client derives the id from the words, so a receiver can find it from them alone.
   if (wantedId !== undefined && (typeof wantedId !== 'string' || !WORDS_ID.test(wantedId))) {
@@ -134,7 +138,10 @@ function validateMeta(
   ) {
     return { ok: false, res: jsonError(400, 'invalid ownerSecret') };
   }
-  return { ok: true, meta: { wantedId, ctSize, expiryDays, salt, manifest, ownerSecret } };
+  if (once !== undefined && typeof once !== 'boolean') return { ok: false, res: jsonError(400, 'invalid once') };
+  // Making a normal link instead would let everyone who gets it download.
+  if (once && !oneDownload) return { ok: false, res: jsonError(400, 'one-download links are not available') };
+  return { ok: true, meta: { wantedId, ctSize, expiryDays, salt, manifest, ownerSecret, once: once === true } };
 }
 
 interface SingleReplay {
@@ -150,7 +157,7 @@ async function authorizeAndCheckId(
   ctx?: ExecutionContext,
   allowIdempotentComplete = false,
 ): Promise<{ ok: true; tierName: TierName; replay?: SingleReplay } | { ok: false; res: Response }> {
-  const { wantedId, ctSize, expiryDays, salt, manifest, ownerSecret } = meta;
+  const { wantedId, ctSize, expiryDays, salt, manifest, ownerSecret, once } = meta;
   const tiers = tiersFor(env);
   const tooBigFor = (t: TierName) => ctSize > ctLen(tiers[t].maxBytes);
   const badExpiryFor = (t: TierName) => !tiers[t].expiryDays.includes(expiryDays);
@@ -182,6 +189,7 @@ async function authorizeAndCheckId(
       taken.manifest === manifest &&
       taken.ctSize === ctSize &&
       taken.expiryDays === expiryDays &&
+      (taken.once === true) === once &&
       taken.expiresAt &&
       Date.parse(taken.expiresAt) > Date.now() &&
       typeof ownerSecret === 'string' &&
@@ -238,9 +246,9 @@ export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext)
   } catch {
     return jsonError(400, 'invalid JSON');
   }
-  const validated = validateMeta(raw);
+  const validated = validateMeta(raw, env.SHARE_STATE !== undefined);
   if (!validated.ok) return validated.res;
-  const { wantedId, ctSize, expiryDays, salt, manifest } = validated.meta;
+  const { wantedId, ctSize, expiryDays, salt, manifest, once } = validated.meta;
 
   const auth = await authorizeAndCheckId(req, env, validated.meta, ctx);
   if (!auth.ok) return auth.res;
@@ -265,6 +273,7 @@ export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext)
     ownerHash,
     tier: tierName,
     expiryDays,
+    ...(once && { once }),
     createdAt: new Date().toISOString(),
   };
   const [, uploadToken] = await Promise.all([
@@ -293,9 +302,9 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
     return jsonError(400, 'invalid X-Odin-Meta');
   }
 
-  const validated = validateMeta(raw, PART_SIZE);
+  const validated = validateMeta(raw, env.SHARE_STATE !== undefined, PART_SIZE);
   if (!validated.ok) return validated.res;
-  const { wantedId, ctSize, expiryDays, salt, manifest } = validated.meta;
+  const { wantedId, ctSize, expiryDays, salt, manifest, once } = validated.meta;
 
   const cl = req.headers.get('Content-Length');
   if (cl === null) return jsonError(411, 'Content-Length required');
@@ -341,6 +350,7 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
     ownerHash,
     tier: tierName,
     expiryDays,
+    ...(once && { once }),
     createdAt: new Date().toISOString(),
     expiresAt: new Date(expiration * 1000).toISOString(),
   };
@@ -477,6 +487,17 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
   return Response.json({ id, expiresAt: done.expiresAt });
 }
 
+/** For the sender: whether the link was opened and the files downloaded. Yes or no, never who, when or how often. */
+export async function handleStatus(req: Request, env: Env, id: string): Promise<Response> {
+  const limited = await downloadLimited(env, req);
+  if (limited) return limited;
+  const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
+  if (!rec) return jsonError(404, 'not found');
+  if (!(await secretMatches(bearer(req), rec.ownerHash))) return jsonError(403, 'invalid owner secret');
+  const status = (await shareState(env, rec)?.status()) ?? {};
+  return Response.json(status, { headers: { 'Cache-Control': 'no-store' } });
+}
+
 export async function handleDelete(req: Request, env: Env, id: string): Promise<Response> {
   const limited = await rateLimited(env.RL_READ, req);
   if (limited) return limited;
@@ -492,6 +513,9 @@ export async function handleDelete(req: Request, env: Env, id: string): Promise<
   } else {
     await env.R2_BUCKET.delete(rec.r2Key);
   }
-  await env.KV_METADATA.delete(id);
+  await Promise.all([
+    env.KV_METADATA.delete(id),
+    shareState(env, rec)?.forget().catch((e) => console.error('share state', e)),
+  ]);
   return new Response(null, { status: 204 });
 }

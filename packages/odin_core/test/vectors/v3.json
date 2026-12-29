@@ -15,6 +15,10 @@
     "json": "{\"name\":\"hello.txt\",\"size\":5,\"zipped\":false,\"fileCount\":1,\"files\":[{\"path\":\"hello.txt\",\"size\":5}]}",
     "sealed": "1d711f6797b4599124f9f5c82d903b8c8ad7284e2386cb612046863cd9f96b6f5d9580e89207dd1499868a06540ce39116fa1ee9688a9e13fa4d21a8acfa05f266d49adec89e175e5ca32346c716a092a502e53a2a95e3609e5d0a7547045aef3d932101e295de28844455cf1762ddd7080f"
   },
+  "manifestWithSender": {
+    "json": "{\"name\":\"hello.txt\",\"size\":5,\"zipped\":false,\"fileCount\":1,\"files\":[{\"path\":\"hello.txt\",\"size\":5}],\"from\":\"Zoë 🦉\",\"note\":\"नमस्ते, here you go.\\nSee you Friday!\"}",
+    "sealed": "1d711f6797b4599124f9f5c82d903b8c8ad7284e2386cb612046863cd9f96b6f5d9580e89207dd1499868a06540ce39116fa1ee9688a9e13fa4d21a8acfa05f266d49adec89e175e5ca32346c716a092a502e53a2a95e3609e5d0a7547045aef3dc29d24191bf41f436a05f38bee186d73e066adf459148ceb6b398a06b444d2b2484dc1d8ea0f60c60d4015bd3d881d6d93e2bd822bf57e50a6f4b7b86a2caaf575b21cca0562fcb466d2da29c1aeed9f10db4e251ed5346f9eef8cf55f2398"
+  },
   "payloads": [
     {
       "size": 0,

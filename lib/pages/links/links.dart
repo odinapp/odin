@@ -9,8 +9,14 @@ import 'package:odin/design/design.dart';
 import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/home/home_page.dart'
     show pickFilesToSend, showOdinHomeSnackBar;
+import 'package:odin/pages/links/link_seen.dart';
 import 'package:odin/pages/upload/view.dart'
-    show copiedMessage, linkExpiryLabel, shareMessage, uploadFailureMessage;
+    show
+        ExpiryClock,
+        copiedMessage,
+        linkExpiryLabel,
+        shareMessage,
+        uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/link_reminders.dart';
@@ -195,6 +201,7 @@ class _Status {
   _Status._(OdinNotifier n, core.PendingUpload u, DateTime now)
     : running = n.isUploading(u),
       deleting = n.isDeleting(u),
+      closed = u.isFinished && isLinkClosed(u),
       ended = linkEnded(u, now),
       canOpen =
           u.isFinished &&
@@ -210,7 +217,7 @@ class _Status {
     label = deleting
         ? 'Deleting…'
         : u.isFinished
-        ? linkTimeLeft(u, now)
+        ? linkStatusLabel(u, now)
         : running
         ? 'Sending, $percent%'
         : 'Paused at $percent%';
@@ -218,13 +225,15 @@ class _Status {
     final size = bytes == null ? null : formatBytes(bytes, 0);
     detail = [
       ?size,
-      if (u.isFinished && !ended)
-        'expires ${linkExpiryLabel(u.expiresAt, now)}',
+      if (u.isFinished && !ended && !closed)
+        '${u.once ? 'works for one download, ' : ''}'
+            'expires ${linkExpiryLabel(u.expiresAt, now)}',
     ].join(', ');
   }
 
   final bool running;
   final bool deleting;
+  final bool closed;
   final bool ended;
   final bool canOpen;
 
@@ -233,8 +242,8 @@ class _Status {
   late final String label;
   late final String detail;
 
-  (bool, bool, bool, bool, double?, String, String) get _all =>
-      (running, deleting, ended, canOpen, share, label, detail);
+  (bool, bool, bool, bool, bool, double?, String, String) get _all =>
+      (running, deleting, closed, ended, canOpen, share, label, detail);
 
   @override
   bool operator ==(Object other) => other is _Status && other._all == _all;
@@ -260,37 +269,39 @@ class LinksFeed extends StatelessWidget {
       0.0,
       (math.min(MediaQuery.sizeOf(context).width, 480) - 44 - _width) / 2,
     );
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          clipBehavior: Clip.none,
-          physics: const _SnapPhysics(_width + _gap),
-          padding: EdgeInsets.symmetric(horizontal: side),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (final (i, u) in shown.indexed) ...[
-                if (i > 0) const SizedBox(width: _gap),
-                SizedBox(
-                  width: _width,
-                  child: _FeedCard(u, first: i == 0),
-                ),
+    return ExpiryClock(
+      builder: (context) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
+            physics: const _SnapPhysics(_width + _gap),
+            padding: EdgeInsets.symmetric(horizontal: side),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final (i, u) in shown.indexed) ...[
+                  if (i > 0) const SizedBox(width: _gap),
+                  SizedBox(
+                    width: _width,
+                    child: _FeedCard(u, first: i == 0),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
-        ),
-        const SizedBox(height: 10),
-        PillButton(
-          items.length > 1 ? 'See all ${items.length}' : 'See all',
-          onPressed: () {
-            // Marks links that ended while Home was open.
-            unawaited(context.read<OdinNotifier>().refreshPendingUploads());
-            _open(context, const LinksPage());
-          },
-        ),
-      ],
+          const SizedBox(height: 10),
+          PillButton(
+            items.length > 1 ? 'See all ${items.length}' : 'See all',
+            onPressed: () {
+              // Marks links that ended while Home was open.
+              unawaited(context.read<OdinNotifier>().refreshPendingUploads());
+              _open(context, const LinksPage());
+            },
+          ),
+        ],
+      ),
     );
   }
 }
@@ -399,8 +410,10 @@ class _FeedCard extends StatelessWidget {
           ExcludeSemantics(
             child: Text(
               status.label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
-              style: Look.text(20, weight: FontWeight.w700),
+              style: Look.text(18, weight: FontWeight.w700, height: 1.2),
             ),
           ),
           Body(status.detail, size: 13),
@@ -419,12 +432,14 @@ class _FeedCard extends StatelessWidget {
       spacing: 9,
       runSpacing: 8,
       children: [
-        if (status.canOpen) ...[
+        if (status.canOpen && !status.closed) ...[
           Builder(
             builder: (button) => _Action(
               'Share',
               Icons.ios_share_rounded,
-              () => unawaited(_share(button, shareMessage(link!, u.expiresAt))),
+              () => unawaited(
+                _share(button, shareMessage(link!, u.expiresAt, null, u.once)),
+              ),
             ),
           ),
           IconTile(
@@ -438,7 +453,7 @@ class _FeedCard extends StatelessWidget {
             tooltip: 'QR code and words',
             onPressed: open,
           ),
-        ] else if (status.ended)
+        ] else if (status.ended || status.closed)
           _Action(
             'Send again',
             Icons.refresh_rounded,
@@ -542,7 +557,7 @@ class _More extends StatelessWidget {
       itemBuilder: (_) {
         final ended = linkEnded(u);
         return [
-          if (u.isFinished && u.code != null && !ended)
+          if (u.isFinished && u.code != null && !ended && !isLinkClosed(u))
             item(
               'Copy link',
               Icons.copy_rounded,
@@ -598,59 +613,61 @@ class LinksPage extends StatelessWidget {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 480),
-                child: ListView.builder(
-                  padding: const EdgeInsets.fromLTRB(22, 4, 22, 24),
-                  // The header, rows of two, then the notes.
-                  itemCount: 2 + math.max(1, (items.length + 1) ~/ 2),
-                  itemBuilder: (context, i) {
-                    if (i == 0) {
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          TopBar(
-                            leading: IconTile.back(
-                              onPressed: () => Navigator.pop(context),
+                child: ExpiryClock(
+                  builder: (context) => ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(22, 4, 22, 24),
+                    // The header, rows of two, then the notes.
+                    itemCount: 2 + math.max(1, (items.length + 1) ~/ 2),
+                    itemBuilder: (context, i) {
+                      if (i == 0) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            TopBar(
+                              leading: IconTile.back(
+                                onPressed: () => Navigator.pop(context),
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 10),
-                          const BigTitle(
-                            'Your links',
-                            size: 40,
-                            align: TextAlign.start,
-                          ),
-                          const SizedBox(height: 6),
-                          const Body(
-                            'Share a link again, or delete it early.',
-                            align: TextAlign.start,
-                          ),
-                          const SizedBox(height: 16),
-                        ],
-                      );
-                    }
-                    if (items.isEmpty) {
-                      return i == 1
-                          ? const _NoLinks()
-                          : const SizedBox.shrink();
-                    }
-                    final at = (i - 1) * 2;
-                    if (at >= items.length) return const _Notes();
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 22),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          for (final j in [at, at + 1]) ...[
-                            if (j > at) const SizedBox(width: 14),
-                            Expanded(
-                              child: j < items.length
-                                  ? _GridCard(items[j])
-                                  : const SizedBox.shrink(),
+                            const SizedBox(height: 10),
+                            const BigTitle(
+                              'Your links',
+                              size: 40,
+                              align: TextAlign.start,
                             ),
+                            const SizedBox(height: 6),
+                            const Body(
+                              'Share a link again, or delete it early.',
+                              align: TextAlign.start,
+                            ),
+                            const SizedBox(height: 16),
                           ],
-                        ],
-                      ),
-                    );
-                  },
+                        );
+                      }
+                      if (items.isEmpty) {
+                        return i == 1
+                            ? const _NoLinks()
+                            : const SizedBox.shrink();
+                      }
+                      final at = (i - 1) * 2;
+                      if (at >= items.length) return const _Notes();
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 22),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (final j in [at, at + 1]) ...[
+                              if (j > at) const SizedBox(width: 14),
+                              Expanded(
+                                child: j < items.length
+                                    ? _GridCard(items[j])
+                                    : const SizedBox.shrink(),
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
             ),
@@ -672,7 +689,8 @@ class _Notes extends StatelessWidget {
     );
     final live = [
       for (final u in items)
-        if (u.isFinished && u.code != null && !linkEnded(u)) u,
+        if (u.isFinished && u.code != null && !linkEnded(u) && !isLinkClosed(u))
+          u,
     ];
     return Column(
       children: [
@@ -773,8 +791,10 @@ class _GridCard extends StatelessWidget {
             ExcludeSemantics(
               child: Text(
                 status.label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
-                style: Look.text(14, weight: FontWeight.w700),
+                style: Look.text(14, weight: FontWeight.w700, height: 1.2),
               ),
             ),
             const SizedBox(height: 7),
@@ -784,13 +804,13 @@ class _GridCard extends StatelessWidget {
                 runSpacing: 8,
                 alignment: WrapAlignment.center,
                 children: [
-                  if (status.canOpen)
+                  if (status.canOpen && !status.closed)
                     IconTile(
                       Icons.ios_share_rounded,
                       tooltip: 'Share $name',
                       onPressed: open,
                     )
-                  else if (status.ended)
+                  else if (status.ended || status.closed)
                     IconTile(
                       Icons.refresh_rounded,
                       tooltip: 'Send $name again',
@@ -826,34 +846,54 @@ class LinkPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final u = upload;
+    final u = context.select<OdinNotifier, core.PendingUpload>((n) {
+      for (final item in n.pendingItems) {
+        if (item.id == upload.id) return item;
+      }
+      return upload;
+    });
+    final closed = isLinkClosed(u);
     final result = core.UploadResult(
       code: u.code!,
       ownerSecret: u.ownerSecret ?? '',
       expiresAt: u.expiresAt,
+      once: u.once,
     );
     return Scaffold(
       backgroundColor: Colors.black,
-      body: LookPage(
-        full: true,
-        leading: IconTile.close(onPressed: () => Navigator.pop(context)),
-        trailing: IconTile(
-          Icons.delete_outline_rounded,
-          tooltip: 'Delete this link',
-          onPressed: () async {
-            if (await _delete(context, u) && context.mounted) {
-              Navigator.pop(context);
-            }
-          },
-        ),
-        children: [
-          const Spacer(),
-          const SizedBox(height: 30),
-          LinkTicket(result: result, name: _name(u), bytes: u.size),
-          const SizedBox(height: 30),
-          const Spacer(),
-          LinkButtons(result),
-        ],
+      body: ExpiryClock(
+        builder: (context) {
+          final now = DateTime.now();
+          final ended = !result.expiresAt.isAfter(now);
+          return LookPage(
+            full: true,
+            leading: IconTile.close(onPressed: () => Navigator.pop(context)),
+            trailing: IconTile(
+              Icons.delete_outline_rounded,
+              tooltip: 'Delete this link',
+              onPressed: () async {
+                if (await _delete(context, u) && context.mounted) {
+                  Navigator.pop(context);
+                }
+              },
+            ),
+            children: [
+              const Spacer(),
+              const SizedBox(height: 30),
+              LinkTicket(
+                result: result,
+                name: _name(u),
+                bytes: u.size,
+                now: now,
+              ),
+              const SizedBox(height: 14),
+              LinkSeen(u.id),
+              const SizedBox(height: 16),
+              const Spacer(),
+              if (!closed && !ended) LinkButtons(result),
+            ],
+          );
+        },
       ),
     );
   }
@@ -867,6 +907,7 @@ class LinkTicket extends StatelessWidget {
     required this.name,
     this.bytes,
     this.stickers = const [],
+    this.now,
   });
 
   final core.UploadResult result;
@@ -875,13 +916,16 @@ class LinkTicket extends StatelessWidget {
 
   /// Extra stickers slapped on, as [Positioned] children.
   final List<Widget> stickers;
+  final DateTime? now;
 
   @override
   Widget build(BuildContext context) {
     const grey = Color(0xFF5C5768);
     final base = context.read<OdinNotifier>().linkBase;
     final code = result.code;
-    final expiry = linkExpiryLabel(result.expiresAt);
+    final t = now ?? DateTime.now();
+    final expired = !result.expiresAt.isAfter(t);
+    final expiry = expired ? null : linkExpiryLabel(result.expiresAt, t);
     final size = (bytes ?? 0) > 0 ? '${formatBytes(bytes!, 0)} · ' : '';
     return Stack(
       clipBehavior: Clip.none,
@@ -905,7 +949,11 @@ class LinkTicket extends StatelessWidget {
               NameTag(name),
               const SizedBox(height: 10),
               Body(
-                '${size}expires $expiry',
+                expiry == null
+                    ? '${size}expired'
+                    : result.once
+                    ? '${size}one download, expires $expiry'
+                    : '${size}expires $expiry',
                 strong: null,
                 size: 13,
                 color: grey,
@@ -1051,8 +1099,12 @@ class LinkButtons extends StatelessWidget {
           builder: (button) => BigButton(
             'Share link',
             icon: Icons.ios_share_rounded,
-            onPressed: () =>
-                unawaited(_share(button, shareMessage(link, result.expiresAt))),
+            onPressed: () => unawaited(
+              _share(
+                button,
+                shareMessage(link, result.expiresAt, null, result.once),
+              ),
+            ),
           ),
         ),
         const SizedBox(height: 10),
@@ -1152,48 +1204,60 @@ class QrPage extends StatelessWidget {
     final size = math.min(300.0, math.min(screen.width, screen.height) - 96);
     return Scaffold(
       backgroundColor: Colors.black,
-      body: LookPage(
-        full: true,
-        leading: IconTile.close(onPressed: () => Navigator.pop(context)),
-        children: [
-          const SizedBox(height: 20),
-          const Spacer(),
-          Center(
-            child: Semantics(
-              label: 'QR code of the share link',
-              image: true,
-              excludeSemantics: true,
-              child: Container(
-                padding: const EdgeInsets.all(22),
-                decoration: ShapeDecoration(
-                  color: Colors.white,
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(38),
+      body: ExpiryClock(
+        builder: (context) {
+          final now = DateTime.now();
+          final expired = !result.expiresAt.isAfter(now);
+          return LookPage(
+            full: true,
+            leading: IconTile.close(onPressed: () => Navigator.pop(context)),
+            children: [
+              const SizedBox(height: 20),
+              const Spacer(),
+              Center(
+                child: Semantics(
+                  label: 'QR code of the share link',
+                  image: true,
+                  excludeSemantics: true,
+                  child: Container(
+                    padding: const EdgeInsets.all(22),
+                    decoration: ShapeDecoration(
+                      color: Colors.white,
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: BorderRadius.circular(38),
+                      ),
+                    ),
+                    child: _Qr(link, size),
                   ),
                 ),
-                child: _Qr(link, size),
               ),
-            ),
-          ),
-          const Spacer(),
-          const SizedBox(height: 24),
-          const BigTitle('Point a camera here'),
-          const SizedBox(height: 8),
-          Body(
-            'Any phone camera opens it, no app needed. The link expires '
-            '${linkExpiryLabel(result.expiresAt)}.',
-          ),
-          const SizedBox(height: 22),
-          Builder(
-            builder: (button) => BigButton(
-              'Share link',
-              icon: Icons.ios_share_rounded,
-              onPressed: () => unawaited(
-                _share(button, shareMessage(link, result.expiresAt)),
+              const Spacer(),
+              const SizedBox(height: 24),
+              const BigTitle('Point a camera here'),
+              const SizedBox(height: 8),
+              Body(
+                expired
+                    ? 'This link has expired.'
+                    : 'Any phone camera opens it, no app needed. The link '
+                          'expires ${linkExpiryLabel(result.expiresAt, now)}.',
               ),
-            ),
-          ),
-        ],
+              const SizedBox(height: 22),
+              if (!expired)
+                Builder(
+                  builder: (button) => BigButton(
+                    'Share link',
+                    icon: Icons.ios_share_rounded,
+                    onPressed: () => unawaited(
+                      _share(
+                        button,
+                        shareMessage(link, result.expiresAt, now, result.once),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
       ),
     );
   }

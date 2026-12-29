@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
+import 'package:odin/pages/links/link_seen.dart' show isLinkClosed;
 import 'package:odin/pages/upload/view.dart' show linkExpiryLabel;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/logger.dart';
@@ -126,6 +127,7 @@ class LinkReminders {
     final out = <String, DateTime>{};
     for (final u in items) {
       if (!u.isFinished || u.code == null || notifier.isDeleting(u)) continue;
+      if (isLinkClosed(u)) continue; // Its one download is done.
       if (!remindAt(u.expiresAt).isAfter(now)) continue;
       out[u.id] = u.expiresAt;
     }

@@ -54,6 +54,16 @@ class_name = "FreeQuota"
 tag = "v1"
 new_sqlite_classes = ["FreeQuota"]
 
+# Whether a link was opened and downloaded (yes or no), and one-download links. Without this binding the app
+# shows neither. The migration must stay below v1.
+[[durable_objects.bindings]]
+name = "SHARE_STATE"
+class_name = "ShareState"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["ShareState"]
+
 # Anonymous totals (uploads, downloads, refusals, errors); read them with tool/admin/stats.sh. Optional.
 [[analytics_engine_datasets]]
 binding = "METRICS"
@@ -65,13 +75,15 @@ name = "RL_INIT"
 namespace_id = "1001"
 simple = { limit = 5, period = 60 }
 
+# Opening a link, and deletes. 300 a minute lets a full lecture hall on one network open the same link at once.
 [[ratelimits]]
 name = "RL_READ"
 namespace_id = "1002"
-simple = { limit = 60, period = 60 }
+simple = { limit = 300, period = 60 }
 
-# Part PUTs and completes, per IP. Caps what one token holder can spend on R2 operations; 1200 a minute
-# still allows about 160 MB/s of 8 MiB parts. Without this binding the limit is skipped.
+# Part PUTs and completes, per IP, and apart from them the range requests of downloads. Caps what one token
+# holder can spend on R2 operations; 1200 a minute still allows about 160 MB/s of 8 MiB parts. Without this
+# binding uploads have no limit here, and downloads count against RL_READ, so a group on one network is stopped.
 [[ratelimits]]
 name = "RL_PART"
 namespace_id = "1003"

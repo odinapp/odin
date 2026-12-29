@@ -92,6 +92,7 @@ class OdinClientConfig {
     String? appVersion,
     String? timezone,
     Duration? connectTimeout,
+    this.deviceKey,
     this.waitOutRateLimit = true,
   }) : appVersion = appVersion ?? 'odin-cli-dev',
        timezone = timezone ?? Platform.environment['TZ'] ?? 'UTC',
@@ -101,6 +102,11 @@ class OdinClientConfig {
   final String appVersion;
   final String timezone;
   final Duration connectTimeout;
+
+  /// 32 random bytes this device made and keeps to itself. They tell a
+  /// one-download link that this is the same downloader after a restart. Null:
+  /// a new key for each repository, so only a restart is a problem.
+  final List<int>? deviceKey;
 
   /// Whether a `429` rate limit on starting an upload sleeps out its
   /// `Retry-After` inside the client. False hands the failure back at once,

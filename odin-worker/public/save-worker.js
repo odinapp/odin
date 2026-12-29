@@ -8,8 +8,8 @@
 // handle's methods, so every call is awaited. Private windows may refuse OPFS; the probe below reports
 // that and the page falls back.
 //
-// Messages in:  {probe: true} | {id, key, ctSize, plainSize, file}
-// Messages out: {ready: bool} | {done: bytes} | {saved: true} | {error, name, status?}
+// Messages in:  {probe: true} | {id, key, ctSize, plainSize, file, token?}
+// Messages out: {ready: bool} | {done: bytes} | {saved: true} | {error, name, status?, code?}
 import { decryptStream, fetchPayload, PARALLEL_MIN_BYTES, PARALLEL_STREAMS, planRanges, rangeMatches } from './odin-v3.js';
 
 const PROGRESS_MS = 60;
@@ -50,7 +50,7 @@ onmessage = async ({ data }) => {
     };
 
     const runSingle = async (initialRes) => {
-      const res = initialRes ?? (await fetchPayload(data.id, data.ctSize));
+      const res = initialRes ?? (await fetchPayload(data.id, data.ctSize, { token: data.token }));
       let at = 0;
       await res.body.pipeThrough(decryptStream({ payload: data.key }, { ctSize: data.ctSize, plainSize: data.plainSize })).pipeTo(
         new WritableStream({
@@ -73,7 +73,7 @@ onmessage = async ({ data }) => {
       let failure = null; // The first one. It cancels the other ranges, which then fail too.
       const settled = await Promise.allSettled(
         ranges.map((range) =>
-          fetchPayload(data.id, data.ctSize, { range, signal: ac.signal }).catch((e) => {
+          fetchPayload(data.id, data.ctSize, { range, signal: ac.signal, token: data.token }).catch((e) => {
             failure ??= e;
             ac.abort();
             throw e;
@@ -149,7 +149,7 @@ onmessage = async ({ data }) => {
     access = null;
     postMessage({ saved: true });
   } catch (e) {
-    postMessage({ error: String(e?.message ?? e), name: e?.name ?? 'Error', status: e?.status });
+    postMessage({ error: String(e?.message ?? e), name: e?.name ?? 'Error', status: e?.status, code: e?.code });
   } finally {
     await access?.close();
   }

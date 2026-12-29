@@ -267,13 +267,13 @@ function sendFailure(res) {
  * A cancelled or failed upload is deleted from the server. `onTurn` hears how long the server asks this network to
  * wait before its next upload. `request` and `sleep` are replaced in tests.
  * @param {{
- *   source: Blob, manifest: Record<string, any>, signal?: AbortSignal, onProgress?: (done: number, total: number) => void,
+ *   source: Blob, manifest: Record<string, any>, once?: boolean, signal?: AbortSignal, onProgress?: (done: number, total: number) => void,
  *   onTurn?: (ms: number) => void,
  *   request?: (r: any) => Promise<any>, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>,
  * }} options
  * @returns {Promise<{ id: string, words: string, ownerSecret: string, expiresAt: string }>}
  */
-export async function uploadShare({ source, manifest, signal, onProgress, onTurn, request = xhrRequest, sleep = wait }) {
+export async function uploadShare({ source, manifest, once = false, signal, onProgress, onTurn, request = xhrRequest, sleep = wait }) {
   const stop = new AbortController(); // The user cancelling, or one part failing for good, stops every request.
   const cancel = () => stop.abort(signal.reason);
   signal?.throwIfAborted();
@@ -328,6 +328,7 @@ export async function uploadShare({ source, manifest, signal, onProgress, onTurn
         expiryDays: 1,
         salt: b64url(salt),
         manifest: b64url(await sealManifest(keys, manifest)),
+        ...(once && { once: true }),
       };
       signal?.throwIfAborted();
       try {
@@ -409,6 +410,9 @@ export function sendError(e) {
     return 'A file changed or was moved. Remove it from the list and choose it again.';
   }
   if (/name is too long/.test(e?.message ?? '')) return 'That file name is too long. Rename the file and choose it again.';
+  if (e?.code === 'one-download links are not available') {
+    return "One-download links don't work right now. Untick that option and send again.";
+  }
   if (e?.code === 'daily_limit') {
     return 'People on this network have sent a lot today. Free sending starts again tomorrow.';
   }
@@ -437,8 +441,8 @@ export function endText(expiresAt, now = Date.now()) {
   const minutes = Math.max(1, Math.round((end - today) / 60000));
   if (minutes < 60) return `in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
   const hours = Math.round(minutes / 60);
-  // Rounded, because a day is 23 or 25 hours long when the clocks change.
-  const days = Math.round((new Date(end).setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000);
+  // UTC, because a local day is 23 or 25 hours long when the clocks change.
+  const days = (Date.UTC(end.getFullYear(), end.getMonth(), end.getDate()) - Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000;
   if (days < 1 || hours < 12) return `in ${hours} ${hours === 1 ? 'hour' : 'hours'}`;
   return days === 1 ? 'tomorrow' : `in ${days} days`;
 }
@@ -488,6 +492,73 @@ let ctrl = null; // Set while sending.
 let sent = null;
 let kept = true; // Whether this browser remembers `sent`.
 let wakeLock = null;
+let statusTimer = null;
+let statusDone = false;
+const STATUS_POLL_MS = 20_000;
+let expiryTimer = null;
+const EXPIRY_TICK_MS = 60_000;
+
+function stopStatusPoll() {
+  if (statusTimer !== null) clearInterval(statusTimer);
+  statusTimer = null;
+}
+
+function stopExpiryTick() {
+  if (expiryTimer !== null) clearInterval(expiryTimer);
+  expiryTimer = null;
+}
+
+function syncExpiryTick(hasLinks) {
+  if (!sent && !hasLinks) return stopExpiryTick();
+  if (expiryTimer !== null) return;
+  expiryTimer = setInterval(() => {
+    if (typeof document === 'undefined') return stopExpiryTick();
+    // Not while someone is on a button in the list: drawing it again would take the focus away.
+    if (document.visibilityState === 'visible' && !document.activeElement?.closest?.('#send-links-list')) syncLinks();
+  }, EXPIRY_TICK_MS);
+}
+
+function statusText(data, once) {
+  if (typeof data?.opened !== 'boolean') return null;
+  if (data.downloaded === true) return once ? 'Downloaded. The link has stopped working.' : 'Downloaded';
+  return data.opened ? 'Opened, not downloaded yet' : 'Not opened yet';
+}
+
+async function pollStatus() {
+  const share = sent;
+  if (!share?.id || !share?.ownerSecret || statusDone) return stopStatusPoll();
+  if (!(Date.parse(share.expiresAt) > Date.now())) return syncLinks();
+  if (document.visibilityState !== 'visible') return;
+  try {
+    const res = await fetch(`/api/v3/uploads/${share.id}`, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${share.ownerSecret}` },
+    });
+    if (sent !== share || !res.ok) return;
+    const data = await res.json();
+    if (sent !== share) return;
+    const text = statusText(data, share.once === true);
+    if (text === null) return;
+    $('send-seen').textContent = text;
+    $('send-seen').hidden = false;
+    if (data.downloaded === true) {
+      statusDone = true;
+      stopStatusPoll();
+    }
+  } catch {}
+}
+
+function startStatusPoll() {
+  stopStatusPoll();
+  statusDone = false;
+  $('send-seen').textContent = '';
+  $('send-seen').hidden = true;
+  if (!sent?.id || !sent?.ownerSecret) return;
+  pollStatus();
+  statusTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') pollStatus();
+  }, STATUS_POLL_MS);
+}
 const deleting = new Set(); // Share ids with an in-flight DELETE.
 
 /** Only the MIME types of up to 8 files, never their names, for the decorative 3D box. */
@@ -503,6 +574,7 @@ const tell = (type, detail) => {
 };
 
 function show(state) {
+  if (state !== 'done') stopStatusPoll();
   for (const s of ['pick', 'ready', 'sending', 'done']) $(`send-${s}`).hidden = s !== state;
   $('send-title').textContent = { pick: 'Send files', ready: 'Ready to send', sending: 'Sending', done: 'Ready to share' }[state];
 }
@@ -579,6 +651,7 @@ function renderLinks(links = readLinks()) {
       return li;
     }),
   );
+  syncExpiryTick(links.length > 0);
 }
 
 /** Another tab may have deleted or forgotten a share, and a page kept open must not show one that has ended. */
@@ -698,6 +771,9 @@ function reset() {
   $('send-words').replaceChildren();
   $('send-link').value = '';
   $('send-qr-path').setAttribute('d', '');
+  $('send-note').value = '';
+  $('send-once').checked = false;
+  stopStatusPoll();
   say('');
   renderLinks();
   show('pick');
@@ -705,15 +781,18 @@ function reset() {
 }
 
 function openShare(share) {
+  if (!(Date.parse(share.expiresAt) > Date.now())) return syncLinks();
   sent = share;
   setShown(kept ? share.id : null);
   say('');
   showDone();
+  syncExpiryTick(true);
 }
 
 /** Set again when the page comes back, because "tomorrow" is wrong the next day. */
 function showExpiry() {
-  $('send-expiry').textContent = `The link and the words expire ${endText(sent.expiresAt)}.`;
+  const expiry = endText(sent.expiresAt);
+  $('send-expiry').textContent = sent.once ? `The link works for one download and expires ${expiry}.` : `The link and the words expire ${expiry}.`;
 }
 
 function showDone() {
@@ -738,6 +817,7 @@ function showDone() {
   $('send-forget').hidden = !kept;
   $('send-delete').disabled = deleting.has(sent.id);
   show('done');
+  startStatusPoll();
 }
 
 /** Must run inside the tap, or browsers refuse the clipboard. */
@@ -770,6 +850,17 @@ async function keepAwake() {
   } catch {}
 }
 
+/** Cleans and caps a sender-typed name or note before sealing. Matches senderText in file_info.dart. */
+export function cleanSenderText(raw, max, lines = false) {
+  if (typeof raw !== 'string') return null;
+  const clean = (lines ? raw.split(/\r\n|\r|\n/) : [raw])
+    .map((line) => sanitizeDisplayText(line).trimEnd())
+    .join('\n')
+    .trim();
+  if (!clean) return null;
+  return Array.from(clean).slice(0, max).join('').trimEnd() || null;
+}
+
 async function send() {
   if (ctrl || reading || picks.length === 0) return;
   ctrl = new AbortController();
@@ -795,9 +886,15 @@ async function send() {
   const timer = setInterval(draw, 1000); // Shows "Waiting for the network" when nothing moves.
   try {
     const { source, manifest } = await prepare(picks, signal);
+    const from = cleanSenderText($('send-from').value, 40);
+    const note = cleanSenderText($('send-note').value, 300, true);
+    if (from) manifest.from = from;
+    if (note) manifest.note = note;
+    const once = !$('send-once-row').hidden && $('send-once').checked;
     const share = await uploadShare({
       source,
       manifest,
+      once,
       signal,
       onProgress(bytes, all) {
         if (total === 0) say('');
@@ -815,7 +912,7 @@ async function send() {
         draw();
       },
     });
-    const link = { ...share, name: manifest.name };
+    const link = { ...share, name: manifest.name, ...(once && { once: true }) };
     kept = saveLinks([link, ...readLinks()]);
     picks = [];
     openShare(link);
@@ -864,6 +961,11 @@ export function setFreeMax(bytes) {
   if (!ctrl && !sent && picks.length) renderFiles();
 }
 
+export function setOneDownload(enabled) {
+  $('send-once-row').hidden = enabled !== true;
+  if (enabled !== true) $('send-once').checked = false;
+}
+
 export function startSender() {
   const input = $('send-input');
   const choose = () => input.click();
@@ -882,11 +984,21 @@ export function startSender() {
   $('send-more').addEventListener('click', choose);
   $('send-go').addEventListener('click', send);
   $('send-cancel').addEventListener('click', () => ctrl?.abort());
-  $('send-copy').addEventListener('click', () => copy($('send-link').value, `Link copied. It expires ${endText(sent.expiresAt)}. Tell them soon.`));
+  $('send-copy').addEventListener('click', () => {
+    if (!sent || !(Date.parse(sent.expiresAt) > Date.now())) {
+      syncLinks();
+      return say('This link has ended.');
+    }
+    copy($('send-link').value, `Link copied. It expires ${endText(sent.expiresAt)}. Tell them soon.`);
+  });
   $('send-copy-words').addEventListener('click', () => copy(wordsMessage(sent.words, location.host, $('send-link').value), 'Words copied, with where to type them.'));
   $('send-share').hidden = typeof navigator.share !== 'function';
   $('send-share').addEventListener('click', () => {
-    const text = `I sent you files with Odin. The link expires ${endText(sent.expiresAt)}.`;
+    if (!sent || !(Date.parse(sent.expiresAt) > Date.now())) {
+      syncLinks();
+      return say('This link has ended.');
+    }
+    const text = `I sent you files with Odin. The link ${sent.once ? 'works for one download and ' : ''}expires ${endText(sent.expiresAt)}.`;
     navigator.share({ title: 'Files for you', text, url: $('send-link').value }).catch(() => {});
   });
   $('send-delete').addEventListener('click', deleteSent);
@@ -923,6 +1035,10 @@ export function startSender() {
   });
   document.addEventListener('visibilitychange', keepAwake);
   document.addEventListener('visibilitychange', syncLinks);
+  document.addEventListener('visibilitychange', () => {
+    if (sent && !statusDone) pollStatus();
+  });
+  addEventListener('pagehide', stopExpiryTick);
   addEventListener('pageshow', syncLinks);
   addEventListener('storage', syncLinks);
 

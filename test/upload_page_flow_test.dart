@@ -9,6 +9,8 @@ import 'package:odin/constants/app.dart';
 import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/pro/paywall_sheet.dart';
+import 'package:odin/constants/colors.dart';
+import 'package:odin/pages/links/links.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
@@ -1052,6 +1054,76 @@ void main() {
         'Link copied. This link has expired.',
       );
     });
+
+    testWidgets(
+      'LinkPage, QrPage and ShareDetails refresh when a link expires on screen',
+      (tester) async {
+        final (_, _, notifier) = await pump(tester);
+        final expiresAt = DateTime.now().add(const Duration(milliseconds: 250));
+        final upload = core.PendingUpload(
+          id: 'E3QM3XPF',
+          code: core.ShareCode('E3QM3XPF', '7XK2QF9MPR4TW8ZDH3NV'),
+          ownerSecret: 'owner',
+          expiresAt: expiresAt,
+          createdAt: DateTime.now(),
+          fileSummary: 'Report.pdf',
+          size: 2048,
+        );
+        final result = core.UploadResult(
+          code: upload.code!,
+          ownerSecret: 'owner',
+          expiresAt: expiresAt,
+        );
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(home: LinkPage(upload)),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('expires in 1 minute'), findsOneWidget);
+        expect(find.text('Share link'), findsOneWidget);
+
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 350)),
+        );
+        await tester.pump(const Duration(minutes: 1));
+        expect(find.textContaining('expires in 1 minute'), findsNothing);
+        expect(find.textContaining('expired'), findsOneWidget);
+        expect(find.text('Share link'), findsNothing);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(home: QrPage(result)),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('This link has expired.'), findsOneWidget);
+        expect(find.text('Share link'), findsNothing);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  child: ShareDetails(
+                    color: OColor(),
+                    result: result,
+                    linkBase: notifier.linkBase,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('has expired'), findsOneWidget);
+        expect(find.textContaining('in 1 minute'), findsNothing);
+      },
+    );
 
     test('when a link expires reads as minutes, hours, tomorrow or days', () {
       final now = DateTime(2026, 12, 29, 14, 47);

@@ -1,9 +1,10 @@
 part of '../view.dart';
 
 class FailedBody extends StatelessWidget {
-  const FailedBody({super.key, required this.color});
+  const FailedBody({super.key, required this.color, this.onEdit});
 
   final OColor color;
+  final VoidCallback? onEdit;
 
   @override
   Widget build(BuildContext context) {
@@ -60,7 +61,7 @@ class FailedBody extends StatelessWidget {
               Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 420),
-                  child: _FailureActions(color: color),
+                  child: _FailureActions(color: color, onEdit: onEdit),
                 ),
               ),
               const Spacer(),
@@ -74,9 +75,10 @@ class FailedBody extends StatelessWidget {
 
 /// Try again (or See Odin Pro) and Back to home, for the failure screens.
 class _FailureActions extends StatelessWidget {
-  const _FailureActions({required this.color});
+  const _FailureActions({required this.color, this.onEdit});
 
   final OColor color;
+  final VoidCallback? onEdit;
 
   @override
   Widget build(BuildContext context) {
@@ -87,7 +89,10 @@ class _FailureActions extends StatelessWidget {
     final limited = failure?.reason == core.OdinFailureReason.dailyLimit;
     final overMax = notifier.selectedFilesSize > SharingPolicy.month.maxBytes;
     final offerPro = ((tooBig && !overMax) || limited) && _canBuyPro();
-    final primary = canRetry || offerPro;
+    final backToReady =
+        failure?.reason == core.OdinFailureReason.oneDownloadUnavailable &&
+        onEdit != null;
+    final primary = canRetry || offerPro || backToReady;
 
     Widget button(String label, VoidCallback onPressed, {bool main = false}) =>
         SizedBox(
@@ -130,6 +135,10 @@ class _FailureActions extends StatelessWidget {
           }, main: true),
           const SizedBox(height: 12),
         ],
+        if (backToReady) ...[
+          button('Back to ready', onEdit!, main: true),
+          const SizedBox(height: 12),
+        ],
         if (canRetry) ...[
           button(limited ? 'I switched, try again' : 'Try again', () {
             // A second tap before the screen changes must not start twice.
@@ -163,7 +172,8 @@ bool uploadCanRetry(core.OdinFailure? failure) => switch (failure?.reason) {
   core.OdinFailureReason.tooManyFiles ||
   core.OdinFailureReason.corrupted ||
   core.OdinFailureReason.updateRequired ||
-  core.OdinFailureReason.wrongCode => false,
+  core.OdinFailureReason.wrongCode ||
+  core.OdinFailureReason.oneDownloadUnavailable => false,
   _ => true,
 };
 
@@ -234,6 +244,8 @@ String uploadFailureMessage(
       'This upload expired. Send the files again.',
     core.OdinFailureReason.sourceMissing =>
       'The original file is gone. Pick it again.',
+    core.OdinFailureReason.oneDownloadUnavailable =>
+      "One-download links don't work right now. Turn that off and send again.",
     core.OdinFailureReason.diskFull =>
       'Your device is out of space. Free up some room, then try again.$saved',
     core.OdinFailureReason.invalidRequest =>

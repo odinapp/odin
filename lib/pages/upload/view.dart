@@ -20,8 +20,10 @@ import 'package:odin/design/stickers.dart';
 import 'package:odin/design/transfer_pages.dart';
 import 'package:odin/pages/home/home_page.dart'
     show pickFilesToSend, showOdinHomeSnackBar;
+import 'package:odin/pages/links/link_seen.dart';
 import 'package:odin/pages/links/links.dart';
 import 'package:odin/pages/pro/paywall_sheet.dart';
+import 'package:odin/pages/upload/widgets/send_extras.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:odin/router/router.dart';
@@ -258,6 +260,10 @@ class _UploadPageState extends State<UploadPage> {
 
   /// The link duration picked on this screen. Null: the user's default.
   int? _days;
+  String _from = '';
+  String _note = '';
+  bool _once = false;
+  bool _fromEdited = false;
   late List<File> _files = List.of(widget.uploadFiles);
   final _sizes = <String, int>{};
   ScaffoldMessengerState? _messenger;
@@ -277,7 +283,47 @@ class _UploadPageState extends State<UploadPage> {
     _readyPage = this;
     _notifier.resetUpload(_files);
     unawaited(_measure());
+    unawaited(_loadSavedName());
   }
+
+  Future<void> _loadSavedName() async {
+    final saved = await _notifier.loadSenderName();
+    if (!mounted || _fromEdited || saved == null || saved.isEmpty) return;
+    setState(() => _from = saved);
+  }
+
+  Future<void> _editDetails(
+    BuildContext context,
+    OColor color,
+    bool mobile,
+  ) async {
+    void keep(String from, String note) {
+      if (!mounted) return;
+      setState(() {
+        _fromEdited = true;
+        _from = from;
+        _note = note;
+      });
+    }
+
+    if (mobile) {
+      return showSendExtrasSheet(
+        context,
+        from: _from,
+        note: _note,
+        onChanged: keep,
+      );
+    }
+    final res = await showSendExtrasDialog(
+      context,
+      color: color,
+      from: _from,
+      note: _note,
+    );
+    if (res != null) keep(res.from, res.note);
+  }
+
+  void _toggleOnce() => setState(() => _once = !_once);
 
   @override
   void dispose() {
@@ -384,7 +430,13 @@ class _UploadPageState extends State<UploadPage> {
     if (_files.every((f) => _sizes.containsKey(f.path))) {
       knownUploadBytes[_files] = _total;
     }
-    await _notifier.upload(_files, expiryDays: _effectiveDays);
+    await _notifier.upload(
+      _files,
+      expiryDays: _effectiveDays,
+      from: _from,
+      note: _note,
+      once: _once,
+    );
   }
 
   int get _effectiveDays => SharingPolicy.clampExpiry(
@@ -449,6 +501,13 @@ class _UploadPageState extends State<UploadPage> {
               tier: _tier,
               canBuy: canBuy,
               busy: _busy,
+              from: _from,
+              note: _note,
+              once: _once,
+              oneDownloadAvailable: _notifier.oneDownloadAvailable || _once,
+              onEditDetails: () =>
+                  unawaited(_editDetails(context, color, true)),
+              onToggleOnce: _toggleOnce,
               onRemove: _remove,
               onAdd: _add,
               onPickDays: _pickDays,
@@ -470,6 +529,13 @@ class _UploadPageState extends State<UploadPage> {
               tier: _tier,
               canBuy: canBuy,
               busy: _busy,
+              from: _from,
+              note: _note,
+              once: _once,
+              oneDownloadAvailable: _notifier.oneDownloadAvailable || _once,
+              onEditDetails: () =>
+                  unawaited(_editDetails(context, color, false)),
+              onToggleOnce: _toggleOnce,
               onRemove: _remove,
               onAdd: _add,
               onPickDays: _pickDays,
@@ -479,11 +545,13 @@ class _UploadPageState extends State<UploadPage> {
           );
 
     final billing = _billing;
-    if (billing == null) return body(context);
     return ListenableBuilder(
       listenable: Listenable.merge([
-        billing.currentTier,
-        billing.preferredExpiryDays,
+        _notifier,
+        if (billing != null) ...[
+          billing.currentTier,
+          billing.preferredExpiryDays,
+        ],
       ]),
       builder: (context, _) => body(context),
     );
@@ -530,7 +598,7 @@ class _UploadPageState extends State<UploadPage> {
                           onPickAgain: _pickAgain,
                           onEdit: _backToReady,
                         )
-                      : const _FailedBody();
+                      : _FailedBody(onEdit: _backToReady);
                 case ApiStatus.success:
                   if (notifier.uploadResult == null) {
                     return mobile ? const _MobileSending() : const _Body();
@@ -560,12 +628,16 @@ class _Body extends StatelessWidget {
 }
 
 class _FailedBody extends StatelessWidget {
-  const _FailedBody();
+  const _FailedBody({this.onEdit});
+
+  final VoidCallback? onEdit;
 
   @override
   Widget build(BuildContext context) {
     final OColor color = OColor.withContext(context);
-    return Center(child: FailedBody(color: color));
+    return Center(
+      child: FailedBody(color: color, onEdit: onEdit),
+    );
   }
 }
 

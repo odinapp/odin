@@ -42,7 +42,9 @@ The server never sees a key, a filename, or plaintext. Files up to 5 GB upload a
   - Reorder or duplicate: the counter is in the nonce.
   - Swapping chunks across files: each upload has a different key.
   - Swapping manifest and payload: different HKDF info.
-- **Manifest:** JSON `{name, size, zipped, fileCount, files[{path,size}]}`, sealed as a single final chunk under `K_manifest`. Its ciphertext is at most 64 KiB; the client trims `files[]` to fit and keeps `fileCount` exact. The recipient sanitizes every path.
+- **Manifest:** JSON `{name, size, zipped, fileCount, files[{path,size}], from?, note?}`, sealed as a single final chunk under `K_manifest`. Its ciphertext is at most 64 KiB; the client trims `files[]` to fit and keeps `fileCount` exact. The recipient sanitizes every path.
+  - `from` (the sender's name) and `note` are optional strings, added in section 8. Clients ignore keys they don't know, so old apps open new links, and a missing key means the sender left it out.
+  - Both are only what the sender typed. The recipient strips control and direction characters, cuts them to 100 and 1000 code points, shows them as plain text, and says that the sender typed the name.
 
 | Constant | Value |
 |---|---|
@@ -62,7 +64,7 @@ Every byte goes through the Worker's R2 binding. There are no R2 S3 keys, no COR
 | `POST /api/v3/uploads/:id/complete` | `uploadToken` | `{parts:[{n,etag}]}`. Checks the real size and flips the record to `complete` |
 | `DELETE /api/v3/uploads/:id` | `RL_READ` + `ownerSecret` | Aborts an upload or deletes a file. A 404 counts as done |
 | `GET /api/v3/files/:id` | `RL_READ` | `{v:3, salt, manifest, ctSize, expiresAt}`. 404 while uploading or after expiry |
-| `GET /api/v3/files/:id/payload` | `RL_READ` | Streams ciphertext. Supports a single `Range`. `no-store` |
+| `GET /api/v3/files/:id/payload` | `RL_PART` (section 8) | Streams ciphertext. Supports a single `Range`. `no-store` |
 | `GET /d/:id` + `/.well-known/assetlinks.json` | none | Static receive page and Android App Links |
 | `GET /api/v3/config` | none | Tiers, chunk and part size |
 
@@ -154,3 +156,48 @@ Every byte goes through the Worker's R2 binding. There are no R2 S3 keys, no COR
 4. KV eventual consistency after complete. Info can 404 for about 60s at another location, so clients retry 404s for 90s after complete. The same gap can make complete or delete return 404 right after init at another location, so clients retry those too.
 5. The lifecycle rules live outside the code. If they're never applied, bytes are never deleted.
 6. The browser fallback ceiling is an estimate until it's measured.
+
+## 8. Sharing features (added 2026-12-29)
+
+### Who sent it
+
+`from` and `note` live only in the sealed manifest, so the server can't read them, and link previews (which the server renders) can't show them. Senders limit them to 40 and 300 characters.
+
+### Did it arrive, and one download only
+
+`ShareState` is a Durable Object, one per upload, named by the record's `r2Key`. KV can't do this: it is eventually consistent, so two people could both take the only download. It deletes itself an hour after the link ends, or with the link.
+
+| Route | Auth | Purpose |
+|---|---|---|
+| `GET /api/v3/uploads/:id` | `ownerSecret` | `{opened, downloaded}`, two booleans. Empty without the binding |
+| `POST /api/v3/files/:id/received` | none | The client saved every byte and every tag passed. 204 |
+
+- **`opened`** is set by `GET /api/v3/files/:id`. A link preview bot only loads `/d/`, so it doesn't count.
+- **`downloaded`** is set by `received`, not by the payload request: only the client knows that the file arrived whole. Clients from before this section never send it, so their links stay at "opened". A one-download link is the exception: it also counts as downloaded once every byte was handed out.
+- The object never holds an address, a time of opening that anyone can read, a count or a name.
+
+**One download.** The sender adds `once: true` to the init (or single-upload) body. The server refuses it with 400 when `ShareState` isn't bound, and `GET /api/v3/config` says `oneDownload: true` when it is. A client must check that before it sends `once`, because an older server ignores the key and would make a normal link. `GET /api/v3/files/:id` then returns `once: true`.
+
+For such a link the receiving client sends a token (16 to 64 base64url characters) as `X-Odin-Download`. The token is `HMAC-SHA256(device key, id)`. The device key is 32 random bytes that never leave the device, so the token is the same after a restart, and two links can't be tied to one device.
+
+- It goes with every payload request and with `received`.
+- The info request goes without it first, because the client can't know yet that the link is for one download. When the answer is 404 `used`, the client asks once more with the token.
+- Normal links never see a token.
+
+```
+          first payload request        every byte handed out          `received`
+  (none) ------------------------> held ---------------------> done -------------> closed
+                                    ^ |
+                                    +-+ another token, once this one was quiet for 2 minutes
+```
+
+- **Parallel ranges** carry the same token, so they are one download.
+- **A dropped connection** leaves the claim `held`. The same token goes on at any time. Someone else can take over after 2 quiet minutes, so a person who gives up doesn't use up the link.
+- **A lost tail**: bytes the server handed out may not have arrived. In `done` the same token may still ask again.
+- **After `received`** the claim is `closed` for everyone, the token is dropped and the server deletes the bytes. Browsers that hand the file to the browser's own download can't know that it was saved, so they don't send it for a one-download link; the bytes then go when the link ends.
+- Another token gets 429 `in_use` with `Retry-After` while the claim is held, and 404 `used` after that, from both the info and the payload route. Old clients read these as "wait a minute" and "no longer available", which is right.
+- **Clients from before this section** send no token. They all count as one downloader, and after `done` they get 60 seconds to ask again for a lost tail. So two old apps that open the link in the same minute can both get the file.
+
+### Rate limits
+
+`RL_READ` counts opening a link. The payload requests, `received` and the owner's status count against `RL_PART` under their own key, because one download is up to 8 range requests. Without `RL_PART` they count against `RL_READ`, as before.

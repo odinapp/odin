@@ -32,6 +32,12 @@ class _MobileReady extends StatelessWidget {
     required this.tier,
     required this.canBuy,
     required this.busy,
+    required this.from,
+    required this.note,
+    required this.once,
+    required this.oneDownloadAvailable,
+    required this.onEditDetails,
+    required this.onToggleOnce,
     required this.onRemove,
     required this.onAdd,
     required this.onPickDays,
@@ -47,6 +53,12 @@ class _MobileReady extends StatelessWidget {
   final SharingTier tier;
   final bool canBuy;
   final bool busy;
+  final String from;
+  final String note;
+  final bool once;
+  final bool oneDownloadAvailable;
+  final VoidCallback onEditDetails;
+  final VoidCallback onToggleOnce;
   final ValueChanged<File> onRemove;
   final VoidCallback onAdd;
   final ValueChanged<int> onPickDays;
@@ -132,6 +144,16 @@ class _MobileReady extends StatelessWidget {
           ),
           const SizedBox(height: 16),
         ],
+        SendExtrasRow(
+          from: from,
+          note: note,
+          once: once,
+          oneDownloadAvailable: oneDownloadAvailable,
+          enabled: !busy,
+          onEditDetails: onEditDetails,
+          onToggleOnce: onToggleOnce,
+        ),
+        const SizedBox(height: 12),
         BigButton(
           over && sellable
               ? 'Send with Odin Pro'
@@ -169,7 +191,10 @@ class _MobileReady extends StatelessWidget {
                   // controls never squeeze the list away.
                   final pinned =
                       box.maxHeight >=
-                      420 + MediaQuery.textScalerOf(context).scale(200);
+                      492 +
+                          (onNearby != null ? 72 : 0) +
+                          (over ? 72 : 0) +
+                          MediaQuery.textScalerOf(context).scale(200);
                   final list = CustomScrollView(
                     slivers: [
                       SliverToBoxAdapter(child: head),
@@ -679,59 +704,71 @@ class _MobileSent extends StatelessWidget {
     final notifier = Provider.of<OdinNotifier>(context);
     final files = notifier.selectedFiles;
     final result = notifier.uploadResult!;
-    return LookPage(
-      full: true,
-      overlay: const Confetti(),
-      leading: IconTile.close(onPressed: () => _leave(context)),
-      trailing: PillButton('Done', onPressed: () => _leave(context)),
-      children: [
-        const SizedBox(height: 4),
-        const BigTitle('Your link is ready', live: true),
-        const Spacer(),
-        const SizedBox(height: 28),
-        LinkTicket(
-          result: result,
-          name: files.isEmpty ? 'Your files' : _filesName(files),
-          bytes: notifier.selectedFilesSize,
-          stickers: const [
-            Positioned(
-              left: -14,
-              top: -20,
-              child: Enter(
-                order: 4,
-                slap: 1.7,
-                child: Sticker(StickerArt.photo, 60, angle: -14),
-              ),
+    final closed = notifier.pendingItems.any(
+      (u) => u.id == result.code.id && isLinkClosed(u),
+    );
+    return ExpiryClock(
+      builder: (context) {
+        final now = DateTime.now();
+        final ended = !result.expiresAt.isAfter(now);
+        return LookPage(
+          full: true,
+          overlay: const Confetti(),
+          leading: IconTile.close(onPressed: () => _leave(context)),
+          trailing: PillButton('Done', onPressed: () => _leave(context)),
+          children: [
+            const SizedBox(height: 4),
+            const BigTitle('Your link is ready', live: true),
+            const Spacer(),
+            const SizedBox(height: 28),
+            LinkTicket(
+              result: result,
+              name: files.isEmpty ? 'Your files' : _filesName(files),
+              bytes: notifier.selectedFilesSize,
+              now: now,
+              stickers: const [
+                Positioned(
+                  left: -14,
+                  top: -20,
+                  child: Enter(
+                    order: 4,
+                    slap: 1.7,
+                    child: Sticker(StickerArt.photo, 60, angle: -14),
+                  ),
+                ),
+                Positioned(
+                  right: -14,
+                  top: 34,
+                  child: Enter(
+                    order: 6,
+                    slap: 1.7,
+                    child: Sticker(StickerArt.film, 58, angle: 13),
+                  ),
+                ),
+                Positioned(
+                  left: -12,
+                  bottom: 100,
+                  child: Enter(
+                    order: 8,
+                    slap: 1.7,
+                    child: Sticker(StickerArt.heart, 46, angle: -10),
+                  ),
+                ),
+              ],
             ),
-            Positioned(
-              right: -14,
-              top: 34,
-              child: Enter(
-                order: 6,
-                slap: 1.7,
-                child: Sticker(StickerArt.film, 58, angle: 13),
-              ),
-            ),
-            Positioned(
-              left: -12,
-              bottom: 100,
-              child: Enter(
-                order: 8,
-                slap: 1.7,
-                child: Sticker(StickerArt.heart, 46, angle: -10),
-              ),
+            const SizedBox(height: 14),
+            LinkSeen(result.code.id),
+            const SizedBox(height: 14),
+            const Spacer(),
+            if (!closed && !ended) LinkButtons(result),
+            BigButton(
+              'Send more files',
+              kind: ButtonKind.quiet,
+              onPressed: () => locator<AppRouter>().pop(),
             ),
           ],
-        ),
-        const SizedBox(height: 28),
-        const Spacer(),
-        LinkButtons(result),
-        BigButton(
-          'Send more files',
-          kind: ButtonKind.quiet,
-          onPressed: () => locator<AppRouter>().pop(),
-        ),
-      ],
+        );
+      },
     );
   }
 }
@@ -836,6 +873,8 @@ class _MobileNotSent extends StatelessWidget {
                 : 'Pick another file',
             single ? onPickAgain : onEdit,
           ),
+        if (reason == core.OdinFailureReason.oneDownloadUnavailable)
+          action('Back to ready', onEdit),
         if (gone) action('Pick it again', onPickAgain),
         if (canRetry)
           action(limited ? 'I switched, try again' : 'Try again', () {

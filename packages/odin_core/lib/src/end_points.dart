@@ -9,4 +9,5 @@ abstract final class OdinEndPoint {
   static String upload(String id) => 'uploads/$id';
   static String info(String id) => 'files/$id';
   static String payload(String id) => 'files/$id/payload';
+  static String received(String id) => 'files/$id/received';
 }

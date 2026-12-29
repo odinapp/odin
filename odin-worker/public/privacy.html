@@ -21,11 +21,12 @@
     <h2>What we store</h2>
     <ul>
       <li><strong>Encrypted files.</strong> When you send files, your device encrypts them with a key that it makes on the spot. The key is the 5 short words in your share (the link holds the same words). It never reaches our server. We keep the encrypted bytes until the share expires (24 hours on the free tier) or until you delete it, then they are removed.</li>
-      <li><strong>A small file record.</strong> For each share we keep its size, when it expires, an encrypted file list that only the key can open, and a hash of a delete token that stays on your device. The record expires with the share.</li>
+      <li><strong>A small file record.</strong> For each share we keep its size, when it expires, an encrypted file list that only the key can open, and a hash of a delete token that stays on your device. If the sender adds a name or a note, it lives inside that encrypted file list, so only the key opens it. The record expires with the share.</li>
+      <li><strong>Open and download status.</strong> For each share we store a yes or no for “opened” and for “downloaded”, shown only to the sender. We never store who, when, where or how often. It goes away with the share. For a one-download link we also keep a random code that the receiver's app or browser made, only to tell one download from another, and we delete the files as soon as the app confirms the download.</li>
     </ul>
 
     <h2>What we don't collect</h2>
-    <p>We don't collect your name, email address (except one you choose to add to a report, see below), phone number, contacts, location, device identifiers or advertising identifiers. The app has no analytics or crash-reporting SDKs and asks for no sign-in.</p>
+    <p>We don't collect your name (a name you type for the receiver is encrypted with your files, so we can't read it), email address (except one you choose to add to a report, see below), phone number, contacts, location, device identifiers or advertising identifiers. The app has no analytics or crash-reporting SDKs and asks for no sign-in.</p>
 
     <h2>Network data</h2>
     <p>Odin runs on Cloudflare. Like any website, Cloudflare sees your IP address when your device connects. We use it only to limit how much one network can send, to stop abuse, and we don't keep it in our records. For the daily limit on free sharing we keep a counter under a scrambled code made from the network address, the date and a secret key. The counter holds only a number of bytes, never the address itself. The code changes every day, and the counter is deleted about a day later. See <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare's privacy policy</a>.</p>
@@ -39,11 +40,11 @@
     <p>Odin Pro is an optional auto-renewing subscription in the iOS and Android apps. Apple or Google processes the payment; we never see your payment details. <a href="https://www.revenuecat.com/privacy">RevenueCat</a>, a purchase service, keeps the purchase records for us, tied to a random anonymous id that the app makes. It is not your name, email or Apple or Google account. The app sends that id to our server only when a subscriber uploads, so the server can ask RevenueCat for the plan. The server doesn't log or store the id. It keeps the answer for up to five minutes under a one-way hash of the id.</p>
 
     <h2>On your device</h2>
-    <p>The app keeps the links and delete tokens for files you sent, so you can share or delete them later. Files you share into Odin from other apps are copied to the app's cache so uploads can finish or resume, and old copies are cleared automatically after two days. On phones the app also keeps a short list of the files you received: their names, sizes, dates and where they are saved, never the link or the words. You can clear it at any time. Uninstalling the app removes all of this.</p>
+    <p>The app keeps the links and delete tokens for files you sent, so you can share or delete them later. If you add your name, the app remembers it on your device for next time until you clear it, and keeps a random key on your device to make per-link codes for one-download links. Files you share into Odin from other apps are copied to the app's cache so uploads can finish or resume, and old copies are cleared automatically after two days. On phones the app also keeps a short list of the files you received: their names, sizes, dates and where they are saved, never the link or the words. You can clear it at any time. Uninstalling the app removes all of this.</p>
     <p>When you send from our website, your browser keeps the link with its 5 words, the delete token, the end time and the name of the file or folder. This stays on your device, so you can come back to the link. Anyone who uses the same browser can see it. Choose “Forget” to remove a link sooner. Otherwise it is removed the next time you open our front page after the link has ended.</p>
 
     <h2>Sharing</h2>
-    <p>We don't sell or share any data. Anyone who has your link or your 5 words can download and decrypt the files until they expire, so share it only with the people you mean to.</p>
+    <p>We don't sell or share any data. Anyone who has your link or your 5 words can download and decrypt the files until they expire, so share it only with the people you mean to. A link that you set to stop after one download works for the first person who downloads the files.</p>
 
     <h2>Children</h2>
     <p>Odin is not directed at children under 13.</p>

@@ -536,6 +536,13 @@ class _FakeRepo implements core.OdinRepository {
   }) async => const core.Success(core.RemoteConfig());
 
   @override
+  Future<core.Result<core.LinkActivity?, core.OdinFailure>> linkActivity(
+    String id,
+    String ownerSecret, {
+    CancelToken? cancelToken,
+  }) async => const core.Success(null);
+
+  @override
   void close() {}
 }
 

@@ -148,6 +148,13 @@ final class _FakeRepo implements OdinRepository {
   }) async => const Success(null);
 
   @override
+  Future<Result<LinkActivity?, OdinFailure>> linkActivity(
+    String id,
+    String ownerSecret, {
+    CancelToken? cancelToken,
+  }) async => const Success(null);
+
+  @override
   Future<Result<RemoteConfig, OdinFailure>> getConfig({
     Duration timeout = const Duration(seconds: 5),
     CancelToken? cancelToken,

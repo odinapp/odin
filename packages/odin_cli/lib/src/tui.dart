@@ -19,6 +19,11 @@ String safeText(String s) => s.replaceAll(_terminalControls, '\uFFFD');
 /// Short plain text for a failure. Falls back to the server's own message.
 String failureMessage(OdinFailure f) => switch (f.reason) {
   OdinFailureReason.notFound => "That link doesn't exist or has expired.",
+  OdinFailureReason.linkUsed =>
+    'That link was for one download, and it has been used.',
+  OdinFailureReason.linkInUse =>
+    'Someone is already downloading these files, and the link works for one '
+        'download. If they stop, try again in 2 minutes.',
   OdinFailureReason.wrongCode =>
     "Those words don't open this file. Check them and try again.",
   OdinFailureReason.tooLarge =>
@@ -46,7 +51,7 @@ String failureMessage(OdinFailure f) => switch (f.reason) {
 /// Anything else is [fallback].
 int failureExitCode(OdinFailure f, {int fallback = 1}) => switch (f.reason) {
   OdinFailureReason.cancelled => 130,
-  OdinFailureReason.notFound => 3,
+  OdinFailureReason.notFound || OdinFailureReason.linkUsed => 3,
   OdinFailureReason.tooLarge => 4,
   OdinFailureReason.unknown when f.statusCode == null => 2,
   _ => fallback,

@@ -174,13 +174,63 @@ class _DesktopDownloadBodyState extends State<_DesktopDownloadBody>
                                     ),
                                     SizedBox(height: 12.toAutoScaledHeight),
                                   ],
+                                  if (miniStatus == ApiStatus.success &&
+                                      notifier.fileInfo != null &&
+                                      notifier.fileInfo!.once) ...[
+                                    Text(
+                                      'This link works for one download.',
+                                      style: color.textStyle(
+                                        color: color.secondaryOnBackground,
+                                        fontSize: 14.toAutoScaledFont,
+                                      ),
+                                    ),
+                                    SizedBox(height: 8.toAutoScaledHeight),
+                                  ],
                                   SizedBox(
                                     width: tokenRowWidth,
-                                    child: _DownloadButton(
-                                      color: color,
-                                      notifier: notifier,
-                                      height: 72.toAutoScaledHeight,
-                                    ),
+                                    child:
+                                        notifier.downloadFailure?.reason ==
+                                            core.OdinFailureReason.linkUsed
+                                        ? SizedBox(
+                                            height: 72.toAutoScaledHeight,
+                                            child: ElevatedButton(
+                                              onPressed: () {
+                                                _debounce.dispose();
+                                                controller.clear();
+                                                notifier
+                                                  ..resetDownload()
+                                                  ..miniApiStatus =
+                                                      ApiStatus.init;
+                                                setState(
+                                                  () => editingLink = true,
+                                                );
+                                              },
+                                              style: ElevatedButton.styleFrom(
+                                                backgroundColor: color
+                                                    .secondaryContainerOnBackground,
+                                                shape: RoundedRectangleBorder(
+                                                  borderRadius:
+                                                      BorderRadius.circular(20),
+                                                ),
+                                                elevation: 0,
+                                              ),
+                                              child: Text(
+                                                downloadButtonLabel(
+                                                  notifier.downloadFailure,
+                                                ),
+                                                style: color.textStyle(
+                                                  color: color.secondary,
+                                                  fontSize: 24.toAutoScaledFont,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                            ),
+                                          )
+                                        : _DownloadButton(
+                                            color: color,
+                                            notifier: notifier,
+                                            height: 72.toAutoScaledHeight,
+                                          ),
                                   ),
                                   SizedBox(
                                     width: tokenRowWidth,

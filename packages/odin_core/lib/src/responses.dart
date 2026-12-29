@@ -50,7 +50,21 @@ enum OdinFailureReason {
 
   /// The payload or archive failed authentication or is unsafe to extract.
   corrupted,
+
+  /// 404 `used`: the link was for one download, and someone has it.
+  linkUsed,
+
+  /// 429 `in_use`: the link is for one download, and someone else is
+  /// downloading. It is free again if they stop for a while.
+  linkInUse,
+
+  /// This server can't make a one-download link. Nothing was sent.
+  oneDownloadUnavailable,
 }
+
+/// What the server tells the sender about a link: yes or no, never who, when
+/// or how often.
+enum LinkActivity { notOpened, opened, downloaded }
 
 final class OdinFailure {
   const OdinFailure(
@@ -74,6 +88,7 @@ final class UploadResult {
     required this.code,
     required this.ownerSecret,
     required this.expiresAt,
+    this.once = false,
   });
 
   final ShareCode code;
@@ -82,19 +97,29 @@ final class UploadResult {
   final String ownerSecret;
   final DateTime expiresAt;
 
+  /// The link closes after one download.
+  final bool once;
+
   @override
   String toString() => 'UploadResult(${code.id})';
 }
 
 /// What `GET /api/v3/config` says that the app acts on.
 final class RemoteConfig {
-  const RemoteConfig({this.minAppVersion, this.freeMaxBytes});
+  const RemoteConfig({
+    this.minAppVersion,
+    this.freeMaxBytes,
+    this.oneDownload = false,
+  });
 
   /// Semver like `2.0.1`. Null: no minimum.
   final String? minAppVersion;
 
   /// The largest free share right now, in bytes. Null: the server didn't say.
   final int? freeMaxBytes;
+
+  /// The server can make links that close after one download.
+  final bool oneDownload;
 }
 
 enum ReportReason { illegal, csam, malware, copyright, harassment, other }

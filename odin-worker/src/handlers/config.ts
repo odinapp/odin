@@ -15,5 +15,6 @@ export function handleConfig(env: Env): Response {
     partSize: PART_SIZE,
     singleUploadMaxBytes: PART_SIZE,
     minAppVersion: minAppVersion(env),
+    oneDownload: env.SHARE_STATE !== undefined,
   });
 }

@@ -1,5 +1,6 @@
 import type { Env, FileRecord } from '../types';
-import { rateLimited } from '../lib/ratelimit';
+import { downloadLimited, rateLimited } from '../lib/ratelimit';
+import { shareState, type ClaimResult, type ShareState } from '../lib/share_state';
 import { count } from '../lib/metrics';
 import { jsonError } from '../lib/response';
 
@@ -9,13 +10,59 @@ async function completeRecord(env: Env, id: string): Promise<FileRecord | null> 
   return rec;
 }
 
-export async function handleInfo(req: Request, env: Env, id: string): Promise<Response> {
+const TOKEN = /^[A-Za-z0-9_-]{16,64}$/;
+/** Longer than a stream needs to report often, shorter than CLAIM_IDLE_MS. */
+const REPORT_MS = 30_000;
+
+/** The downloader of a one-download link: a random value the client made. '' for clients that don't send one. */
+function downloadToken(req: Request): string {
+  const token = req.headers.get('X-Odin-Download') ?? '';
+  return TOKEN.test(token) ? token : '';
+}
+
+function claimFailure(claim: Extract<ClaimResult, { ok: false }>): Response {
+  if (claim.reason === 'used') return jsonError(404, 'used');
+  const res = jsonError(429, 'in_use');
+  res.headers.set('Retry-After', String(Math.ceil(claim.waitMs / 1000)));
+  return res;
+}
+
+function onceUnavailable(): Response {
+  const res = jsonError(503, 'one-download links are not available');
+  res.headers.set('Retry-After', '2');
+  return res;
+}
+
+export async function handleInfo(req: Request, env: Env, ctx: ExecutionContext, id: string): Promise<Response> {
   const limited = await rateLimited(env.RL_READ, req);
   if (limited) return limited;
   const rec = await completeRecord(env, id);
   if (!rec) return jsonError(404, 'not found');
+  const state = shareState(env, rec);
+  if (rec.once) {
+    if (!state) return onceUnavailable();
+    let opened: ClaimResult;
+    try {
+      opened = await state.open(downloadToken(req), Date.parse(rec.expiresAt!), Date.now());
+    } catch (e) {
+      console.error('share state', e);
+      return onceUnavailable();
+    }
+    if (!opened.ok) return claimFailure(opened);
+  } else if (state) {
+    ctx.waitUntil(
+      state.open(downloadToken(req), Date.parse(rec.expiresAt!), Date.now()).catch((e) => console.error('share state', e)),
+    );
+  }
   return Response.json(
-    { v: 3, salt: rec.salt, manifest: rec.manifest, ctSize: rec.ctSize, expiresAt: rec.expiresAt },
+    {
+      v: 3,
+      salt: rec.salt,
+      manifest: rec.manifest,
+      ctSize: rec.ctSize,
+      expiresAt: rec.expiresAt,
+      ...(rec.once && { once: true }),
+    },
     { headers: { 'Cache-Control': 'no-store' } },
   );
 }
@@ -38,8 +85,102 @@ export function parseRange(header: string | null, size: number): Range {
   return { offset: start, length: end - start + 1 };
 }
 
-export async function handlePayload(req: Request, env: Env, id: string): Promise<Response> {
-  const limited = await rateLimited(env.RL_READ, req);
+/** The client saved every byte. It says so itself: the server can't tell a finished download from a lost tail. */
+export async function handleReceived(req: Request, env: Env, ctx: ExecutionContext, id: string): Promise<Response> {
+  const limited = await downloadLimited(env, req);
+  if (limited) return limited;
+  const rec = await completeRecord(env, id);
+  if (!rec) return jsonError(404, 'not found');
+  const state = shareState(env, rec);
+  const expiresAt = Date.parse(rec.expiresAt!);
+  if (!rec.once) {
+    await state?.received(expiresAt).catch((e) => console.error('share state', e));
+  } else {
+    try {
+      if (await state?.receivedOnce(downloadToken(req), expiresAt)) {
+        // Nobody can ask for these bytes again. The bucket's lifecycle rule catches a failed delete.
+        ctx.waitUntil(env.R2_BUCKET.delete(rec.r2Key).catch((e) => console.error('one-download delete', e)));
+      }
+    } catch (e) {
+      console.error('share state', e);
+    }
+  }
+  return new Response(null, { status: 204 });
+}
+
+/** Passes [body] on and tells [state] which bytes went out, while they go and when the stream ends or breaks. */
+export function reportServed(
+  body: ReadableStream,
+  ctx: ExecutionContext,
+  length: number,
+  report: (sent: number) => Promise<boolean>,
+  reportMs = REPORT_MS,
+): ReadableStream {
+  let sent = 0;
+  let reported = 0;
+  let lost = false;
+  let lastCheckAt = Date.now();
+  const stop = new AbortController();
+
+  async function sendReport(bytes: number, abortOnLoss: boolean): Promise<boolean> {
+    const before = reported;
+    reported = Math.max(reported, bytes);
+    lastCheckAt = Date.now();
+    try {
+      const ok = await report(bytes);
+      if (!ok) {
+        lost = true;
+        if (abortOnLoss) stop.abort();
+      }
+      return ok;
+    } catch (e) {
+      console.error('share state', e);
+      reported = before; // Say it again: bytes nobody counted would leave a used link open.
+      return true;
+    }
+  }
+
+  const counter = new TransformStream<Uint8Array, Uint8Array>({
+    async transform(chunk, controller) {
+      if (lost) throw new Error('claim lost');
+      // If the stream stalled long enough for someone else to take over, confirm we still own the claim first.
+      if (Date.now() - lastCheckAt >= reportMs && !(await sendReport(sent, false))) {
+        throw new Error('claim lost');
+      }
+      sent = Math.min(length, sent + chunk.byteLength);
+      controller.enqueue(chunk);
+    },
+  });
+  const out = new FixedLengthStream(length);
+  let open = true;
+  const ended = Promise.all([
+    body.pipeTo(counter.writable, { signal: stop.signal }).catch(() => {}),
+    counter.readable.pipeTo(out.writable, { signal: stop.signal }).catch(() => {}),
+  ]).then(() => void (open = false));
+  ctx.waitUntil(
+    (async () => {
+      while (open) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          ended,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, reportMs);
+          }),
+        ]);
+        if (timer !== null) clearTimeout(timer);
+        // A stalled stream reports nothing, so its claim goes quiet and someone else can take over.
+        if (lost || sent <= reported) continue;
+        await sendReport(sent, true);
+      }
+      // Final bytes may arrive while a periodic report is in flight.
+      for (let tries = 0; tries < 3 && !lost && sent > reported; tries++) await sendReport(sent, false);
+    })(),
+  );
+  return out.readable;
+}
+
+export async function handlePayload(req: Request, env: Env, ctx: ExecutionContext, id: string): Promise<Response> {
+  const limited = await downloadLimited(env, req);
   if (limited) return limited;
   const rec = await completeRecord(env, id);
   if (!rec) return jsonError(404, 'not found');
@@ -57,17 +198,40 @@ export async function handlePayload(req: Request, env: Env, id: string): Promise
     return new Response(null, { status: 416, headers });
   }
 
+  const token = downloadToken(req);
+  const expiresAt = Date.parse(rec.expiresAt!);
+  let state: DurableObjectStub<ShareState> | null = null;
+  if (rec.once) {
+    state = shareState(env, rec);
+    if (!state) return onceUnavailable();
+    let claim: ClaimResult;
+    try {
+      claim = await state.claim(token, expiresAt, Date.now());
+    } catch (e) {
+      console.error('share state', e);
+      return onceUnavailable();
+    }
+    if (!claim.ok) return claimFailure(claim);
+  }
+
   const obj = await env.R2_BUCKET.get(rec.r2Key, range ? { range } : {});
   if (!obj) return jsonError(404, 'not found');
+  const from = range?.offset ?? 0;
+  const length = range?.length ?? rec.ctSize;
+  const body = state
+    ? reportServed(obj.body, ctx, length, (sent) =>
+        state.served(token, [from, from + sent], rec.ctSize, expiresAt, Date.now()),
+      )
+    : obj.body;
   // Parallel downloads ask for many ranges; only the one with the first byte counts.
   if (req.method === 'GET' && (!range || range.offset === 0)) {
     count(req, env, 'download', { size: rec.ctSize, tier: rec.tier, expiryDays: rec.expiryDays });
   }
   if (!range) {
     headers.set('Content-Length', String(rec.ctSize));
-    return new Response(obj.body, { status: 200, headers });
+    return new Response(body, { status: 200, headers });
   }
   headers.set('Content-Length', String(range.length));
   headers.set('Content-Range', `bytes ${range.offset}-${range.offset + range.length - 1}/${rec.ctSize}`);
-  return new Response(obj.body, { status: 206, headers });
+  return new Response(body, { status: 206, headers });
 }
