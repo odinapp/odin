@@ -75,7 +75,7 @@ and pinned by test vectors. Privacy policy: <https://odin.prismwalls.com/privacy
 | [`lib/`](lib) | Flutter app (Android, iOS, macOS, Windows, Linux) |
 | [`packages/odin_core/`](packages/odin_core) | Shared Dart client: encryption, share codes, upload and download |
 | [`packages/odin_cli/`](packages/odin_cli) | Terminal client with a TUI and a headless mode |
-| [`odin-worker/`](odin-worker) | Cloudflare Workers backend and the website: send up to 100 MB, and receive |
+| [`odin-worker/`](odin-worker) | Cloudflare Workers backend and the website: send up to 1 GB, and receive |
 | [`metadata/`](metadata) | Store listing text and screenshots |
 | [`docs/release.md`](docs/release.md) | How releases are made |
 
@@ -109,7 +109,7 @@ Android release builds need your own signing key (`make android-keystore`, then
 - [x] Android share target and background transfers
 - [x] Paid tiers: 5 GB uploads, 7 and 30 day expiry
 - [x] iOS App Store release
-- [x] Send from the browser, up to 100 MB
+- [x] Send files and folders from the browser, up to 1 GB
 
 Ideas and bugs: [open an issue](https://github.com/odinapp/odin/issues).
 
