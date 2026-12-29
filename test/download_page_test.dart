@@ -18,6 +18,7 @@ import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/odin_storage_impl.dart';
 import 'package:odin/services/photo_library.dart';
+import 'package:odin/services/rating_prompt.dart';
 import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
@@ -400,6 +401,51 @@ void main() {
     expect(find.text('Resume download'), findsOneWidget);
     expect(find.textContaining('progress is saved'), findsOneWidget);
     expect(find.text('Report'), findsOneWidget);
+  });
+
+  testWidgets('leaving a finished download counts toward the rating request, '
+      'an unfinished one does not', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final notifier = await _setup(_Repo());
+    addTearDown(notifier.dispose);
+    final prefs = await SharedPreferences.getInstance();
+
+    Future<void> receive({required bool finished}) async {
+      await tester.pumpWidget(_app(notifier, const SizedBox()));
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const DownloadPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      if (finished) {
+        notifier.downloadResult = core.DownloadResult(
+          path: '/tmp/photo.jpg',
+          extracted: false,
+          info: core.FileInfo(
+            name: 'photo.jpg',
+            size: 2048,
+            zipped: false,
+            fileCount: 1,
+            files: [core.FileEntry(path: 'photo.jpg', size: 2048)],
+            ctSize: 2080,
+            expiresAt: DateTime.now().add(const Duration(hours: 5)),
+          ),
+        );
+        notifier.notifyListeners();
+        await tester.pumpAndSettle();
+      }
+      navigator.pop();
+      await tester.pumpAndSettle();
+    }
+
+    await receive(finished: false);
+    expect(prefs.getInt(RatingPrompt.sendsKey), isNull);
+    await receive(finished: true);
+    expect(prefs.getInt(RatingPrompt.sendsKey), 1);
   });
 
   testWidgets('a failed report keeps the sheet open with the error', (

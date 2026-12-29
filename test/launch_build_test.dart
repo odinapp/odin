@@ -18,6 +18,19 @@ void main() {
     expect(asked, 1);
   });
 
+  test('a finished receive counts like a send', () async {
+    SharedPreferences.setMockInitialValues({});
+    var asked = 0;
+    Future<void> ask() async => asked++;
+    await RatingPrompt.receiveFinished(ask: ask);
+    expect(asked, 0);
+    await RatingPrompt.receiveFinished(ask: ask);
+    expect(asked, 1);
+    await RatingPrompt.sendFinished(ask: ask);
+    await RatingPrompt.receiveFinished(ask: ask);
+    expect(asked, 1);
+  });
+
   test('a rating prompt that fails is quiet', () async {
     SharedPreferences.setMockInitialValues({RatingPrompt.sendsKey: 1});
     await RatingPrompt.sendFinished(ask: () async => throw StateError('no'));

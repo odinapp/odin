@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:odin/services/clipboard_pickup.dart';
@@ -27,6 +29,46 @@ void main() {
     });
   });
 
+  group('clipboardMayHoldLink', () {
+    final messenger =
+        TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+    const native = MethodChannel('com.odin.odin/clipboard');
+
+    // The clipboard holds text; only [hasLink] says whether it is a link.
+    void clipboard({required bool hasLink}) {
+      messenger
+        ..setMockMethodCallHandler(native, (_) async => hasLink)
+        ..setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async => switch (call.method) {
+            'Clipboard.hasStrings' => {'value': true},
+            _ => throw StateError('read the clipboard: ${call.method}'),
+          },
+        );
+    }
+
+    tearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger
+        ..setMockMethodCallHandler(native, null)
+        ..setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+
+    test('on iOS only a web link counts, and nothing is read', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      clipboard(hasLink: false);
+      expect(await clipboardMayHoldLink(), isFalse);
+      clipboard(hasLink: true);
+      expect(await clipboardMayHoldLink(), isTrue);
+    });
+
+    test('on Android any text counts', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      clipboard(hasLink: false);
+      expect(await clipboardMayHoldLink(), isTrue);
+    });
+  });
+
   group('ClipboardPickup', () {
     late List<String> log;
     late List<String> opened;
@@ -42,8 +84,8 @@ void main() {
       markDone: () async => log.add('done'),
       canPrompt: () => canPrompt,
       hosts: _hosts,
-      hasStrings: () async {
-        log.add('hasStrings');
+      mayHoldLink: () async {
+        log.add('mayHoldLink');
         return hasText;
       },
       readText: () async {
@@ -87,7 +129,7 @@ void main() {
 
     test('marks done, but does not ask, when the clipboard is empty', () async {
       await make(hasText: false).run();
-      expect(log, ['done', 'hasStrings']);
+      expect(log, ['done', 'mayHoldLink']);
     });
 
     test('does not ask when the app opened on a deep link', () async {

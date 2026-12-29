@@ -14,6 +14,7 @@ class PendingUpload {
     this.fileSummary,
     this.size,
     this.job,
+    this.sources,
   });
 
   final String id;
@@ -27,6 +28,10 @@ class PendingUpload {
   final int? size;
   final UploadJob? job;
 
+  /// The sender's own files and folders, to send them again. Null when Odin
+  /// only had copies of them (phones).
+  final List<String>? sources;
+
   bool get isFinished => job == null;
 
   Map<String, dynamic> toJson() => {
@@ -38,11 +43,13 @@ class PendingUpload {
     'fileSummary': ?fileSummary,
     'size': ?size,
     'job': ?job?.toJson(),
+    'sources': ?sources,
   };
 
   factory PendingUpload.fromJson(Map<String, dynamic> j) {
     final code = j['code'] as String?;
     final job = j['job'] as Map?;
+    final rawSources = j['sources'];
     return PendingUpload(
       id: j['id'] as String,
       code: code == null ? null : ShareCode.restore(j['id'] as String, code),
@@ -52,6 +59,9 @@ class PendingUpload {
       fileSummary: j['fileSummary'] as String?,
       size: j['size'] as int?,
       job: job == null ? null : UploadJob.fromJson(job.cast<String, dynamic>()),
+      sources: rawSources is List
+          ? rawSources.whereType<String>().toList()
+          : null,
     );
   }
 

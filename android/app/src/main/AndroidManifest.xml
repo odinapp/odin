@@ -159,6 +159,9 @@
       android:name=".TransferService"
       android:exported="false"
       android:foregroundServiceType="dataSync" />
+    <receiver
+      android:name=".LinkReminderReceiver"
+      android:exported="false" />
     <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
     <meta-data

@@ -33,7 +33,10 @@ class FailedBody extends StatelessWidget {
               Semantics(
                 liveRegion: true,
                 child: Text(
-                  uploadFailureTitle(failure),
+                  uploadFailureTitle(
+                    failure,
+                    bytes: notifier.selectedFilesSize,
+                  ),
                   textAlign: TextAlign.center,
                   style: color.textStyle(
                     color: color.secondary,
@@ -48,6 +51,8 @@ class FailedBody extends StatelessWidget {
                   failure,
                   percent: notifier.progressPercentage,
                   bytes: notifier.selectedFilesSize,
+                  single: notifier.selectedFiles.length == 1,
+                  resumable: notifier.uploadSaved,
                 ),
                 center: true,
               ),
@@ -78,10 +83,10 @@ class _FailureActions extends StatelessWidget {
     final notifier = Provider.of<OdinNotifier>(context);
     final failure = notifier.uploadFailure;
     final canRetry = uploadCanRetry(failure);
-    final offerPro =
-        (failure?.reason == core.OdinFailureReason.tooLarge ||
-            failure?.reason == core.OdinFailureReason.dailyLimit) &&
-        _canBuyPro();
+    final tooBig = failure?.reason == core.OdinFailureReason.tooLarge;
+    final limited = failure?.reason == core.OdinFailureReason.dailyLimit;
+    final overMax = notifier.selectedFilesSize > SharingPolicy.month.maxBytes;
+    final offerPro = ((tooBig && !overMax) || limited) && _canBuyPro();
     final primary = canRetry || offerPro;
 
     Widget button(String label, VoidCallback onPressed, {bool main = false}) =>
@@ -126,7 +131,7 @@ class _FailureActions extends StatelessWidget {
           const SizedBox(height: 12),
         ],
         if (canRetry) ...[
-          button('Try again', () {
+          button(limited ? 'I switched, try again' : 'Try again', () {
             // A second tap before the screen changes must not start twice.
             if (notifier.apiStatus != ApiStatus.failed) return;
             unawaited(notifier.retryUpload());
@@ -162,12 +167,14 @@ bool uploadCanRetry(core.OdinFailure? failure) => switch (failure?.reason) {
   _ => true,
 };
 
-String uploadFailureTitle(core.OdinFailure? failure) {
+String uploadFailureTitle(core.OdinFailure? failure, {int bytes = 0}) {
   if (failure?.reason == core.OdinFailureReason.tooLarge) {
-    return _uploadTier().isPaid ? 'Too big' : 'Too big for free';
+    return _uploadTier().isPaid || bytes > SharingPolicy.month.maxBytes
+        ? 'Too big'
+        : 'Too big for free';
   }
   if (failure?.reason == core.OdinFailureReason.dailyLimit) {
-    return "Today's free limit is used up";
+    return "This network's free limit is used up";
   }
   return uploadCanRetry(failure) ? 'Upload stopped' : 'Upload failed';
 }
@@ -182,29 +189,42 @@ final _diskFull = RegExp(
 );
 
 /// Plain-language reason an upload stopped. [percent] is how far it got,
-/// [bytes] the size of the files.
+/// [bytes] the size of the files, [resumable] whether it is in Your uploads.
 String uploadFailureMessage(
   core.OdinFailure? failure, {
   int percent = 0,
   int bytes = 0,
+  bool single = false,
+  bool resumable = true,
 }) {
   final saved = percent > 0 ? ' Your upload is saved at $percent%.' : '';
   final detail = failure?.message ?? '';
+  final max = SharingPolicy.month;
   return switch (failure?.reason) {
+    core.OdinFailureReason.cancelled when !resumable =>
+      'Upload stopped. Try again to start over.',
     core.OdinFailureReason.cancelled =>
       'Upload paused. You can resume it from the home screen.',
+    core.OdinFailureReason.tooLarge when single && bytes > max.maxBytes =>
+      'Odin can’t send files over ${max.maxLabel} yet.',
     core.OdinFailureReason.tooLarge =>
       _uploadTier().isPaid || bytes <= 0
-          ? 'That is over the ${_uploadTier().maxLabel} limit. Choose fewer '
-                'files.'
+          ? 'That is over the ${_uploadTier().maxLabel} limit.'
+                '${single ? '' : ' Choose fewer files.'}'
           : 'That is ${formatBytes(bytes, 0)}. Free sends up to '
-                '${SharingPolicy.free.maxLabel}. Choose fewer files or get '
-                'Pro.',
+                '${SharingPolicy.free.maxLabel}.'
+                '${!single
+                    ? ' Choose fewer files'
+                          '${_canBuyPro() && bytes <= max.maxBytes ? ' or get Pro' : ''}.'
+                    : _canBuyPro()
+                    ? ' Get Pro to send it.'
+                    : ''}',
     core.OdinFailureReason.billingUnavailable =>
       "Couldn't check your Odin Pro subscription. Try again in a moment.",
     core.OdinFailureReason.dailyLimit =>
-      'People on this network have sent a lot today. Free sending starts '
-          'again tomorrow${_canBuyPro() ? ', or keep going with Odin Pro' : ''}.',
+      'Everyone on this network shares one free limit. Switch to another '
+          'network, like mobile data, then try again. Or wait until tomorrow'
+          '${_canBuyPro() ? ', or keep going with Odin Pro.' : '.'}',
     core.OdinFailureReason.rateLimited =>
       'Too many uploads from this network. Wait a minute and try again.',
     core.OdinFailureReason.sourceChanged =>

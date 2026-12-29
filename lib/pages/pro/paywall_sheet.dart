@@ -7,61 +7,13 @@ import 'package:odin/services/billing_service.dart';
 import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/utilities/byte_formatter.dart';
+import 'package:odin/widgets/support_link.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 final termsUrl = Uri.parse(
   'https://www.apple.com/legal/internet-services/itunes/dev/stdeula/',
 );
 final privacyUrl = Uri.parse('https://odin.prismwalls.com/privacy');
-
-/// "Need help?" mail link. The app user id lets support find the purchase.
-Uri supportUri(String? appUserId) => Uri(
-  scheme: 'mailto',
-  path: 'hash.studios.inc@gmail.com',
-  queryParameters: {
-    'subject': 'Odin help',
-    if (appUserId != null) 'body': '\n\nApp user id: $appUserId',
-  },
-);
-
-class SupportLink extends StatelessWidget {
-  const SupportLink({
-    super.key,
-    required this.appUserId,
-    this.label = 'Contact support',
-  });
-
-  final String label;
-
-  final String? appUserId;
-
-  @override
-  Widget build(BuildContext context) => SmallLink(
-    label,
-    onPressed: () =>
-        launchUrl(supportUri(appUserId), mode: LaunchMode.externalApplication),
-  );
-}
-
-/// A quiet text link, 48 high.
-class SmallLink extends StatelessWidget {
-  const SmallLink(this.label, {super.key, required this.onPressed});
-
-  final String label;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) => TextButton(
-    onPressed: onPressed,
-    style: TextButton.styleFrom(
-      minimumSize: const Size(48, 48),
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      foregroundColor: dimOf(context),
-      textStyle: Look.text(13, weight: FontWeight.w600),
-    ),
-    child: Text(label),
-  );
-}
 
 /// The parcel wearing Pro's crown.
 class CrownedParcel extends StatelessWidget {
@@ -202,7 +154,7 @@ class _PaywallSheetState extends State<PaywallSheet> {
     final needed = widget.neededBytes;
     if (needed != null) {
       final size = formatBytes(needed, needed >= 1024 * 1024 * 1024 ? 1 : 0);
-      return 'Your files are $size. Free sends up to '
+      return 'You’re sending $size. Free sends up to '
           '${SharingPolicy.free.maxLabel}. Odin Pro sends up to '
           '${SharingPolicy.month.maxLabel}.';
     }
@@ -272,7 +224,7 @@ class _PaywallSheetState extends State<PaywallSheet> {
             onPressed: () =>
                 launchUrl(privacyUrl, mode: LaunchMode.externalApplication),
           ),
-          SupportLink(appUserId: widget.billing.appUserId, label: 'Get help'),
+          const SupportLink(),
         ],
       ),
       const _LegalText(),
@@ -376,6 +328,11 @@ class _PaywallSheetState extends State<PaywallSheet> {
           _Terms(
             plan: selected,
             trialDays: selected == null ? null : _trialDays(selected),
+            once:
+                needed != null &&
+                needed <= SharingPolicy.month.maxBytes &&
+                !widget.billing.tier.isPaid,
+            hasMonthly: plans.any((p) => p.isMonthly),
           ),
           const SizedBox(height: 14),
           const Spacer(),
@@ -450,19 +407,43 @@ class _FreeAndPro extends StatelessWidget {
 
 /// What happens to the user's money, right above the button.
 class _Terms extends StatelessWidget {
-  const _Terms({required this.plan, required this.trialDays});
+  const _Terms({
+    required this.plan,
+    required this.trialDays,
+    required this.once,
+    required this.hasMonthly,
+  });
 
   final ProPlan? plan;
   final int? trialDays;
+
+  /// Files over the free limit brought the user here, maybe only this time.
+  final bool once;
+  final bool hasMonthly;
+
+  static const _once = 'Only need this once?';
+
+  Widget _onceBody(String how) => Body(
+    '$_once $how Your link stays up until it expires.',
+    strong: _once,
+    size: 13,
+  );
 
   @override
   Widget build(BuildContext context) {
     final days = trialDays, plan = this.plan;
     if (days == null || plan == null) {
-      return const Body(
-        "Cancel any time. Links you've already sent keep working until they "
-        'expire.',
-        size: 13,
+      if (!once || plan == null) {
+        return const Body(
+          "Cancel any time. Links you've already sent keep working until they "
+          'expire.',
+          size: 13,
+        );
+      }
+      return _onceBody(
+        plan.isYearly && hasMonthly
+            ? 'Pick monthly, and cancel after sending.'
+            : 'Cancel after sending.',
       );
     }
     final charged = DateFormat(
@@ -497,6 +478,10 @@ class _Terms extends StatelessWidget {
           '${plan.priceString} ${plan.periodLabel}. Cancel before the trial '
           'ends and pay nothing.',
         ),
+        if (once) ...[
+          const SizedBox(height: 10),
+          _onceBody('Cancel after sending.'),
+        ],
       ],
     );
   }

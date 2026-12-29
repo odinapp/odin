@@ -28,7 +28,7 @@ class _MobileBodyState extends State<_MobileBody> {
   @override
   Widget build(BuildContext context) {
     final (items, sending) = context.select<OdinNotifier, (int, bool)>(
-      (n) => (n.pendingItems.length, n.pendingItems.any(n.isUploading)),
+      (n) => (n.yourLinks.length, n.pendingItems.any(n.isUploading)),
     );
     final send = BigButton(
       'Send files',
@@ -83,8 +83,17 @@ class _MobileBodyState extends State<_MobileBody> {
               Expanded(flex: 12, child: receive),
             ],
           ),
-        const SizedBox(height: 10),
-        const _Limits(),
+        const Padding(
+          padding: EdgeInsets.only(top: 4),
+          child: Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _Limits(),
+              SupportLink(label: 'Help'),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -254,7 +263,7 @@ class _Limits extends StatelessWidget {
   }
 }
 
-/// "What are we sending?": three stickers fanned out over the page.
+/// "What are we sending?": stickers fanned out over the page.
 class _SourcePicker extends StatelessWidget {
   const _SourcePicker({required this.onPick});
 
@@ -263,11 +272,17 @@ class _SourcePicker extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final options = [
-      (_Source.media, StickerArt.photo, 'Photos and videos', 92.0),
-      (_Source.files, StickerArt.folder, 'Files', 112.0),
-      (_Source.camera, StickerArt.camera, 'Take a photo', 92.0),
+    final room = MediaQuery.sizeOf(context).width.clamp(0.0, 480.0) - 44;
+    final col = room / 3;
+    final side = col.clamp(0.0, 92.0);
+    final mid = col.clamp(0.0, 112.0);
+    final lower = ((room - 24) / 2).clamp(0.0, 84.0);
+    final top = [
+      (_Source.media, side, false),
+      (_Source.files, mid, true),
+      (_Source.folder, side, false),
     ];
+    final bottom = [(_Source.camera, lower), (_Source.video, lower)];
     return Material(
       color: Colors.black,
       child: GestureDetector(
@@ -282,7 +297,7 @@ class _SourcePicker extends StatelessWidget {
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                for (final (i, (source, art, label, size)) in options.indexed)
+                for (final (i, (source, size, lit)) in top.indexed)
                   Expanded(
                     child: Padding(
                       padding: EdgeInsets.only(top: i == 1 ? 0 : 46),
@@ -290,10 +305,10 @@ class _SourcePicker extends StatelessWidget {
                         order: i,
                         slap: .6,
                         child: _Orb(
-                          art: art,
-                          label: label,
+                          art: source.sticker,
+                          label: source.label,
                           size: size,
-                          lit: i == 1,
+                          lit: lit,
                           onTap: () => onPick(context, source),
                         ),
                       ),
@@ -301,7 +316,33 @@ class _SourcePicker extends StatelessWidget {
                   ),
               ],
             ),
-            const SizedBox(height: 40),
+            const SizedBox(height: 18),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final (i, (source, size)) in bottom.indexed) ...[
+                  if (i > 0) const SizedBox(width: 24),
+                  Flexible(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 132),
+                      child: Enter(
+                        order: i + 3,
+                        slap: .6,
+                        child: _Orb(
+                          art: source.sticker,
+                          label: source.label,
+                          size: size,
+                          lit: false,
+                          onTap: () => onPick(context, source),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 36),
             const Spacer(flex: 2),
             BigButton(
               'Cancel',
@@ -315,7 +356,131 @@ class _SourcePicker extends StatelessWidget {
   }
 }
 
-enum _Source { media, files, camera }
+/// Shown while the phone copies the chosen files, with progress and Cancel.
+class _Getting extends StatelessWidget {
+  const _Getting({
+    required this.source,
+    required this.progress,
+    required this.onCancel,
+  });
+
+  final _Source source;
+  final ValueListenable<double?> progress;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Colors.black,
+    child: LookPage(
+      children: [
+        const Spacer(),
+        SizedBox(
+          height: Look.fit(context, 220),
+          child: Center(
+            child: Enter(
+              slap: .8,
+              child: Sticker(
+                source.sticker,
+                Look.fit(context, 148),
+                angle: -6,
+                float: true,
+              ),
+            ),
+          ),
+        ),
+        const Spacer(),
+        const SizedBox(height: 20),
+        BigTitle(source.gettingTitle, size: Look.fit(context, 42), live: true),
+        const SizedBox(height: 10),
+        Body(source.gettingBody),
+        ValueListenableBuilder<double?>(
+          valueListenable: progress,
+          builder: (context, value, _) {
+            final clamped = value?.clamp(0.0, 1.0);
+            final pct = clamped == null ? null : (clamped * 100).round();
+            return Column(
+              children: [
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    60,
+                    20,
+                    60,
+                    pct == null ? 28 : 8,
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: LinearProgressIndicator(
+                      value: clamped,
+                      minHeight: 8,
+                      color: Look.main,
+                      backgroundColor: const Color(0x33FFFFFF),
+                      semanticsLabel: 'Getting your files',
+                      semanticsValue: pct == null ? null : '$pct%',
+                    ),
+                  ),
+                ),
+                if (pct != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 20),
+                    child: ExcludeSemantics(
+                      child: Text(
+                        '$pct%',
+                        textAlign: TextAlign.center,
+                        style: Look.text(13, color: dimOf(context)).copyWith(
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+        BigButton('Cancel', kind: ButtonKind.soft, onPressed: onCancel),
+      ],
+    ),
+  );
+}
+
+enum _Source {
+  media(
+    StickerArt.photo,
+    'Photos and videos',
+    'Getting it from Photos',
+    'Long videos take a while, and ones in the cloud download first.',
+  ),
+  files(
+    StickerArt.doc,
+    'Files',
+    'Getting your files',
+    'Big files take a while, and ones in the cloud download first.',
+  ),
+  folder(
+    StickerArt.folder,
+    'Folder',
+    'Getting your folder',
+    'Big folders take a while, and files in the cloud download first.',
+  ),
+  camera(
+    StickerArt.camera,
+    'Take a photo',
+    'Getting it from the camera',
+    'This takes a moment.',
+  ),
+  video(
+    StickerArt.film,
+    'Record a video',
+    'Getting it from the camera',
+    'Long videos take a while.',
+  );
+
+  const _Source(this.sticker, this.label, this.gettingTitle, this.gettingBody);
+
+  final StickerArt sticker;
+  final String label;
+  final String gettingTitle;
+  final String gettingBody;
+}
 
 class _Orb extends StatelessWidget {
   const _Orb({

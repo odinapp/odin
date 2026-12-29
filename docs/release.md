@@ -59,6 +59,16 @@ Common variations:
   - Play: in Data safety, add "Purchase history" (collected, not shared, not optional, for app
     functionality and analytics). RevenueCat keeps it under a random anonymous id; see
     `odin-worker/public/privacy.html`.
+- **iPhone share menu signing.** Before the first release with `ios/ShareExtension/`, an Account Holder or
+  Admin of team `X2955Z4CKQ` does this once at <https://developer.apple.com/account/resources>:
+  1. Identifiers > + > App Groups: description `Odin`, identifier `group.com.hash.odin`.
+  2. Identifiers > + > App IDs > App: description `Odin Share`, explicit bundle ID
+     `com.hash.odin.ShareExtension`, tick App Groups, Register. Open it again, App Groups > Configure >
+     tick `group.com.hash.odin`, Save.
+  3. Identifiers > `com.hash.odin`: tick App Groups > Configure > tick `group.com.hash.odin`, Save.
+
+  Changing `com.hash.odin` makes its old provisioning profiles invalid. Signing is automatic, so
+  `make build-ipa-release` makes new ones, one per bundle ID. The App Store version stays as it is.
 - **Terms of Use.** The App Store description must link Apple's standard EULA
   (https://www.apple.com/legal/internet-services/itunes/dev/stdeula/).
 - **Worker secret.** Production has `REVENUECAT_SECRET_KEY`, a read-only V2 key (set 2026-12-16), and

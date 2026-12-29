@@ -36,10 +36,15 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 
 ## Receive page
 
-`https://odin.prismwalls.com/d/<ID>#<SECRET>` opens `public/receive.html`. The browser never sends the fragment, and the page removes it from the address bar with `history.replaceState`. `public/receive.js` fetches the file record, derives the keys with `public/odin-v3.js` (WebCrypto), shows the manifest, and decrypts the payload on Download:
+`https://odin.prismwalls.com/d/<ID>#<SECRET>` opens `public/receive.html`. The browser never sends the fragment. The page keeps it in the address bar, so a copied address, a bookmark or "open in browser" from another app still opens the files; anyone who sees the address can open them until the link ends. `public/receive.js` fetches the file record, derives the keys with `public/odin-v3.js` (WebCrypto), shows the manifest, and decrypts the payload on Download:
 
 - With `showSaveFilePicker` (Chromium desktop, Chrome Android 132+), it streams to disk at any size.
-- Otherwise it decrypts into memory and saves a Blob, up to 250 MiB (`BLOB_MAX`). Larger files point to the app.
+- Otherwise `public/save-worker.js` decrypts to the browser's private storage (OPFS), as far as there is room.
+- Without OPFS (private tabs, old browsers) it decrypts into memory and saves a Blob, up to 250 MiB (`BLOB_MAX`), 100 MiB on an iPhone. Larger files point to a normal tab, the app or a computer.
+
+A dropped connection asks only for the bytes that are still missing (`fetchPayload` in `public/odin-v3.js`). Photos and videos in a share get previews and their own Save button; on an iPhone that is the share sheet, the only way from a web page into Photos.
+
+The page speaks the browser's language when `public/receive-text.js` has it (Spanish, Hindi, French, Portuguese, Indonesian), else English. The table is keyed by the English text, so a new or changed text needs a line in every language; a test checks that.
 
 This page and every other HTML page (`/`, `/terms`, `/privacy` and the 404 page) are sent with `Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` (`/` also allows `img-src 'self'`), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin` and `Cache-Control: no-store, no-transform` (`no-transform` stops Cloudflare from adding its analytics script to the page). Every other response (static assets, JSON including errors, and payloads) receives `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`; the two worker scripts have their own CSP (`src/handlers/web.ts`). The page loads nothing from other origins. Files come from the `ASSETS` binding (`[assets]` in `wrangler.toml.example`), with `run_worker_first` so the worker picks what is public and sets the headers.
 
