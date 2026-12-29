@@ -100,10 +100,6 @@ final class PickerHost: NSObject {
           picker.dismiss(animated: true)
         }
       }
-      if picker.presentingViewController == nil {
-        self.finish(
-          FlutterError(code: "unreadable", message: "could not present", details: nil), of: pick)
-      }
     }
     if let coordinator = top.transitionCoordinator {
       coordinator.animate(alongsideTransition: nil) { _ in
