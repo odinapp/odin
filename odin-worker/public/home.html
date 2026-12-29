@@ -29,7 +29,7 @@
   <main>
     <header>
       <p class="brand"><a href="/">Odin</a></p>
-      <a class="button" href="#receive">Open files</a>
+      <a id="words-open" class="button" href="#receive">I have 5 words</a>
     </header>
 
     <!-- Each data-scene section is one step of the 3D box: scene/scene.js. -->
@@ -41,6 +41,7 @@
           <a class="button filled" href="https://apps.apple.com/app/id6761715226" rel="noopener">Get it for iPhone</a>
           <a class="button" href="https://play.google.com/store/apps/details?id=com.odin.odin" rel="noopener">Get it for Android</a>
         </div>
+        <p id="no-app-store" class="muted" hidden>Odin isn't in the App Store in your country. On an iPhone, send and open files on this page instead. You don't need the app.</p>
       </div>
 
       <div id="send" class="card" role="region" aria-labelledby="send-title">
@@ -128,7 +129,7 @@
       <h2 id="receive-title">Someone sent you a box?</h2>
       <div class="cols">
         <div>
-          <form id="receive-form">
+          <form class="open-form">
             <label for="receive-code">Paste the link or type the 5 words</label>
             <div class="row">
               <input id="receive-code" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
@@ -141,7 +142,7 @@
         </div>
         <dl class="facts">
           <div><dt>Links end by themselves</dt><dd>Free links stop working after 24 hours. You can delete one sooner.</dd></div>
-          <div><dt>Free up to <span id="free-max">1 GB</span> in the app</dt><dd>Odin Pro sends up to 5 GB, with links that last up to 30 days. You can get it inside the iPhone and Android apps.</dd></div>
+          <div><dt>Free up to <span id="free-max">1 GB</span> in the app</dt><dd>Odin Pro sends up to 5 GB, with links that last up to 30 days. In the US it costs $29.99 a year, with a 7-day free trial for new subscribers, or $4.99 a month. Prices vary by country. You can get it inside the <span class="app-store">iPhone and </span>Android app<span class="app-store">s</span>.</dd></div>
           <div><dt>Anyone can check the code</dt><dd>The apps, the server and this page are <a href="https://github.com/odinapp/odin" rel="noopener">open source</a>.</dd></div>
         </dl>
       </div>
@@ -154,5 +155,21 @@
       <a href="mailto:hash.studios.inc@gmail.com">Contact</a>
     </footer>
   </main>
+
+  <dialog id="words-box" aria-labelledby="words-box-title">
+    <form class="open-form">
+      <div class="row between">
+        <h2 id="words-box-title">Open your files</h2>
+        <button id="words-close" type="button" class="link">Close</button>
+      </div>
+      <label for="words-code">Type the 5 words or paste the link</label>
+      <div class="row">
+        <input id="words-code" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
+               enterkeyhint="go" placeholder="tiger taco squad bunch latch" aria-describedby="words-status" autofocus>
+        <button type="submit" class="primary">Open files</button>
+      </div>
+      <p id="words-status" role="status" aria-live="polite"></p>
+    </form>
+  </dialog>
 </body>
 </html>
