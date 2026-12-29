@@ -75,15 +75,15 @@ final class ShareCode {
       return (id: v3.id, secret: v3.secret);
     }
     // v3 codes almost always have a digit (all-letter odds: 1 in 35,000);
-    // words never do.
-    if (!input.contains(RegExp('[0-9]'))) {
+    // words only have the numbers of a list ("1 tiger 2 taco").
+    if (_codeWordsIn(input) != null || !_hasCodeDigits(input)) {
       try {
         return (id: null, secret: _words(input));
       } on FormatException {
         // The rare all-letter v3 code: 28 symbols and no U. Five words with
         // a slip each can also be 28 letters, so words get the first try.
-        final letters = input.replaceAll(RegExp('[^A-Za-z]'), '');
-        if (letters.length != 28 || letters.contains(RegExp('[Uu]'))) rethrow;
+        final symbols = input.replaceAll(RegExp('[^0-9A-Za-z]'), '');
+        if (symbols.length != 28 || symbols.contains(RegExp('[Uu]'))) rethrow;
       }
     }
     final symbols = _normalize(input);
@@ -92,6 +92,16 @@ final class ShareCode {
     }
     final v3 = _fromSymbols(symbols.substring(0, 8), symbols.substring(8));
     return (id: v3.id, secret: v3.secret);
+  }
+
+  /// The words in [input] so far, lowercase: the five code words when a longer
+  /// text holds them. Null when it reads as a link or a v3 code instead.
+  static List<String>? typedWords(String input) {
+    if (input.contains(RegExp('/d/', caseSensitive: false))) return null;
+    if (_codeWordsIn(input) case final five?) return five;
+    return input.contains(RegExp('[/#]')) || _hasCodeDigits(input)
+        ? null
+        : _tokens(input);
   }
 
   /// [check], then the slow key step for a words code (about a second on a
@@ -174,17 +184,37 @@ bool _isCanonicalWords(String s) {
   return words.length == shareWordCount && words.every(_wordIndex.containsKey);
 }
 
+/// Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not in
+/// JavaScript, so only ASCII letters may count.
+List<String> _tokens(String input) => input
+    .split(RegExp('[^A-Za-z]+'))
+    .where((t) => t.isNotEmpty)
+    .map((t) => t.toLowerCase())
+    .toList();
+
+/// True when [input] has digits other than the numbers of a list.
+bool _hasCodeDigits(String input) =>
+    input.replaceAll(RegExp(r'\b[0-9]{1,2}\b'), '').contains(RegExp('[0-9]'));
+
+/// The five code words in a row inside [input]. Null when there are none, or
+/// when more than one five fits: some code words ("send", "open") are also
+/// everyday words, and a wrong guess would look like an ended link.
+List<String>? _codeWordsIn(String input) {
+  final tokens = _tokens(input);
+  final found = <String>{
+    for (var i = 0; i + shareWordCount <= tokens.length; i++)
+      if (tokens.skip(i).take(shareWordCount).every(_wordIndex.containsKey))
+        tokens.skip(i).take(shareWordCount).join('-'),
+  };
+  return found.length == 1 ? found.single.split('-') : null;
+}
+
 /// Typed or pasted words to the canonical `a-b-c-d-e`. Case, punctuation and
 /// one wrong, missing or extra letter per word are forgiven when only one
 /// word fits.
 String _words(String input) {
-  // Split before lowercasing: 'İ' lowercases to a plain 'i' in Dart but not
-  // in JavaScript, so only ASCII letters may count.
-  final tokens = input
-      .split(RegExp('[^A-Za-z]+'))
-      .where((t) => t.isNotEmpty)
-      .map((t) => t.toLowerCase())
-      .toList();
+  if (_codeWordsIn(input) case final five?) return five.join('-');
+  final tokens = _tokens(input);
   if (tokens.isEmpty) {
     throw const FormatException('Type the 5 words, or paste the link.');
   }

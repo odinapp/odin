@@ -432,6 +432,13 @@ class OdinNotifier with ChangeNotifier {
   /// the disk is full (before it started, or part way). Null otherwise.
   int? downloadSpaceNeeded;
 
+  /// The room to ask for when a download did not fit.
+  int? get roomNeeded => switch ((downloadSpaceNeeded, fileInfo)) {
+    (final needed?, _) => needed,
+    (_, final info?) => _spaceNeeded(info),
+    _ => null,
+  };
+
   final _expiredController =
       StreamController<List<core.PendingUpload>>.broadcast();
 
@@ -1830,16 +1837,10 @@ class OdinNotifier with ChangeNotifier {
   }
 
   static bool _looksFinished(String input) {
-    if (!input.contains(RegExp('[0-9]')) &&
-        !RegExp('/d/', caseSensitive: false).hasMatch(input)) {
+    if (core.ShareCode.typedWords(input) case final words?) {
       // Words: done once the fifth word is a whole word, can't become one, or
       // is followed by a space, so the user isn't told "not a word" halfway
       // through typing it.
-      final words = input
-          .toLowerCase()
-          .split(RegExp('[^a-z]+'))
-          .where((w) => w.isNotEmpty)
-          .toList();
       return words.length > core.shareWordCount ||
           (words.length == core.shareWordCount &&
               // A whole word, or something no code word starts with.
@@ -2153,6 +2154,7 @@ class OdinNotifier with ChangeNotifier {
     fileInfoFailure = null;
     downloadResult = null;
     downloadFailure = null;
+    downloadSpaceNeeded = null;
   }
 
   // --- Pending uploads ---

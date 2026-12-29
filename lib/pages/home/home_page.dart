@@ -11,6 +11,7 @@ import 'package:odin/constants/images.dart';
 import 'package:odin/constants/sharing_policy.dart';
 import 'package:odin/design/design.dart';
 import 'package:odin/design/stickers.dart';
+import 'package:odin/pages/download/received_page.dart';
 import 'package:odin/pages/links/links.dart';
 import 'package:odin/pages/pro/pro_page.dart';
 import 'package:odin/pages/upload/view.dart' show addToReadySend;

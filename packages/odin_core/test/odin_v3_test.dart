@@ -38,6 +38,19 @@ const parseInputs = [
   'acorrn agentt agille alarm alias',
   // Only ASCII letters are letters: Dart and JavaScript lowercase U+0130 differently.
   'ac\u0130d acorn acre acts afar',
+  // Numbered lists and whole messages: the five words are picked out.
+  '1 acid 2 acorn 3 acre 4 acts 5 afar',
+  '1. Acid\n2. Acorn\n3. Acre\n4. Acts\n5. Afar',
+  '1acid 2acorn 3acre 4acts 5afar',
+  '1 acid 2 acorrn 3 acre 4 acts 5 afra',
+  'The code is acid acorn acre acts afar. Enjoy!',
+  'Here are the 5 words: acid acorn acre acts afar (ends in 24 hours)',
+  '1 acid 2 acorn 3 acre 4 acts',
+  '1 acid 2 acorn 3 acre 4 acts 5 qqqqq',
+  // "send" is a code word too, so which five are meant is a guess.
+  'send acid acorn acre acts afar',
+  // An old code read out one symbol at a time.
+  'K 7 Q M 3 X P A 7 X K 2 Q F 9 M P R 4 T W 8 Z D H 3 N V',
 ];
 const wordsSecret = 'acid-acorn-acre-acts-afar';
 final vectorFile = File('test/vectors/v3.json');

@@ -1,5 +1,7 @@
 import Flutter
+import Photos
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 @main
@@ -25,10 +27,37 @@ import UserNotifications
     nearby = NearbyHost(messenger: messenger)
     FlutterMethodChannel(name: "com.odin.odin/app_icon", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleAppIcon)
+    FlutterMethodChannel(name: "com.odin.odin/photos", binaryMessenger: messenger)
+      .setMethodCallHandler(Self.handlePhotos)
     FlutterMethodChannel(name: "com.odin.odin/link_reminders", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleLinkReminders)
     FlutterMethodChannel(name: "com.odin.odin/clipboard", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleClipboard)
+  }
+
+  /// "Save to Photos" (lib/services/photo_library.dart). Answers how many files were added, or nil
+  /// when the user doesn't allow it.
+  private static func handlePhotos(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    guard call.method == "save", let paths = call.arguments as? [String] else {
+      return result(FlutterMethodNotImplemented)
+    }
+    PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+      DispatchQueue.global(qos: .userInitiated).async {
+        var saved: Int?
+        if status == .authorized || status == .limited {
+          // One change per file: a file Photos can't read must not undo the others.
+          saved = paths.filter { path in
+            let url = URL(fileURLWithPath: path)
+            let movie = UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true
+            return (try? PHPhotoLibrary.shared().performChangesAndWait {
+              PHAssetCreationRequest.forAsset()
+                .addResource(with: movie ? .video : .photo, fileURL: url, options: nil)
+            }) != nil
+          }.count
+        }
+        DispatchQueue.main.async { result(saved) }
+      }
+    }
   }
 
   /// Whether the clipboard holds a web link (lib/services/clipboard_pickup.dart). iOS answers
