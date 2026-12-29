@@ -212,13 +212,13 @@ void main() {
     'says before buying where Pro works, and names no rival on iOS',
     (tester) async {
       await _open(tester, _Billing());
-      expect(find.textContaining('the website or a computer'), findsOneWidget);
+      expect(find.textContaining('computers or the web'), findsOneWidget);
       final ios = defaultTargetPlatform == TargetPlatform.iOS;
       expect(
         find.textContaining(
           ios
-              ? 'Pro works on iPhone and iPad only'
-              : 'Pro works on Android only, not on iPhone',
+              ? 'Pro is for iPhone and iPad,'
+              : 'Pro is for Android, not iPhone,',
         ),
         findsOneWidget,
       );
@@ -253,7 +253,7 @@ void main() {
     expect(find.text('Try again'), findsOneWidget);
     expect(find.text('Restore purchases'), findsOneWidget);
     expect(find.text('Privacy'), findsOneWidget);
-    expect(find.textContaining('the website or a computer'), findsOneWidget);
+    expect(find.textContaining('computers or the web'), findsOneWidget);
 
     await tester.tap(find.text('Send anyway'));
     await tester.pumpAndSettle();

@@ -417,8 +417,8 @@ class ProReach extends StatelessWidget {
   Widget build(BuildContext context) => Body(
     // App Review rejects iOS apps that name other phone platforms.
     defaultTargetPlatform == TargetPlatform.iOS
-        ? 'Pro works on iPhone and iPad only, not on the website or a computer.'
-        : 'Pro works on Android only, not on iPhone, the website or a computer.',
+        ? 'Pro is for iPhone and iPad, not computers or the web.'
+        : 'Pro is for Android, not iPhone, computers or the web.',
     size: 13,
   );
 }
