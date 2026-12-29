@@ -371,7 +371,16 @@ describe('sharing a link', () => {
   });
 
   it('says when a link ends', () => {
-    expect(endText('2026-12-30T14:47:00Z', 'UTC')).toMatch(/^Wednesday.* 2:47\sPM$/);
+    const now = new Date(2026, 11, 29, 14, 47).getTime();
+    const at = (day: number, hour: number, minute = 0) => endText(new Date(2026, 11, day, hour, minute).toISOString(), now);
+    expect(at(29, 14, 47)).toBe('in 1 minute');
+    expect(at(29, 15, 27)).toBe('in 40 minutes');
+    expect(at(29, 15, 47)).toBe('in 1 hour');
+    expect(at(29, 19, 47)).toBe('in 5 hours');
+    expect(at(30, 1, 47)).toBe('in 11 hours'); // Tonight for most people, not "tomorrow".
+    expect(at(30, 14, 46)).toBe('tomorrow');
+    expect(at(31, 0, 5)).toBe('in 2 days');
+    expect(at(36, 14, 46)).toBe('in 7 days');
   });
 
   it('remembers only links that still work, and survives anything else in storage', () => {

@@ -430,10 +430,17 @@ export function tooBig(size, freeMax) {
 
 const limitText = (bytes) => formatBytes(bytes).replace('.0 ', ' ');
 
-/** "Wednesday 2:47 PM". */
-export function endText(expiresAt, timeZone) {
-  const format = new Intl.DateTimeFormat('en', { weekday: 'long', hour: 'numeric', minute: '2-digit', timeZone });
-  return format.format(new Date(expiresAt));
+/** "in 40 minutes", "in 5 hours", "tomorrow" or "in 7 days", by this device's calendar. Same rules as linkExpiryLabel in the app. */
+export function endText(expiresAt, now = Date.now()) {
+  const end = new Date(expiresAt);
+  const today = new Date(now);
+  const minutes = Math.max(1, Math.round((end - today) / 60000));
+  if (minutes < 60) return `in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+  const hours = Math.round(minutes / 60);
+  // Rounded, because a day is 23 or 25 hours long when the clocks change.
+  const days = Math.round((new Date(end).setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000);
+  if (days < 1 || hours < 12) return `in ${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+  return days === 1 ? 'tomorrow' : `in ${days} days`;
 }
 
 /** The words and where to type them. With the link, because every receiver finds a link in pasted text, but not words. */
@@ -559,7 +566,7 @@ function renderLinks(links = readLinks()) {
       const what = document.createElement('span');
       const until = document.createElement('small');
       const name = (typeof share.name === 'string' ? sanitizeDisplayText(share.name) : '') || 'Your files';
-      until.textContent = `Until ${endText(share.expiresAt)}`;
+      until.textContent = `Expires ${endText(share.expiresAt)}`;
       what.append(name, until);
       li.append(
         what,
@@ -593,6 +600,7 @@ function syncLinks(ev) {
   const gone =
     kept && !unreadable ? !links.some((v) => v.id === sent.id) : !(Date.parse(sent.expiresAt) > Date.now());
   if (gone) reset();
+  else showExpiry();
 }
 
 function forget(share) {
@@ -703,6 +711,11 @@ function openShare(share) {
   showDone();
 }
 
+/** Set again when the page comes back, because "tomorrow" is wrong the next day. */
+function showExpiry() {
+  $('send-expiry').textContent = `The link and the words expire ${endText(sent.expiresAt)}.`;
+}
+
 function showDone() {
   $('send-words').replaceChildren(
     ...sent.words.split('-').map((w) => {
@@ -718,7 +731,7 @@ function showDone() {
   $('send-qr').toggleAttribute('hidden', qr === null); // An SVG has no `hidden` property.
   $('send-scan-note').hidden = qr === null;
   $('send-qr-path').setAttribute('d', qr ?? '');
-  $('send-expiry').textContent = `The link and the words work until ${endText(sent.expiresAt)}.`;
+  showExpiry();
   $('send-kept').textContent = kept
     ? 'This browser keeps the link until it ends.'
     : 'This browser can’t keep the link. Copy it before you close this page.';
@@ -869,11 +882,11 @@ export function startSender() {
   $('send-more').addEventListener('click', choose);
   $('send-go').addEventListener('click', send);
   $('send-cancel').addEventListener('click', () => ctrl?.abort());
-  $('send-copy').addEventListener('click', () => copy($('send-link').value, `Link copied. It works until ${endText(sent.expiresAt)}. Tell them soon.`));
+  $('send-copy').addEventListener('click', () => copy($('send-link').value, `Link copied. It expires ${endText(sent.expiresAt)}. Tell them soon.`));
   $('send-copy-words').addEventListener('click', () => copy(wordsMessage(sent.words, location.host, $('send-link').value), 'Words copied, with where to type them.'));
   $('send-share').hidden = typeof navigator.share !== 'function';
   $('send-share').addEventListener('click', () => {
-    const text = `I sent you files with Odin. The link works until ${endText(sent.expiresAt)}.`;
+    const text = `I sent you files with Odin. The link expires ${endText(sent.expiresAt)}.`;
     navigator.share({ title: 'Files for you', text, url: $('send-link').value }).catch(() => {});
   });
   $('send-delete').addEventListener('click', deleteSent);
