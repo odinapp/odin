@@ -86,7 +86,7 @@ lib/
   painters/    Custom painters
   providers/   BooterNotifier, OdinNotifier
   router/      auto_route (router.gr.dart is generated)
-  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, upload_activity, billing
+  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, upload_activity, link_reminders, billing
   utilities/   byte_formatter, debounce, mobile_a11y, networking, responsive, persistent_storage
   widgets/     Shared UI
 ```
@@ -102,6 +102,8 @@ Use `locator<T>()`.
 
 - `OdinNotifier` (`ChangeNotifier`) owns upload, download, progress, cancellation, API status streams, and pending uploads. It builds a `core.OdinRepository` and calls the worker through it.
 - `BooterNotifier` owns the boot lifecycle.
+- `OdinNotifier.yourLinks` is what the link lists show: `pendingItems` (still on the server), then links that ended in the last 14 days. An ended link keeps its name, never its code or owner secret.
+- `LinkReminders` follows the notifier and schedules one local notification 3 hours before each link ends. The text never names a file, code or link.
 
 ### Boot
 

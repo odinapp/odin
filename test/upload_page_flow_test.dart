@@ -900,6 +900,8 @@ void main() {
 
     test('the share message names the expiry and holds the link', () {
       final expires = DateTime(2026, 12, 17, 15, 45); // A Thursday.
+      final label = linkExpiryAbroad(expires, DateTime(2026, 12, 16, 15, 45));
+      expect(label, matches(r'^Thu 3:45 PM \(GMT([+-]\d+(:\d\d)?)?\)$'));
       expect(
         shareMessage(
           'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
@@ -907,9 +909,19 @@ void main() {
           DateTime(2026, 12, 16, 15, 45),
         ),
         'I sent you files with Odin. Open the link on any phone or computer, '
-        'no app needed. It works until Thu 3:45 PM:\n'
+        'no app needed. It works for 24 hours, until $label:\n'
         'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
       );
+    });
+
+    test('how long a link works reads as hours, days or minutes', () {
+      final now = DateTime(2026, 12, 16, 15, 45);
+      String life(Duration d) => linkLifeLabel(now.add(d), now);
+      expect(life(const Duration(hours: 23, minutes: 59)), '24 hours');
+      expect(life(const Duration(days: 7, seconds: -2)), '7 days');
+      expect(life(const Duration(days: 30)), '30 days');
+      expect(life(const Duration(minutes: 40)), '40 minutes');
+      expect(life(const Duration(seconds: 5)), '1 minute');
     });
   });
 }

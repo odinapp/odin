@@ -162,6 +162,7 @@ class OdinActivity : FlutterActivity() {
     private var transferChannel: MethodChannel? = null
     private var downloadsChannel: MethodChannel? = null
     private var iconChannel: MethodChannel? = null
+    private var remindersChannel: MethodChannel? = null
     private var frameworkHandlesBack = false
     private var duplicate = false
     private val onTransferActiveChanged: () -> Unit = { syncBackHandling() }
@@ -271,6 +272,11 @@ class OdinActivity : FlutterActivity() {
                 }
             }
         }
+        remindersChannel = MethodChannel(messenger, "com.odin.odin/link_reminders").apply {
+            setMethodCallHandler { call, result ->
+                LinkReminders.handle(this@OdinActivity, call, result)
+            }
+        }
         transferChannel = MethodChannel(messenger, "com.odin.odin/transfers").apply {
             setMethodCallHandler { call, result ->
                 if (activeShareChannel !== shareChannel) {
@@ -306,6 +312,7 @@ class OdinActivity : FlutterActivity() {
         transferChannel?.setMethodCallHandler(null)
         downloadsChannel?.setMethodCallHandler(null)
         iconChannel?.setMethodCallHandler(null)
+        remindersChannel?.setMethodCallHandler(null)
         if (activeShareChannel === shareChannel) {
             activeShareChannel = null
             TransferService.setActiveListener(null)
@@ -316,6 +323,7 @@ class OdinActivity : FlutterActivity() {
         transferChannel = null
         downloadsChannel = null
         iconChannel = null
+        remindersChannel = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

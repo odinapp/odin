@@ -855,6 +855,26 @@ void main() {
       expect(calls, ['run:$_id']);
     });
 
+    test('a finished link remembers the files on a computer, not the copies '
+        'a phone makes', () async {
+      final picked = file();
+      final computer = make();
+      await computer.upload([picked]);
+      expect(computer.pendingItems.single.sources, [picked.path]);
+
+      SharedPreferences.setMockInitialValues({});
+      final phone = OdinNotifier(
+        repositoryFactory: (_) => _Repo(calls),
+        transferHost: _Host(),
+        cachedCopyRoots: [tmp.path],
+        appVersion: () => '9.9.9',
+        keepScreenOn: (_) async {},
+      );
+      addTearDown(phone.dispose);
+      await phone.upload([picked]);
+      expect(phone.pendingItems.first.sources, isNull);
+    });
+
     test('tells the UI when an upload expired', () async {
       await savePending(
         _pending(expiresAt: DateTime.now().subtract(const Duration(hours: 1))),

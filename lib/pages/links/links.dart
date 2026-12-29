@@ -1,14 +1,26 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:odin/design/design.dart';
 import 'package:odin/design/stickers.dart';
+import 'package:odin/pages/home/home_page.dart'
+    show pickFilesToSend, showOdinHomeSnackBar;
 import 'package:odin/pages/upload/view.dart'
-    show linkExpiryLabel, shareMessage, uploadFailureMessage;
+    show
+        copiedMessage,
+        linkExpiryAbroad,
+        linkExpiryLabel,
+        shareMessage,
+        uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
+import 'package:odin/router/router.dart';
+import 'package:odin/services/link_reminders.dart';
+import 'package:odin/services/locator.dart';
 import 'package:odin/utilities/byte_formatter.dart';
+import 'package:odin/utilities/responsive.dart';
 import 'package:odin/widgets/pending_uploads_home_section.dart'
     show uploadedShare;
 import 'package:odin_core/odin_core.dart' as core;
@@ -18,10 +30,14 @@ import 'package:share_plus/share_plus.dart' as share_plus;
 
 String _name(core.PendingUpload u) => u.fileSummary ?? 'Your files';
 
+/// A finished upload whose link stopped working.
+bool linkEnded(core.PendingUpload u, [DateTime? now]) =>
+    u.isFinished && !u.expiresAt.isAfter(now ?? DateTime.now());
+
 /// "23 h left" for a finished upload.
 String linkTimeLeft(core.PendingUpload u, [DateTime? now]) {
   final d = u.expiresAt.difference(now ?? DateTime.now());
-  if (d.isNegative) return 'Expired';
+  if (linkEnded(u, now)) return 'Ended';
   if (d.inDays > 1) return '${d.inDays} days left';
   if (d.inHours > 0) return '${d.inHours} h left';
   if (d.inMinutes > 0) return '${d.inMinutes} min left';
@@ -38,10 +54,10 @@ void _copy(BuildContext context, String value, String done) {
 }
 
 /// Opens the phone's share sheet. [context] is the button's, for iPad.
-Future<void> _share(BuildContext context, String link, DateTime expiresAt) {
+Future<void> _share(BuildContext context, String text) {
   final box = context.findRenderObject() as RenderBox?;
   return share_plus.Share.share(
-    shareMessage(link, expiresAt),
+    text,
     sharePositionOrigin: box == null
         ? null
         : box.localToGlobal(Offset.zero) & box.size,
@@ -95,6 +111,44 @@ Future<bool> _delete(BuildContext context, core.PendingUpload u) async {
   return gone;
 }
 
+/// Sends the files of [u] once more, as a new link.
+Future<void> sendAgain(BuildContext context, core.PendingUpload u) async {
+  var files = [for (final path in u.sources ?? const <String>[]) File(path)];
+  if (files.isEmpty ||
+      files.any(
+        (f) =>
+            FileSystemEntity.typeSync(f.path) == FileSystemEntityType.notFound,
+      )) {
+    final name = _name(u);
+    if (isMobileLayout(context)) {
+      final sure = await confirmSheet(
+        context,
+        hero: ParcelCard(ParcelKind.of(u.fileSummary), size: 132),
+        heroHeight: 132,
+        title: 'Send $name again?',
+        keep: name,
+        body:
+            'Odin doesn’t keep your files, so pick them once more. '
+            'You’ll get a new link.',
+        yes: 'Pick the files',
+        no: 'Not now',
+        yesFirst: true,
+        danger: false,
+      );
+      if (!sure || !context.mounted) return;
+    } else {
+      showOdinHomeSnackBar(context, 'Pick $name once more to send it again.');
+    }
+    final pick = await pickFilesToSend(context);
+    if (pick?.errorMessage case final message? when context.mounted) {
+      showOdinHomeSnackBar(context, message);
+    }
+    files = pick?.files ?? const [];
+  }
+  if (files.isEmpty) return;
+  unawaited(locator<AppRouter>().push(UploadRoute(uploadFiles: files)));
+}
+
 Future<void> _resume(BuildContext context, core.PendingUpload u) async {
   // Not [context] later: an upload that can't go on drops its card.
   final messenger = ScaffoldMessenger.of(context);
@@ -117,7 +171,9 @@ class _Status {
   _Status(OdinNotifier n, core.PendingUpload u)
     : running = n.isUploading(u),
       deleting = n.isDeleting(u),
-      canOpen = u.isFinished && u.code != null && !n.isDeleting(u),
+      ended = linkEnded(u),
+      canOpen =
+          u.isFinished && u.code != null && !linkEnded(u) && !n.isDeleting(u),
       share = u.isFinished
           ? null
           : n.isUploading(u)
@@ -135,12 +191,14 @@ class _Status {
     final size = bytes == null ? null : formatBytes(bytes, 0);
     detail = [
       ?size,
-      if (u.isFinished) 'works until ${linkExpiryLabel(u.expiresAt)}',
+      if (u.isFinished)
+        '${ended ? 'worked' : 'works'} until ${linkExpiryLabel(u.expiresAt)}',
     ].join(', ');
   }
 
   final bool running;
   final bool deleting;
+  final bool ended;
   final bool canOpen;
 
   /// 0..1 sent so far. Null once finished.
@@ -148,8 +206,8 @@ class _Status {
   late final String label;
   late final String detail;
 
-  (bool, bool, bool, double?, String, String) get _all =>
-      (running, deleting, canOpen, share, label, detail);
+  (bool, bool, bool, bool, double?, String, String) get _all =>
+      (running, deleting, ended, canOpen, share, label, detail);
 
   @override
   bool operator ==(Object other) => other is _Status && other._all == _all;
@@ -167,7 +225,7 @@ class LinksFeed extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final items = context.select<OdinNotifier, List<core.PendingUpload>>(
-      (n) => n.pendingItems,
+      (n) => n.yourLinks,
     );
     final shown = items.take(_most).toList();
     // Centres the first card. The page adds a margin of 22 around this.
@@ -200,7 +258,7 @@ class LinksFeed extends StatelessWidget {
         PillButton(
           items.length > 1 ? 'See all ${items.length}' : 'See all',
           onPressed: () {
-            // Drops links that expired while Home was open.
+            // Marks links that ended while Home was open.
             unawaited(context.read<OdinNotifier>().refreshPendingUploads());
             _open(context, const LinksPage());
           },
@@ -278,9 +336,9 @@ class _FeedCard extends StatelessWidget {
                     kind,
                     size: size,
                     progress: status.share,
-                    off: status.deleting,
+                    off: status.deleting || status.ended,
                     stickers: [
-                      if (first)
+                      if (first && !status.ended)
                         const (
                           art: StickerArt.heart,
                           size: 54,
@@ -291,7 +349,11 @@ class _FeedCard extends StatelessWidget {
                           bottom: 26,
                         ),
                       (
-                        art: status.running ? StickerArt.star : kind.sticker,
+                        art: status.running
+                            ? StickerArt.star
+                            : status.ended
+                            ? StickerArt.clock
+                            : kind.sticker,
                         size: status.running ? 44 : 72,
                         angle: 11,
                         left: null,
@@ -335,20 +397,27 @@ class _FeedCard extends StatelessWidget {
             builder: (button) => _Action(
               'Share',
               Icons.ios_share_rounded,
-              () => unawaited(_share(button, link!, u.expiresAt)),
+              () => unawaited(_share(button, shareMessage(link!, u.expiresAt))),
             ),
           ),
           IconTile(
             Icons.copy_rounded,
             tooltip: 'Copy link',
-            onPressed: () => _copy(context, link!, 'Link copied'),
+            onPressed: () =>
+                _copy(context, link!, copiedMessage('Link', u.expiresAt)),
           ),
           IconTile(
             Icons.qr_code_rounded,
             tooltip: 'QR code and words',
             onPressed: open,
           ),
-        ] else if (!u.isFinished)
+        ] else if (status.ended)
+          _Action(
+            'Send again',
+            Icons.refresh_rounded,
+            () => unawaited(sendAgain(context, u)),
+          )
+        else if (!u.isFinished)
           status.running
               ? _Action(
                   'Pause',
@@ -396,7 +465,7 @@ class _Action extends StatelessWidget {
   );
 }
 
-/// Copy link and Delete.
+/// Copy link, Send again, and Delete or Remove.
 class _More extends StatelessWidget {
   const _More(this.upload);
 
@@ -442,7 +511,7 @@ class _More extends StatelessWidget {
       ),
       onSelected: (run) => run(),
       itemBuilder: (_) => [
-        if (u.isFinished && u.code != null)
+        if (u.code != null && !linkEnded(u))
           item(
             'Copy link',
             Icons.copy_rounded,
@@ -450,15 +519,30 @@ class _More extends StatelessWidget {
             () => _copy(
               context,
               u.code!.link(context.read<OdinNotifier>().linkBase).toString(),
-              'Link copied',
+              copiedMessage('Link', u.expiresAt),
             ),
           ),
-        item(
-          'Delete',
-          Icons.delete_outline_rounded,
-          Look.badText,
-          () => unawaited(_delete(context, u)),
-        ),
+        if (u.isFinished)
+          item(
+            'Send again',
+            Icons.refresh_rounded,
+            Colors.white,
+            () => unawaited(sendAgain(context, u)),
+          ),
+        if (linkEnded(u))
+          item(
+            'Remove from list',
+            Icons.close_rounded,
+            Colors.white,
+            () => unawaited(context.read<OdinNotifier>().forgetEndedLink(u)),
+          )
+        else
+          item(
+            'Delete',
+            Icons.delete_outline_rounded,
+            Look.badText,
+            () => unawaited(_delete(context, u)),
+          ),
       ],
     );
   }
@@ -471,7 +555,7 @@ class LinksPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final items = context.select<OdinNotifier, List<core.PendingUpload>>(
-      (n) => n.pendingItems,
+      (n) => n.yourLinks,
     );
     return Scaffold(
       backgroundColor: Colors.black,
@@ -482,8 +566,8 @@ class LinksPage extends StatelessWidget {
               constraints: const BoxConstraints(maxWidth: 480),
               child: ListView.builder(
                 padding: const EdgeInsets.fromLTRB(22, 4, 22, 24),
-                // The header, then rows of two.
-                itemCount: 1 + math.max(1, (items.length + 1) ~/ 2),
+                // The header, rows of two, then the notes.
+                itemCount: 2 + math.max(1, (items.length + 1) ~/ 2),
                 itemBuilder: (context, i) {
                   if (i == 0) {
                     return Column(
@@ -509,8 +593,11 @@ class LinksPage extends StatelessWidget {
                       ],
                     );
                   }
-                  if (items.isEmpty) return const _NoLinks();
+                  if (items.isEmpty) {
+                    return i == 1 ? const _NoLinks() : const SizedBox.shrink();
+                  }
                   final at = (i - 1) * 2;
+                  if (at >= items.length) return const _Notes();
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 22),
                     child: Row(
@@ -536,6 +623,56 @@ class LinksPage extends StatelessWidget {
     );
   }
 }
+
+/// How long ended links stay, and that this list can't move to a new phone.
+class _Notes extends StatelessWidget {
+  const _Notes();
+
+  @override
+  Widget build(BuildContext context) {
+    final items = context.select<OdinNotifier, List<core.PendingUpload>>(
+      (n) => n.yourLinks,
+    );
+    final live = [
+      for (final u in items)
+        if (u.code != null && !linkEnded(u)) u,
+    ];
+    return Column(
+      children: [
+        if (items.any(linkEnded))
+          const Body('Ended links stay here for 2 weeks.', size: 13),
+        if (live.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          const Body(
+            'This list stays on this phone. Getting a new one? Send yourself '
+            'the links first. You can only delete them here.',
+            size: 13,
+          ),
+          const SizedBox(height: 10),
+          Builder(
+            builder: (button) => PillButton(
+              'Send myself the links',
+              onPressed: () => unawaited(
+                _share(
+                  button,
+                  allLinksMessage(live, context.read<OdinNotifier>().linkBase),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// Every working link with its name and end time, to keep somewhere else.
+String allLinksMessage(List<core.PendingUpload> links, Uri base) => [
+  'My Odin links',
+  for (final u in links)
+    '${_name(u)}, works until ${linkExpiryAbroad(u.expiresAt)}:\n'
+        '${u.code!.link(base)}',
+].join('\n\n');
 
 class _NoLinks extends StatelessWidget {
   const _NoLinks();
@@ -588,7 +725,7 @@ class _GridCard extends StatelessWidget {
                       ParcelKind.of(u.fileSummary),
                       size: math.min(146, box.maxWidth),
                       progress: status.share,
-                      off: status.deleting,
+                      off: status.deleting || status.ended,
                     ),
                   ),
                   ExcludeSemantics(child: NameTag(name, small: true)),
@@ -615,6 +752,12 @@ class _GridCard extends StatelessWidget {
                       Icons.ios_share_rounded,
                       tooltip: 'Share $name',
                       onPressed: open,
+                    )
+                  else if (status.ended)
+                    IconTile(
+                      Icons.refresh_rounded,
+                      tooltip: 'Send $name again',
+                      onPressed: () => unawaited(sendAgain(context, u)),
                     )
                   else if (!u.isFinished)
                     IconTile(
@@ -854,7 +997,7 @@ class _DashPainter extends CustomPainter {
   bool shouldRepaint(_DashPainter old) => false;
 }
 
-/// Share link, Copy link and Copy words.
+/// Share link, Copy link, Copy words and the reminder.
 class LinkButtons extends StatelessWidget {
   const LinkButtons(this.result, {super.key});
 
@@ -871,7 +1014,8 @@ class LinkButtons extends StatelessWidget {
           builder: (button) => BigButton(
             'Share link',
             icon: Icons.ios_share_rounded,
-            onPressed: () => unawaited(_share(button, link, result.expiresAt)),
+            onPressed: () =>
+                unawaited(_share(button, shareMessage(link, result.expiresAt))),
           ),
         ),
         const SizedBox(height: 10),
@@ -881,7 +1025,11 @@ class LinkButtons extends StatelessWidget {
               child: BigButton(
                 'Copy link',
                 kind: ButtonKind.soft,
-                onPressed: () => _copy(context, link, 'Link copied'),
+                onPressed: () => _copy(
+                  context,
+                  link,
+                  copiedMessage('Link', result.expiresAt),
+                ),
               ),
             ),
             const SizedBox(width: 10),
@@ -892,13 +1040,60 @@ class LinkButtons extends StatelessWidget {
                 onPressed: () => _copy(
                   context,
                   code.typed,
-                  code.isWords ? 'Words copied' : 'Code copied',
+                  copiedMessage(
+                    code.isWords ? 'Words' : 'Code',
+                    result.expiresAt,
+                  ),
                 ),
               ),
             ),
           ],
         ),
+        _Reminder(result.expiresAt),
       ],
+    );
+  }
+}
+
+/// Offers a reminder before the link ends, or says when it comes.
+class _Reminder extends StatelessWidget {
+  const _Reminder(this.expiresAt);
+
+  final DateTime expiresAt;
+
+  @override
+  Widget build(BuildContext context) {
+    final at = LinkReminders.remindAt(expiresAt);
+    if (!locator.isRegistered<LinkReminders>() || !at.isAfter(DateTime.now())) {
+      return const SizedBox.shrink();
+    }
+    final reminders = locator<LinkReminders>();
+    return ValueListenableBuilder(
+      valueListenable: reminders.status,
+      builder: (context, status, _) => switch (status) {
+        ReminderStatus.ask => BigButton(
+          'Remind me before it ends',
+          icon: Icons.notifications_none_rounded,
+          kind: ButtonKind.quiet,
+          onPressed: () async {
+            final messenger = ScaffoldMessenger.of(context);
+            await reminders.request();
+            if (!messenger.mounted) return;
+            _say(
+              messenger,
+              reminders.status.value == ReminderStatus.on
+                  ? 'Odin will remind you ${linkExpiryLabel(at)}.'
+                  : 'To get reminders, turn on notifications for Odin in '
+                        'Settings.',
+            );
+          },
+        ),
+        ReminderStatus.on => Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: Body('Odin will remind you ${linkExpiryLabel(at)}', size: 13),
+        ),
+        ReminderStatus.off => const SizedBox.shrink(),
+      },
     );
   }
 }
@@ -945,14 +1140,18 @@ class QrPage extends StatelessWidget {
           const SizedBox(height: 24),
           const BigTitle('Point a camera here'),
           const SizedBox(height: 8),
-          const Body('Any phone camera opens it. No app needed.'),
+          Body(
+            'Any phone camera opens it, no app needed. It works until '
+            '${linkExpiryLabel(result.expiresAt)}.',
+          ),
           const SizedBox(height: 22),
           Builder(
             builder: (button) => BigButton(
               'Share link',
               icon: Icons.ios_share_rounded,
-              onPressed: () =>
-                  unawaited(_share(button, link, result.expiresAt)),
+              onPressed: () => unawaited(
+                _share(button, shareMessage(link, result.expiresAt)),
+              ),
             ),
           ),
         ],

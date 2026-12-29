@@ -66,6 +66,8 @@ void main() {
     await tester.tap(find.text('Copy link'));
     await tester.pump();
     expect(copied, link);
+    expect(find.textContaining('Link copied. Works until '), findsOneWidget);
+    expect(find.textContaining('Tell them soon.'), findsOneWidget);
   });
 
   group('download input', () {

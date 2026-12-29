@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -7,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/app.dart';
 import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/home/home_page.dart';
+import 'package:odin/pages/links/links.dart' show allLinksMessage;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
@@ -19,7 +21,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class _Storage implements core.OdinStorage {
   _Storage(this.items);
-  final List<core.PendingUpload> items;
+  List<core.PendingUpload> items;
 
   @override
   Future<void> init() async {}
@@ -28,7 +30,8 @@ class _Storage implements core.OdinStorage {
   Future<List<core.PendingUpload>> loadPendingUploads() async => items;
 
   @override
-  Future<void> savePendingUploads(List<core.PendingUpload> list) async {}
+  Future<void> savePendingUploads(List<core.PendingUpload> list) async =>
+      items = [for (final u in list) core.PendingUpload.fromJson(u.toJson())];
 }
 
 /// Deletes when [gate] says so, with [result].
@@ -45,6 +48,17 @@ class _Repo extends Fake implements core.OdinRepository {
 
   @override
   void close() {}
+}
+
+/// The picker, with one file ready.
+class _Files extends FileService {
+  var picks = 0;
+
+  @override
+  Future<FilePickResult> pickMultipleFiles() async {
+    picks++;
+    return FilePickResult(files: [File('/picked/Holiday.zip')]);
+  }
 }
 
 class _Router extends AppRouter {
@@ -64,6 +78,19 @@ core.PendingUpload _finished() => core.PendingUpload(
   expiresAt: DateTime.now().add(const Duration(hours: 23, minutes: 30)),
   createdAt: DateTime.now(),
   fileSummary: 'Holiday.zip',
+);
+
+core.PendingUpload _over({
+  Duration ago = const Duration(hours: 2),
+  List<String>? sources,
+}) => core.PendingUpload(
+  id: 'E2QM3XPC',
+  code: core.ShareCode('E2QM3XPC', '7XK2QF9MPR4TW8ZDH3NV'),
+  ownerSecret: 'owner',
+  expiresAt: DateTime.now().subtract(ago),
+  createdAt: DateTime.now().subtract(const Duration(days: 1)),
+  fileSummary: 'Old.zip',
+  sources: sources,
 );
 
 core.PendingUpload _paused() => core.PendingUpload(
@@ -89,6 +116,8 @@ core.PendingUpload _paused() => core.PendingUpload(
 void main() {
   late OdinNotifier notifier;
   late _Router router;
+  late _Storage storage;
+  late _Files files;
 
   Future<void> pumpHome(
     WidgetTester tester, {
@@ -116,8 +145,10 @@ void main() {
         ),
       ),
     );
-    locator.registerSingleton<core.OdinStorage>(_Storage(items));
-    locator.registerSingleton<FileService>(FileService());
+    storage = _Storage(items);
+    files = _Files();
+    locator.registerSingleton<core.OdinStorage>(storage);
+    locator.registerSingleton<FileService>(files);
     locator.registerSingleton<AppRouter>(router);
     locator.registerSingleton<OdinNotifier>(notifier);
     if (billing != null) locator.registerSingleton<BillingService>(billing);
@@ -265,7 +296,7 @@ void main() {
     );
   });
 
-  testWidgets('opening all links drops the ones that expired meanwhile', (
+  testWidgets('opening all links marks the ones that ended meanwhile', (
     tester,
   ) async {
     final items = [
@@ -287,7 +318,99 @@ void main() {
     await tester.tap(find.text('See all 2'));
     await tester.pumpAndSettle();
     expect(find.text('Holiday.zip'), findsOneWidget);
+    expect(find.text('Old.zip'), findsOneWidget);
+    expect(find.text('Ended'), findsOneWidget);
+    expect(find.byTooltip('Send Old.zip again'), findsOneWidget);
+    expect(find.byTooltip('Share Old.zip'), findsNothing);
+    expect(find.text('Ended links stay here for 2 weeks.'), findsOneWidget);
+    expect(find.text('Send myself the links'), findsOneWidget);
+  });
+
+  testWidgets('an ended link stays on Home, without its secrets, until it is '
+      'removed', (tester) async {
+    await pumpHome(tester, items: [_over()]);
+    expect(find.text('Ended'), findsOneWidget);
+    expect(find.text('Send again'), findsOneWidget);
+    expect(find.text('Share'), findsNothing);
+    expect(notifier.pendingItems, isEmpty);
+    expect(storage.items.single.code, isNull);
+    expect(storage.items.single.ownerSecret, isNull);
+
+    await tester.tap(find.byTooltip('More for Old.zip'));
+    await tester.pumpAndSettle();
+    expect(find.text('Copy link'), findsNothing);
+    expect(find.text('Delete'), findsNothing);
+    await tester.tap(find.text('Remove from list'));
+    await tester.pumpAndSettle();
+    expect(find.text('send big files to anyone'), findsOneWidget);
+    expect(storage.items, isEmpty);
+  });
+
+  testWidgets('an ended link is forgotten after two weeks', (tester) async {
+    await pumpHome(tester, items: [_over(ago: const Duration(days: 15))]);
     expect(find.text('Old.zip'), findsNothing);
+    expect(storage.items, isEmpty);
+  });
+
+  testWidgets('Send again goes straight to Ready to send while the files are '
+      'still there', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('odin_again');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}/Old.zip')..writeAsStringSync('x');
+    await pumpHome(
+      tester,
+      items: [
+        _over(sources: [file.path]),
+      ],
+    );
+    expect(storage.items.single.sources, [file.path]);
+    await tester.tap(find.text('Send again'));
+    await tester.pumpAndSettle();
+    final route = router.pushed.single as UploadRoute;
+    expect(route.args!.uploadFiles.single.path, file.path);
+    expect(files.picks, 0);
+  });
+
+  testWidgets('Send again asks for the files when Odin no longer has them', (
+    tester,
+  ) async {
+    await pumpHome(
+      tester,
+      items: [
+        _over(sources: ['/gone/Old.zip']),
+      ],
+    );
+    await tester.tap(find.text('Send again'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Odin doesn’t keep your files'), findsOneWidget);
+    await tester.tap(find.text('Pick the files'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Files'));
+    await tester.pumpAndSettle();
+    expect(files.picks, 1);
+    final route = router.pushed.single as UploadRoute;
+    expect(route.args!.uploadFiles.single.path, '/picked/Holiday.zip');
+  });
+
+  testWidgets('copying a link says when it ends', (tester) async {
+    await pumpHome(tester, items: [_finished()]);
+    await tester.tap(find.byTooltip('Copy link'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('Link copied. Works until '), findsOneWidget);
+    await tester.pumpAndSettle();
+  });
+
+  test('the list for a new phone holds every link and when it ends', () {
+    final text = allLinksMessage([
+      _finished(),
+    ], Uri.parse('https://odin.prismwalls.com/'));
+    expect(text, contains('Holiday.zip, works until '));
+    expect(text, contains('(GMT'));
+    expect(
+      text,
+      contains('https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV'),
+    );
+    expect(text, isNot(contains('owner')));
   });
 
   testWidgets('Home does not rebuild its cards when a transfer that is not '
