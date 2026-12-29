@@ -167,11 +167,13 @@ void main() {
         expiresAt: DateTime(2030),
         createdAt: DateTime(2029),
         once: true,
+        sources: const ['/tmp/a.bin', '/tmp/folder'],
       ).withActivity(LinkActivity.opened);
       final again = PendingUpload.fromJson(
         jsonDecode(jsonEncode(link.toJson())) as Map<String, dynamic>,
       );
       expect((again.once, again.activity), (true, LinkActivity.opened));
+      expect(again.sources, ['/tmp/a.bin', '/tmp/folder']);
       final old = PendingUpload.fromJson({
         'id': '0123456789ABCDEF',
         'expiresAt': 0,

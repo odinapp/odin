@@ -303,6 +303,49 @@ void main() {
     });
 
     test(
+      'resumeUpload keeps desktop sources and once on the finished link',
+      () async {
+        var attempt = 0;
+        final repo = _Repo(
+          onRunUpload: (job, onJobUpdate) async {
+            attempt++;
+            job
+              ..id = _id1
+              ..ownerSecret = 'owner';
+            await onJobUpdate?.call(job);
+            if (attempt == 1) {
+              return const core.Failure(
+                core.OdinFailure(core.OdinFailureReason.unknown),
+              );
+            }
+            return core.Success(
+              core.UploadResult(
+                code: core.ShareCode(_id1, job.secret),
+                ownerSecret: 'owner',
+                expiresAt: DateTime.now().add(const Duration(hours: 24)),
+                once: job.once,
+              ),
+            );
+          },
+        );
+        final (notifier, _, _) = await _setup(repo: repo);
+        addTearDown(notifier.dispose);
+
+        await notifier.upload([_FakeFile('/tmp/keep-me.bin', 100)], once: true);
+        final paused = notifier.pendingItems.single;
+        expect(paused.isFinished, isFalse);
+        expect(paused.once, isTrue);
+        expect(paused.sources, ['/tmp/keep-me.bin']);
+
+        expect(await notifier.resumeUpload(paused), isNull);
+        final done = notifier.pendingItems.single;
+        expect(done.isFinished, isTrue);
+        expect(done.once, isTrue);
+        expect(done.sources, ['/tmp/keep-me.bin']);
+      },
+    );
+
+    test(
       'sender name is remembered and cleared; note and once are not',
       () async {
         final (notifier, _, _) = await _setup();

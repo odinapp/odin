@@ -1018,6 +1018,7 @@ class OdinNotifier with ChangeNotifier {
     DateTime? createdAt,
     Future<void>? runFuture,
     List<File> sources = const [],
+    List<String>? savedSources,
     void Function(String id)? onUploadId,
     void Function(DateTime? at)? onTurnAt,
     void Function(int done, int total)? onProgress,
@@ -1030,6 +1031,7 @@ class OdinNotifier with ChangeNotifier {
       _running[trackedId] = cancel;
       _runFutures[trackedId] = trackedFuture;
     }
+    final ownSources = savedSources ?? await _ownPaths(sources);
     final stopwatch = Stopwatch()..start();
     int? firstDone;
 
@@ -1072,6 +1074,7 @@ class OdinNotifier with ChangeNotifier {
                 fileSummary: j.fileSummary,
                 job: j,
                 once: j.once,
+                sources: ownSources,
               );
               if (_pendingLoaded && _pendingById(id) != null) {
                 _upsertPendingDebounced(item);
@@ -1143,7 +1146,7 @@ class OdinNotifier with ChangeNotifier {
               fileSummary: job.fileSummary,
               size: job.sourceSize,
               once: job.once,
-              sources: await _ownPaths(sources),
+              sources: ownSources,
             ),
           );
         case core.Failure(:final value):
@@ -1453,6 +1456,7 @@ class OdinNotifier with ChangeNotifier {
         transfer: transfer,
         createdAt: u.createdAt,
         runFuture: done.future,
+        savedSources: u.sources,
       );
       if (result case core.Failure(:final value)) {
         logger.d('[OdinNotifier]: resume ${u.id} stopped: ${value.reason}');
