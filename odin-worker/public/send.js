@@ -513,7 +513,8 @@ function syncExpiryTick(hasLinks) {
   if (expiryTimer !== null) return;
   expiryTimer = setInterval(() => {
     if (typeof document === 'undefined') return stopExpiryTick();
-    if (document.visibilityState === 'visible') syncLinks();
+    // Not while someone is on a button in the list: drawing it again would take the focus away.
+    if (document.visibilityState === 'visible' && !document.activeElement?.closest?.('#send-links-list')) syncLinks();
   }, EXPIRY_TICK_MS);
 }
 
