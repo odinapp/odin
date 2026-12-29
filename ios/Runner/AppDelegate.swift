@@ -79,12 +79,13 @@ import UserNotifications
         let entries = raw.compactMap { item -> (id: String, delay: TimeInterval, title: String, text: String)? in
           guard
             let id = item["id"] as? String,
+            !id.isEmpty,
             let atMs = (item["at"] as? NSNumber)?.doubleValue,
             let title = item["title"] as? String,
             let text = item["text"] as? String
           else { return nil }
           let delay = atMs / 1000.0 - now
-          return delay > 0 ? (id, delay, title, text) : nil
+          return delay.isFinite && delay > 0 ? (id, delay, title, text) : nil
         }
         let wantedIds = Set(entries.map { prefix + $0.id })
         let stale = pending.map(\.identifier).filter { $0.hasPrefix(prefix) && !wantedIds.contains($0) }

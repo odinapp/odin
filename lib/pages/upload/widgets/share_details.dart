@@ -7,16 +7,23 @@ String linkExpiryLabel(DateTime expiresAt, [DateTime? now]) {
   return DateFormat(near ? 'E h:mm a' : 'MMM d, h:mm a').format(local);
 }
 
+/// "GMT", "GMT+5:30", or "GMT-5".
+String gmtOffsetLabel(Duration offset) {
+  final minutes = offset.inMinutes.abs();
+  if (minutes == 0) return 'GMT';
+  final sign = offset.isNegative ? '-' : '+';
+  final hours = minutes ~/ 60;
+  final rem = minutes % 60;
+  return rem == 0
+      ? 'GMT$sign$hours'
+      : 'GMT$sign$hours:${'$rem'.padLeft(2, '0')}';
+}
+
 /// [linkExpiryLabel] for someone who may live elsewhere: "Thu 3:45 PM
 /// (GMT+5:30)".
 String linkExpiryAbroad(DateTime expiresAt, [DateTime? now]) {
   final offset = expiresAt.toLocal().timeZoneOffset;
-  final minutes = offset.inMinutes.abs();
-  final zone = minutes == 0
-      ? ''
-      : '${offset.isNegative ? '-' : '+'}${minutes ~/ 60}'
-            '${minutes % 60 == 0 ? '' : ':${'${minutes % 60}'.padLeft(2, '0')}'}';
-  return '${linkExpiryLabel(expiresAt, now)} (GMT$zone)';
+  return '${linkExpiryLabel(expiresAt, now)} (${gmtOffsetLabel(offset)})';
 }
 
 /// "24 hours", "7 days" or "40 minutes" from [now].
@@ -31,15 +38,27 @@ String linkLifeLabel(DateTime expiresAt, [DateTime? now]) {
 }
 
 /// What the OS share sheet sends along with the link.
-String shareMessage(String link, DateTime expiresAt, [DateTime? now]) =>
-    'I sent you files with Odin. Open the link on any phone or computer, no '
-    'app needed. It works for ${linkLifeLabel(expiresAt, now)}, until '
-    '${linkExpiryAbroad(expiresAt, now)}:\n$link';
+String shareMessage(String link, DateTime expiresAt, [DateTime? now]) {
+  final t = now ?? DateTime.now();
+  final until = linkExpiryAbroad(expiresAt, t);
+  if (!expiresAt.isAfter(t)) {
+    return 'I sent you files with Odin. Open the link on any phone or '
+        'computer, no app needed. It worked until $until:\n$link';
+  }
+  return 'I sent you files with Odin. Open the link on any phone or computer, '
+      'no app needed. It works for ${linkLifeLabel(expiresAt, t)}, until '
+      '$until:\n$link';
+}
 
 /// Said after copying: the copied text itself has no end time.
-String copiedMessage(String what, DateTime expiresAt, [DateTime? now]) =>
-    '$what copied. Works until ${linkExpiryLabel(expiresAt, now)}. '
-    'Tell them soon.';
+String copiedMessage(String what, DateTime expiresAt, [DateTime? now]) {
+  final t = now ?? DateTime.now();
+  if (!expiresAt.isAfter(t)) {
+    return '$what copied. This link has ended.';
+  }
+  return '$what copied. Works until ${linkExpiryLabel(expiresAt, t)}. '
+      'Tell them soon.';
+}
 
 /// The finished upload: share and copy the link, the words to read out, a QR
 /// code, and how long it all works.

@@ -32,7 +32,10 @@ class LinkReminders {
   OdinNotifier? _notifier;
   AppLifecycleListener? _lifecycle;
   Map<String, DateTime>? _sent;
-  Future<void> _sending = Future.value();
+  Future<void>? _requesting;
+  bool _inFlight = false;
+  bool _syncPending = false;
+  bool _forcePending = false;
   bool _statusLoaded = false;
   bool _disposed = false;
 
@@ -40,6 +43,7 @@ class LinkReminders {
   /// clears stale reminders.
   void follow(OdinNotifier notifier) {
     if (_disposed) return;
+    if (!identical(_notifier, notifier)) _sent = null;
     _notifier?.removeListener(_onNotifierChanged);
     _notifier = notifier..addListener(_onNotifierChanged);
     if (!_supported) return;
@@ -50,15 +54,23 @@ class LinkReminders {
     _sync();
   }
 
-  Future<void> request() async {
-    if (!_supported || _disposed) return;
-    final next = await _callStatus('request');
-    if (_disposed) return;
-    if (next != null) {
-      status.value = next;
-      _statusLoaded = true;
+  Future<void> request() {
+    if (!_supported || _disposed) return Future.value();
+    return _requesting ??= _doRequest();
+  }
+
+  Future<void> _doRequest() async {
+    try {
+      final next = await _callStatus('request');
+      if (_disposed) return;
+      if (next != null) {
+        status.value = next;
+        _statusLoaded = true;
+      }
+      _sync(force: status.value == ReminderStatus.on);
+    } finally {
+      _requesting = null;
     }
-    _sync(force: true);
   }
 
   void dispose() {
@@ -82,8 +94,9 @@ class LinkReminders {
         next == ReminderStatus.on;
     status.value = next;
     _statusLoaded = true;
-    // iOS refuses to schedule before permission is granted.
-    if (turnedOn) _sync(force: true);
+    // iOS refuses to schedule before permission is granted; when permission is
+    // removed or time passed while backgrounded, sync clears stale reminders.
+    _sync(force: turnedOn);
   }
 
   Future<ReminderStatus?> _callStatus(String method) async {
@@ -106,6 +119,9 @@ class LinkReminders {
   }
 
   Map<String, DateTime> _wanted(OdinNotifier notifier, DateTime now) {
+    if (_statusLoaded && status.value == ReminderStatus.off) {
+      return const {};
+    }
     final items = notifier.pendingItems;
     final out = <String, DateTime>{};
     for (final u in items) {
@@ -132,34 +148,62 @@ class LinkReminders {
   }
 
   void _sync({bool force = false}) {
-    final notifier = _notifier;
-    if (!_supported || _disposed || notifier == null) return;
-    final now = _now();
-    final wanted = _wanted(notifier, now);
-    if (!force && _sameSet(wanted, _sent)) return;
-    _sent = wanted;
-    final payload = [
-      for (final entry in wanted.entries)
-        <String, Object>{
-          'id': entry.key,
-          'at': remindAt(entry.value).millisecondsSinceEpoch,
-          'title': 'A link ends soon',
-          'text':
-              'It stops working ${linkExpiryLabel(entry.value, now)}. '
-              'Check that they got your files.',
-        },
-    ];
-    // One at a time: a slow older set must not bring back a deleted link.
-    _sending = _sending.then((_) => _send(payload));
+    if (!_supported || _disposed || _notifier == null) return;
+    if (_inFlight) {
+      _syncPending = true;
+      if (force) _forcePending = true;
+      return;
+    }
+    unawaited(_drain(force: force));
   }
 
-  Future<void> _send(List<Map<String, Object>> payload) async {
+  // One at a time, coalescing intermediate changes: a slow older set must not
+  // bring back a deleted link.
+  Future<void> _drain({required bool force}) async {
+    _inFlight = true;
+    var forceNow = force;
+    try {
+      while (!_disposed) {
+        _syncPending = false;
+        _forcePending = false;
+        final notifier = _notifier;
+        if (notifier == null) break;
+        final now = _now();
+        final wanted = _wanted(notifier, now);
+        if (forceNow || !_sameSet(wanted, _sent)) {
+          final payload = [
+            for (final entry in wanted.entries)
+              <String, Object>{
+                'id': entry.key,
+                'at': remindAt(entry.value).millisecondsSinceEpoch,
+                'title': 'A link ends soon',
+                'text':
+                    'It stops working ${linkExpiryLabel(entry.value, now)}. '
+                    'Check that they got your files.',
+              },
+          ];
+          if (await _send(payload)) {
+            _sent = wanted;
+          }
+        }
+        if (!_syncPending) break;
+        forceNow = _forcePending;
+      }
+    } finally {
+      _inFlight = false;
+    }
+  }
+
+  Future<bool> _send(List<Map<String, Object>> payload) async {
     try {
       await _channel.invokeMethod<void>('sync', payload);
+      return true;
     } on MissingPluginException catch (e) {
       logger.d('[reminders] sync unavailable: $e');
+      return false;
     } on PlatformException catch (e) {
       logger.d('[reminders] sync failed: $e');
+      return false;
     }
   }
 }

@@ -28,8 +28,15 @@ object LinkReminders {
     internal const val EXTRA_TEXT = "text"
 
     private fun status(context: Context): String {
-        val manager = context.getSystemService(NotificationManager::class.java)
-        return if (manager.areNotificationsEnabled()) "on" else "off"
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return "off"
+        if (!manager.areNotificationsEnabled()) return "off"
+        if (Build.VERSION.SDK_INT >= 26) {
+            val channel = manager.getNotificationChannel(CHANNEL)
+            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                return "off"
+            }
+        }
+        return "on"
     }
 
     fun handle(context: Context, call: MethodCall, result: MethodChannel.Result) {
@@ -51,21 +58,27 @@ object LinkReminders {
         }
 
     private fun sync(context: Context, raw: List<*>) {
-        val alarms = context.getSystemService(AlarmManager::class.java)
+        val alarms = context.getSystemService(AlarmManager::class.java) ?: return
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val previous = prefs.getStringSet(KEY_IDS, null)?.toSet().orEmpty()
         val now = System.currentTimeMillis()
+        val enabled = status(context) == "on"
 
         data class Entry(val id: String, val at: Long, val title: String, val text: String)
-        val wanted = buildList {
-            for (item in raw) {
-                val map = item as? Map<*, *> ?: continue
-                val id = map["id"] as? String ?: continue
-                val at = (map["at"] as? Number)?.toLong() ?: continue
-                val title = map["title"] as? String ?: continue
-                val text = map["text"] as? String ?: continue
-                if (at <= now) continue
-                add(Entry(id, at, title, text))
+        val wanted = if (!enabled) {
+            emptyList()
+        } else {
+            buildList {
+                for (item in raw) {
+                    val map = item as? Map<*, *> ?: continue
+                    val id = map["id"] as? String ?: continue
+                    if (id.isEmpty()) continue
+                    val at = (map["at"] as? Number)?.toLong() ?: continue
+                    val title = map["title"] as? String ?: continue
+                    val text = map["text"] as? String ?: continue
+                    if (at <= now) continue
+                    add(Entry(id, at, title, text))
+                }
             }
         }
         val nextIds = wanted.map { it.id }.toSet()
@@ -106,7 +119,8 @@ class LinkReminderReceiver : BroadcastReceiver() {
         val id = intent.getStringExtra(LinkReminders.EXTRA_ID) ?: return
         val title = intent.getStringExtra(LinkReminders.EXTRA_TITLE) ?: return
         val text = intent.getStringExtra(LinkReminders.EXTRA_TEXT) ?: return
-        val manager = context.getSystemService(NotificationManager::class.java)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (!manager.areNotificationsEnabled()) return
         val builder = if (Build.VERSION.SDK_INT >= 26) {
             if (manager.getNotificationChannel(LinkReminders.CHANNEL) == null) {
                 manager.createNotificationChannel(

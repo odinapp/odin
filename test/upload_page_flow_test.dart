@@ -923,5 +923,42 @@ void main() {
       expect(life(const Duration(minutes: 40)), '40 minutes');
       expect(life(const Duration(seconds: 5)), '1 minute');
     });
+
+    test('GMT offset labels cover zero, negative and fractional zones', () {
+      expect(gmtOffsetLabel(Duration.zero), 'GMT');
+      expect(gmtOffsetLabel(const Duration(hours: -5)), 'GMT-5');
+      expect(
+        gmtOffsetLabel(const Duration(hours: -3, minutes: -30)),
+        'GMT-3:30',
+      );
+      expect(gmtOffsetLabel(const Duration(hours: 5, minutes: 30)), 'GMT+5:30');
+      expect(gmtOffsetLabel(const Duration(hours: 5, minutes: 45)), 'GMT+5:45');
+      expect(gmtOffsetLabel(const Duration(hours: 1, minutes: 5)), 'GMT+1:05');
+    });
+
+    test('past dates use past wording in share and copy messages', () {
+      final now = DateTime(2026, 12, 17, 15, 45);
+      final ended = DateTime(2026, 12, 16, 15, 45); // A Wednesday.
+      final abroad = linkExpiryAbroad(ended, now);
+      expect(
+        shareMessage('https://odin.prismwalls.com/d/#words', ended, now),
+        'I sent you files with Odin. Open the link on any phone or computer, '
+        'no app needed. It worked until $abroad:\n'
+        'https://odin.prismwalls.com/d/#words',
+      );
+      expect(
+        copiedMessage('Link', ended, now),
+        'Link copied. This link has ended.',
+      );
+      // 4 days past uses weekday; 6 days past uses month and day.
+      expect(
+        linkExpiryLabel(now.subtract(const Duration(days: 4)), now),
+        'Sun 3:45 PM',
+      );
+      expect(
+        linkExpiryLabel(now.subtract(const Duration(days: 6)), now),
+        'Dec 11, 3:45 PM',
+      );
+    });
   });
 }

@@ -6,15 +6,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/app.dart';
+import 'package:odin/constants/colors.dart';
 import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/home/home_page.dart';
-import 'package:odin/pages/links/links.dart' show allLinksMessage;
+import 'package:odin/pages/links/links.dart' show allLinksMessage, linkEnded;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/widgets/pending_uploads_home_section.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -53,20 +55,24 @@ class _Repo extends Fake implements core.OdinRepository {
 /// The picker, with one file ready.
 class _Files extends FileService {
   var picks = 0;
+  Completer<FilePickResult>? gate;
 
   @override
   Future<FilePickResult> pickMultipleFiles() async {
     picks++;
+    if (gate != null) return gate!.future;
     return FilePickResult(files: [File('/picked/Holiday.zip')]);
   }
 }
 
 class _Router extends AppRouter {
   final pushed = <Object>[];
+  Completer<void>? pushGate;
 
   @override
   Future<T?> push<T extends Object?>(route, {onFailure}) async {
     pushed.add(route);
+    if (pushGate != null) await pushGate!.future;
     return null;
   }
 }
@@ -434,5 +440,214 @@ void main() {
       tester.getCenter(find.byType(ParcelCard).first).dx,
       closeTo(1170 / 3 / 2, .5),
     );
+  });
+
+  testWidgets('a stripped ended link stays ended if the device clock moves '
+      'backwards', (tester) async {
+    final ended = core.PendingUpload(
+      id: 'E3QM3XPD',
+      expiresAt: DateTime.now().add(const Duration(hours: 12)),
+      createdAt: DateTime.now().subtract(const Duration(days: 1)),
+      fileSummary: 'ClockBack.zip',
+    );
+    expect(linkEnded(ended), isTrue);
+    await pumpHome(tester, items: [ended]);
+    expect(find.text('Ended'), findsOneWidget);
+    expect(find.text('Send again'), findsOneWidget);
+    expect(find.text('Share'), findsNothing);
+
+    await tester.tap(find.byTooltip('More for ClockBack.zip'));
+    await tester.pumpAndSettle();
+    expect(find.text('Remove from list'), findsOneWidget);
+    expect(find.text('Delete'), findsNothing);
+  });
+
+  testWidgets('an unfinished upload with a code has no Copy link and is not '
+      'in Send myself the links', (tester) async {
+    final uploading = core.PendingUpload(
+      id: 'P3QM3XPE',
+      code: core.ShareCode('P3QM3XPE', '7XK2QF9MPR4TW8ZDH3NV'),
+      ownerSecret: 'owner',
+      expiresAt: DateTime.now().add(const Duration(hours: 5)),
+      createdAt: DateTime.now(),
+      fileSummary: 'Halfway.mov',
+      job: _paused().job,
+    );
+    await pumpHome(tester, items: [uploading]);
+
+    await tester.tap(find.byTooltip('More for Halfway.mov'));
+    await tester.pumpAndSettle();
+    expect(find.text('Copy link'), findsNothing);
+    expect(find.text('Delete'), findsOneWidget);
+    await tester.tapAt(Offset.zero);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('See all'));
+    await tester.pumpAndSettle();
+    expect(find.text('Send myself the links'), findsNothing);
+  });
+
+  testWidgets('Send again reuses a folder path and ignores a double tap', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('odin_again_dir');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    File('${dir.path}/one.txt').writeAsStringSync('x');
+
+    await pumpHome(
+      tester,
+      items: [
+        _over(sources: [dir.path]),
+      ],
+    );
+    router.pushGate = Completer<void>();
+    await tester.tap(find.text('Send again'));
+    await tester.pump();
+    await tester.tap(find.text('Send again'));
+    await tester.pump();
+    router.pushGate!.complete();
+    await tester.pumpAndSettle();
+
+    expect(router.pushed, hasLength(1));
+    final route = router.pushed.single as UploadRoute;
+    expect(route.args!.uploadFiles.single.path, dir.path);
+  });
+
+  testWidgets('Send again does not navigate if unmounted while picking', (
+    tester,
+  ) async {
+    await pumpHome(
+      tester,
+      items: [
+        _over(sources: ['/gone/Old.zip']),
+      ],
+    );
+    files.gate = Completer<FilePickResult>();
+    await tester.tap(find.text('Send again'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Pick the files'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Files'));
+    await tester.pump();
+    expect(files.picks, 1);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    files.gate!.complete(FilePickResult(files: [File('/picked/Late.zip')]));
+    await tester.pumpAndSettle();
+    expect(router.pushed, isEmpty);
+  });
+
+  testWidgets('ended link overflow menu fits a 320 px phone at 200% text', (
+    tester,
+  ) async {
+    await pumpHome(
+      tester,
+      items: [_over()],
+      textScale: 2,
+      size: const Size(960, 1704),
+    );
+    await tester.tap(find.byTooltip('More for Old.zip'));
+    await tester.pumpAndSettle();
+    expect(find.text('Remove from list'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('deleting from an already-open LinkPage after expiry removes '
+      'the ended link too', (tester) async {
+    final repo = _Repo();
+    final u = core.PendingUpload(
+      id: 'S3QM3XPF',
+      code: core.ShareCode('S3QM3XPF', '7XK2QF9MPR4TW8ZDH3NV'),
+      ownerSecret: 'owner',
+      expiresAt: DateTime.now().add(const Duration(milliseconds: 500)),
+      createdAt: DateTime.now(),
+      fileSummary: 'Stale.zip',
+    );
+    await pumpHome(tester, items: [u], repo: repo);
+    await tester.tap(find.text('Stale.zip'));
+    await tester.pumpAndSettle();
+
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 600)),
+    );
+    await notifier.refreshPendingUploads();
+    expect(notifier.pendingItems, isEmpty);
+    expect(notifier.yourLinks.single.id, 'S3QM3XPF');
+
+    await tester.tap(find.byTooltip('Delete this link'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete the link'));
+    await tester.pump();
+    repo.gate.complete(const core.Success(null));
+    await tester.pumpAndSettle();
+    expect(notifier.yourLinks, isEmpty);
+    expect(storage.items, isEmpty);
+  });
+
+  testWidgets('desktop home section hides dead code on ended links and hides '
+      'Send again while deleting', (tester) async {
+    final repo = _Repo();
+    final expiring = core.PendingUpload(
+      id: 'W3QM3XPG',
+      code: core.ShareCode('W3QM3XPG', '7XK2QF9MPR4TW8ZDH3NV'),
+      ownerSecret: 'owner',
+      expiresAt: DateTime.now().add(const Duration(milliseconds: 400)),
+      createdAt: DateTime.now(),
+      fileSummary: 'Desk.zip',
+    );
+    SharedPreferences.setMockInitialValues({});
+    router = _Router();
+    notifier = OdinNotifier(
+      repositoryFactory: (_) => repo,
+      appVersion: () => '2.4.0',
+    );
+    locator.registerSingleton<EnvironmentService>(
+      EnvironmentService()..setEnvironmentForTesting(
+        core.OdinEnvironment(
+          apiUrl: 'https://odin.prismwalls.com/',
+          apiVersion: 'v3',
+          successfulStatusCode: 200,
+        ),
+      ),
+    );
+    storage = _Storage([expiring]);
+    files = _Files();
+    locator.registerSingleton<core.OdinStorage>(storage);
+    locator.registerSingleton<FileService>(files);
+    locator.registerSingleton<AppRouter>(router);
+    locator.registerSingleton<OdinNotifier>(notifier);
+    addTearDown(() {
+      router.dispose();
+      notifier.dispose();
+    });
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<OdinNotifier>.value(
+        value: notifier,
+        child: MaterialApp(
+          theme: ThemeData.dark(),
+          home: Scaffold(body: PendingUploadsHomeSection(color: OColor())),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(expiring.code!.typed), findsOneWidget);
+
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 500)),
+    );
+    notifier.notifyListeners();
+    await tester.pump();
+    expect(find.text('Ended'), findsOneWidget);
+    expect(find.text('Send again'), findsOneWidget);
+    expect(find.text(expiring.code!.typed), findsNothing);
+
+    final deleting = notifier.deletePendingUpload(expiring);
+    await tester.pump();
+    expect(find.text('Deleting…'), findsOneWidget);
+    expect(find.text('Send again'), findsNothing);
+    repo.gate.complete(const core.Success(null));
+    await deleting;
+    await tester.pumpAndSettle();
   });
 }

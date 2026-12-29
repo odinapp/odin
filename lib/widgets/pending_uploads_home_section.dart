@@ -159,14 +159,15 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
           final progress = pending.uploadProgressOf(u);
           final percent = ((running ? progress ?? 0 : uploadedShare(u)) * 100)
               .floor();
+          final now = DateTime.now();
+          final ended = linkEnded(u, now);
           final status = deleting
               ? 'Deleting…'
               : u.isFinished
-              ? pendingLinkLeftLabel(u)
+              ? pendingLinkLeftLabel(u, now)
               : running
               ? 'Sending… $percent%'
               : 'Paused at $percent%';
-          final ended = linkEnded(u);
           final canOpen = u.isFinished && u.code != null && !ended && !deleting;
           return Semantics(
             container: true,
@@ -216,7 +217,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
-                            if (u.isFinished && u.code != null) ...[
+                            if (u.isFinished && u.code != null && !ended) ...[
                               const SizedBox(height: 4),
                               Text(
                                 u.code!.typed,
@@ -266,7 +267,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                           onPressed: () =>
                               showUploadDetailsSheet(context, color, u),
                         ),
-                      if (ended)
+                      if (ended && !deleting)
                         _RowButton(
                           color: color,
                           label: 'Send again',
@@ -304,31 +305,39 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                               _confirmDelete(context, u);
                             }
                           },
-                          itemBuilder: (_) => [
-                            if (canOpen) ...const [
-                              PopupMenuItem(
-                                value: 'copy',
-                                child: Text('Copy link'),
-                              ),
-                              PopupMenuItem(
-                                value: 'again',
-                                child: Text('Send again'),
-                              ),
-                            ],
-                            if (ended)
-                              const PopupMenuItem(
-                                value: 'remove',
-                                child: Text('Remove from list'),
-                              )
-                            else
-                              PopupMenuItem(
-                                value: 'delete',
-                                child: Text(
-                                  'Delete',
-                                  style: TextStyle(color: color.error),
+                          itemBuilder: (_) {
+                            final endedNow = linkEnded(u);
+                            final canOpenNow =
+                                u.isFinished &&
+                                u.code != null &&
+                                !endedNow &&
+                                !deleting;
+                            return [
+                              if (canOpenNow) ...const [
+                                PopupMenuItem(
+                                  value: 'copy',
+                                  child: Text('Copy link'),
                                 ),
-                              ),
-                          ],
+                                PopupMenuItem(
+                                  value: 'again',
+                                  child: Text('Send again'),
+                                ),
+                              ],
+                              if (endedNow)
+                                const PopupMenuItem(
+                                  value: 'remove',
+                                  child: Text('Remove from list'),
+                                )
+                              else
+                                PopupMenuItem(
+                                  value: 'delete',
+                                  child: Text(
+                                    'Delete',
+                                    style: TextStyle(color: color.error),
+                                  ),
+                                ),
+                            ];
+                          },
                         ),
                     ],
                   ),
@@ -389,9 +398,10 @@ double uploadedShare(core.PendingUpload u) {
 }
 
 /// "Link works 23 h more" for a finished upload.
-String pendingLinkLeftLabel(core.PendingUpload u) {
-  final d = u.expiresAt.difference(DateTime.now());
-  if (linkEnded(u)) return 'Ended';
+String pendingLinkLeftLabel(core.PendingUpload u, [DateTime? now]) {
+  final t = now ?? DateTime.now();
+  if (linkEnded(u, t)) return 'Ended';
+  final d = u.expiresAt.difference(t);
   if (d.inDays > 0) return 'Link works ${d.inDays} d more';
   if (d.inHours > 0) return 'Link works ${d.inHours} h more';
   if (d.inMinutes > 0) return 'Link works ${d.inMinutes} min more';

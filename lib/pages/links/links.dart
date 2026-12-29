@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:odin/design/design.dart';
@@ -20,6 +21,7 @@ import 'package:odin/router/router.dart';
 import 'package:odin/services/link_reminders.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/utilities/byte_formatter.dart';
+import 'package:odin/utilities/mobile_a11y.dart' show mobileClampedTextScale;
 import 'package:odin/utilities/responsive.dart';
 import 'package:odin/widgets/pending_uploads_home_section.dart'
     show uploadedShare;
@@ -32,12 +34,15 @@ String _name(core.PendingUpload u) => u.fileSummary ?? 'Your files';
 
 /// A finished upload whose link stopped working.
 bool linkEnded(core.PendingUpload u, [DateTime? now]) =>
-    u.isFinished && !u.expiresAt.isAfter(now ?? DateTime.now());
+    u.isFinished &&
+    ((u.code == null && u.ownerSecret == null) ||
+        !u.expiresAt.isAfter(now ?? DateTime.now()));
 
 /// "23 h left" for a finished upload.
 String linkTimeLeft(core.PendingUpload u, [DateTime? now]) {
-  final d = u.expiresAt.difference(now ?? DateTime.now());
-  if (linkEnded(u, now)) return 'Ended';
+  final t = now ?? DateTime.now();
+  if (linkEnded(u, t)) return 'Ended';
+  final d = u.expiresAt.difference(t);
   if (d.inDays > 1) return '${d.inDays} days left';
   if (d.inHours > 0) return '${d.inHours} h left';
   if (d.inMinutes > 0) return '${d.inMinutes} min left';
@@ -100,6 +105,7 @@ Future<bool> _delete(BuildContext context, core.PendingUpload u) async {
   );
   if (!sure) return false;
   final gone = await notifier.deletePendingUpload(u);
+  if (gone) await notifier.forgetEndedLink(u);
   if (messenger.mounted) {
     _say(
       messenger,
@@ -111,42 +117,61 @@ Future<bool> _delete(BuildContext context, core.PendingUpload u) async {
   return gone;
 }
 
+bool _sendingAgain = false;
+
+bool _isReadableSource(String path) {
+  if (path.isEmpty) return false;
+  try {
+    final type = FileSystemEntity.typeSync(path);
+    return type == FileSystemEntityType.file ||
+        type == FileSystemEntityType.directory;
+  } on FileSystemException {
+    return false;
+  }
+}
+
 /// Sends the files of [u] once more, as a new link.
 Future<void> sendAgain(BuildContext context, core.PendingUpload u) async {
-  var files = [for (final path in u.sources ?? const <String>[]) File(path)];
-  if (files.isEmpty ||
-      files.any(
-        (f) =>
-            FileSystemEntity.typeSync(f.path) == FileSystemEntityType.notFound,
-      )) {
-    final name = _name(u);
-    if (isMobileLayout(context)) {
-      final sure = await confirmSheet(
-        context,
-        hero: ParcelCard(ParcelKind.of(u.fileSummary), size: 132),
-        heroHeight: 132,
-        title: 'Send $name again?',
-        keep: name,
-        body:
-            'Odin doesn’t keep your files, so pick them once more. '
-            'You’ll get a new link.',
-        yes: 'Pick the files',
-        no: 'Not now',
-        yesFirst: true,
-        danger: false,
-      );
-      if (!sure || !context.mounted) return;
-    } else {
-      showOdinHomeSnackBar(context, 'Pick $name once more to send it again.');
+  if (_sendingAgain) return;
+  _sendingAgain = true;
+  try {
+    final canReuse = !kIsWeb && !Platform.isAndroid && !Platform.isIOS;
+    var files = canReuse
+        ? [for (final path in u.sources ?? const <String>[]) File(path)]
+        : <File>[];
+    if (files.isEmpty || files.any((f) => !_isReadableSource(f.path))) {
+      final name = _name(u);
+      if (isMobileLayout(context)) {
+        final sure = await confirmSheet(
+          context,
+          hero: ParcelCard(ParcelKind.of(u.fileSummary), size: 132),
+          heroHeight: 132,
+          title: 'Send $name again?',
+          keep: name,
+          body:
+              'Odin doesn’t keep your files, so pick them once more. '
+              'You’ll get a new link.',
+          yes: 'Pick the files',
+          no: 'Not now',
+          yesFirst: true,
+          danger: false,
+        );
+        if (!sure || !context.mounted) return;
+      } else {
+        showOdinHomeSnackBar(context, 'Pick $name once more to send it again.');
+      }
+      final pick = await pickFilesToSend(context);
+      if (pick?.errorMessage case final message? when context.mounted) {
+        showOdinHomeSnackBar(context, message);
+      }
+      if (!context.mounted) return;
+      files = pick?.files ?? const [];
     }
-    final pick = await pickFilesToSend(context);
-    if (pick?.errorMessage case final message? when context.mounted) {
-      showOdinHomeSnackBar(context, message);
-    }
-    files = pick?.files ?? const [];
+    if (files.isEmpty || !context.mounted) return;
+    await locator<AppRouter>().push(UploadRoute(uploadFiles: files));
+  } finally {
+    _sendingAgain = false;
   }
-  if (files.isEmpty) return;
-  unawaited(locator<AppRouter>().push(UploadRoute(uploadFiles: files)));
 }
 
 Future<void> _resume(BuildContext context, core.PendingUpload u) async {
@@ -168,12 +193,18 @@ class _Status {
   static _Status of(BuildContext context, core.PendingUpload u) =>
       context.select<OdinNotifier, _Status>((n) => _Status(n, u));
 
-  _Status(OdinNotifier n, core.PendingUpload u)
+  _Status(OdinNotifier n, core.PendingUpload u, [DateTime? now])
+    : this._(n, u, now ?? DateTime.now());
+
+  _Status._(OdinNotifier n, core.PendingUpload u, DateTime now)
     : running = n.isUploading(u),
       deleting = n.isDeleting(u),
-      ended = linkEnded(u),
+      ended = linkEnded(u, now),
       canOpen =
-          u.isFinished && u.code != null && !linkEnded(u) && !n.isDeleting(u),
+          u.isFinished &&
+          u.code != null &&
+          !linkEnded(u, now) &&
+          !n.isDeleting(u),
       share = u.isFinished
           ? null
           : n.isUploading(u)
@@ -183,7 +214,7 @@ class _Status {
     label = deleting
         ? 'Deleting…'
         : u.isFinished
-        ? linkTimeLeft(u)
+        ? linkTimeLeft(u, now)
         : running
         ? 'Sending, $percent%'
         : 'Paused at $percent%';
@@ -192,7 +223,8 @@ class _Status {
     detail = [
       ?size,
       if (u.isFinished)
-        '${ended ? 'worked' : 'works'} until ${linkExpiryLabel(u.expiresAt)}',
+        '${ended ? 'worked' : 'works'} until '
+            '${linkExpiryLabel(u.expiresAt, now)}',
     ].join(', ');
   }
 
@@ -486,9 +518,11 @@ class _More extends StatelessWidget {
         children: [
           Icon(icon, size: 20, color: color),
           const SizedBox(width: 11),
-          Text(
-            label,
-            style: Look.text(15, color: color, weight: FontWeight.w600),
+          Flexible(
+            child: Text(
+              label,
+              style: Look.text(15, color: color, weight: FontWeight.w600),
+            ),
           ),
         ],
       ),
@@ -510,40 +544,43 @@ class _More extends StatelessWidget {
         ),
       ),
       onSelected: (run) => run(),
-      itemBuilder: (_) => [
-        if (u.code != null && !linkEnded(u))
-          item(
-            'Copy link',
-            Icons.copy_rounded,
-            Colors.white,
-            () => _copy(
-              context,
-              u.code!.link(context.read<OdinNotifier>().linkBase).toString(),
-              copiedMessage('Link', u.expiresAt),
+      itemBuilder: (_) {
+        final ended = linkEnded(u);
+        return [
+          if (u.isFinished && u.code != null && !ended)
+            item(
+              'Copy link',
+              Icons.copy_rounded,
+              Colors.white,
+              () => _copy(
+                context,
+                u.code!.link(context.read<OdinNotifier>().linkBase).toString(),
+                copiedMessage('Link', u.expiresAt),
+              ),
             ),
-          ),
-        if (u.isFinished)
-          item(
-            'Send again',
-            Icons.refresh_rounded,
-            Colors.white,
-            () => unawaited(sendAgain(context, u)),
-          ),
-        if (linkEnded(u))
-          item(
-            'Remove from list',
-            Icons.close_rounded,
-            Colors.white,
-            () => unawaited(context.read<OdinNotifier>().forgetEndedLink(u)),
-          )
-        else
-          item(
-            'Delete',
-            Icons.delete_outline_rounded,
-            Look.badText,
-            () => unawaited(_delete(context, u)),
-          ),
-      ],
+          if (u.isFinished)
+            item(
+              'Send again',
+              Icons.refresh_rounded,
+              Colors.white,
+              () => unawaited(sendAgain(context, u)),
+            ),
+          if (ended)
+            item(
+              'Remove from list',
+              Icons.close_rounded,
+              Colors.white,
+              () => unawaited(context.read<OdinNotifier>().forgetEndedLink(u)),
+            )
+          else
+            item(
+              'Delete',
+              Icons.delete_outline_rounded,
+              Look.badText,
+              () => unawaited(_delete(context, u)),
+            ),
+        ];
+      },
     );
   }
 }
@@ -560,61 +597,66 @@ class LinksPage extends StatelessWidget {
     return Scaffold(
       backgroundColor: Colors.black,
       body: Glow(
-        child: SafeArea(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 480),
-              child: ListView.builder(
-                padding: const EdgeInsets.fromLTRB(22, 4, 22, 24),
-                // The header, rows of two, then the notes.
-                itemCount: 2 + math.max(1, (items.length + 1) ~/ 2),
-                itemBuilder: (context, i) {
-                  if (i == 0) {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        TopBar(
-                          leading: IconTile.back(
-                            onPressed: () => Navigator.pop(context),
+        child: mobileClampedTextScale(
+          context,
+          child: SafeArea(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 480),
+                child: ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(22, 4, 22, 24),
+                  // The header, rows of two, then the notes.
+                  itemCount: 2 + math.max(1, (items.length + 1) ~/ 2),
+                  itemBuilder: (context, i) {
+                    if (i == 0) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          TopBar(
+                            leading: IconTile.back(
+                              onPressed: () => Navigator.pop(context),
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 10),
-                        const BigTitle(
-                          'Your links',
-                          size: 40,
-                          align: TextAlign.start,
-                        ),
-                        const SizedBox(height: 6),
-                        const Body(
-                          'Share a link again, or delete it early.',
-                          align: TextAlign.start,
-                        ),
-                        const SizedBox(height: 16),
-                      ],
-                    );
-                  }
-                  if (items.isEmpty) {
-                    return i == 1 ? const _NoLinks() : const SizedBox.shrink();
-                  }
-                  final at = (i - 1) * 2;
-                  if (at >= items.length) return const _Notes();
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 22),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        for (final j in [at, at + 1]) ...[
-                          if (j > at) const SizedBox(width: 14),
-                          Expanded(
-                            child: j < items.length
-                                ? _GridCard(items[j])
-                                : const SizedBox.shrink(),
+                          const SizedBox(height: 10),
+                          const BigTitle(
+                            'Your links',
+                            size: 40,
+                            align: TextAlign.start,
                           ),
+                          const SizedBox(height: 6),
+                          const Body(
+                            'Share a link again, or delete it early.',
+                            align: TextAlign.start,
+                          ),
+                          const SizedBox(height: 16),
                         ],
-                      ],
-                    ),
-                  );
-                },
+                      );
+                    }
+                    if (items.isEmpty) {
+                      return i == 1
+                          ? const _NoLinks()
+                          : const SizedBox.shrink();
+                    }
+                    final at = (i - 1) * 2;
+                    if (at >= items.length) return const _Notes();
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 22),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final j in [at, at + 1]) ...[
+                            if (j > at) const SizedBox(width: 14),
+                            Expanded(
+                              child: j < items.length
+                                  ? _GridCard(items[j])
+                                  : const SizedBox.shrink(),
+                            ),
+                          ],
+                        ],
+                      ),
+                    );
+                  },
+                ),
               ),
             ),
           ),
@@ -635,7 +677,7 @@ class _Notes extends StatelessWidget {
     );
     final live = [
       for (final u in items)
-        if (u.code != null && !linkEnded(u)) u,
+        if (u.isFinished && u.code != null && !linkEnded(u)) u,
     ];
     return Column(
       children: [
@@ -1082,7 +1124,9 @@ class _Reminder extends StatelessWidget {
             _say(
               messenger,
               reminders.status.value == ReminderStatus.on
-                  ? 'Odin will remind you ${linkExpiryLabel(at)}.'
+                  ? (at.isAfter(DateTime.now())
+                        ? 'Odin will remind you ${linkExpiryLabel(at)}.'
+                        : 'Notifications are on for future links.')
                   : 'To get reminders, turn on notifications for Odin in '
                         'Settings.',
             );

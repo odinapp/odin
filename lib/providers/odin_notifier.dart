@@ -1399,7 +1399,9 @@ class OdinNotifier with ChangeNotifier {
 
   /// The paths of [files] when all are the user's own, not Odin's copies.
   Future<List<String>?> _ownPaths(List<File> files) async {
-    if (kIsWeb || files.isEmpty) return null;
+    if (kIsWeb || Platform.isAndroid || Platform.isIOS || files.isEmpty) {
+      return null;
+    }
     final roots = await _copyRoots();
     // Phones hand out copies, wherever those are.
     if (roots.recursive.isNotEmpty || roots.direct.isNotEmpty) return null;
@@ -1972,7 +1974,11 @@ class OdinNotifier with ChangeNotifier {
       final existingIds = {for (final u in _pendingItems) u.id};
       for (final u in stored) {
         if (u.isFinished && u.code == null && u.ownerSecret == null) {
-          _endedItems.add(u);
+          if (!_deletedIds.contains(u.id) &&
+              !existingIds.contains(u.id) &&
+              !_endedItems.any((e) => e.id == u.id)) {
+            _endedItems.add(u);
+          }
           continue;
         }
         if (!_deletedIds.contains(u.id) && !existingIds.contains(u.id)) {
@@ -2064,7 +2070,10 @@ class OdinNotifier with ChangeNotifier {
       _endedItems
         ..addAll([
           for (final u in expired)
-            if (u.isFinished && now.difference(u.expiresAt) <= endedKept)
+            if (u.isFinished &&
+                !_deletedIds.contains(u.id) &&
+                now.difference(u.expiresAt) <= endedKept &&
+                !_endedItems.any((e) => e.id == u.id))
               core.PendingUpload(
                 id: u.id,
                 expiresAt: u.expiresAt,
@@ -2093,7 +2102,14 @@ class OdinNotifier with ChangeNotifier {
 
   /// Takes an ended link off the list.
   Future<void> forgetEndedLink(core.PendingUpload u) async {
+    await _ensurePendingLoaded();
+    final now = _now();
+    final before = _endedItems.length + _pendingItems.length;
     _endedItems.removeWhere((e) => e.id == u.id);
+    _pendingItems.removeWhere(
+      (e) => e.id == u.id && e.isFinished && !e.expiresAt.isAfter(now),
+    );
+    if (_endedItems.length + _pendingItems.length == before) return;
     notifyListeners();
     await _enqueueSave();
   }

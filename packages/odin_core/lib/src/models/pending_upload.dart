@@ -49,6 +49,7 @@ class PendingUpload {
   factory PendingUpload.fromJson(Map<String, dynamic> j) {
     final code = j['code'] as String?;
     final job = j['job'] as Map?;
+    final rawSources = j['sources'];
     return PendingUpload(
       id: j['id'] as String,
       code: code == null ? null : ShareCode.restore(j['id'] as String, code),
@@ -58,7 +59,9 @@ class PendingUpload {
       fileSummary: j['fileSummary'] as String?,
       size: j['size'] as int?,
       job: job == null ? null : UploadJob.fromJson(job.cast<String, dynamic>()),
-      sources: (j['sources'] as List?)?.cast<String>().toList(),
+      sources: rawSources is List
+          ? rawSources.whereType<String>().toList()
+          : null,
     );
   }
 

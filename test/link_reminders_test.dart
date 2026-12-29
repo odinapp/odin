@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/pages/upload/view.dart' show linkExpiryLabel;
 import 'package:odin/providers/odin_notifier.dart';
@@ -85,6 +86,8 @@ void main() {
   late String statusReply;
   late String requestReply;
   late bool missingPlugin;
+  Completer<void>? syncGate;
+  var failSyncs = 0;
   late OdinNotifier notifier;
   late LinkReminders reminders;
   var initialized = false;
@@ -125,6 +128,8 @@ void main() {
     statusReply = 'on';
     requestReply = 'on';
     missingPlugin = false;
+    syncGate = null;
+    failSyncs = 0;
     initialized = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
@@ -135,10 +140,18 @@ void main() {
             case 'request':
               return requestReply;
             case 'sync':
+              if (failSyncs > 0) {
+                failSyncs--;
+                throw PlatformException(code: 'boom');
+              }
               final list = (call.arguments as List)
                   .map((e) => (e as Map).cast<String, Object?>())
                   .toList();
               syncCalls.add(list);
+              if (syncGate case final gate?) {
+                syncGate = null;
+                await gate.future;
+              }
               return null;
             default:
               return null;
@@ -291,5 +304,131 @@ void main() {
     await reminders.request();
     await flush();
     expect(reminders.status.value, ReminderStatus.off);
+  });
+
+  void simulateResume() {
+    final binding = TestWidgetsFlutterBinding.instance;
+    for (final state in const [
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      binding.handleAppLifecycleStateChanged(state);
+    }
+  }
+
+  test('removing and re-granting permission in Settings clears then restores '
+      'reminders on resume', () async {
+    await setUpApp([
+      _finished(
+        'R4QM3XPW',
+        expiresAt: DateTime.now().add(const Duration(hours: 10)),
+      ),
+    ]);
+
+    reminders.follow(notifier);
+    await flush();
+    expect(syncCalls.last.map((e) => e['id']), ['R4QM3XPW']);
+
+    statusReply = 'off';
+    simulateResume();
+    await flush();
+    expect(reminders.status.value, ReminderStatus.off);
+    expect(syncCalls.last, isEmpty);
+
+    statusReply = 'on';
+    simulateResume();
+    await flush();
+    expect(reminders.status.value, ReminderStatus.on);
+    expect(syncCalls.last.map((e) => e['id']), ['R4QM3XPW']);
+  });
+
+  test('resume prunes reminders whose 3 h mark passed while away', () async {
+    final base = DateTime.now();
+    await setUpApp([
+      _finished('P4QM3XPJ', expiresAt: base.add(const Duration(hours: 4))),
+      _finished('P4QM3XPK', expiresAt: base.add(const Duration(hours: 10))),
+    ]);
+
+    reminders.follow(notifier);
+    await flush();
+    expect(syncCalls.last.map((e) => e['id']), ['P4QM3XPJ', 'P4QM3XPK']);
+
+    now = base.add(const Duration(hours: 2));
+    simulateResume();
+    await flush();
+    expect(syncCalls.last.map((e) => e['id']), ['P4QM3XPK']);
+  });
+
+  test('quick changes coalesce while a sync is in flight and never bring back '
+      'a deleted link', () async {
+    final repo = _Repo();
+    final item = _finished(
+      'Q4QM3XPV',
+      expiresAt: DateTime.now().add(const Duration(hours: 10)),
+    );
+    await setUpApp([item], repo: repo);
+
+    final gate = Completer<void>();
+    syncGate = gate;
+    reminders.follow(notifier);
+    await flush();
+    expect(syncCalls, hasLength(1));
+
+    // Rapid changes while the first sync is still awaiting native code.
+    notifier.notifyListeners();
+    final deleting = notifier.deletePendingUpload(item);
+    notifier.notifyListeners();
+    gate.complete();
+    await flush();
+
+    expect(syncCalls, hasLength(2));
+    expect(syncCalls.last, isEmpty);
+    repo.gate.complete(const core.Success(null));
+    await deleting;
+  });
+
+  test('a failed sync is retried on the next change', () async {
+    failSyncs = 2;
+    await setUpApp([
+      _finished(
+        'F4QM3XPM',
+        expiresAt: DateTime.now().add(const Duration(hours: 10)),
+      ),
+    ]);
+
+    reminders.follow(notifier);
+    await flush();
+    expect(syncCalls, isEmpty);
+
+    notifier.notifyListeners();
+    await flush();
+    expect(syncCalls, hasLength(1));
+    expect(syncCalls.single.map((e) => e['id']), ['F4QM3XPM']);
+  });
+
+  test('dispose stops queued syncs from running', () async {
+    final repo = _Repo();
+    final item = _finished(
+      'X4QM3XPN',
+      expiresAt: DateTime.now().add(const Duration(hours: 10)),
+    );
+    await setUpApp([item], repo: repo);
+
+    final gate = Completer<void>();
+    syncGate = gate;
+    reminders.follow(notifier);
+    await flush();
+    expect(syncCalls, hasLength(1));
+
+    final deleting = notifier.deletePendingUpload(item);
+    reminders.dispose();
+    gate.complete();
+    await flush();
+    expect(syncCalls, hasLength(1));
+
+    repo.gate.complete(const core.Success(null));
+    await deleting;
   });
 }
