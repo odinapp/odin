@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:odin/utilities/persistent_storage/persistent_storage.dart';
 import 'package:odin_core/odin_core.dart' as core;
@@ -20,6 +21,16 @@ String? odinShareFromText(String? text, Set<String> hosts) {
   return t;
 }
 
+/// iOS can tell that the clipboard holds a web link without reading it, so it
+/// shows no paste prompt. Elsewhere any text counts.
+Future<bool> clipboardMayHoldLink() async {
+  if (defaultTargetPlatform != TargetPlatform.iOS) {
+    return Clipboard.hasStrings();
+  }
+  const channel = MethodChannel('com.odin.odin/clipboard');
+  return await channel.invokeMethod<bool>('hasLink') ?? false;
+}
+
 /// On the first launch after install, offers to open a share link the person
 /// copied before installing (the web page copies it when they tap "Get the
 /// app"). Nothing reads the clipboard until they tap Open, so iOS shows its
@@ -34,9 +45,9 @@ class ClipboardPickup {
     required this.hosts,
     this.notOdin,
     this.openEmpty,
-    Future<bool> Function()? hasStrings,
+    Future<bool> Function()? mayHoldLink,
     Future<String?> Function()? readText,
-  }) : hasStrings = hasStrings ?? Clipboard.hasStrings,
+  }) : mayHoldLink = mayHoldLink ?? clipboardMayHoldLink,
        readText =
            readText ??
            (() async => (await Clipboard.getData(Clipboard.kTextPlain))?.text);
@@ -57,13 +68,13 @@ class ClipboardPickup {
 
   /// Called when the clipboard couldn't be read at all.
   final void Function()? openEmpty;
-  final Future<bool> Function() hasStrings;
+  final Future<bool> Function() mayHoldLink;
   final Future<String?> Function() readText;
 
   Future<void> run() async {
     if (!await isFirstRun()) return;
     await markDone();
-    if (!canPrompt() || !await hasStrings() || !await ask()) return;
+    if (!canPrompt() || !await mayHoldLink() || !await ask()) return;
     String? text;
     try {
       text = await readText();
