@@ -6,5 +6,9 @@
 	<array>
 		<string>applinks:odin.prismwalls.com</string>
 	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.hash.odin</string>
+	</array>
 </dict>
 </plist>
