@@ -66,6 +66,15 @@
               <a class="button" href="https://play.google.com/store/apps/details?id=com.odin.odin" rel="noopener">Android app</a>
             </div>
           </div>
+          <details id="send-details" class="send-details">
+            <summary>Add your name or a note</summary>
+            <label for="send-from">Your name</label>
+            <input id="send-from" type="text" maxlength="40" autocomplete="name">
+            <label for="send-note">Note</label>
+            <textarea id="send-note" maxlength="300" rows="2"></textarea>
+            <p class="muted small">Encrypted with your files. Odin can't read it.</p>
+          </details>
+          <label id="send-once-row" class="check" hidden><input id="send-once" type="checkbox"> Stop after one download</label>
           <button id="send-go" type="button" class="primary wide">Send</button>
           <p class="muted small">The link works for 24 hours. By sending you agree to the <a href="/terms" target="_blank" rel="noopener">terms</a>.</p>
         </div>
@@ -89,6 +98,7 @@
             <button id="send-share" type="button" class="button" hidden>Share…</button>
           </div>
           <p class="muted small">Anyone with the link or the words can open your files. <span id="send-expiry"></span></p>
+          <p id="send-seen" class="muted small" role="status" aria-live="polite" hidden></p>
           <div class="row between">
             <button id="send-again" type="button" class="link">Send more files</button>
             <button id="send-delete" type="button" class="link">Delete now</button>

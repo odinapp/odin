@@ -27,6 +27,21 @@ final class FakeWorker {
   /// `X-Odin-Customer` of each upload init, null when absent.
   final initCustomers = <String?>[];
 
+  /// Whether the config offers one-download links.
+  bool oneDownload = false;
+
+  /// `X-Odin-Download` of every request for a file, as `<what> <token>`.
+  final downloadTokens = <String>[];
+
+  /// Links whose only download went to the client with this token.
+  final usedBy = <String, String>{};
+
+  /// Links someone else is downloading right now.
+  final inUse = <String>{};
+
+  /// The body of GET /uploads/:id.
+  Map<String, Object?> activity = {};
+
   /// Like the worker's `MIN_APP_VERSION`.
   /// `tiers` in the config, when set.
   Object? configTiers;
@@ -139,6 +154,7 @@ final class FakeWorker {
         return _json(res, 200, {
           'minAppVersion': minAppVersion,
           'tiers': ?configTiers,
+          'oneDownload': oneDownload,
         });
       }
       if (path == '/api/v3/reports' && req.method == 'POST') {
@@ -185,6 +201,29 @@ final class FakeWorker {
         r'^/api/v3/uploads/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$',
       ).firstMatch(path);
       if (m != null && req.method == 'DELETE') return _delete(req, m[1]!);
+      if (m != null && req.method == 'GET') {
+        if (_bearer(req) != records[m[1]!]?.ownerSecret) {
+          return _error(res, 403, 'invalid owner secret');
+        }
+        return _json(res, 200, activity);
+      }
+      m = RegExp(
+        r'^/api/v3/files/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)(/payload|/received)?$',
+      ).firstMatch(path);
+      if (m != null) {
+        final token = req.headers.value('X-Odin-Download');
+        downloadTokens.add('${m[2] ?? '/info'} $token');
+        final holder = usedBy[m[1]!];
+        if (holder != null && holder != token) return _error(res, 404, 'used');
+        if (m[2] == '/payload' && inUse.contains(m[1]!)) {
+          res.headers.set(HttpHeaders.retryAfterHeader, '45');
+          return _error(res, 429, 'in_use');
+        }
+        if (m[2] == '/received') {
+          res.statusCode = 204;
+          return await res.close();
+        }
+      }
       m = RegExp(
         r'^/api/v3/files/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$',
       ).firstMatch(path);
@@ -200,6 +239,7 @@ final class FakeWorker {
           'manifest': rec.manifest,
           'ctSize': rec.ctSize,
           'expiresAt': rec.expiresAt!.toIso8601String(),
+          if (rec.once) 'once': true,
         });
       }
       m = RegExp(
@@ -308,6 +348,7 @@ final class FakeWorker {
       ownerSecret: _token(43),
       uploadToken: uploadToken,
       expiryDays: 1,
+      once: body['once'] == true,
     );
     _issuedTokens[id] = _IssuedToken(
       uploadToken: uploadToken,
@@ -458,6 +499,7 @@ final class FakeWorker {
             ownerSecret: clientOwnerSecret as String? ?? _token(43),
             uploadToken: '',
             expiryDays: 1,
+            once: body['once'] == true,
           )
           ..blob = bytes
           ..expiresAt = DateTime.now().toUtc().add(const Duration(days: 1));
@@ -708,8 +750,10 @@ final class _Record {
     required this.ownerSecret,
     required this.uploadToken,
     required this.expiryDays,
+    required this.once,
   });
 
+  final bool once;
   final int ctSize;
   final int partCount;
   final String salt;

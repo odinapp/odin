@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import worker from '../index';
 import { ARGON2_WORKER_CSP, HOME_CSP, PAGE_CSP, STATIC_FILES, WORKER_CSP, parseFingerprints } from '../handlers/web';
@@ -23,6 +23,7 @@ import {
   safeName,
   savePath,
   saveToBlob,
+  senderDetails,
   userError,
   validateFileMeta,
 } from '../../public/receive.js';
@@ -200,7 +201,7 @@ describe('GET /d/:id', () => {
     expect(html).toContain('<h1>Receive files</h1>');
     expect(html).toContain('src="/receive.js"');
     expect(html).toMatch(/<main>[\s\S]*<noscript>[\s\S]*<\/noscript>[\s\S]*<\/main>/);
-    expect(html).not.toMatch(/https?:\/\/(?!www\.w3\.org)/); // no third-party scripts, fonts or analytics
+    expect(html).not.toMatch(/https?:\/\/(?!www\.w3\.org|odin\.prismwalls\.com\/og\.png)/); // no third-party scripts, fonts or analytics
   });
 
   it('has a report form that needs no inline script or style, with the key switch on', async () => {
@@ -291,14 +292,24 @@ describe('GET /d/:id', () => {
 
   it('has page meta for link previews, never with a secret, and phone-friendly inputs', async () => {
     const html = await (await SELF.fetch(`${BASE}/d/`)).text();
+    const desc = 'Odin sends big files privately. They are end-to-end encrypted, so only people with this link can open them.';
     expect(html).toContain('<meta name="theme-color" content="#050407">');
-    expect(html).toContain('<meta name="description"');
+    expect(html).toContain(`<meta name="description" content="${desc}">`);
     expect(html).toContain('<meta property="og:title" content="Someone sent you files with Odin">');
-    expect(html).toContain('<meta property="og:description"');
+    expect(html).toContain(`<meta property="og:description" content="${desc}">`);
+    expect(html).toContain('<meta property="og:image" content="https://odin.prismwalls.com/og.png">');
+    expect(html).toContain('<meta property="og:image:width" content="1200">');
+    expect(html).toContain('<meta property="og:image:height" content="630">');
+    expect(html).toContain('<meta property="og:image:alt"');
+    expect(html).toContain('<meta name="twitter:card" content="summary_large_image">');
     expect(html).not.toContain('og:url');
     expect(html).toContain('<label for="code">Paste the link or type the 5 words</label>');
     expect(html).toMatch(/<button id="retry" type="button" class="primary" hidden>Try again<\/button>/);
-    for (const id of ['open-app', 'get-app', 'copy-link', 'note']) expect(html).toContain(`id="${id}"`);
+    for (const id of ['open-app', 'get-app', 'copy-link', 'note', 'sender', 'sender-from', 'sender-note', 'sender-disclaimer', 'once-note']) {
+      expect(html).toContain(`id="${id}"`);
+    }
+    expect(html).toMatch(/<div id="sender" class="sender" hidden>/);
+    expect(html).toMatch(/<p id="once-note" class="muted" hidden>This link works for one download\. After that it stops\.<\/p>/);
   });
 
   it('returns 500 with security headers when ASSETS is missing or returns non-200', async () => {
@@ -1152,9 +1163,114 @@ describe('receive.js helpers', () => {
   it('maps API errors to the page copy', () => {
     expect(httpError(200)).toBeNull();
     expect(httpError(404)).toMatch(/^We couldn't find this file\. It may have expired/);
+    expect(httpError(404, 'used')).toBe(
+      'This link was for one download, and it has been used. Ask the sender to send the files again.',
+    );
     expect(httpError(429)).toBe('Too many tries, wait a minute.');
+    expect(httpError(429, 'in_use')).toBe(
+      'Someone is already downloading these files. This link works for one download. If they stop, you can try again in about 2 minutes.',
+    );
     expect(httpError(500)).toMatch(/Try again/);
   });
+
+  it('cleans and caps senderDetails from the manifest', () => {
+    expect(senderDetails(null)).toEqual({ from: null, note: null });
+    expect(senderDetails({})).toEqual({ from: null, note: null });
+    expect(senderDetails({ from: '  \u200b\u202e ', note: ' \n\t\u061c  ' })).toEqual({ from: null, note: null });
+    expect(senderDetails({ from: 42, note: ['hi'] })).toEqual({ from: null, note: null });
+    expect(senderDetails({ from: '  Sam\u202e\u0007\nX  ', note: 'line 1\r\nline 2\u202e\u0000\nline 3  ' })).toEqual({
+      from: 'SamX',
+      note: 'line 1\nline 2\nline 3',
+    });
+    const overFrom = senderDetails({ from: '🎉'.repeat(120), note: 'a'.repeat(1200) });
+    expect(Array.from(overFrom.from!)).toHaveLength(100);
+    expect(Array.from(overFrom.note!)).toHaveLength(1000);
+  });
+
+  it('sends X-Odin-Download on all range requests only for one-download links, and surfaces used/in_use errors', async () => {
+    const plain = new Uint8Array(16 * CHUNK_PT);
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16).fill(9));
+    const ctParts: Uint8Array[] = [];
+    for (let c = 0; c < 16; c++) {
+      const iv = new Uint8Array(12);
+      new DataView(iv.buffer).setUint32(7, c);
+      iv[11] = c === 15 ? 1 : 0;
+      ctParts.push(new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, keys.payload, plain.subarray(c * CHUNK_PT, (c + 1) * CHUNK_PT))));
+    }
+    const ct = new Uint8Array(ctLen(plain.length));
+    let off = 0;
+    for (const p of ctParts) (ct.set(p, off), (off += p.length));
+
+    const g = globalThis as Record<string, unknown>;
+    const realFetch = g.fetch;
+    const seenTokens: (string | null)[] = [];
+    const rangeMock = async (_input: unknown, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      seenTokens.push(headers.get('X-Odin-Download'));
+      const m = /^bytes=(\d+)-(\d+)$/.exec(headers.get('Range')!)!;
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      return new Response(ct.subarray(start, end + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${start}-${end}/${ct.length}`, 'Content-Length': String(end - start + 1) },
+      });
+    };
+    const token = 'a'.repeat(43);
+    const normalShare = { id: 'K7QM3XPA', info: { ctSize: ct.length }, keys, manifest: { size: plain.length } };
+    const onceShare = { ...normalShare, token };
+    try {
+      g.fetch = rangeMock;
+      await saveToBlob(onceShare, () => {}, new AbortController().signal);
+      expect(seenTokens).toEqual([token, token, token, token]);
+
+      seenTokens.length = 0;
+      await pipeDecrypted(onceShare, () => {}, new AbortController().signal, new WritableStream({ write() {} }));
+      expect(seenTokens).toEqual([token, token, token, token]);
+
+      seenTokens.length = 0;
+      await saveToBlob(normalShare, () => {}, new AbortController().signal);
+      expect(seenTokens).toEqual([null, null, null, null]);
+
+      // save-worker.js forwards token on every range request and passes JSON error code on failure.
+      const posted: Record<string, unknown>[] = [];
+      const access = { truncate: () => {}, write: (c: Uint8Array) => c.byteLength, flush: () => {}, close: () => {} };
+      Object.defineProperty(g.navigator as object, 'storage', {
+        configurable: true,
+        value: { getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle: async () => access }) }) },
+      });
+      g.onmessage = null;
+      g.postMessage = (m: Record<string, unknown>) => posted.push(m);
+      vi.resetModules();
+      await import('../../public/save-worker.js');
+      const runWorker = (g.onmessage as unknown as (e: unknown) => Promise<void>).bind(g);
+
+      seenTokens.length = 0;
+      await runWorker({ data: { id: 'K7QM3XPA', key: keys.payload, ctSize: ct.length, plainSize: plain.length, file: 't', token } });
+      expect(seenTokens).toEqual([token, token, token, token]);
+      expect(posted.at(-1)).toEqual({ saved: true });
+
+      g.fetch = async () => new Response(JSON.stringify({ error: 'used' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+      posted.length = 0;
+      await runWorker({ data: { id: 'K7QM3XPA', key: keys.payload, ctSize: ct.length, plainSize: plain.length, file: 't', token } });
+      expect(posted.at(-1)).toEqual({ error: 'http', status: 404, code: 'used' });
+      await expect(saveToBlob(onceShare, () => {}, new AbortController().signal)).rejects.toThrow(
+        'This link was for one download, and it has been used. Ask the sender to send the files again.',
+      );
+
+      g.fetch = async () => new Response(JSON.stringify({ error: 'in_use' }), { status: 429, headers: { 'Content-Type': 'application/json' } });
+      posted.length = 0;
+      await runWorker({ data: { id: 'K7QM3XPA', key: keys.payload, ctSize: ct.length, plainSize: plain.length, file: 't', token } });
+      expect(posted.at(-1)).toEqual({ error: 'http', status: 429, code: 'in_use' });
+      await expect(pipeDecrypted(onceShare, () => {}, new AbortController().signal, new WritableStream({ write() {} }))).rejects.toThrow(
+        'Someone is already downloading these files. This link works for one download. If they stop, you can try again in about 2 minutes.',
+      );
+    } finally {
+      g.fetch = realFetch;
+      delete g.postMessage;
+      delete g.onmessage;
+      delete (g.navigator as Record<string, unknown>).storage;
+    }
+  }, 20_000);
 
   it('decodes base64url and rejects invalid inputs', () => {
     expect([...fromB64url('AQID_-8')]).toEqual([1, 2, 3, 255, 239]);

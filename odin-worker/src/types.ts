@@ -1,4 +1,5 @@
 import type { FreeQuota } from './lib/quota';
+import type { ShareState } from './lib/share_state';
 import type { TierName } from './lib/tier';
 
 export interface Env {
@@ -12,6 +13,8 @@ export interface Env {
   ASSETS: Fetcher;
   /** Daily free allowance per network. Optional so a deploy without the binding keeps working (no allowance). */
   FREE_QUOTA?: DurableObjectNamespace<FreeQuota>;
+  /** Opened and downloaded per link, and one-download links. Optional: without it neither works. */
+  SHARE_STATE?: DurableObjectNamespace<ShareState>;
   /** Anonymous totals. Optional: without it nothing is counted. */
   METRICS?: AnalyticsEngineDataset;
   /** Largest free share in bytes. Unset: 1 GiB. Lower it to throttle free uploads without an app release. */
@@ -43,6 +46,8 @@ export interface FileRecord {
   ownerHash: string;
   tier: TierName;
   expiryDays: number;
+  /** The link closes after one download. */
+  once?: true;
   createdAt: string;
   expiresAt?: string;
 }

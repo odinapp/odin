@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:odin/design/design.dart';
 import 'package:odin/design/stickers.dart';
+import 'package:odin/pages/links/link_seen.dart';
 import 'package:odin/pages/upload/view.dart'
     show linkExpiryLabel, shareMessage, uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
@@ -38,10 +39,15 @@ void _copy(BuildContext context, String value, String done) {
 }
 
 /// Opens the phone's share sheet. [context] is the button's, for iPad.
-Future<void> _share(BuildContext context, String link, DateTime expiresAt) {
+Future<void> _share(
+  BuildContext context,
+  String link,
+  DateTime expiresAt, {
+  bool once = false,
+}) {
   final box = context.findRenderObject() as RenderBox?;
   return share_plus.Share.share(
-    shareMessage(link, expiresAt),
+    shareMessage(link, expiresAt, null, once),
     sharePositionOrigin: box == null
         ? null
         : box.localToGlobal(Offset.zero) & box.size,
@@ -117,6 +123,7 @@ class _Status {
   _Status(OdinNotifier n, core.PendingUpload u)
     : running = n.isUploading(u),
       deleting = n.isDeleting(u),
+      closed = u.isFinished && isLinkClosed(u),
       canOpen = u.isFinished && u.code != null && !n.isDeleting(u),
       share = u.isFinished
           ? null
@@ -127,7 +134,7 @@ class _Status {
     label = deleting
         ? 'Deleting…'
         : u.isFinished
-        ? linkTimeLeft(u)
+        ? linkStatusLabel(u)
         : running
         ? 'Sending, $percent%'
         : 'Paused at $percent%';
@@ -135,12 +142,16 @@ class _Status {
     final size = bytes == null ? null : formatBytes(bytes, 0);
     detail = [
       ?size,
-      if (u.isFinished) 'works until ${linkExpiryLabel(u.expiresAt)}',
+      if (u.isFinished && !closed)
+        u.once
+            ? 'works for one download, until ${linkExpiryLabel(u.expiresAt)}'
+            : 'works until ${linkExpiryLabel(u.expiresAt)}',
     ].join(', ');
   }
 
   final bool running;
   final bool deleting;
+  final bool closed;
   final bool canOpen;
 
   /// 0..1 sent so far. Null once finished.
@@ -148,8 +159,8 @@ class _Status {
   late final String label;
   late final String detail;
 
-  (bool, bool, bool, double?, String, String) get _all =>
-      (running, deleting, canOpen, share, label, detail);
+  (bool, bool, bool, bool, double?, String, String) get _all =>
+      (running, deleting, closed, canOpen, share, label, detail);
 
   @override
   bool operator ==(Object other) => other is _Status && other._all == _all;
@@ -310,8 +321,10 @@ class _FeedCard extends StatelessWidget {
           ExcludeSemantics(
             child: Text(
               status.label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
-              style: Look.text(20, weight: FontWeight.w700),
+              style: Look.text(18, weight: FontWeight.w700, height: 1.2),
             ),
           ),
           Body(status.detail, size: 13),
@@ -330,12 +343,12 @@ class _FeedCard extends StatelessWidget {
       spacing: 9,
       runSpacing: 8,
       children: [
-        if (status.canOpen) ...[
+        if (status.canOpen && !status.closed) ...[
           Builder(
             builder: (button) => _Action(
               'Share',
               Icons.ios_share_rounded,
-              () => unawaited(_share(button, link!, u.expiresAt)),
+              () => unawaited(_share(button, link!, u.expiresAt, once: u.once)),
             ),
           ),
           IconTile(
@@ -442,7 +455,7 @@ class _More extends StatelessWidget {
       ),
       onSelected: (run) => run(),
       itemBuilder: (_) => [
-        if (u.isFinished && u.code != null)
+        if (u.isFinished && u.code != null && !isLinkClosed(u))
           item(
             'Copy link',
             Icons.copy_rounded,
@@ -599,8 +612,10 @@ class _GridCard extends StatelessWidget {
             ExcludeSemantics(
               child: Text(
                 status.label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
-                style: Look.text(14, weight: FontWeight.w700),
+                style: Look.text(14, weight: FontWeight.w700, height: 1.2),
               ),
             ),
             const SizedBox(height: 7),
@@ -610,7 +625,7 @@ class _GridCard extends StatelessWidget {
                 runSpacing: 8,
                 alignment: WrapAlignment.center,
                 children: [
-                  if (status.canOpen)
+                  if (status.canOpen && !status.closed)
                     IconTile(
                       Icons.ios_share_rounded,
                       tooltip: 'Share $name',
@@ -646,11 +661,18 @@ class LinkPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final u = upload;
+    final u = context.select<OdinNotifier, core.PendingUpload>((n) {
+      for (final item in n.pendingItems) {
+        if (item.id == upload.id) return item;
+      }
+      return upload;
+    });
+    final closed = isLinkClosed(u);
     final result = core.UploadResult(
       code: u.code!,
       ownerSecret: u.ownerSecret ?? '',
       expiresAt: u.expiresAt,
+      once: u.once,
     );
     return Scaffold(
       backgroundColor: Colors.black,
@@ -670,9 +692,11 @@ class LinkPage extends StatelessWidget {
           const Spacer(),
           const SizedBox(height: 30),
           LinkTicket(result: result, name: _name(u), bytes: u.size),
-          const SizedBox(height: 30),
+          const SizedBox(height: 14),
+          LinkSeen(u.id),
+          const SizedBox(height: 16),
           const Spacer(),
-          LinkButtons(result),
+          if (!closed) LinkButtons(result),
         ],
       ),
     );
@@ -725,7 +749,9 @@ class LinkTicket extends StatelessWidget {
               NameTag(name),
               const SizedBox(height: 10),
               Body(
-                '${size}works until $until',
+                result.once
+                    ? '${size}works for one download, until $until'
+                    : '${size}works until $until',
                 strong: null,
                 size: 13,
                 color: grey,
@@ -871,7 +897,9 @@ class LinkButtons extends StatelessWidget {
           builder: (button) => BigButton(
             'Share link',
             icon: Icons.ios_share_rounded,
-            onPressed: () => unawaited(_share(button, link, result.expiresAt)),
+            onPressed: () => unawaited(
+              _share(button, link, result.expiresAt, once: result.once),
+            ),
           ),
         ),
         const SizedBox(height: 10),
@@ -951,8 +979,9 @@ class QrPage extends StatelessWidget {
             builder: (button) => BigButton(
               'Share link',
               icon: Icons.ios_share_rounded,
-              onPressed: () =>
-                  unawaited(_share(button, link, result.expiresAt)),
+              onPressed: () => unawaited(
+                _share(button, link, result.expiresAt, once: result.once),
+              ),
             ),
           ),
         ],

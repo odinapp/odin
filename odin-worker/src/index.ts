@@ -1,13 +1,14 @@
 import type { Env } from './types';
 import { handleConfig } from './handlers/config';
-import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUpload } from './handlers/uploads';
+import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUpload, handleStatus } from './handlers/uploads';
 import { handleReport } from './handlers/reports';
-import { handleInfo, handlePayload } from './handlers/files';
+import { handleInfo, handlePayload, handleReceived } from './handlers/files';
 import { handleAppleAppSiteAssociation, handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
 import { count } from './lib/metrics';
 import { jsonError } from './lib/response';
 
 export { FreeQuota } from './lib/quota';
+export { ShareState } from './lib/share_state';
 
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";
 
@@ -39,11 +40,17 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$/.exec(path)) && method === 'DELETE') {
     return handleDelete(req, env, m[1]);
   }
+  if ((m = /^\/api\/v3\/uploads\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$/.exec(path)) && method === 'GET') {
+    return handleStatus(req, env, m[1]);
+  }
   if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$/.exec(path)) && method === 'GET') {
-    return handleInfo(req, env, m[1]);
+    return handleInfo(req, env, ctx, m[1]);
   }
   if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/payload$/.exec(path)) && method === 'GET') {
-    return handlePayload(req, env, m[1]);
+    return handlePayload(req, env, ctx, m[1]);
+  }
+  if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/received$/.exec(path)) && method === 'POST') {
+    return handleReceived(req, env, ctx, m[1]);
   }
   const page = method === 'GET' || method === 'HEAD';
   if (path === '/' && page) {

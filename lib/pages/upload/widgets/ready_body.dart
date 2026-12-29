@@ -34,6 +34,12 @@ class _ReadyBody extends StatelessWidget {
     required this.tier,
     required this.canBuy,
     required this.busy,
+    required this.from,
+    required this.note,
+    required this.once,
+    required this.oneDownloadAvailable,
+    required this.onEditDetails,
+    required this.onToggleOnce,
     required this.onRemove,
     required this.onAdd,
     required this.onPickDays,
@@ -53,6 +59,12 @@ class _ReadyBody extends StatelessWidget {
   /// True when this device can sell a bigger plan.
   final bool canBuy;
   final bool busy;
+  final String from;
+  final String note;
+  final bool once;
+  final bool oneDownloadAvailable;
+  final VoidCallback onEditDetails;
+  final VoidCallback onToggleOnce;
   final ValueChanged<File> onRemove;
   final VoidCallback onAdd;
   final ValueChanged<int> onPickDays;
@@ -163,6 +175,17 @@ class _ReadyBody extends StatelessWidget {
           ),
           const SizedBox(height: 16),
         ],
+        DesktopSendExtras(
+          color: color,
+          from: from,
+          note: note,
+          once: once,
+          oneDownloadAvailable: oneDownloadAvailable,
+          enabled: !busy,
+          onEditDetails: onEditDetails,
+          onToggleOnce: onToggleOnce,
+        ),
+        const SizedBox(height: 8),
         Semantics(
           liveRegion: true,
           child: Text(
@@ -233,7 +256,7 @@ class _ReadyBody extends StatelessWidget {
                 // controls never squeeze the list away.
                 final pinned =
                     box.maxHeight >=
-                    380 + MediaQuery.textScalerOf(context).scale(200);
+                    476 + MediaQuery.textScalerOf(context).scale(200);
                 return CustomScrollView(
                   slivers: [
                     SliverToBoxAdapter(child: header),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -283,6 +284,87 @@ class OdinNotifier with ChangeNotifier {
 
   /// The link duration picked for the current upload, kept for [retryUpload].
   int? _chosenExpiryDays;
+  String? _chosenFrom;
+  String? _chosenNote;
+  bool _chosenOnce = false;
+
+  static const _senderNameKey = 'sender_name_v1';
+  String? _senderName;
+  bool _senderNameLoaded = false;
+
+  /// The last sender name used on this device, once loaded.
+  String? get savedSenderName => _senderName;
+
+  /// Loads the remembered sender name once from SharedPreferences.
+  Future<String?> loadSenderName() async {
+    if (_senderNameLoaded) return _senderName;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _senderName = prefs.getString(_senderNameKey);
+    } on Object {
+      // Preferences unavailable.
+    }
+    _senderNameLoaded = true;
+    return _senderName;
+  }
+
+  Future<void> _saveSenderName(String? raw) async {
+    final cleaned = core.senderText(raw, core.maxSenderName);
+    _senderName = cleaned;
+    _senderNameLoaded = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (cleaned == null) {
+        await prefs.remove(_senderNameKey);
+      } else {
+        await prefs.setString(_senderNameKey, cleaned);
+      }
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: could not save sender name: $e');
+    }
+  }
+
+  static const _deviceKeyPref = 'download_device_key_v1';
+  List<int>? _deviceKey;
+  bool _deviceKeyLoaded = false;
+  Future<List<int>?>? _deviceKeyFuture;
+
+  Future<List<int>?> _loadDeviceKey() {
+    if (_deviceKeyLoaded) return Future<List<int>?>.value(_deviceKey);
+    return _deviceKeyFuture ??= _readOrCreateDeviceKey();
+  }
+
+  Future<List<int>?> _readOrCreateDeviceKey() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final stored = prefs.getString(_deviceKeyPref);
+      if (stored != null) {
+        final decoded = base64Decode(stored);
+        if (decoded.length == 32) {
+          _deviceKey = decoded;
+          return decoded;
+        }
+      }
+      final rng = Random.secure();
+      final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
+      await prefs.setString(_deviceKeyPref, base64Encode(bytes));
+      _deviceKey = bytes;
+      return bytes;
+    } on Object {
+      _deviceKey = null;
+      return null;
+    } finally {
+      _deviceKeyLoaded = true;
+      _deviceKeyFuture = null;
+    }
+  }
+
+  /// True when the server supports links that close after one download.
+  bool oneDownloadAvailable = false;
+
+  static const activityRefreshInterval = Duration(seconds: 15);
+  DateTime? _lastActivityRefresh;
+  Future<void>? _activityRefresh;
 
   /// The server id of the last failed foreground upload, for [retryUpload].
   String? _retryId;
@@ -550,6 +632,8 @@ class OdinNotifier with ChangeNotifier {
     if (!envService.isInitialized) {
       await envService.init();
     }
+    // No await below: two calls at once would each make a repository.
+    final deviceKey = await _loadDeviceKey();
     final env = envService.environment;
     final version = _appVersion();
     final key = (
@@ -572,7 +656,11 @@ class OdinNotifier with ChangeNotifier {
     if (isIdle) {
       existing?.close();
     }
-    final config = core.OdinClientConfig(environment: env, appVersion: version);
+    final config = core.OdinClientConfig(
+      environment: env,
+      appVersion: version,
+      deviceKey: deviceKey,
+    );
     final created =
         _repositoryFactory?.call(config) ??
         core.OdinRepositoryImpl(config: config);
@@ -652,8 +740,18 @@ class OdinNotifier with ChangeNotifier {
   /// Sends [files] from the upload page. A foreground upload already running
   /// is never stopped: it carries on in the background ([leaveUpload]).
   /// The link lasts [expiryDays]; null uses the user's default.
-  Future<void> upload(List<File> files, {int? expiryDays}) {
+  Future<void> upload(
+    List<File> files, {
+    int? expiryDays,
+    String? from,
+    String? note,
+    bool once = false,
+  }) {
     _chosenExpiryDays = expiryDays;
+    _chosenFrom = from;
+    _chosenNote = note;
+    _chosenOnce = once;
+    unawaited(_saveSenderName(from));
     return _uploadInForeground(files);
   }
 
@@ -744,6 +842,13 @@ class OdinNotifier with ChangeNotifier {
             );
       switch (prepared) {
         case core.Success(:final value):
+          if (resume == null) {
+            value.addDetails(
+              from: _chosenFrom,
+              note: _chosenNote,
+              once: _chosenOnce,
+            );
+          }
           preparedJob = value;
           fg.job = value;
           notifyListeners(); // uploadPhase: preparing -> uploading.
@@ -850,7 +955,8 @@ class OdinNotifier with ChangeNotifier {
         core.OdinFailureReason.tooLarge ||
         core.OdinFailureReason.invalidRequest ||
         core.OdinFailureReason.tooManyFiles ||
-        core.OdinFailureReason.corrupted => true,
+        core.OdinFailureReason.corrupted ||
+        core.OdinFailureReason.oneDownloadUnavailable => true,
         _ => false,
       };
 
@@ -915,6 +1021,7 @@ class OdinNotifier with ChangeNotifier {
                 createdAt: itemCreated,
                 fileSummary: j.fileSummary,
                 job: j,
+                once: j.once,
               );
               if (_pendingLoaded && _pendingById(id) != null) {
                 _upsertPendingDebounced(item);
@@ -957,6 +1064,7 @@ class OdinNotifier with ChangeNotifier {
               createdAt: job.createdAt ?? created,
               fileSummary: job.fileSummary,
               size: job.sourceSize,
+              once: job.once,
             ),
           );
         case core.Failure(:final value):
@@ -1525,7 +1633,13 @@ class OdinNotifier with ChangeNotifier {
         item?.job == null ||
         _deletedIds.contains(id) ||
         isDeleting(item!)) {
-      return upload(selectedFiles, expiryDays: _chosenExpiryDays);
+      return upload(
+        selectedFiles,
+        expiryDays: _chosenExpiryDays,
+        from: _chosenFrom,
+        note: _chosenNote,
+        once: _chosenOnce,
+      );
     }
     _retrying = true;
     try {
@@ -1539,7 +1653,13 @@ class OdinNotifier with ChangeNotifier {
     item = _pendingById(id);
     if (item != null && _showIfFinished(item)) return;
     if (item?.job == null || _deletedIds.contains(id)) {
-      return upload(selectedFiles, expiryDays: _chosenExpiryDays);
+      return upload(
+        selectedFiles,
+        expiryDays: _chosenExpiryDays,
+        from: _chosenFrom,
+        note: _chosenNote,
+        once: _chosenOnce,
+      );
     }
     return _uploadInForeground(selectedFiles, resume: item);
   }
@@ -1559,6 +1679,7 @@ class OdinNotifier with ChangeNotifier {
       code: code,
       ownerSecret: item.ownerSecret ?? '',
       expiresAt: item.expiresAt,
+      once: item.once,
     );
     apiStatus = ApiStatus.success;
     return true;
@@ -1902,9 +2023,12 @@ class OdinNotifier with ChangeNotifier {
       final repo = await _getRepository();
       final result = await repo.getConfig();
       if (result case core.Success(:final value)) {
-        if (SharingPolicy.useServerFreeLimit(value.freeMaxBytes)) {
-          notifyListeners();
+        var changed = SharingPolicy.useServerFreeLimit(value.freeMaxBytes);
+        if (value.oneDownload != oneDownloadAvailable) {
+          oneDownloadAvailable = value.oneDownload;
+          changed = true;
         }
+        if (changed) notifyListeners();
         if (core.isVersionBelow(_appVersion(), value.minAppVersion)) {
           requireUpdate();
         }
@@ -2042,6 +2166,82 @@ class OdinNotifier with ChangeNotifier {
       }
     } else {
       notifyListeners();
+    }
+    unawaited(refreshActivity());
+  }
+
+  /// Checks whether finished links have been opened or downloaded. Failures
+  /// and nulls are silently ignored. Without [onlyId], runs at most once every
+  /// 15 s and concurrent calls share one run.
+  Future<void> refreshActivity([String? onlyId]) {
+    if (onlyId == null) {
+      if (_activityRefresh case final running?) return running;
+      final last = _lastActivityRefresh;
+      if (last != null && _now().difference(last) < activityRefreshInterval) {
+        return Future<void>.value();
+      }
+      _lastActivityRefresh = _now();
+      final run = _refreshActivityRun(null);
+      _activityRefresh = run;
+      unawaited(
+        run.whenComplete(() {
+          if (identical(_activityRefresh, run)) _activityRefresh = null;
+        }),
+      );
+      return run;
+    }
+    return _refreshActivityRun(onlyId);
+  }
+
+  Future<void> _refreshActivityRun(String? onlyId) async {
+    try {
+      if (_disposed) return;
+      await _ensurePendingLoaded();
+      final now = _now();
+      final targets = [
+        for (final u in _pendingItems)
+          if ((onlyId == null || u.id == onlyId) &&
+              u.isFinished &&
+              u.ownerSecret != null &&
+              u.ownerSecret!.isNotEmpty &&
+              u.expiresAt.isAfter(now) &&
+              u.activity != core.LinkActivity.downloaded &&
+              !_deletedIds.contains(u.id))
+            (id: u.id, ownerSecret: u.ownerSecret!),
+      ];
+      if (targets.isEmpty) return;
+      final repo = await _getRepository();
+      var changed = false;
+      var next = 0;
+      Future<void> worker() async {
+        while (!_disposed) {
+          final i = next++;
+          if (i >= targets.length) return;
+          final target = targets[i];
+          try {
+            final res = await repo.linkActivity(target.id, target.ownerSecret);
+            if (_disposed) return;
+            if (res case core.Success(:final value) when value != null) {
+              final idx = _pendingItems.indexWhere((u) => u.id == target.id);
+              if (idx >= 0 && _pendingItems[idx].activity != value) {
+                _pendingItems[idx] = _pendingItems[idx].withActivity(value);
+                changed = true;
+              }
+            }
+          } on Object {
+            // Failures change nothing and are never shown.
+          }
+        }
+      }
+
+      final count = targets.length < 4 ? targets.length : 4;
+      await Future.wait([for (var w = 0; w < count; w++) worker()]);
+      if (changed && !_disposed) {
+        notifyListeners();
+        await _enqueueSave();
+      }
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: activity refresh skipped: $e');
     }
   }
 

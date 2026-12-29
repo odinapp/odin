@@ -1,3 +1,4 @@
+import '../responses.dart';
 import '../share_code.dart';
 import 'upload_job.dart';
 
@@ -14,6 +15,8 @@ class PendingUpload {
     this.fileSummary,
     this.size,
     this.job,
+    this.once = false,
+    this.activity,
   });
 
   final String id;
@@ -27,6 +30,25 @@ class PendingUpload {
   final int? size;
   final UploadJob? job;
 
+  /// The link closes after one download.
+  final bool once;
+
+  /// Null until the server has said.
+  final LinkActivity? activity;
+
+  PendingUpload withActivity(LinkActivity activity) => PendingUpload(
+    id: id,
+    code: code,
+    ownerSecret: ownerSecret,
+    expiresAt: expiresAt,
+    createdAt: createdAt,
+    fileSummary: fileSummary,
+    size: size,
+    job: job,
+    once: once,
+    activity: activity,
+  );
+
   bool get isFinished => job == null;
 
   Map<String, dynamic> toJson() => {
@@ -38,6 +60,8 @@ class PendingUpload {
     'fileSummary': ?fileSummary,
     'size': ?size,
     'job': ?job?.toJson(),
+    if (once) 'once': true,
+    'activity': ?activity?.name,
   };
 
   factory PendingUpload.fromJson(Map<String, dynamic> j) {
@@ -52,6 +76,8 @@ class PendingUpload {
       fileSummary: j['fileSummary'] as String?,
       size: j['size'] as int?,
       job: job == null ? null : UploadJob.fromJson(job.cast<String, dynamic>()),
+      once: j['once'] == true,
+      activity: LinkActivity.values.asNameMap()[j['activity']],
     );
   }
 

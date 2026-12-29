@@ -104,7 +104,10 @@ Future<void> _capture() async {
   await _shot('Home', 'Choose what to send');
   await _tap('Cancel');
 
-  await _start(links: _links());
+  await _start(
+    links: _links(),
+    server: _Server(activities: _activities()),
+  );
   await _shot('Home', 'With links');
   await _tapFinder(find.byIcon(Icons.more_horiz_rounded).first);
   await _shot('Home', 'Link menu');
@@ -114,11 +117,24 @@ Future<void> _capture() async {
   await _tap('See all 4');
   await _shot('Home', 'All links');
   await _tapFinder(find.byTooltip('Share Goa beach.mov'));
-  await _shot('Home', 'One link');
+  await _shot('Home', 'One link, opened');
+  await _tapFinder(find.byTooltip('Close'));
+  await _tap('Downloaded, link closed');
+  await _shot('Home', 'One link, downloaded');
 
   // Send
   await _openUpload([contract]);
   await _shot('Send', 'Ready, one file');
+  final withExtras = await _openUpload(three);
+  await withExtras.checkMinVersion();
+  await _settle();
+  await _tap('Name and note');
+  await _shot('Send', 'Name and note sheet');
+  await _typeInField('Your name', 'Ada');
+  await _typeInField('Note', 'See you on Friday.');
+  await _tap('Done');
+  await _tap('One download');
+  await _shot('Send', 'Ready, name and one download');
   await _openUpload(three);
   await _shot('Send', 'Ready, several files');
   await _tap('7 days');
@@ -184,12 +200,25 @@ Future<void> _capture() async {
   );
   await _type(_link);
   await _shot('Receive', 'Link expired');
+  await _openReceive(
+    server: _Server(
+      lookUpFailure: const core.OdinFailure(core.OdinFailureReason.linkUsed),
+    ),
+  );
+  await _type(_link);
+  await _shot('Receive', 'Used-up link');
   await _openReceive(server: _Server(lookUpFailure: _lostConnection));
   await _type(_link);
   await _shot('Receive', 'No connection');
   await _openReceive();
   await _type(_link);
   await _shot('Receive', 'Ready, pasted link');
+
+  await _openReceive(
+    link: _link,
+    server: _Server(info: _Server._senderInfo),
+  );
+  await _shot('Receive', 'Ready, with name and note');
 
   await _openReceive(link: _link);
   await _shot('Receive', 'Ready, opened from a link');
@@ -344,6 +373,25 @@ Future<void> _type(String text) async {
   await _settle(1000);
 }
 
+Future<void> _typeInField(String label, String text) async {
+  final field = find.descendant(
+    of: find.byWidgetPredicate(
+      (w) => w is TextField && w.decoration?.labelText == label,
+    ),
+    matching: find.byType(EditableText),
+  );
+  _screen
+      .state<EditableTextState>(field)
+      .userUpdateTextEditingValue(
+        TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        ),
+        SelectionChangedCause.keyboard,
+      );
+  await _settle(200);
+}
+
 Future<void> _shot(String group, String name) async {
   _checkErrors('"$group, $name"');
   if (find.byType(ErrorWidget).evaluate().isNotEmpty) {
@@ -443,6 +491,12 @@ core.UploadJob _job({String? id, int parts = 0, int expiryDays = 1}) =>
       etags: {for (var i = 1; i <= parts; i++) i: 'etag'},
     );
 
+Map<String, core.LinkActivity> _activities() => const {
+  'A123456789ABCDEF': core.LinkActivity.opened,
+  'C123456789ABCDEF': core.LinkActivity.downloaded,
+  'D123456789ABCDEF': core.LinkActivity.notOpened,
+};
+
 List<core.PendingUpload> _links() {
   final now = DateTime.now();
   core.PendingUpload link(
@@ -451,6 +505,8 @@ List<core.PendingUpload> _links() {
     Duration left, {
     String words = _words,
     core.UploadJob? job,
+    bool once = false,
+    core.LinkActivity? activity,
   }) => core.PendingUpload(
     id: id,
     code: job == null ? core.ShareCode.restore(id, words) : null,
@@ -460,12 +516,15 @@ List<core.PendingUpload> _links() {
     fileSummary: name,
     size: job == null ? 412 * _mb : null,
     job: job,
+    once: once,
+    activity: activity,
   );
   return [
     link(
       'A123456789ABCDEF',
       'Goa beach.mov',
       const Duration(hours: 23, minutes: 30),
+      activity: core.LinkActivity.opened,
     ),
     link(
       'B123456789ABCDEF',
@@ -478,12 +537,15 @@ List<core.PendingUpload> _links() {
       'Signed contract.pdf',
       const Duration(hours: 5),
       words: 'bonus diner habit perch shun',
+      once: true,
+      activity: core.LinkActivity.downloaded,
     ),
     link(
       'D123456789ABCDEF',
       '12 files',
       const Duration(minutes: 42),
       words: 'carry ebay juicy pulp rogue',
+      activity: core.LinkActivity.notOpened,
     ),
   ];
 }
@@ -507,6 +569,8 @@ class _Server extends Fake implements core.OdinRepository {
     this.uploadFailure,
     this.lookUpFailure,
     this.downloadFailure,
+    this.activities = const {},
+    this.info,
   });
 
   final bool holdPrepare, holdUpload, holdLookUp, holdDownload;
@@ -514,6 +578,8 @@ class _Server extends Fake implements core.OdinRepository {
   /// The free limit the server reports. Null: the app's own.
   final int? freeMaxBytes;
   final core.OdinFailure? uploadFailure, lookUpFailure, downloadFailure;
+  final Map<String, core.LinkActivity> activities;
+  final core.FileInfo? info;
 
   static bool _isInitFailure(core.OdinFailureReason reason) => switch (reason) {
     core.OdinFailureReason.tooLarge ||
@@ -521,7 +587,8 @@ class _Server extends Fake implements core.OdinRepository {
     core.OdinFailureReason.updateRequired ||
     core.OdinFailureReason.billingUnavailable ||
     core.OdinFailureReason.invalidRequest ||
-    core.OdinFailureReason.tooManyFiles => true,
+    core.OdinFailureReason.tooManyFiles ||
+    core.OdinFailureReason.oneDownloadUnavailable => true,
     _ => false,
   };
 
@@ -603,6 +670,19 @@ class _Server extends Fake implements core.OdinRepository {
     expiresAt: DateTime.now().add(const Duration(hours: 5, minutes: 30)),
   );
 
+  static core.FileInfo get _senderInfo => core.FileInfo(
+    name: 'Goa trip.zip',
+    size: 414 * _mb,
+    zipped: true,
+    fileCount: 5,
+    files: _info.files,
+    ctSize: core.ctLen(414 * _mb),
+    expiresAt: DateTime.now().add(const Duration(hours: 5, minutes: 30)),
+    from: 'Ada',
+    note: 'Here are the photos from Goa. Have a great weekend!',
+    once: true,
+  );
+
   @override
   Future<core.Result<core.FileInfo, core.OdinFailure>> fetchInfo(
     core.ShareCode code, {
@@ -613,7 +693,7 @@ class _Server extends Fake implements core.OdinRepository {
       return const core.Failure(_cancelled);
     }
     if (lookUpFailure case final failure?) return core.Failure(failure);
-    return core.Success(_info);
+    return core.Success(info ?? _info);
   }
 
   @override
@@ -646,7 +726,16 @@ class _Server extends Fake implements core.OdinRepository {
   Future<core.Result<core.RemoteConfig, core.OdinFailure>> getConfig({
     Duration timeout = const Duration(seconds: 5),
     CancelToken? cancelToken,
-  }) async => core.Success(core.RemoteConfig(freeMaxBytes: freeMaxBytes));
+  }) async => core.Success(
+    core.RemoteConfig(freeMaxBytes: freeMaxBytes, oneDownload: true),
+  );
+
+  @override
+  Future<core.Result<core.LinkActivity?, core.OdinFailure>> linkActivity(
+    String id,
+    String ownerSecret, {
+    CancelToken? cancelToken,
+  }) async => core.Success(activities[id]);
 
   @override
   Future<core.Result<void, core.OdinFailure>> abortUpload(

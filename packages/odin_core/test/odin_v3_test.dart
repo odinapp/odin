@@ -12,6 +12,12 @@ const sizes = [0, 1, 1048576, 1048577, 8388613];
 const manifestJson =
     '{"name":"hello.txt","size":5,"zipped":false,"fileCount":1,'
     '"files":[{"path":"hello.txt","size":5}]}';
+
+/// The same with the optional name and note, in more than one script.
+const manifestWithSenderJson =
+    '{"name":"hello.txt","size":5,"zipped":false,"fileCount":1,'
+    '"files":[{"path":"hello.txt","size":5}],'
+    '"from":"Zoë 🦉","note":"नमस्ते, here you go.\\nSee you Friday!"}';
 const parseInputs = [
   'K7QM3XPA-7XK2-QF9M-PR4T-W8ZD-H3NV',
   'k7qm3xpa-7xk2-qf9m-pr4t-w8zd-h3nv',
@@ -141,6 +147,15 @@ Future<Map<String, Object?>> buildVectors() async {
     'manifest': {
       'json': manifestJson,
       'sealed': hex(await sealManifest(k, manifest)),
+    },
+    'manifestWithSender': {
+      'json': manifestWithSenderJson,
+      'sealed': hex(
+        await sealManifest(
+          k,
+          jsonDecode(manifestWithSenderJson) as Map<String, Object?>,
+        ),
+      ),
     },
     'payloads': payloads,
     'parse': parse,

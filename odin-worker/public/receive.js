@@ -245,8 +245,30 @@ export function expiresIn(iso, now = Date.now()) {
   return `Expires ${rtf.format(Math.round(ms / 86400000), 'day')}`;
 }
 
+/** Sender-typed name and note from a manifest, cleaned and capped. */
+export function senderDetails(manifest) {
+  const fromRaw = typeof manifest?.from === 'string' ? sanitizeDisplayText(manifest.from).trim() : '';
+  const from = fromRaw ? Array.from(fromRaw).slice(0, 100).join('').trim() || null : null;
+  const noteRaw =
+    typeof manifest?.note === 'string'
+      ? manifest.note
+          .split(/\r\n|\r|\n/)
+          .map((line) => sanitizeDisplayText(line))
+          .join('\n')
+          .trim()
+      : '';
+  const note = noteRaw ? Array.from(noteRaw).slice(0, 1000).join('').trim() || null : null;
+  return { from, note };
+}
+
 /** User-facing message for a failed API response, or null when it is fine. */
-export function httpError(status) {
+export function httpError(status, code) {
+  if (status === 404 && code === 'used') {
+    return 'This link was for one download, and it has been used. Ask the sender to send the files again.';
+  }
+  if (status === 429 && code === 'in_use') {
+    return 'Someone is already downloading these files. This link works for one download. If they stop, you can try again in about 2 minutes.';
+  }
   if (status === 404) {
     return "We couldn't find this file. It may have expired or been deleted, or the code has a typo. Ask the sender to send it again.";
   }
@@ -278,6 +300,21 @@ function store(value) {
     if (value) sessionStorage.setItem(STORE_KEY, JSON.stringify(value));
     else sessionStorage.removeItem(STORE_KEY);
   } catch {}
+}
+
+/** Tells a one-download link that this tab is still the same downloader, also after a reload. */
+function downloadToken(id, make = false) {
+  const key = `odin-once-${id}`;
+  let token = null;
+  try {
+    token = sessionStorage.getItem(key);
+  } catch {}
+  if (token || !make) return token;
+  token = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
+  try {
+    sessionStorage.setItem(key, token);
+  } catch {}
+  return token;
 }
 
 function restore() {
@@ -329,15 +366,29 @@ function setStatus(text, { error = false, link = null } = {}) {
   }
 }
 
-async function getJson(url) {
+async function errorCode(res) {
+  try {
+    const body = await res.json();
+    return typeof body?.error === 'string' ? body.error : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function getJson(url, token) {
   let res;
   try {
-    res = await fetch(url, { cache: 'no-store' });
+    res = await fetch(url, {
+      cache: 'no-store',
+      ...(token && { headers: { 'X-Odin-Download': token } }),
+    });
   } catch {
     throw userError("Couldn't reach Odin. Check your connection and try again.", { retry: true });
   }
-  const err = httpError(res.status);
-  if (err) throw userError(err, { retry: res.status !== 404, gone: res.status === 404 });
+  if (!res.ok) {
+    const err = httpError(res.status, await errorCode(res));
+    throw userError(err ?? httpError(500), { retry: res.status !== 404, gone: res.status === 404 });
+  }
   return res.json();
 }
 
@@ -400,7 +451,7 @@ async function open(code, raw) {
       setStatus('Unlocking…');
       code = { id: await wordsId(code.secret), secret: code.secret };
     }
-    const info = await getJson(`/api/v3/files/${code.id}`);
+    const info = await getJson(`/api/v3/files/${code.id}`, downloadToken(code.id));
     if (!info || typeof info !== 'object' || info.v !== 3) {
       throw userError('This file could not be opened. Ask the sender to send it again.');
     }
@@ -408,7 +459,8 @@ async function open(code, raw) {
     const manifest = await openManifest(keys, fromB64url(info.manifest));
     validateFileMeta(info, manifest);
     const path = savePath(manifest.size, await saveCaps(), info.ctSize);
-    share = { id: code.id, info, keys, manifest, path };
+    const token = info.once === true ? downloadToken(code.id, true) : null;
+    share = { id: code.id, info, keys, manifest, path, token };
     const where = code.secret.includes('-') ? '/d/' : `/d/${code.id}`;
     shareLink = `${location.origin}${where}#${code.secret}`;
     // Only now, with the file open, take the secret out of the address bar (history, bookmarks, screenshots).
@@ -436,10 +488,25 @@ async function open(code, raw) {
   }
 }
 
+function showSender(manifest) {
+  const { from, note } = senderDetails(manifest);
+  const shown = from !== null || note !== null;
+  $('sender').hidden = !shown;
+  $('sender-from').hidden = from === null;
+  $('sender-from').textContent = from === null ? '' : `From ${from}`;
+  $('sender-note').hidden = note === null;
+  $('sender-note').textContent = note ?? '';
+  if (from && note) $('sender-disclaimer').textContent = 'The sender typed this name and note.';
+  else if (from) $('sender-disclaimer').textContent = 'The sender typed this name.';
+  else if (note) $('sender-disclaimer').textContent = 'The sender typed this note.';
+  else $('sender-disclaimer').textContent = '';
+}
+
 function showCard() {
   const m = share.manifest;
   const count = Number.isInteger(m.fileCount) && m.fileCount > 0 ? m.fileCount : 1;
   $('name').textContent = safeName(m.name, m.zipped);
+  showSender(m);
   $('meta').textContent = [
     `${count} ${count === 1 ? 'file' : 'files'}`,
     formatBytes(m.size),
@@ -468,6 +535,7 @@ function showCard() {
     list.append(li);
   }
   $('expiry').textContent = expiresIn(share.info.expiresAt);
+  $('once-note').hidden = share.info.once !== true;
 
   // Say what this browser can do before the tap, not after.
   const blocked = share.path === 'too-big' || share.path === 'no-space';
@@ -542,7 +610,7 @@ function warnOnLeave(e) {
 }
 
 /** Decrypts into OPFS in save-worker.js and returns the finished file (disk-backed, not in memory). */
-async function saveToOpfs({ id, info, keys, manifest }, onProgress, signal) {
+async function saveToOpfs({ id, info, keys, manifest, token }, onProgress, signal) {
   const name = `${OPFS_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const w = new Worker('/save-worker.js', { type: 'module' });
   try {
@@ -551,14 +619,14 @@ async function saveToOpfs({ id, info, keys, manifest }, onProgress, signal) {
       w.onmessage = ({ data }) => {
         if (data.done !== undefined) onProgress(data.done);
         else if (data.saved) resolve();
-        else if (data.error === 'http') reject(userError(httpError(data.status) ?? httpError(500)));
+        else if (data.error === 'http') reject(userError(httpError(data.status, data.code) ?? httpError(500)));
         else reject(Object.assign(new Error(data.error), { name: data.name }));
       };
       w.onerror = (e) => {
         e.preventDefault();
         reject(userError("This browser couldn't start the download. Reload the page and try again."));
       };
-      w.postMessage({ id, key: keys.payload, ctSize: info.ctSize, plainSize: manifest.size, file: name });
+      w.postMessage({ id, key: keys.payload, ctSize: info.ctSize, plainSize: manifest.size, file: name, token });
     });
     w.terminate();
     activeOpfs = name;
@@ -606,7 +674,7 @@ function rangeMatches(res, r, ctSize) {
   return cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
 }
 
-async function fetchRanges(id, ranges, ctSize, signal) {
+async function fetchRanges(id, ranges, ctSize, signal, token) {
   const localCtrl = new AbortController();
   const onAbort = () => localCtrl.abort(signal.reason);
   if (signal?.aborted) localCtrl.abort(signal.reason);
@@ -617,7 +685,10 @@ async function fetchRanges(id, ranges, ctSize, signal) {
     ranges.map((r) =>
       fetch(`/api/v3/files/${id}/payload`, {
         cache: 'no-store',
-        headers: { Range: `bytes=${r.byteStart}-${r.byteEnd}` },
+        headers: {
+          Range: `bytes=${r.byteStart}-${r.byteEnd}`,
+          ...(token && { 'X-Odin-Download': token }),
+        },
         signal: localCtrl.signal,
       }),
     ),
@@ -635,10 +706,11 @@ async function fetchRanges(id, ranges, ctSize, signal) {
   }
   const failed = responses.find((res) => httpError(res.status) || !res.body);
   if (failed) {
+    const code = await errorCode(failed); // Before the abort, which ends every body.
     localCtrl.abort();
     cleanup();
     await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
-    throw userError(httpError(failed.status) ?? httpError(500));
+    throw userError(httpError(failed.status, code) ?? httpError(500));
   }
   if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], ctSize))) {
     if (responses[0].status === 200 && responses[0].body) {
@@ -653,11 +725,15 @@ async function fetchRanges(id, ranges, ctSize, signal) {
   return { responses, localCtrl, cleanup };
 }
 
-async function pipeSingleDecrypted({ id, info, keys, manifest }, onProgress, signal, sink, initialRes = null) {
+async function pipeSingleDecrypted({ id, info, keys, manifest, token }, onProgress, signal, sink, initialRes = null) {
   let res = initialRes;
   if (!res) {
     try {
-      res = await fetch(`/api/v3/files/${id}/payload`, { cache: 'no-store', signal });
+      res = await fetch(`/api/v3/files/${id}/payload`, {
+        cache: 'no-store',
+        signal,
+        ...(token && { headers: { 'X-Odin-Download': token } }),
+      });
     } catch (e) {
       if (e.name === 'AbortError') throw e;
       throw userError('The connection dropped. Keep this page open and tap Download to try again.');
@@ -665,8 +741,9 @@ async function pipeSingleDecrypted({ id, info, keys, manifest }, onProgress, sig
   }
   const err = httpError(res.status);
   if (err || !res.body) {
+    const code = err ? await errorCode(res) : undefined;
     await res.body?.cancel().catch(() => {});
-    throw userError(err ?? httpError(500));
+    throw userError(err ? httpError(res.status, code) : httpError(500));
   }
   const progress = makeProgress(onProgress, manifest.size);
   try {
@@ -692,7 +769,7 @@ async function pipeSingleDecrypted({ id, info, keys, manifest }, onProgress, sig
 export async function saveToBlob(s, onProgress, signal) {
   if (s.info.ctSize >= PARALLEL_MIN_BYTES) {
     const ranges = planRanges(s.info.ctSize, s.manifest.size, PARALLEL_STREAMS);
-    const fetched = await fetchRanges(s.id, ranges, s.info.ctSize, signal);
+    const fetched = await fetchRanges(s.id, ranges, s.info.ctSize, signal, s.token);
     if ('fallback' in fetched) {
       const parts = [];
       try {
@@ -753,7 +830,7 @@ export async function pipeDecrypted(s, onProgress, signal, sink) {
     return pipeSingleDecrypted(s, onProgress, signal, sink);
   }
   const ranges = planRanges(s.info.ctSize, s.manifest.size, PARALLEL_STREAMS);
-  const fetched = await fetchRanges(s.id, ranges, s.info.ctSize, signal);
+  const fetched = await fetchRanges(s.id, ranges, s.info.ctSize, signal, s.token);
   if ('fallback' in fetched) {
     try {
       return await pipeSingleDecrypted(s, onProgress, signal, sink, fetched.fallback);
@@ -912,6 +989,17 @@ function offerFile(file, name) {
   });
 }
 
+function markReceived(s, wentToPicker) {
+  if (s.info.once && !wentToPicker) return;
+  try {
+    fetch(`/api/v3/files/${s.id}/received`, {
+      method: 'POST',
+      keepalive: true,
+      ...(s.token && { headers: { 'X-Odin-Download': s.token } }),
+    }).catch(() => {});
+  } catch {}
+}
+
 async function download() {
   if (!share || $('download').disabled) return;
   const { info, manifest } = share;
@@ -972,6 +1060,8 @@ async function download() {
         const file = path === 'opfs' ? await saveToOpfs(share, onProgress, signal) : await saveToBlob(share, onProgress, signal);
         offerFile(file, name);
       }
+      markReceived(share, Boolean(writable));
+      $('download').hidden = Boolean(share.info.once && writable); // The link has closed.
       $('download').textContent = 'Download again';
       $('invite').hidden = false;
       $('get-app').hidden = true; // The invite has the same link.

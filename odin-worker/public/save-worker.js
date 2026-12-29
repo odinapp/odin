@@ -8,8 +8,8 @@
 // handle's methods, so every call is awaited. Private windows may refuse OPFS; the probe below reports
 // that and the page falls back.
 //
-// Messages in:  {probe: true} | {id, key, ctSize, plainSize, file}
-// Messages out: {ready: bool} | {done: bytes} | {saved: true} | {error, name, status?}
+// Messages in:  {probe: true} | {id, key, ctSize, plainSize, file, token?}
+// Messages out: {ready: bool} | {done: bytes} | {saved: true} | {error, name, status?, code?}
 import { decryptStream, PARALLEL_MIN_BYTES, PARALLEL_STREAMS, planRanges } from './odin-v3.js';
 
 const PROGRESS_MS = 60;
@@ -22,6 +22,15 @@ function rangeMatches(res, r, ctSize) {
   if (res.status !== 206) return false;
   const cr = res.headers?.get?.('Content-Range');
   return cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
+}
+
+async function readError(res) {
+  try {
+    const body = await res.json();
+    return typeof body?.error === 'string' ? body.error : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 onmessage = async ({ data }) => {
@@ -55,18 +64,24 @@ onmessage = async ({ data }) => {
       }
     };
 
+    const tokenHeaders = data.token ? { 'X-Odin-Download': data.token } : null;
+
     const runSingle = async (initialRes) => {
       let res = initialRes;
       if (!res) {
         try {
-          res = await fetch(`/api/v3/files/${data.id}/payload`, { cache: 'no-store' });
+          res = await fetch(`/api/v3/files/${data.id}/payload`, {
+            cache: 'no-store',
+            ...(tokenHeaders && { headers: tokenHeaders }),
+          });
         } catch {
           throw Object.assign(new Error('network'), { name: 'NetworkError' });
         }
       }
       if (!res.ok || !res.body) {
+        const code = await readError(res);
         await res.body?.cancel().catch(() => {});
-        postMessage({ error: 'http', status: res.status });
+        postMessage({ error: 'http', status: res.status, ...(code && { code }) });
         return false;
       }
       let at = 0;
@@ -93,7 +108,7 @@ onmessage = async ({ data }) => {
         ranges.map((r) =>
           fetch(`/api/v3/files/${data.id}/payload`, {
             cache: 'no-store',
-            headers: { Range: `bytes=${r.byteStart}-${r.byteEnd}` },
+            headers: { Range: `bytes=${r.byteStart}-${r.byteEnd}`, ...tokenHeaders },
             signal: ac.signal,
           }),
         ),
@@ -109,9 +124,10 @@ onmessage = async ({ data }) => {
       }
       const failed = responses.find((res) => !res.ok || !res.body);
       if (failed) {
+        const code = await readError(failed); // Before the abort, which ends every body.
         ac.abort();
         await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
-        postMessage({ error: 'http', status: failed.status });
+        postMessage({ error: 'http', status: failed.status, ...(code && { code }) });
         return false;
       }
       if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], data.ctSize))) {

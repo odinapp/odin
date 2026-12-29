@@ -6,20 +6,23 @@ Cloudflare Workers backend for Odin. It stores and serves ciphertext only. Clien
 |-------|---------|
 | R2 (`R2_BUCKET`) | Ciphertext, uploaded in 8 MiB parts with the multipart API |
 | KV (`KV_METADATA`) | One record per file: status, salt, sealed manifest, size, owner secret hash |
-| Rate limits (`RL_INIT`, `RL_READ`, `RL_PART`) | Per IP (IPv6 per /64): 5 inits, 60 reads, and 1200 part PUTs/completes per minute (see `wrangler.toml.example`). `RL_PART` is optional and skipped when the binding is absent |
+| Rate limits (`RL_INIT`, `RL_READ`, `RL_PART`) | Per IP (IPv6 per /64): 5 inits, 300 reads, 1200 part PUTs/completes and, counted apart, 1200 download requests per minute (see `wrangler.toml.example`). `RL_PART` is optional: without it uploads skip it and downloads count against `RL_READ` |
+| Durable Object (`SHARE_STATE`) | Per upload: opened and downloaded (yes or no), and the claim on a one-download link. Optional: without it both features are off |
 
 ## API
 
 | Method | Path | Auth | Body / response |
 |--------|------|------|-----------------|
-| `POST` | `/api/v3/uploads` | `RL_INIT` + tier | `{ctSize, expiryDays, salt, manifest}` → `{id, ownerSecret, uploadToken, partSize, partCount}`. 426 `{error: "update_required", minAppVersion}` when `X-App-Version` is below `MIN_APP_VERSION`. Optional `X-Odin-Customer` for paid tiers; 503 `{error: "billing_unavailable"}` when the plan can't be checked |
+| `POST` | `/api/v3/uploads` | `RL_INIT` + tier | `{ctSize, expiryDays, salt, manifest, once?}` → `{id, ownerSecret, uploadToken, partSize, partCount}`. 426 `{error: "update_required", minAppVersion}` when `X-App-Version` is below `MIN_APP_VERSION`. Optional `X-Odin-Customer` for paid tiers; 503 `{error: "billing_unavailable"}` when the plan can't be checked |
 | `POST` | `/api/v3/reports` | `RL_INIT` | `{id, reason, details?, contact?, link?}` (at most 8 KB) → 202 `{ok: true}`. 400 bad input, 404 unknown or expired file |
 | `PUT` | `/api/v3/uploads/:id/parts/:n` | `Bearer <uploadToken>`, then optional `RL_PART` | Raw part bytes with an exact `Content-Length` → `{n, etag}` |
 | `POST` | `/api/v3/uploads/:id/complete` | `Bearer <uploadToken>`, then optional `RL_PART` | `{parts: [{n, etag}]}` → `{id, expiresAt}` |
 | `DELETE` | `/api/v3/uploads/:id` | `RL_READ` + `Bearer <ownerSecret>` | Aborts an upload or deletes a file → 204 |
-| `GET` | `/api/v3/files/:id` | `RL_READ` | `{v: 3, salt, manifest, ctSize, expiresAt}` |
-| `GET` | `/api/v3/files/:id/payload` | `RL_READ` | Ciphertext. One `Range` → 206 with `Content-Range`. `Cache-Control: no-store` |
-| `GET` | `/api/v3/config` | none | `{tiers, chunkSize, partSize, minAppVersion}` (`minAppVersion` is `null` when unset) |
+| `GET` | `/api/v3/uploads/:id` | `RL_PART` + `Bearer <ownerSecret>` | `{opened, downloaded}` for the sender; `{}` without `SHARE_STATE` |
+| `GET` | `/api/v3/files/:id` | `RL_READ` | `{v: 3, salt, manifest, ctSize, expiresAt, once?}` |
+| `GET` | `/api/v3/files/:id/payload` | `RL_PART` | Ciphertext. One `Range` → 206 with `Content-Range`. `Cache-Control: no-store`. One-download links: 404 `used`, 429 `in_use` (send `X-Odin-Download`) |
+| `POST` | `/api/v3/files/:id/received` | `RL_PART` | The client saved every byte → 204 |
+| `GET` | `/api/v3/config` | none | `{tiers, chunkSize, partSize, singleUploadMaxBytes, minAppVersion, oneDownload}` (`minAppVersion` is `null` when unset) |
 | `GET` | `/d/:id` | none | The receive page (`public/receive.html`). 404 unless `:id` is 8 letters or digits |
 | `GET`, `HEAD` | `/privacy` | none | The privacy policy (`public/privacy.html`), with the same headers as the receive page |
 | `GET` | the files in `STATIC_FILES` (`src/handlers/web.ts`) | none | Scripts, styles, fonts and images. Nothing else in `public/` is served. `scene.js` is built from `scene/` with `npm run build:scene` |

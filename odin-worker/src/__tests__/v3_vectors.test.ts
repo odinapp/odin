@@ -10,6 +10,7 @@ import {
   parseShareCode,
   deriveKeys,
   openManifest,
+  sealManifest,
   decryptStream,
 } from '../../public/odin-v3.js';
 
@@ -130,6 +131,12 @@ describe('keys and manifest', () => {
     expect(await bits('odin/v3/manifest')).toBe(vectors.manifestKey);
     expect(await bits('odin/v3/payload')).toBe(vectors.payloadKey);
     expect(keys.payload.extractable).toBe(false);
+  });
+
+  it('opens and seals a manifest with the name and note exactly as Dart does', async () => {
+    const { json, sealed } = vectors.manifestWithSender;
+    expect(await openManifest(keys, unhex(sealed))).toEqual(JSON.parse(json));
+    expect(await sealManifest(keys, JSON.parse(json))).toEqual(unhex(sealed));
   });
 
   it('opens the sealed manifest', async () => {

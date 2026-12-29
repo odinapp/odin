@@ -70,6 +70,23 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 #send-title:focus-visible { outline: none; } /* Focused by script, to be read out. */
 #send-status { margin: 12px 0 0; }
 #send-status:empty { margin: 0; }
+.send-details { margin-top: 12px; border-top: 1px solid var(--border); }
+.send-details summary { min-height: 44px; padding-block: 10px; line-height: 24px; cursor: pointer; font-weight: 700; color: var(--muted); }
+.send-details label { margin: 12px 0 6px; font-size: 0.9rem; }
+#send .send-details input[type='text'] { margin-top: 0; }
+.send-details textarea {
+  width: 100%;
+  padding: 12px 16px;
+  border: 1.5px solid #ffffff73;
+  border-radius: 18px;
+  background: #0b090f;
+  color: var(--text);
+  font: 500 1.0625rem/1.4 var(--body);
+  resize: vertical;
+}
+#send .check { display: flex; gap: 8px; align-items: center; min-height: 44px; margin: 8px 0 0; font-weight: 400; }
+#send .check input { flex: none; width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0; }
+#send-seen { margin-top: 10px; font-weight: 700; }
 .files { max-height: 232px; margin: 12px 0 0; padding: 0; overflow-y: auto; list-style: none; font-size: 0.95rem; }
 .files li { display: flex; gap: 12px; align-items: center; min-height: 44px; border-top: 1px solid var(--border); }
 .files li:first-child { border-top: 0; }

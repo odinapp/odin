@@ -98,6 +98,22 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
         ],
       );
     }
+    if (failure?.reason == core.OdinFailureReason.linkUsed) {
+      return OopsPage(
+        art: const _GoneArt(),
+        title: 'This link is used up',
+        body: lookupFailureMessage(failure, isLink: link),
+        onBack: () => _back(n),
+        actions: [
+          BigButton('Use a different link', onPressed: _startOver),
+          BigButton(
+            'Back to home',
+            kind: ButtonKind.soft,
+            onPressed: () => _back(n),
+          ),
+        ],
+      );
+    }
     if (link && failure?.reason == core.OdinFailureReason.notFound) {
       return OopsPage(
         art: const _GoneArt(),
@@ -351,12 +367,32 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
         ),
         const SizedBox(height: 20),
         const Spacer(),
-        const Enter(order: 1, child: BigTitle('You’ve got files', live: true)),
+        Enter(
+          order: 1,
+          child: info.from != null
+              ? _SenderTitle(info.from!)
+              : const BigTitle('You’ve got files', live: true),
+        ),
         const SizedBox(height: 7),
         Enter(
           order: 2,
           child: Body('$what, ${expiryText(info.expiresAt)}', strong: what),
         ),
+        if (info.note case final note?) ...[
+          const SizedBox(height: 12),
+          Panel(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: _SenderNote(
+              note,
+              style: Look.text(14.5, color: Colors.white),
+              actionColor: Look.dim,
+            ),
+          ),
+        ],
+        if (senderAttribution(info) case final note?) ...[
+          const SizedBox(height: 6),
+          Body(note, size: 12.5),
+        ],
         const SizedBox(height: 14),
         if (names.isNotEmpty) ...[
           Panel(
@@ -369,6 +405,10 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
             ),
           ),
           const SizedBox(height: 14),
+        ],
+        if (info.once) ...[
+          const Body('This link works for one download.', size: 13.5),
+          const SizedBox(height: 10),
         ],
         BigButton(
           'Download',
@@ -416,6 +456,26 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
 
   Widget _stopped(OdinNotifier n, core.FileInfo info) {
     final failure = n.downloadFailure!;
+    if (failure.reason == core.OdinFailureReason.linkUsed) {
+      return OopsPage(
+        art: const _GoneArt(),
+        title: 'This link is used up',
+        body: downloadFailureMessage(failure, neededBytes: info.size),
+        onBack: () => _back(n),
+        trailing: PillButton(
+          'Report',
+          onPressed: () => showReportSheet(context),
+        ),
+        actions: [
+          BigButton('Use a different link', onPressed: _startOver),
+          BigButton(
+            'Back to home',
+            kind: ButtonKind.soft,
+            onPressed: () => _back(n),
+          ),
+        ],
+      );
+    }
     final percent = n.progressPercentage;
     final label = downloadButtonLabel(failure);
     final resumable = label.startsWith('Resume');
@@ -426,7 +486,9 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
         progress: resumable && percent > 0 ? n.progress : null,
         off: true,
       ),
-      title: !resumable
+      title: failure.reason == core.OdinFailureReason.linkInUse
+          ? 'Someone is downloading'
+          : !resumable
           ? 'That didn’t work'
           : percent > 0
           ? 'Paused at $percent%'

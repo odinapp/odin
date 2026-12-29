@@ -218,6 +218,13 @@ class _CountingRepo implements core.OdinRepository {
   }
 
   @override
+  Future<core.Result<core.LinkActivity?, core.OdinFailure>> linkActivity(
+    String id,
+    String ownerSecret, {
+    CancelToken? cancelToken,
+  }) async => const core.Success(null);
+
+  @override
   void close() => onClose?.call();
 }
 

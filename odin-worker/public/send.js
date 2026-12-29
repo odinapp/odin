@@ -195,12 +195,12 @@ function sendFailure(res) {
  * Encrypts `source` and uploads it as a new share. Returns {id, words, ownerSecret, expiresAt}.
  * A cancelled or failed upload is deleted from the server. `request` and `sleep` are replaced in tests.
  * @param {{
- *   source: Blob, manifest: Record<string, any>, signal?: AbortSignal, onProgress?: (done: number, total: number) => void,
+ *   source: Blob, manifest: Record<string, any>, once?: boolean, signal?: AbortSignal, onProgress?: (done: number, total: number) => void,
  *   request?: (r: any) => Promise<any>, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>,
  * }} options
  * @returns {Promise<{ id: string, words: string, ownerSecret: string, expiresAt: string }>}
  */
-export async function uploadShare({ source, manifest, signal, onProgress, request = xhrRequest, sleep = wait }) {
+export async function uploadShare({ source, manifest, once = false, signal, onProgress, request = xhrRequest, sleep = wait }) {
   const stop = new AbortController(); // The user cancelling, or one part failing for good, stops every request.
   const cancel = () => stop.abort(signal.reason);
   signal?.throwIfAborted();
@@ -238,6 +238,7 @@ export async function uploadShare({ source, manifest, signal, onProgress, reques
       expiryDays: 1,
       salt: b64url(salt),
       manifest: b64url(await sealManifest(keys, manifest)),
+      ...(once && { once: true }),
     };
     signal?.throwIfAborted();
     try {
@@ -346,6 +347,55 @@ let freeMax = Infinity;
 let ctrl = null; // Set while sending.
 let sent = null;
 let wakeLock = null;
+let statusTimer = null;
+let statusDone = false;
+const STATUS_POLL_MS = 20_000;
+
+function stopStatusPoll() {
+  if (statusTimer !== null) clearInterval(statusTimer);
+  statusTimer = null;
+}
+
+function statusText(data, once) {
+  if (typeof data?.opened !== 'boolean') return null;
+  if (data.downloaded === true) return once ? 'Downloaded. The link has stopped working.' : 'Downloaded';
+  return data.opened ? 'Opened, not downloaded yet' : 'Not opened yet';
+}
+
+async function pollStatus() {
+  const share = sent;
+  if (!share?.id || !share?.ownerSecret || statusDone) return stopStatusPoll();
+  if (document.visibilityState !== 'visible') return;
+  try {
+    const res = await fetch(`/api/v3/uploads/${share.id}`, {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${share.ownerSecret}` },
+    });
+    if (sent !== share || !res.ok) return;
+    const data = await res.json();
+    if (sent !== share) return;
+    const text = statusText(data, share.once === true);
+    if (text === null) return;
+    $('send-seen').textContent = text;
+    $('send-seen').hidden = false;
+    if (data.downloaded === true) {
+      statusDone = true;
+      stopStatusPoll();
+    }
+  } catch {}
+}
+
+function startStatusPoll() {
+  stopStatusPoll();
+  statusDone = false;
+  $('send-seen').textContent = '';
+  $('send-seen').hidden = true;
+  if (!sent?.id || !sent?.ownerSecret) return;
+  pollStatus();
+  statusTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') pollStatus();
+  }, STATUS_POLL_MS);
+}
 
 /** Only the MIME types of up to 8 files, never their names, for the decorative 3D box. */
 export function fileKinds(list) {
@@ -360,6 +410,7 @@ const tell = (type, detail) => {
 };
 
 function show(state) {
+  if (state !== 'done') stopStatusPoll();
   for (const s of ['pick', 'ready', 'sending', 'done']) $(`send-${s}`).hidden = s !== state;
   $('send-title').textContent = { pick: 'Send files', ready: 'Ready to send', sending: 'Sending', done: 'Ready to share' }[state];
 }
@@ -435,6 +486,8 @@ function addFiles(list) {
 function reset() {
   sent = null;
   files = [];
+  $('send-note').value = '';
+  $('send-once').checked = false;
   store(null);
   say('');
   show('pick');
@@ -451,8 +504,9 @@ function showDone() {
   );
   $('send-link').value = `${location.origin}/d/#${sent.words}`;
   const until = new Intl.DateTimeFormat('en', { weekday: 'long', hour: 'numeric', minute: '2-digit' });
-  $('send-expiry').textContent = `They work until ${until.format(new Date(sent.expiresAt))}.`;
+  $('send-expiry').textContent = `They work ${sent.once ? 'for one download, ' : ''}until ${until.format(new Date(sent.expiresAt))}.`;
   show('done');
+  startStatusPoll();
 }
 
 /** Must run inside the tap, or browsers refuse the clipboard. */
@@ -502,9 +556,15 @@ async function send() {
   const timer = setInterval(draw, 1000); // Shows "Waiting for the network" when nothing moves.
   try {
     const { source, manifest } = await prepare(files, signal);
+    const from = $('send-from').value.trim();
+    const note = $('send-note').value.trim();
+    if (from) manifest.from = from;
+    if (note) manifest.note = note;
+    const once = !$('send-once-row').hidden && $('send-once').checked;
     const share = await uploadShare({
       source,
       manifest,
+      once,
       signal,
       onProgress(bytes, all) {
         // A resent part counts back; the bar never does.
@@ -516,9 +576,9 @@ async function send() {
         draw();
       },
     });
-    sent = share;
+    sent = once ? { ...share, once: true } : share;
     files = [];
-    store(share);
+    store(sent);
     showDone();
     tell('odin-sent');
   } catch (e) {
@@ -555,6 +615,11 @@ export function setFreeMax(bytes) {
   freeMax = bytes;
   $('send-max').textContent = formatBytes(Math.min(BROWSER_MAX, freeMax)).replace('.0 ', ' ');
   if (!ctrl && !sent && files.length) renderFiles();
+}
+
+export function setOneDownload(enabled) {
+  $('send-once-row').hidden = enabled !== true;
+  if (enabled !== true) $('send-once').checked = false;
 }
 
 export function startSender() {
@@ -605,7 +670,10 @@ export function startSender() {
   addEventListener('beforeunload', (ev) => {
     if (ctrl) ev.preventDefault();
   });
-  document.addEventListener('visibilitychange', keepAwake);
+  document.addEventListener('visibilitychange', () => {
+    keepAwake();
+    if (sent && !statusDone && document.visibilityState === 'visible') pollStatus();
+  });
   // A page kept open, or brought back by the back button, must not show a share that has ended.
   addEventListener('pageshow', () => {
     if (sent && !(Date.parse(sent.expiresAt) > Date.now())) reset();

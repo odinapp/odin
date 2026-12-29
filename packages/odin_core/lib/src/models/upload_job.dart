@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../virtual_zip.dart';
+import 'file_info.dart';
 
 /// Everything needed to start or resume one upload. The caller persists
 /// [toJson] after every `onJobUpdate`, so a killed app can resume it.
@@ -25,6 +26,7 @@ final class UploadJob {
     this.uploadToken,
     this.completedExpiresAt,
     this.virtualZip,
+    this.once = false,
     Map<int, String>? etags,
   }) : etags = etags ?? <int, String>{};
 
@@ -53,7 +55,10 @@ final class UploadJob {
   final int partCount;
 
   /// The plaintext manifest, sealed at init. Kept so init can run on resume.
-  final Map<String, Object?> manifest;
+  Map<String, Object?> manifest;
+
+  /// The link closes after one download.
+  bool once;
   final String? fileSummary;
 
   /// When the job was prepared or initialized on the server. Null on jobs
@@ -93,6 +98,7 @@ final class UploadJob {
     'uploadToken': ?uploadToken,
     'completedExpiresAt': ?completedExpiresAt?.millisecondsSinceEpoch,
     'virtualZip': ?virtualZip?.toJson(),
+    if (once) 'once': true,
     'etags': {for (final e in etags.entries) '${e.key}': e.value},
   };
 
@@ -125,11 +131,23 @@ final class UploadJob {
       ),
       _ => null,
     },
+    once: j['once'] == true,
     etags: {
       for (final e in (j['etags'] as Map? ?? const {}).entries)
         int.parse(e.key as String): e.value as String,
     },
   );
+
+  /// What the sender adds before the upload starts. [from] and [note] go into
+  /// the sealed manifest, so only the receiver can read them.
+  void addDetails({String? from, String? note, bool once = false}) {
+    manifest = {
+      ...manifest,
+      'from': ?senderText(from, maxSenderName),
+      'note': ?senderText(note, maxSenderNote, lines: true),
+    };
+    this.once = once;
+  }
 
   @override
   String toString() => 'UploadJob($id)';

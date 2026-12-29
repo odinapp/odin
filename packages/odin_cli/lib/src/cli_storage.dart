@@ -78,6 +78,16 @@ Future<List<PendingUpload>> recordPendingUpload(
   return list;
 }
 
+/// The key behind this machine's one-download tokens, made on first use. Null
+/// when it can't be saved: a restarted download then has to wait 2 minutes.
+List<int>? loadDeviceKey() {
+  try {
+    return CliOdinStorage()._deviceKey();
+  } on Object {
+    return null;
+  }
+}
+
 /// JSON file under `~/.odin/pending_uploads.json` (or `%USERPROFILE%\.odin\` on Windows).
 final class CliOdinStorage implements OdinStorage {
   CliOdinStorage({Directory? homeDir, Map<String, String>? environment})
@@ -122,6 +132,19 @@ final class CliOdinStorage implements OdinStorage {
     if (!Platform.isWindows && (dir.statSync().mode & 0x1ff) != 0x1c0) {
       _chmod(dir.path, 0x1c0);
     }
+  }
+
+  List<int> _deviceKey() {
+    final file = File(p.join(_pendingFile().parent.path, 'download_key'));
+    if (file.existsSync()) {
+      final saved = file.readAsBytesSync();
+      if (saved.length == 32) return saved;
+    }
+    final random = Random.secure();
+    final key = [for (var i = 0; i < 32; i++) random.nextInt(256)];
+    file.writeAsBytesSync(key, flush: true);
+    _chmod(file.path, 0x180);
+    return key;
   }
 
   File _pendingFile() {

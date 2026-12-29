@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:odin/constants/colors.dart';
+import 'package:odin/pages/links/link_seen.dart';
 import 'package:odin/pages/upload/view.dart'
     show ShareDetails, uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
@@ -167,6 +168,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
               ? 'Sending… $percent%'
               : 'Paused at $percent%';
           final canOpen = u.isFinished && u.code != null && !deleting;
+          final closed = u.isFinished && isLinkClosed(u);
           return Semantics(
             container: true,
             label: '$title. $status',
@@ -257,7 +259,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                           size: bodySize,
                           onPressed: () => unawaited(pending.pauseUpload(u)),
                         ),
-                      if (canOpen)
+                      if (canOpen && !closed)
                         _RowButton(
                           color: color,
                           label: 'Share',
@@ -290,7 +292,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                             }
                           },
                           itemBuilder: (_) => [
-                            if (u.isFinished && u.code != null)
+                            if (u.isFinished && u.code != null && !closed)
                               const PopupMenuItem(
                                 value: 'copy',
                                 child: Text('Copy link'),
@@ -361,15 +363,8 @@ double uploadedShare(core.PendingUpload u) {
   return job.etags.length / job.partCount;
 }
 
-/// "Link works 23 h more" for a finished upload.
-String pendingLinkLeftLabel(core.PendingUpload u) {
-  final d = u.expiresAt.difference(DateTime.now());
-  if (d.isNegative) return 'Link expired';
-  if (d.inDays > 0) return 'Link works ${d.inDays} d more';
-  if (d.inHours > 0) return 'Link works ${d.inHours} h more';
-  if (d.inMinutes > 0) return 'Link works ${d.inMinutes} min more';
-  return 'Link ends soon';
-}
+/// "Opened · 23 h left" (or "Downloaded, link closed") for a finished upload.
+String pendingLinkLeftLabel(core.PendingUpload u) => linkStatusLabel(u);
 
 class _RowButton extends StatelessWidget {
   const _RowButton({
@@ -457,6 +452,7 @@ Future<void> showUploadDetailsSheet(
               code: code,
               ownerSecret: u.ownerSecret ?? '',
               expiresAt: u.expiresAt,
+              once: u.once,
             ),
             linkBase: linkBase,
           ),

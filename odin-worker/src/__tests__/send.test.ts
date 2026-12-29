@@ -346,6 +346,25 @@ describe('uploadShare', { timeout: 60000 }, () => {
     await expect(uploadShare({ ...(await prepare([file('a', 'hi')])), request, sleep })).rejects.toMatchObject({ status: 0 });
     expect(calls).toBe(6);
   });
+
+  it('sends once in the init body only when asked for, and seals from and note into the manifest', async () => {
+    const initBodies: any[] = [];
+    const { request } = client((r, go) => {
+      if (r.url === '/api/v3/uploads') initBodies.push(JSON.parse(r.body as string));
+      return go();
+    });
+    const normal = await prepare([file('normal.txt', 'hi')]);
+    await uploadShare({ ...normal, request, sleep });
+    expect('once' in initBodies[0]).toBe(false);
+
+    const withNote = await prepare([file('note.txt', 'hi')]);
+    const manifest = { ...withNote.manifest, from: 'Sam', note: 'Here are the photos' };
+    const share = await uploadShare({ source: withNote.source, manifest, once: true, request, sleep });
+    expect(initBodies[1].once).toBe(true);
+    const got = await receive(share.id, share.words);
+    expect(got.manifest.from).toBe('Sam');
+    expect(got.manifest.note).toBe('Here are the photos');
+  });
 });
 
 describe('sendError', () => {

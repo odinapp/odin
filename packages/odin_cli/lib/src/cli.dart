@@ -105,6 +105,7 @@ Future<int> runCli(
     config: OdinClientConfig(
       environment: env,
       appVersion: 'odin-cli/$cliVersion',
+      deviceKey: loadDeviceKey(),
     ),
   );
   try {
@@ -195,6 +196,13 @@ ArgParser _buildParser() {
       'expiry-days',
       help: 'Days until the file expires (your tier decides which are allowed)',
       defaultsTo: '1',
+    )
+    ..addOption('from', help: 'Your name, for the receiver (encrypted)')
+    ..addOption('note', help: 'A short note for the receiver (encrypted)')
+    ..addFlag(
+      'once',
+      negatable: false,
+      help: 'Stop the link after one download',
     );
   parser.addCommand('download')
     ..addFlag('help', abbr: 'h', negatable: false, help: 'Show usage')
@@ -232,7 +240,8 @@ ${parser.usage}
 String _commandUsage(ArgParser parser, String name) {
   final sub = parser.commands[name]!;
   final line = name == 'upload'
-      ? 'odin upload <paths...> [--expiry-days N] [--json]'
+      ? 'odin upload <paths...> [--expiry-days N] [--from name] '
+            '[--note text] [--once] [--json]'
       : 'odin download <link-or-words> [-o dir] [--json]';
   return 'Usage:\n  $line\n\nOptions:\n${sub.usage}\n';
 }
@@ -436,7 +445,12 @@ Future<int> _runUpload(
           fallback: 66,
         );
       case Success(:final value):
-        job = value;
+        job = value
+          ..addDetails(
+            from: command['from'] as String?,
+            note: command['note'] as String?,
+            once: command['once'] as bool,
+          );
     }
 
     if (token.isCancelled) {
@@ -580,12 +594,23 @@ Future<int> _runDownload(
               'extracted': value.extracted,
               'extractionFailed': value.extractionFailed,
               'fileCount': value.info.fileCount,
+              'from': ?value.info.from,
+              'note': ?value.info.note,
             }),
           );
         } else {
           if (value.extractionFailed) {
             err.writeln(
               "Couldn't unpack the folder, so Odin saved the .zip instead.",
+            );
+          }
+          // On stderr: scripts read the path from stdout.
+          if (value.info.from case final from?) {
+            err.writeln('From:    ${safeText(from)} (typed by the sender)');
+          }
+          if (value.info.note case final note?) {
+            err.writeln(
+              'Note:    ${note.split('\n').map(safeText).join('\n         ')}',
             );
           }
           out.writeln(safeText(value.path));

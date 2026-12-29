@@ -46,6 +46,129 @@ Future<bool> stopDownloadAfterConfirm(
   return true;
 }
 
+/// Plain attribution line under a sender-typed name or note.
+String? senderAttribution(core.FileInfo info) {
+  final hasFrom = info.from != null;
+  final hasNote = info.note != null;
+  if (hasFrom && hasNote) return 'The sender typed this name and note.';
+  if (hasFrom) return 'The sender typed this name.';
+  if (hasNote) return 'The sender typed this note.';
+  return null;
+}
+
+/// Phone title when the sender typed a name: at most 2 lines, with an ellipsis
+/// on the name instead of cutting off "sent you files".
+class _SenderTitle extends StatelessWidget {
+  const _SenderTitle(this.from);
+
+  final String from;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Look.title(28);
+    final full = '$from sent you files';
+    final scaler = MediaQuery.textScalerOf(context);
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final maxWidth = (screenWidth > 480 ? 480.0 : screenWidth) - 44.0;
+    final painter = TextPainter(
+      text: TextSpan(text: full, style: style),
+      textDirection: Directionality.of(context),
+      textScaler: scaler,
+      maxLines: 2,
+    )..layout(maxWidth: maxWidth > 0 ? maxWidth : 0);
+    final fits = !painter.didExceedMaxLines;
+    painter.dispose();
+    return Semantics(
+      header: true,
+      liveRegion: true,
+      label: full,
+      excludeSemantics: true,
+      child: fits
+          ? Text(full, maxLines: 2, textAlign: TextAlign.center, style: style)
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  from,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: style,
+                ),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    'sent you files',
+                    maxLines: 1,
+                    textAlign: TextAlign.center,
+                    style: style,
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+}
+
+/// Plain-text note in quotation marks, capped at 5 lines with a "more" toggle.
+class _SenderNote extends StatefulWidget {
+  const _SenderNote(
+    this.note, {
+    required this.style,
+    required this.actionColor,
+  });
+
+  final String note;
+  final TextStyle style;
+  final Color actionColor;
+
+  @override
+  State<_SenderNote> createState() => _SenderNoteState();
+}
+
+class _SenderNoteState extends State<_SenderNote> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final quoted = '“${widget.note}”';
+    final scaler = MediaQuery.textScalerOf(context);
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final maxWidth = (screenWidth > 480 ? 480.0 : screenWidth) - 76.0;
+    final painter = TextPainter(
+      text: TextSpan(text: quoted, style: widget.style),
+      textDirection: Directionality.of(context),
+      textScaler: scaler,
+      maxLines: 5,
+    )..layout(maxWidth: maxWidth > 0 ? maxWidth : 0);
+    final overflows = painter.didExceedMaxLines;
+    painter.dispose();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          quoted,
+          maxLines: _expanded ? null : 5,
+          overflow: _expanded ? null : TextOverflow.ellipsis,
+          style: widget.style,
+        ),
+        if (overflows)
+          TextButton(
+            onPressed: () => setState(() => _expanded = !_expanded),
+            style: TextButton.styleFrom(
+              minimumSize: const Size(44, 36),
+              padding: EdgeInsets.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              foregroundColor: widget.actionColor,
+            ),
+            child: Text(_expanded ? 'Less' : 'More'),
+          ),
+      ],
+    );
+  }
+}
+
 /// What the link opens: name, size, file count and when it expires.
 class _ReadyCard extends StatelessWidget {
   const _ReadyCard({required this.color, required this.info});
@@ -64,10 +187,15 @@ class _ReadyCard extends StatelessWidget {
     final names = info.fileCount == 1
         ? const <String>[]
         : info.files.map((f) => f.path).take(5).toList();
+    final attribution = senderAttribution(info);
     return Semantics(
       container: true,
-      label: 'Ready to download. $title. $line',
-      excludeSemantics: true,
+      label: info.note == null
+          ? 'Ready to download. '
+                '${info.from != null ? 'From ${info.from}. ' : ''}'
+                '$title. $line'
+          : null,
+      excludeSemantics: info.note == null,
       child: Container(
         width: double.infinity,
         padding: EdgeInsets.all(16.toAutoScaledFont),
@@ -89,6 +217,19 @@ class _ReadyCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  if (info.from case final from?) ...[
+                    Text(
+                      'From $from',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: color.textStyle(
+                        color: color.secondary,
+                        fontSize: 14.toAutoScaledFont,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                  ],
                   Text(
                     title,
                     maxLines: 2,
@@ -107,6 +248,38 @@ class _ReadyCard extends StatelessWidget {
                       fontSize: 14.toAutoScaledFont,
                     ),
                   ),
+                  if (info.note case final note?) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: color.background.withValues(alpha: 0.5),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: _SenderNote(
+                        note,
+                        style: color.textStyle(
+                          color: color.secondary,
+                          fontSize: 14.toAutoScaledFont,
+                        ),
+                        actionColor: color.primaryText,
+                      ),
+                    ),
+                  ],
+                  if (attribution != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      attribution,
+                      style: color.textStyle(
+                        color: color.secondaryOnBackground,
+                        fontSize: 12.toAutoScaledFont,
+                      ),
+                    ),
+                  ],
                   for (final name in names)
                     Text(
                       '• $name',

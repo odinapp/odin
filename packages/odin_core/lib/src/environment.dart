@@ -92,6 +92,7 @@ class OdinClientConfig {
     String? appVersion,
     String? timezone,
     Duration? connectTimeout,
+    this.deviceKey,
   }) : appVersion = appVersion ?? 'odin-cli-dev',
        timezone = timezone ?? Platform.environment['TZ'] ?? 'UTC',
        connectTimeout = connectTimeout ?? const Duration(milliseconds: 3000);
@@ -100,6 +101,11 @@ class OdinClientConfig {
   final String appVersion;
   final String timezone;
   final Duration connectTimeout;
+
+  /// 32 random bytes this device made and keeps to itself. They tell a
+  /// one-download link that this is the same downloader after a restart. Null:
+  /// a new key for each repository, so only a restart is a problem.
+  final List<int>? deviceKey;
 
   String get baseUrl {
     final normalizedApiUrl = environment.apiUrl.endsWith('/')

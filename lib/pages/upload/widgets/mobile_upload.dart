@@ -32,6 +32,12 @@ class _MobileReady extends StatelessWidget {
     required this.tier,
     required this.canBuy,
     required this.busy,
+    required this.from,
+    required this.note,
+    required this.once,
+    required this.oneDownloadAvailable,
+    required this.onEditDetails,
+    required this.onToggleOnce,
     required this.onRemove,
     required this.onAdd,
     required this.onPickDays,
@@ -46,6 +52,12 @@ class _MobileReady extends StatelessWidget {
   final SharingTier tier;
   final bool canBuy;
   final bool busy;
+  final String from;
+  final String note;
+  final bool once;
+  final bool oneDownloadAvailable;
+  final VoidCallback onEditDetails;
+  final VoidCallback onToggleOnce;
   final ValueChanged<File> onRemove;
   final VoidCallback onAdd;
   final ValueChanged<int> onPickDays;
@@ -128,6 +140,16 @@ class _MobileReady extends StatelessWidget {
           ),
           const SizedBox(height: 16),
         ],
+        SendExtrasRow(
+          from: from,
+          note: note,
+          once: once,
+          oneDownloadAvailable: oneDownloadAvailable,
+          enabled: !busy,
+          onEditDetails: onEditDetails,
+          onToggleOnce: onToggleOnce,
+        ),
+        const SizedBox(height: 12),
         BigButton(
           over && sellable
               ? 'Send with Odin Pro'
@@ -156,7 +178,7 @@ class _MobileReady extends StatelessWidget {
                   // controls never squeeze the list away.
                   final pinned =
                       box.maxHeight >=
-                      420 + MediaQuery.textScalerOf(context).scale(200);
+                      492 + MediaQuery.textScalerOf(context).scale(200);
                   final list = CustomScrollView(
                     slivers: [
                       SliverToBoxAdapter(child: head),
@@ -656,7 +678,9 @@ class _MobileSent extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 28),
+        const SizedBox(height: 14),
+        LinkSeen(result.code.id),
+        const SizedBox(height: 14),
         const Spacer(),
         LinkButtons(result),
         BigButton(
@@ -757,6 +781,8 @@ class _MobileNotSent extends StatelessWidget {
             },
           ),
         if (tooBig) action('Choose fewer files', onEdit),
+        if (reason == core.OdinFailureReason.oneDownloadUnavailable)
+          action('Back to ready', onEdit),
         if (gone) action('Pick it again', onPickAgain),
         if (canRetry)
           action('Try again', () {

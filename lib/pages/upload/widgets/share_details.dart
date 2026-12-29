@@ -8,9 +8,15 @@ String linkExpiryLabel(DateTime expiresAt, [DateTime? now]) {
 }
 
 /// What the OS share sheet sends along with the link.
-String shareMessage(String link, DateTime expiresAt, [DateTime? now]) =>
+String shareMessage(
+  String link,
+  DateTime expiresAt, [
+  DateTime? now,
+  bool once = false,
+]) =>
     'I sent you files with Odin. Open the link on any phone or computer, no '
-    'app needed. It works until ${linkExpiryLabel(expiresAt, now)}:\n$link';
+    'app needed. ${once ? 'It works for one download. ' : ''}'
+    'It works until ${linkExpiryLabel(expiresAt, now)}:\n$link';
 
 /// The finished upload: share and copy the link, the words to read out, a QR
 /// code, and how long it all works.
@@ -45,7 +51,9 @@ class ShareDetails extends StatelessWidget {
     final link = result.code.link(linkBase).toString();
     final typed = result.code.typed;
     final words = result.code.isWords;
-    final until = 'link works until ${linkExpiryLabel(result.expiresAt)}';
+    final until = result.once
+        ? 'link works for one download, until ${linkExpiryLabel(result.expiresAt)}'
+        : 'link works until ${linkExpiryLabel(result.expiresAt)}';
     final count = fileCount ?? 0;
     final summary = count > 0
         ? '$count ${count == 1 ? 'file' : 'files'}'
@@ -98,15 +106,23 @@ class ShareDetails extends StatelessWidget {
             height: 1.4,
           ),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 6),
+        LinkSeen(
+          result.code.id,
+          color: color.secondaryOnBackground,
+          align: TextAlign.start,
+        ),
+        const SizedBox(height: 14),
         Builder(
           builder: (btnContext) => _BigButton(
             color: color,
             label: 'Share link',
             icon: Icons.ios_share_rounded,
             filled: true,
-            onPressed: () =>
-                _shareLink(btnContext, shareMessage(link, result.expiresAt)),
+            onPressed: () => _shareLink(
+              btnContext,
+              shareMessage(link, result.expiresAt, null, result.once),
+            ),
           ),
         ),
         const SizedBox(height: 12),
@@ -172,8 +188,12 @@ class ShareDetails extends StatelessWidget {
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                'Anyone with the link or the words can open it until it '
-                'expires. Odin can\'t.',
+                result.once
+                    ? 'The first person who downloads with the link or the '
+                          'words gets the files. Then it stops. Odin can\'t '
+                          'open them.'
+                    : 'Anyone with the link or the words can open it until it '
+                          'expires. Odin can\'t.',
                 style: GoogleFonts.inter(
                   color: color.secondaryOnBackground,
                   fontSize: 13,

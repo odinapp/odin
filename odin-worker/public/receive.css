@@ -122,6 +122,19 @@ input:focus-visible { outline-offset: 0; }
   background: var(--card);
 }
 .card .wide { width: 100%; margin-top: 20px; }
+.sender { margin: 10px 0 12px; }
+#sender-from { margin: 0; font-weight: 700; overflow-wrap: anywhere; }
+#sender-note {
+  margin: 8px 0 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--primary);
+  border-radius: 0 12px 12px 0;
+  background: #ffffff0a;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+#sender-disclaimer { margin: 6px 0 0; font-size: 0.9rem; }
+#once-note { margin: 8px 0 0; }
 
 #files {
   margin: 16px 0;

@@ -1927,6 +1927,7 @@ void main() {
               await res.close();
               return;
             }
+            if (req.uri.path.endsWith('/received')) return await res.close();
             payloadCalls++;
             if (payloadCalls == 1) {
               res
