@@ -50,7 +50,7 @@ describe('GET / and /terms', () => {
     const html = await res.text();
     expect(html).toContain(APP_STORE);
     expect(html).toContain(PLAY_STORE);
-    expect(html).toContain('id="receive-form"');
+    expect(html).toContain('class="open-form"');
     expect(html).not.toMatch(/<style|\sstyle\s*=|\son[a-z]+\s*=/i);
     for (const [, path] of html.matchAll(/(?:src|href)="(\/[^"]+)"/g)) {
       const asset = await SELF.fetch(`${BASE}${path}`);
