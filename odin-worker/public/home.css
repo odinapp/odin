@@ -91,19 +91,12 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 .words li:nth-child(4) { background: #9dffb0; }
 .words li:nth-child(5) { background: #c9b5ff; }
 
-@media (hover: none), (max-aspect-ratio: 1/1) { .drop-hint { display: none; } }
-
 /* Taller than wide: one column, with the box above the copy. scene.js uses the same query. */
 @media (max-aspect-ratio: 1/1) {
   .home .hero { min-height: 0; grid-template: none / minmax(0, 1fr); gap: 32px; }
-  /* The box stands under it and ends 59% down a canvas of 100lvh. The rest is the header and the two lines above. */
-  .home h1 { margin-bottom: max(0px, 57.5lvh - 21.3vw - 104px); font-size: 11.2vw; }
-  .intro { display: contents; }
-  .intro .lede { margin: 0 0 -14px; font-size: 1.0625rem; line-height: 1.4; }
-  .box-line { display: none; }
-  #send { width: 100%; max-width: 560px; }
-  .intro .stores, #no-app-store { order: 1; }
-  #no-app-store { margin-top: -18px; }
+  .home h1 { margin-bottom: 41svh; font-size: 11.2vw; } /* the box stands under it */
+  #send { order: 1; width: 100%; max-width: 560px; }
+  .intro { order: 2; max-width: none; }
   .home .beat { align-content: end; padding-bottom: 10svh; }
   .beat > * { width: min(100%, 500px); }
   .beat.right { justify-items: start; }
@@ -114,12 +107,10 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 /* No 3D: no space kept for the box. */
 .no-gl .home h1 { margin-bottom: 0; }
 .no-gl .home .intro { max-width: none; }
-.no-gl .box-line { display: none; }
 .no-gl .home section[data-scene] { min-height: 0; padding-block: 56px; }
 @media (scripting: none) {
   .home h1 { margin-bottom: 0; }
   .home .intro { max-width: none; }
-  .box-line { display: none; }
   .home section[data-scene] { min-height: 0; padding-block: 56px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
