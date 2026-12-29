@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import worker from '../index';
 import { ARGON2_WORKER_CSP, HOME_CSP, PAGE_CSP, STATIC_FILES, WORKER_CSP, parseFingerprints } from '../handlers/web';
@@ -1513,6 +1513,46 @@ describe('a download over a bad connection', () => {
       ),
     );
     expect(err.name).toBe('NetworkError');
+  });
+});
+
+describe('a big download when one of its ranges is refused', () => {
+  it('reports the refusal, not the ranges it cancelled because of it', async () => {
+    const plainSize = 16 * CHUNK_PT;
+    const ctSize = ctLen(plainSize);
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16));
+    const g = globalThis as Record<string, unknown>;
+    const realFetch = g.fetch;
+    const posted: Record<string, unknown>[] = [];
+    // The last range is gone. The others never answer, until they are cancelled.
+    g.fetch = (_url: unknown, init: RequestInit) =>
+      new Headers(init.headers).get('Range')!.endsWith(`-${ctSize - 1}`)
+        ? Promise.resolve(new Response(null, { status: 404 }))
+        : new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    g.postMessage = (m: Record<string, unknown>) => posted.push(m);
+    const access = { truncate() {}, close() {} };
+    Object.defineProperty(g.navigator as object, 'storage', {
+      configurable: true,
+      value: { getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle: async () => access }) }) },
+    });
+    try {
+      const share = { id: 'K7QM3XPA', info: { ctSize }, keys, manifest: { size: plainSize } };
+      const failed = await saveToBlob(share, () => {}, new AbortController().signal).catch((e) => e);
+      expect(downloadError(failed)).toBe(httpError(404));
+
+      vi.resetModules(); // The worker sets onmessage when it loads, and an earlier test removed it.
+      g.onmessage = null;
+      await import('../../public/save-worker.js');
+      await (g.onmessage as unknown as (e: unknown) => Promise<void>)({
+        data: { id: 'K7QM3XPA', key: keys.payload, ctSize, plainSize, file: 'f' },
+      });
+      expect(posted.at(-1)).toMatchObject({ status: 404 });
+    } finally {
+      g.fetch = realFetch;
+      delete g.postMessage;
+      delete g.onmessage;
+      delete (g.navigator as Record<string, unknown>).storage;
+    }
   });
 });
 

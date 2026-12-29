@@ -70,18 +70,19 @@ onmessage = async ({ data }) => {
     const runParallel = async () => {
       const ranges = planRanges(data.ctSize, data.plainSize, PARALLEL_STREAMS);
       const ac = new AbortController();
+      let failure = null; // The first one. It cancels the other ranges, which then fail too.
       const settled = await Promise.allSettled(
         ranges.map((range) =>
           fetchPayload(data.id, data.ctSize, { range, signal: ac.signal }).catch((e) => {
+            failure ??= e;
             ac.abort();
             throw e;
           }),
         ),
       );
-      const failed = settled.find((s) => s.status === 'rejected');
-      if (failed) {
+      if (failure) {
         await Promise.all(settled.map((s) => (s.status === 'fulfilled' ? s.value.body?.cancel().catch(() => {}) : null)));
-        throw failed.reason;
+        throw failure;
       }
       const responses = settled.map((s) => s.value);
       if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], data.ctSize))) {

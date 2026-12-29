@@ -814,19 +814,20 @@ async function fetchRanges(id, ranges, ctSize, signal) {
   else signal?.addEventListener('abort', onAbort, { once: true });
   const cleanup = () => signal?.removeEventListener('abort', onAbort);
 
+  let failure = null; // The first one. It cancels the other ranges, which then fail too.
   const settled = await Promise.allSettled(
     ranges.map((range) =>
       fetchPayload(id, ctSize, { range, signal: localCtrl.signal }).catch((e) => {
+        failure ??= e;
         localCtrl.abort();
         throw e;
       }),
     ),
   );
-  const failed = settled.find((s) => s.status === 'rejected');
-  if (failed) {
+  if (failure) {
     cleanup();
     await Promise.all(settled.map((s) => (s.status === 'fulfilled' ? s.value.body?.cancel().catch(() => {}) : null)));
-    throw failed.reason;
+    throw failure;
   }
   const responses = settled.map((s) => s.value);
   if (responses.every((res, idx) => rangeMatches(res, ranges[idx], ctSize))) return { responses, localCtrl, cleanup };
