@@ -441,8 +441,8 @@ export function endText(expiresAt, now = Date.now()) {
   const minutes = Math.max(1, Math.round((end - today) / 60000));
   if (minutes < 60) return `in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
   const hours = Math.round(minutes / 60);
-  // Rounded, because a day is 23 or 25 hours long when the clocks change.
-  const days = Math.round((new Date(end).setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000);
+  // UTC, because a local day is 23 or 25 hours long when the clocks change.
+  const days = (Date.UTC(end.getFullYear(), end.getMonth(), end.getDate()) - Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000;
   if (days < 1 || hours < 12) return `in ${hours} ${hours === 1 ? 'hour' : 'hours'}`;
   return days === 1 ? 'tomorrow' : `in ${days} days`;
 }
@@ -495,10 +495,26 @@ let wakeLock = null;
 let statusTimer = null;
 let statusDone = false;
 const STATUS_POLL_MS = 20_000;
+let expiryTimer = null;
+const EXPIRY_TICK_MS = 60_000;
 
 function stopStatusPoll() {
   if (statusTimer !== null) clearInterval(statusTimer);
   statusTimer = null;
+}
+
+function stopExpiryTick() {
+  if (expiryTimer !== null) clearInterval(expiryTimer);
+  expiryTimer = null;
+}
+
+function syncExpiryTick(hasLinks) {
+  if (!sent && !hasLinks) return stopExpiryTick();
+  if (expiryTimer !== null) return;
+  expiryTimer = setInterval(() => {
+    if (typeof document === 'undefined') return stopExpiryTick();
+    if (document.visibilityState === 'visible') syncLinks();
+  }, EXPIRY_TICK_MS);
 }
 
 function statusText(data, once) {
@@ -510,6 +526,7 @@ function statusText(data, once) {
 async function pollStatus() {
   const share = sent;
   if (!share?.id || !share?.ownerSecret || statusDone) return stopStatusPoll();
+  if (!(Date.parse(share.expiresAt) > Date.now())) return syncLinks();
   if (document.visibilityState !== 'visible') return;
   try {
     const res = await fetch(`/api/v3/uploads/${share.id}`, {
@@ -633,6 +650,7 @@ function renderLinks(links = readLinks()) {
       return li;
     }),
   );
+  syncExpiryTick(links.length > 0);
 }
 
 /** Another tab may have deleted or forgotten a share, and a page kept open must not show one that has ended. */
@@ -762,10 +780,12 @@ function reset() {
 }
 
 function openShare(share) {
+  if (!(Date.parse(share.expiresAt) > Date.now())) return syncLinks();
   sent = share;
   setShown(kept ? share.id : null);
   say('');
   showDone();
+  syncExpiryTick(true);
 }
 
 /** Set again when the page comes back, because "tomorrow" is wrong the next day. */
@@ -963,10 +983,20 @@ export function startSender() {
   $('send-more').addEventListener('click', choose);
   $('send-go').addEventListener('click', send);
   $('send-cancel').addEventListener('click', () => ctrl?.abort());
-  $('send-copy').addEventListener('click', () => copy($('send-link').value, `Link copied. It expires ${endText(sent.expiresAt)}. Tell them soon.`));
+  $('send-copy').addEventListener('click', () => {
+    if (!sent || !(Date.parse(sent.expiresAt) > Date.now())) {
+      syncLinks();
+      return say('This link has ended.');
+    }
+    copy($('send-link').value, `Link copied. It expires ${endText(sent.expiresAt)}. Tell them soon.`);
+  });
   $('send-copy-words').addEventListener('click', () => copy(wordsMessage(sent.words, location.host, $('send-link').value), 'Words copied, with where to type them.'));
   $('send-share').hidden = typeof navigator.share !== 'function';
   $('send-share').addEventListener('click', () => {
+    if (!sent || !(Date.parse(sent.expiresAt) > Date.now())) {
+      syncLinks();
+      return say('This link has ended.');
+    }
     const text = `I sent you files with Odin. The link ${sent.once ? 'works for one download and ' : ''}expires ${endText(sent.expiresAt)}.`;
     navigator.share({ title: 'Files for you', text, url: $('send-link').value }).catch(() => {});
   });
@@ -1007,6 +1037,7 @@ export function startSender() {
   document.addEventListener('visibilitychange', () => {
     if (sent && !statusDone) pollStatus();
   });
+  addEventListener('pagehide', stopExpiryTick);
   addEventListener('pageshow', syncLinks);
   addEventListener('storage', syncLinks);
 

@@ -1002,6 +1002,62 @@ describe('sender browser state', () => {
     }
   });
 
+  it('refreshes expiry text overnight while visible and guards expired Show/Copy clicks', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date(2026, 11, 29, 14, 0).getTime();
+      vi.setSystemTime(start);
+      const share = {
+        id: 'OVERNT01',
+        words: 'tiger-taco-squad-bunch-latch',
+        ownerSecret: 'sec1',
+        expiresAt: new Date(2026, 11, 30, 14, 0).toISOString(),
+        name: 'photo.jpg',
+      };
+      const ctx = await mount({ links: [share], shown: share.id });
+      const copied: string[] = [];
+      const g = globalThis as any;
+      const savedClipboard = g.navigator?.clipboard;
+      Object.defineProperty(g.navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: (t: string) => (copied.push(t), Promise.resolve()) },
+      });
+      try {
+        expect(ctx.els.get('send-expiry').textContent).toBe('The link and the words expire tomorrow.');
+        expect(ctx.els.get('send-links-list').children[0].children[0].children[1].textContent).toBe('Expires tomorrow');
+
+        // Left visible overnight (no visibilitychange or pageshow): ticks to next morning.
+        vi.setSystemTime(new Date(2026, 11, 30, 9, 0).getTime());
+        vi.advanceTimersByTime(60_000);
+        expect(ctx.els.get('send-expiry').textContent).toBe('The link and the words expire in 5 hours.');
+        expect(ctx.els.get('send-links-list').children[0].children[0].children[1].textContent).toBe('Expires in 5 hours');
+
+        // Expires right before clicking Copy link (before the next tick): resets instead of saying "in 1 minute".
+        vi.setSystemTime(new Date(2026, 11, 30, 14, 0, 1).getTime());
+        ctx.els.get('send-copy').click();
+        expect(copied).toEqual([]);
+        expect(ctx.els.get('send-done').hidden).toBe(true);
+        expect(ctx.els.get('send-status').textContent).toBe('This link has ended.');
+
+        // A remembered link that expires while visible is dropped when Show is clicked.
+        const fresh = { ...share, id: 'OVERNT02', expiresAt: new Date(2026, 11, 30, 15, 0).toISOString() };
+        ctx.ls.map.set('odin-links', JSON.stringify([fresh]));
+        ctx.emitWin('storage', { key: 'odin-links' });
+        expect(ctx.els.get('send-links').hidden).toBe(false);
+        vi.setSystemTime(new Date(2026, 11, 30, 15, 0, 1).getTime());
+        ctx.els.get('send-links-list').children[0].children[1].click(); // Show
+        expect(ctx.els.get('send-done').hidden).toBe(true);
+        expect(ctx.els.get('send-links').hidden).toBe(true);
+      } finally {
+        if (savedClipboard === undefined) delete g.navigator.clipboard;
+        else Object.defineProperty(g.navigator, 'clipboard', { configurable: true, value: savedClipboard });
+        ctx.cleanup();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps another share usable when Delete now finishes after the view changed', async () => {
     const shareA = {
       id: 'SHAREA01',
