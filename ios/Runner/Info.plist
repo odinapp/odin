@@ -72,6 +72,8 @@
 	<true/>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Odin reads only the photos and videos you pick, to encrypt and send them.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Odin adds the photos and videos you received to Photos only when you tap Save to Photos.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Odin uses the camera only when you tap Take Photo, to send that photo.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

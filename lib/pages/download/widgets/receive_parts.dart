@@ -238,6 +238,16 @@ class _ReceiveProgress extends StatelessWidget {
             ],
           ),
         ),
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) ...[
+          const SizedBox(height: 6),
+          Text(
+            'Keep Odin open until this finishes.',
+            style: color.textStyle(
+              color: color.secondaryOnBackground,
+              fontSize: small,
+            ),
+          ),
+        ],
         cancel,
       ],
     );
@@ -260,7 +270,14 @@ class _DownloadFailureNote extends StatelessWidget {
       child: Semantics(
         liveRegion: true,
         child: Text(
-          downloadFailureMessage(failure, neededBytes: notifier.fileInfo?.size),
+          downloadFailureMessage(
+            failure,
+            neededBytes:
+                notifier.downloadSpaceNeeded ??
+                (notifier.fileInfo == null
+                    ? null
+                    : OdinNotifier.spaceNeeded(notifier.fileInfo!)),
+          ),
           style: color.textStyle(
             color: color.error,
             fontSize: 14.toAutoScaledFont,

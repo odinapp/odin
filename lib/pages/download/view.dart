@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:auto_route/auto_route.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:flutter/services.dart';
@@ -16,9 +16,12 @@ import 'package:odin/design/design.dart';
 import 'package:odin/design/stickers.dart';
 import 'package:odin/design/transfer_pages.dart';
 import 'package:odin/pages/download/widgets/report_sheet.dart';
+import 'package:odin/pages/home/home_page.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/photo_library.dart';
+import 'package:odin/services/received_files.dart';
 import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
 import 'package:odin/utilities/byte_formatter.dart';
@@ -29,6 +32,7 @@ import 'package:odin/utilities/responsive.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart' as share_plus;
+import 'package:url_launcher/url_launcher.dart';
 
 part 'widgets/desktop_download_flow.dart';
 part 'widgets/mobile_receive.dart';
@@ -45,16 +49,24 @@ bool isDiskFull(core.OdinFailure? failure) =>
     (failure.reason == core.OdinFailureReason.diskFull ||
         (failure.message ?? '').contains('No space left'));
 
+/// The room a download needs, rounded up: "1.2 GB". Rounding down would ask
+/// for too little.
+String _roomText(int bytes) {
+  final big = bytes >= 1 << 30;
+  final step = big ? (1 << 30) / 10 : (1 << 20).toDouble();
+  return formatBytes(((bytes / step).ceil() * step).round(), big ? 1 : 0);
+}
+
 /// Plain-language reason a download stopped (mobile + desktop). [neededBytes]
-/// is the size of the share, for the disk-full text.
+/// is the free space it needs, for the disk-full text.
 String downloadFailureMessage(core.OdinFailure? failure, {int? neededBytes}) {
   if (failure == null) return '';
   if (isDiskFull(failure)) {
     final need = neededBytes == null
         ? 'more space'
-        : 'about ${formatBytes(neededBytes, neededBytes < 1 << 30 ? 0 : 1)} free';
+        : 'about ${_roomText(neededBytes)} free';
     return 'Not enough space on this device. You need $need. '
-        'Free up some space, then resume. Your progress is saved.';
+        'Free up some space, then resume.';
   }
   return switch (failure.reason) {
     core.OdinFailureReason.cancelled =>
@@ -85,8 +97,13 @@ String downloadButtonLabel(core.OdinFailure? failure) {
 }
 
 /// Plain-language reason a link or code could not be opened. [isLink] picks
-/// the wording for a pasted link over typed words.
-String lookupFailureMessage(core.OdinFailure? failure, {bool isLink = false}) {
+/// the wording for a pasted link over typed words. [words] are the ones that
+/// were looked up, which can differ from what was typed: slips are corrected.
+String lookupFailureMessage(
+  core.OdinFailure? failure, {
+  bool isLink = false,
+  String? words,
+}) {
   return switch (failure?.reason) {
     null => '',
     core.OdinFailureReason.invalidRequest =>
@@ -99,8 +116,9 @@ String lookupFailureMessage(core.OdinFailure? failure, {bool isLink = false}) {
       isLink
           ? "This link doesn't work any more. It may have expired or the "
                 'sender deleted it. Ask them to send it again.'
-          : 'No file uses these words. It may have expired, or a word has '
-                'a typo.',
+          : 'No file uses ${words == null ? 'this code' : '“$words”'}. Read '
+                'it back to the sender first. If it matches, the file has '
+                'expired or was deleted, so ask them to send it again.',
     core.OdinFailureReason.rateLimited =>
       'Too many tries from this network. Wait a minute and try again.',
     core.OdinFailureReason.corrupted =>
@@ -123,23 +141,37 @@ bool lookupRetryable(core.OdinFailure? failure) =>
   core.OdinFailure? failure,
 ) {
   if (input.trim().isEmpty) return null;
+  final typed = core.ShareCode.typedWords(input);
   switch (status) {
     case ApiStatus.loading:
       return (text: 'Unlocking…', error: false);
     case ApiStatus.failed:
       return (
-        text: lookupFailureMessage(failure, isLink: inputIsLink(input)),
+        text: lookupFailureMessage(
+          failure,
+          isLink: inputIsLink(input),
+          words: typed == null ? null : _lookedUpWords(input),
+        ),
         error: true,
       );
     case ApiStatus.success:
       return null;
     default:
   }
-  if (inputIsLink(input) || input.contains(RegExp('[0-9]'))) return null;
-  final n = input.split(RegExp('[^A-Za-z]+')).where((w) => w.isNotEmpty).length;
+  final n = typed?.length ?? 0;
   return n >= 1 && n < core.shareWordCount
       ? (text: '$n of ${core.shareWordCount} words', error: false)
       : null;
+}
+
+/// The words Odin searched for, slips corrected. Null when [input] is not a
+/// whole code.
+String? _lookedUpWords(String input) {
+  try {
+    return core.ShareCode.check(input).secret.replaceAll('-', ' ');
+  } on FormatException {
+    return null;
+  }
 }
 
 /// "expires in 5 h".
@@ -160,21 +192,21 @@ String downloadProgressText(int done, int total, {bool zipped = false}) {
 }
 
 /// Where a finished download went, in words.
-String savedWhereText(core.DownloadResult r, TargetPlatform platform) {
+String savedWhereText(String path, TargetPlatform platform) {
   if (platform == TargetPlatform.iOS) {
     return 'Saved in Files > On My iPhone > Odin';
   }
   if (platform == TargetPlatform.android) {
-    return r.path.contains('/Download/')
+    return path.contains('/Download/')
         ? 'Saved in Downloads'
         : 'Saved inside Odin only. Tap Share to send it to another app.';
   }
-  return 'Saved at ${r.path}';
+  return 'Saved at $path';
 }
 
 /// What the finished screen says: what was saved and where.
 String downloadSavedSubtitle(core.DownloadResult r, TargetPlatform platform) {
-  final where = savedWhereText(r, platform);
+  final where = savedWhereText(r.path, platform);
   if (r.extractionFailed) {
     return "Couldn't unpack the folder, so Odin saved the .zip instead.\n"
         '$where';
@@ -198,16 +230,89 @@ String fileInfoSummary(core.FileInfo info) {
   return '$what · $size';
 }
 
-/// The files to share again after a download.
-List<share_plus.XFile> downloadedFiles(core.DownloadResult r) {
-  if (!r.extracted) return [share_plus.XFile(r.path)];
-  final dir = Directory(r.path);
+/// The files of a download: the one at [path], or all in that folder.
+List<File> downloadedFiles(String path, {required bool extracted}) {
+  if (!extracted) return [File(path)];
+  final dir = Directory(path);
   if (!dir.existsSync()) return const [];
-  return dir
-      .listSync(recursive: true)
-      .whereType<File>()
-      .map((f) => share_plus.XFile(f.path))
-      .toList();
+  return dir.listSync(recursive: true).whereType<File>().toList();
+}
+
+/// Opens a downloaded file or folder, or says why it can't.
+Future<void> openDownload(
+  BuildContext context,
+  String path, {
+  required bool extracted,
+}) async {
+  var opened = false;
+  try {
+    final published = await OdinNotifier.openPublishedDownload(
+      path,
+      extracted: extracted,
+    );
+    opened = published == null
+        ? (await OpenFilex.open(path)).type == ResultType.done
+        : published.isEmpty;
+  } on Object {
+    // Said below.
+  }
+  if (opened || !context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(
+        "Couldn't open it. ${savedWhereText(path, defaultTargetPlatform)}."
+        ' Tap Share to send it to another app.',
+      ),
+    ),
+  );
+}
+
+/// Shares a downloaded file, or every file in its folder. [context] is the
+/// button's, for iPad.
+Future<void> shareDownload(
+  BuildContext context,
+  String path, {
+  required bool extracted,
+}) async {
+  if (await OdinNotifier.sharePublishedDownload(path, extracted: extracted) ||
+      !context.mounted) {
+    return;
+  }
+  final messenger = ScaffoldMessenger.of(context);
+  final files = downloadedFiles(path, extracted: extracted);
+  if (files.isEmpty) {
+    messenger.showSnackBar(const SnackBar(content: Text('No files to share.')));
+    return;
+  }
+  final box = context.findRenderObject() as RenderBox?;
+  final result = await share_plus.Share.shareXFiles(
+    [for (final f in files) share_plus.XFile(f.path)],
+    sharePositionOrigin: box == null
+        ? null
+        : box.localToGlobal(Offset.zero) & box.size,
+  );
+  if (result.status == share_plus.ShareResultStatus.unavailable &&
+      messenger.mounted) {
+    messenger.showSnackBar(
+      const SnackBar(content: Text('Sharing is not available on this device.')),
+    );
+  }
+}
+
+/// "Send something back": the picker from Home, then the send page.
+Future<void> sendSomethingBack(
+  BuildContext context, {
+  ValueChanged<bool>? onBusy,
+}) async {
+  final pick = await pickFilesToSend(context, onBusy: onBusy);
+  if (pick == null || !context.mounted) return;
+  if (pick.errorMessage case final message?) {
+    return showOdinHomeSnackBar(context, message);
+  }
+  final files = pick.files;
+  if (files == null || files.isEmpty) return;
+  final router = locator<AppRouter>()..popUntilRoot();
+  unawaited(router.push(UploadRoute(uploadFiles: files)));
 }
 
 String _basename(String path) => path.split(RegExp(r'[/\\]')).last;

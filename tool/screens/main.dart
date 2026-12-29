@@ -22,6 +22,7 @@ import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/received_files.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -184,6 +185,16 @@ Future<void> _capture() async {
   );
   await _type(_link);
   await _shot('Receive', 'Link expired');
+  await _openReceive(
+    server: _Server(
+      lookUpFailure: const core.OdinFailure(core.OdinFailureReason.notFound),
+    ),
+  );
+  await _type(_words);
+  await _settle(4000); // The slow key step.
+  await _shot('Receive', 'No file for these words');
+  await _tap('taco');
+  await _shot('Receive', 'Changing a word');
   await _openReceive(server: _Server(lookUpFailure: _lostConnection));
   await _type(_link);
   await _shot('Receive', 'No connection');
@@ -209,6 +220,10 @@ Future<void> _capture() async {
   await _openReceive(link: _link);
   await _tap('Download', wait: 2200);
   await _shot('Receive', 'Download complete');
+  await _tap('Done');
+  await _tap('Received files');
+  await _shot('Receive', 'Received files');
+  await ReceivedFiles.instance.clear();
 
   // Pro
   await _start();

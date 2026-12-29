@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/theme.dart';
@@ -12,8 +14,10 @@ import 'package:odin/pages/download/widgets/report_sheet.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/environment_service.dart';
+import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/odin_storage_impl.dart';
+import 'package:odin/services/photo_library.dart';
 import 'package:odin/utilities/networking.dart';
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
@@ -22,7 +26,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 const _link = 'https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV';
 
 class _Repo extends Fake implements core.OdinRepository {
-  _Repo({this.reportResult});
+  _Repo({this.reportResult, this.zipSize, this.lookupFailure});
+
+  /// Finds a zip of this size instead of a photo.
+  final int? zipSize;
+  final core.OdinFailureReason? lookupFailure;
+  final looked = <String>[];
+
+  /// The download runs until this completes.
+  Completer<void>? hold;
 
   final core.Result<void, core.OdinFailure>? reportResult;
   int reports = 0;
@@ -31,6 +43,9 @@ class _Repo extends Fake implements core.OdinRepository {
 
   /// The first lookup waits for this, then finds no connection.
   Completer<void>? offlineGate;
+
+  /// If set, every fetchInfo waits for this before answering.
+  Completer<void>? lookupGate;
 
   @override
   Future<core.Result<core.DownloadResult, core.OdinFailure>> download(
@@ -41,6 +56,7 @@ class _Repo extends Fake implements core.OdinRepository {
     bool autoExtract = true,
   }) async {
     downloads++;
+    await hold?.future;
     return const core.Failure(core.OdinFailure(core.OdinFailureReason.unknown));
   }
 
@@ -50,6 +66,26 @@ class _Repo extends Fake implements core.OdinRepository {
     CancelToken? cancelToken,
   }) async {
     lookups++;
+    looked.add(code.typed);
+    if (lookupGate case final gate?) {
+      await gate.future;
+    }
+    if (lookupFailure case final reason?) {
+      return core.Failure(core.OdinFailure(reason));
+    }
+    if (zipSize case final size?) {
+      return core.Success(
+        core.FileInfo(
+          name: 'Trip',
+          size: size,
+          zipped: true,
+          fileCount: 3,
+          files: const [],
+          ctSize: size,
+          expiresAt: DateTime.now().add(const Duration(hours: 5)),
+        ),
+      );
+    }
     if (offlineGate case final gate?) {
       offlineGate = null;
       await gate.future;
@@ -87,7 +123,7 @@ class _Repo extends Fake implements core.OdinRepository {
   void close() {}
 }
 
-Future<OdinNotifier> _setup(_Repo repo) async {
+Future<OdinNotifier> _setup(_Repo repo, {int? freeSpace}) async {
   SharedPreferences.setMockInitialValues({});
   final env = EnvironmentService()
     ..setEnvironmentForTesting(
@@ -101,6 +137,8 @@ Future<OdinNotifier> _setup(_Repo repo) async {
     repositoryFactory: (_) => repo,
     saveDirProvider: () async => Directory.systemTemp.path,
     appVersion: () => '2.1.0',
+    freeSpace: (_) async => freeSpace,
+    keepScreenOn: (_) async {},
   );
   locator.registerSingleton<EnvironmentService>(env);
   locator.registerSingleton<core.OdinStorage>(OdinStorageImpl());
@@ -126,6 +164,19 @@ List<String> _live(WidgetTester tester) => [
     node.label,
 ];
 
+class _FakeFileService extends Fake implements FileService {
+  _FakeFileService({required this.gate});
+
+  final Completer<FilePickResult> gate;
+  int calls = 0;
+
+  @override
+  Future<FilePickResult> pickMultipleFiles() {
+    calls++;
+    return gate.future;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -141,7 +192,7 @@ void main() {
         contains("doesn't work any more"),
       );
       final words = lookupFailureMessage(notFound);
-      expect(words, contains('typo'));
+      expect(words, contains('Read it back to the sender first'));
       expect(words, isNot(contains('link')));
     });
 
@@ -150,9 +201,19 @@ void main() {
         core.OdinFailureReason.unknown,
         message: 'No space left on device',
       );
+      // Never less than it needs: "2.0 GB" for 2.02 GB would fail again.
+      expect(
+        downloadFailureMessage(full, neededBytes: (2 << 30) + (20 << 20)),
+        contains('about 2.1 GB free'),
+      );
+      expect(
+        downloadFailureMessage(full, neededBytes: (300 << 20) + 1),
+        contains('about 301 MB free'),
+      );
       final text = downloadFailureMessage(full, neededBytes: 2 << 30);
       expect(text, contains('about 2.0 GB free'));
-      expect(text, contains('progress is saved'));
+      // The part that was downloaded makes room for other apps.
+      expect(text, isNot(contains('progress is saved')));
     });
 
     test('button says Resume after a failure that keeps progress', () {
@@ -271,9 +332,9 @@ void main() {
       isSemantics(isTextField: true, value: 'tiger taco'),
     );
 
-    // On the first word: typing on must still add the next one.
+    // Beside the words: typing on must still add the next one.
     await tester.tapAt(
-      tester.getTopLeft(find.byType(TextField)) + const Offset(12, 14),
+      tester.getBottomLeft(find.byType(TextField)) + const Offset(6, -6),
     );
     await tester.pumpAndSettle();
     expect(
@@ -516,7 +577,634 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 2));
     expect(tester.takeException(), isNull);
-    await tester.ensureVisible(find.text('Home'));
-    expect(find.text('Home').hitTestable(), findsOneWidget);
+    await tester.ensureVisible(find.text('Send something back'));
+    expect(find.text('Send something back').hitTestable(), findsOneWidget);
+  });
+
+  group('phone', () {
+    // Waiting in real time also lets the page's plugin calls through.
+    setUp(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel(
+              'dev.fluttercommunity.plus/connectivity_status',
+            ),
+            (_) async => null,
+          ),
+    );
+
+    // Slow, and remembered: done here once, outside the tests' fake clock.
+    setUpAll(() => core.ShareCode.wordsIdFor('tiger-taco-squad-bunch-latch'));
+
+    Future<OdinNotifier> open(
+      WidgetTester tester,
+      _Repo repo, {
+      int? freeSpace,
+    }) async {
+      tester.view.physicalSize = const Size(1170, 2532);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final notifier = await _setup(repo, freeSpace: freeSpace);
+      addTearDown(notifier.dispose);
+      await tester.pumpWidget(_app(notifier, const DownloadPage()));
+      await tester.pumpAndSettle();
+      return notifier;
+    }
+
+    TextEditingController field(WidgetTester tester) =>
+        tester.widget<TextField>(find.byType(TextField)).controller!;
+
+    /// The key step answers in real time, not the test's fake time.
+    Future<void> lookUp(WidgetTester tester, OdinNotifier n) async {
+      await tester.pump(const Duration(milliseconds: 500));
+      for (var i = 0; i < 500 && n.miniApiStatus == ApiStatus.loading; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(n.miniApiStatus, isNot(ApiStatus.loading));
+      await tester.pumpAndSettle();
+    }
+
+    /// Types like the keyboard does: over the selection.
+    Future<void> key(WidgetTester tester, String text) async {
+      final v = field(tester).value;
+      final at = v.selection.start;
+      tester.testTextInput.updateEditingValue(
+        TextEditingValue(
+          text: v.text.replaceRange(at, v.selection.end, text),
+          selection: TextSelection.collapsed(offset: at + text.length),
+        ),
+      );
+      await tester.pump();
+    }
+
+    testWidgets('words nobody uses are shown back, slips corrected', (
+      tester,
+    ) async {
+      final n = await open(
+        tester,
+        _Repo(lookupFailure: core.OdinFailureReason.notFound),
+      );
+      await tester.enterText(
+        find.byType(TextField),
+        'tigerr taco squad bunch latch',
+      );
+      await lookUp(tester, n);
+      expect(
+        find.textContaining('“tiger taco squad bunch latch”'),
+        findsOneWidget,
+      );
+      expect(find.text('Tap a word to change it.'), findsOneWidget);
+    });
+
+    testWidgets('a pasted list or message leaves only the 5 words', (
+      tester,
+    ) async {
+      final repo = _Repo();
+      for (final text in [
+        '1 tiger 2 taco 3 squad 4 bunch 5 latch',
+        'Hey, the code is Tiger taco squad bunch latch. Enjoy!',
+      ]) {
+        await locator.reset();
+        final n = await open(tester, repo);
+        await tester.enterText(find.byType(TextField), text);
+        await tester.pump();
+        expect(field(tester).text, 'tiger taco squad bunch latch');
+        await lookUp(tester, n);
+        expect(find.text('Download'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+      }
+      expect(repo.looked, List.filled(2, 'tiger taco squad bunch latch'));
+    });
+
+    testWidgets('a numbered list typed by hand is not called wrong halfway', (
+      tester,
+    ) async {
+      await open(tester, _Repo());
+      await tester.enterText(find.byType(TextField), '1 tiger 2 taco 3 squad');
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('3 of 5 words'), findsOneWidget);
+      expect(find.textContaining('letter U'), findsNothing);
+    });
+
+    testWidgets('a tapped word can be changed without losing the rest', (
+      tester,
+    ) async {
+      final repo = _Repo();
+      final n = await open(tester, repo);
+      await tester.enterText(
+        find.byType(TextField),
+        'tiger xylophone squad bunch latch',
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('not one of the code words'), findsOneWidget);
+
+      await tester.tap(find.bySemanticsLabel('Change word 2, xylophone'));
+      await tester.pumpAndSettle();
+      await key(tester, 't');
+      await key(tester, 'a');
+      // Half a word is not an error, however long it takes.
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Type the new word'), findsOneWidget);
+      expect(find.textContaining('did you mean'), findsNothing);
+      expect(repo.lookups, 0);
+
+      await key(tester, 'co');
+      expect(field(tester).text, 'tiger taco squad bunch latch');
+      await lookUp(tester, n);
+      expect(repo.looked, ['tiger taco squad bunch latch']);
+    });
+
+    testWidgets('a word deleted while changing it keeps its place, and a space '
+        'goes back to the end', (tester) async {
+      await open(tester, _Repo());
+      await tester.enterText(find.byType(TextField), 'tiger taco squad');
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('Change word 2, taco'));
+      await tester.pumpAndSettle();
+      await key(tester, '');
+      await tester.pumpAndSettle();
+      expect(find.text('2'), findsOneWidget);
+      expect(find.text('squad'), findsOneWidget);
+
+      // Another word can be picked while one is empty.
+      await tester.tap(find.bySemanticsLabel('Change word 3, squad'));
+      await tester.pumpAndSettle();
+      expect(field(tester).selection.textInside(field(tester).text), 'squad');
+
+      await tester.tap(find.bySemanticsLabel('Change word 1, tiger'));
+      await tester.pumpAndSettle();
+      await key(tester, 'acid');
+      await key(tester, ' ');
+      expect(
+        field(tester).selection,
+        TextSelection.collapsed(offset: field(tester).text.length),
+      );
+      await key(tester, 'bunch');
+      expect(field(tester).text, 'acid squad bunch');
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('a full phone asks for the room a zip really needs', (
+      tester,
+    ) async {
+      final repo = _Repo(zipSize: 300 << 20);
+      await open(tester, repo, freeSpace: 400 << 20);
+      await tester.enterText(find.byType(TextField), _link);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Download'));
+      await tester.pumpAndSettle();
+      expect(repo.downloads, 0);
+      expect(find.textContaining('about 600 MB free'), findsOneWidget);
+    });
+
+    testWidgets('a running download says to keep Odin open, on iPhone only', (
+      tester,
+    ) async {
+      for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
+        debugDefaultTargetPlatformOverride = platform;
+        await locator.reset();
+        final repo = _Repo()..hold = Completer<void>();
+        await open(tester, repo);
+        await tester.enterText(find.byType(TextField), _link);
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Download'));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(
+          find.text('Keep Odin open until it’s done'),
+          platform == TargetPlatform.iOS ? findsOneWidget : findsNothing,
+        );
+        repo.hold!.complete();
+        await tester.pumpAndSettle();
+        await tester.pumpWidget(const SizedBox());
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    testWidgets('received photos can be saved to Photos', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      const channel = MethodChannel('com.odin.odin/photos');
+      final calls = <Object?>[];
+      int? answer;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call.arguments);
+        return answer;
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          null,
+        ),
+      );
+      final notifier = await open(tester, _Repo());
+      final path = '${Directory.systemTemp.path}/photo.jpg';
+      notifier.downloadResult = core.DownloadResult(
+        path: path,
+        extracted: false,
+        info: core.FileInfo(
+          name: 'photo.jpg',
+          size: 2048,
+          zipped: false,
+          fileCount: 1,
+          files: const [core.FileEntry(path: 'photo.jpg', size: 2048)],
+          ctSize: 2080,
+          expiresAt: DateTime.utc(2027),
+        ),
+      );
+      notifier.notifyListeners();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Save to Photos'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('isn’t allowed'), findsOneWidget);
+
+      answer = 1;
+      await tester.tap(find.text('Save to Photos'));
+      await tester.pumpAndSettle();
+      expect(find.text('Saved to Photos'), findsWidgets);
+      expect(find.text('Save to Photos'), findsNothing);
+      expect(calls, List.filled(2, [path]));
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets(
+      'editing a word survives non-letter selection without throwing',
+      (tester) async {
+        await open(tester, _Repo());
+        await tester.enterText(find.byType(TextField), 'tiger  taco squad');
+        await tester.pumpAndSettle();
+        await tester.tap(find.bySemanticsLabel('Change word 2, taco'));
+        await tester.pumpAndSettle();
+        await key(tester, '');
+        await tester.pumpAndSettle();
+        // Non-collapsed selection over the middle space (zero letter runs).
+        tester.testTextInput.updateEditingValue(
+          const TextEditingValue(
+            text: 'tiger   squad',
+            selection: TextSelection(baseOffset: 6, extentOffset: 7),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.bySemanticsLabel('Change word 3, squad'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(field(tester).selection.textInside(field(tester).text), 'squad');
+      },
+    );
+
+    testWidgets('pasting a link while editing a word keeps the link intact', (
+      tester,
+    ) async {
+      final repo = _Repo();
+      await open(tester, repo);
+      await tester.enterText(find.byType(TextField), 'tiger taco squad');
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('Change word 2, taco'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), _link);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      expect(find.text('Download'), findsOneWidget);
+      expect(repo.lookups, 1);
+    });
+
+    testWidgets('tapping a word cancels a pending or in-flight lookup', (
+      tester,
+    ) async {
+      final gate = Completer<void>();
+      final repo = _Repo()..lookupGate = gate;
+      final n = await open(tester, repo);
+
+      // 1) Pending debounce: tapping a word cancels it.
+      await tester.enterText(
+        find.byType(TextField),
+        'tiger taco squad bunch latch',
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.bySemanticsLabel('Change word 2, taco'));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(repo.lookups, 0);
+
+      // 2) In-flight lookup: tapping a word cancels it so no stale result lands.
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      for (var i = 0; i < 500 && repo.lookups == 0; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(n.miniApiStatus, ApiStatus.loading);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.bySemanticsLabel('Change word 2, taco'));
+      await tester.pump();
+      gate.complete();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Download'), findsNothing);
+      expect(n.miniApiStatus, ApiStatus.init);
+    });
+
+    testWidgets('fixing a word in a numbered list ends edit cleanly on space', (
+      tester,
+    ) async {
+      final repo = _Repo(lookupFailure: core.OdinFailureReason.notFound);
+      final n = await open(tester, repo);
+      await tester.enterText(
+        find.byType(TextField),
+        '1 tiger 2 xylophone 3 squad 4 bunch 5 latch',
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.bySemanticsLabel('Change word 2, xylophone'));
+      await tester.pumpAndSettle();
+      await key(tester, 'taco');
+      expect(field(tester).text, 'tiger taco squad bunch latch');
+      await key(tester, ' ');
+      await lookUp(tester, n);
+      expect(find.text('Type the new word'), findsNothing);
+      expect(repo.looked, ['tiger taco squad bunch latch']);
+    });
+
+    testWidgets('clearing all text while editing leaves edit mode', (
+      tester,
+    ) async {
+      await open(tester, _Repo());
+      await tester.enterText(find.byType(TextField), 'tiger taco');
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('Change word 2, taco'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '');
+      await tester.pumpAndSettle();
+      expect(find.text('Type the new word'), findsNothing);
+    });
+
+    testWidgets('disk-full fallback still asks for twice the zip size', (
+      tester,
+    ) async {
+      final repo = _Repo(zipSize: 300 << 20);
+      final n = await open(tester, repo);
+      await tester.enterText(find.byType(TextField), _link);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      // Simulates disk-full without downloadSpaceNeeded populated.
+      n.downloadFailure = const core.OdinFailure(
+        core.OdinFailureReason.diskFull,
+      );
+      n.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('about 600 MB free'), findsOneWidget);
+    });
+
+    testWidgets('word stickers have at least 48x48 touch targets', (
+      tester,
+    ) async {
+      await open(tester, _Repo());
+      await tester.enterText(find.byType(TextField), 'tiger taco');
+      await tester.pumpAndSettle();
+      final size = tester.getSize(
+        find.bySemanticsLabel('Change word 1, tiger'),
+      );
+      expect(size.width, greaterThanOrEqualTo(48));
+      expect(size.height, greaterThanOrEqualTo(48));
+    });
+
+    testWidgets('a long typed word fits small screen at 2x text scale', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(320, 568) * 2;
+      tester.view.devicePixelRatio = 2;
+      tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearAllTestValues);
+      final n = await _setup(_Repo());
+      addTearDown(n.dispose);
+      await tester.pumpWidget(_app(n, const DownloadPage()));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byType(TextField),
+        'supercalifragilisticexpialidocious',
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Save to Photos handles partial save and unmounted widget', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      try {
+        const channel = MethodChannel('com.odin.odin/photos');
+        final pending = Completer<int?>();
+        var callCount = 0;
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          channel,
+          (call) async {
+            callCount++;
+            if (callCount == 1) return 1;
+            return pending.future;
+          },
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            channel,
+            null,
+          ),
+        );
+        final dir = Directory.systemTemp.createTempSync('odin_photos_test_');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        File('${dir.path}/a.jpg').writeAsBytesSync([1]);
+        File('${dir.path}/b.jpg').writeAsBytesSync([2]);
+
+        final n = await open(tester, _Repo());
+        n.downloadResult = core.DownloadResult(
+          path: dir.path,
+          extracted: true,
+          info: core.FileInfo(
+            name: 'Trip',
+            size: 4096,
+            zipped: true,
+            fileCount: 2,
+            files: const [
+              core.FileEntry(path: 'a.jpg', size: 2048),
+              core.FileEntry(path: 'b.jpg', size: 2048),
+            ],
+            ctSize: 4128,
+            expiresAt: DateTime.utc(2027),
+          ),
+        );
+        n.notifyListeners();
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Save to Photos'));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Saved 1 of 2 to Photos. All of them are in Files.'),
+          findsOneWidget,
+        );
+
+        // Start another save, then leave the page before it answers.
+        await tester.tap(find.text('Save to Photos'));
+        await tester.pump();
+        await tester.pumpWidget(const SizedBox());
+        pending.complete(2);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    testWidgets('Delivered stacks Open and Share at 2x text scale', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      try {
+        tester.view.physicalSize = const Size(320, 568) * 2;
+        tester.view.devicePixelRatio = 2;
+        tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearAllTestValues);
+        final n = await _setup(_Repo());
+        addTearDown(n.dispose);
+        await tester.pumpWidget(_app(n, const DownloadPage()));
+        await tester.pumpAndSettle();
+
+        n.downloadResult = core.DownloadResult(
+          path: '${Directory.systemTemp.path}/photo.jpg',
+          extracted: false,
+          info: core.FileInfo(
+            name: 'photo.jpg',
+            size: 2048,
+            zipped: false,
+            fileCount: 1,
+            files: const [core.FileEntry(path: 'photo.jpg', size: 2048)],
+            ctSize: 2080,
+            expiresAt: DateTime.utc(2027),
+          ),
+        );
+        n.notifyListeners();
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final openRect = tester.getRect(find.text('Open file'));
+        final shareRect = tester.getRect(find.text('Share'));
+        expect(openRect.bottom, lessThanOrEqualTo(shareRect.top));
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    testWidgets('Send something back ignores double tap, cancel, and leave', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      try {
+        final gate = Completer<FilePickResult>();
+        final files = _FakeFileService(gate: gate);
+        final n = await open(tester, _Repo());
+        locator.registerSingleton<FileService>(files);
+        n.downloadResult = core.DownloadResult(
+          path: '${Directory.systemTemp.path}/doc.pdf',
+          extracted: false,
+          info: core.FileInfo(
+            name: 'doc.pdf',
+            size: 2048,
+            zipped: false,
+            fileCount: 1,
+            files: const [core.FileEntry(path: 'doc.pdf', size: 2048)],
+            ctSize: 2080,
+            expiresAt: DateTime.utc(2027),
+          ),
+        );
+        n.notifyListeners();
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Send something back'));
+        await tester.tap(find.text('Send something back'));
+        await tester.pump();
+        expect(files.calls, 1);
+
+        // Cancel: stays on Delivered.
+        gate.complete(const FilePickResult());
+        await tester.pumpAndSettle();
+        expect(find.text('delivered!'), findsOneWidget);
+
+        // Leave page while picker is open: no crash when it answers.
+        final gate2 = Completer<FilePickResult>();
+        locator.unregister<FileService>();
+        locator.registerSingleton<FileService>(_FakeFileService(gate: gate2));
+        await tester.tap(find.text('Send something back'));
+        await tester.pump();
+        await tester.pumpWidget(const SizedBox());
+        gate2.complete(FilePickResult(files: [File('/tmp/a.txt')]));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+  });
+
+  testWidgets('iPad download progress exposes Keep Odin open to semantics', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final handle = tester.ensureSemantics();
+    try {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      final repo = _Repo()..hold = Completer<void>();
+      final n = await _setup(repo);
+      addTearDown(n.dispose);
+      await tester.pumpWidget(_app(n, const DownloadPage()));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), _link);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('Download'));
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(
+        find.bySemanticsLabel('Keep Odin open until this finishes.'),
+        findsOneWidget,
+      );
+      repo.hold!.complete();
+      await tester.pumpAndSettle();
+    } finally {
+      handle.dispose();
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test('Photos gets only what it can read, on iPhone only', () {
+    const paths = [
+      '/a/x.JPG',
+      '/a/y.mov',
+      '/a/z.pdf',
+      '/a/._x.jpg',
+      '/a/v.mkv',
+    ];
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(PhotoLibrary.supported(paths), ['/a/x.JPG', '/a/y.mov']);
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    expect(PhotoLibrary.supported(paths), isEmpty);
+    debugDefaultTargetPlatformOverride = null;
   });
 }

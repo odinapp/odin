@@ -19,7 +19,7 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
   OdinNotifier get notifier => locator<OdinNotifier>();
 
   void initReceive() {
-    controller = TextEditingController(text: initialCode);
+    controller = TextEditingController(text: _onlyWords(initialCode ?? ''));
     focusNode = FocusNode();
     notifier.resetDownload();
     if (controller.text.isNotEmpty) {
@@ -73,6 +73,20 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
     }
   }
 
+  /// The 5 words of a pasted message or numbered list. Anything else, and
+  /// words typed one by one, stay as they are.
+  static String _onlyWords(String text) {
+    final words = core.ShareCode.typedWords(text);
+    if (words == null ||
+        words.length != core.shareWordCount ||
+        !words.every(core.shareWords.contains) ||
+        words.join() ==
+            text.replaceAll(RegExp('[^0-9A-Za-z]'), '').toLowerCase()) {
+      return text;
+    }
+    return words.join(' ');
+  }
+
   void onInputChanged(String value) {
     // The last lookup no longer matches the text: nothing to download until
     // the new one lands.
@@ -80,6 +94,14 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
       notifier
         ..resetDownload()
         ..miniApiStatus = ApiStatus.init;
+    }
+    final words = _onlyWords(value);
+    if (words != value) {
+      value = words;
+      controller.value = TextEditingValue(
+        text: value,
+        selection: TextSelection.collapsed(offset: value.length),
+      );
     }
     setState(() {});
     _prewarmWords(value);
@@ -111,7 +133,14 @@ mixin _ReceiveLogic<T extends StatefulWidget> on State<T> {
       ).showSnackBar(const SnackBar(content: Text('Nothing to paste')));
       return;
     }
-    controller.text = text;
+    applyPastedText(text);
+  }
+
+  void applyPastedText(String text) {
+    controller.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
     onInputChanged(text);
   }
 

@@ -86,7 +86,7 @@ lib/
   painters/    Custom painters
   providers/   BooterNotifier, OdinNotifier
   router/      auto_route (router.gr.dart is generated)
-  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, upload_activity, billing
+  services/    Locator, environment, file picker, toast, storage, booter, logger, share_intake, transfer_tracker, upload_activity, billing, received_files (names and places only, never a code), photo_library (iOS)
   utilities/   byte_formatter, debounce, mobile_a11y, networking, responsive, persistent_storage
   widgets/     Shared UI
 ```

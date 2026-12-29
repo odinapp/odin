@@ -1,14 +1,6 @@
 part of '../view.dart';
 
-/// The words in [input], lowercase. Null when it reads as a link or an old
-/// code instead.
-List<String>? typedWords(String input) => input.contains(RegExp('[0-9/:#]'))
-    ? null
-    : input
-          .toLowerCase()
-          .split(RegExp('[^a-z]+'))
-          .where((w) => w.isNotEmpty)
-          .toList();
+final _letter = RegExp('[A-Za-z]');
 
 class _MobileReceive extends StatefulWidget {
   const _MobileReceive({super.key, this.initialCode});
@@ -22,6 +14,13 @@ class _MobileReceive extends StatefulWidget {
 class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
   /// Keeps the text field alive when it moves from the slots to the link box.
   final _field = GlobalKey();
+
+  /// The user tapped a word to change it: the caret stays in that word until
+  /// a space or Done ends it.
+  bool _editing = false;
+
+  /// Spaces and the like in the text, to tell a typed one from a deleted word.
+  int _gaps = 0;
 
   @override
   String? get initialCode => widget.initialCode;
@@ -45,7 +44,129 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
   }
 
   void _refresh() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (_editing && !focusNode.hasFocus) {
+      _endEdit();
+      // The changed word was still waiting to be looked up.
+      if (notifier.miniApiStatus == ApiStatus.init) {
+        return onInputChanged(controller.text);
+      }
+    }
+    setState(() {});
+  }
+
+  int _countGaps() => controller.text.replaceAll(_letter, '').length;
+
+  /// The word around the caret. Empty when its letters were deleted.
+  TextRange _wordAtCaret() {
+    final text = controller.text;
+    var TextSelection(:start, :end) = controller.selection;
+    if (start < 0) start = end = text.length;
+    while (start > 0 && _letter.hasMatch(text[start - 1])) {
+      start--;
+    }
+    while (end < text.length && _letter.hasMatch(text[end])) {
+      end++;
+    }
+    return TextRange(start: start, end: end);
+  }
+
+  /// Selects the word drawn in slot [i], so typing replaces it.
+  void _editWord(int i) {
+    final text = controller.text;
+    if (_editing) {
+      // The edited slot can hold 0 (emptied) or more letter runs in the text.
+      final at = _wordAtCaret();
+      final before = _letterRuns(at.textBefore(text)).length;
+      if (i > before) i += _letterRuns(at.textInside(text)).length - 1;
+    }
+    final runs = _letterRuns(text).toList();
+    if (i < 0 || i >= runs.length) return;
+    final word = runs[i];
+    _debounce.dispose();
+    if (notifier.miniApiStatus != ApiStatus.init) {
+      notifier
+        ..resetDownload()
+        ..miniApiStatus = ApiStatus.init;
+    }
+    setState(() {
+      _editing = true;
+      _gaps = _countGaps();
+      controller.selection = TextSelection(
+        baseOffset: word.start,
+        extentOffset: word.end,
+      );
+    });
+    focusNode.requestFocus();
+  }
+
+  static Iterable<Match> _letterRuns(String text) =>
+      RegExp('[A-Za-z]+').allMatches(text);
+
+  /// Typing goes on after the last word again.
+  void _endEdit() {
+    _editing = false;
+    controller.selection = TextSelection.collapsed(
+      offset: controller.text.length,
+    );
+  }
+
+  @override
+  void onInputChanged(String value) {
+    if (_editing) {
+      if (core.ShareCode.typedWords(value) == null ||
+          _letterRuns(value).isEmpty) {
+        // A pasted link/v3 code or cleared field leaves word-editing mode.
+        _endEdit();
+      } else {
+        final gaps = _countGaps();
+        if (gaps > _gaps) {
+          // A space ends the change. More words can follow the last one.
+          final words = [for (final m in _letterRuns(value)) m[0]!];
+          final more = words.length < core.shareWordCount;
+          controller.text = value = '${words.join(' ')}${more ? ' ' : ''}';
+          _endEdit();
+        } else {
+          _gaps = gaps;
+          final word = _wordAtCaret().textInside(value).toLowerCase();
+          if (!core.shareWords.contains(word)) {
+            // Half a word: wait, instead of calling it wrong.
+            _debounce.dispose();
+            notifier
+              ..resetDownload()
+              ..miniApiStatus = ApiStatus.init;
+            return setState(() {});
+          }
+        }
+      }
+      if (notifier.miniApiStatus == ApiStatus.loading) {
+        notifier
+          ..resetDownload()
+          ..miniApiStatus = ApiStatus.init;
+      }
+    }
+    super.onInputChanged(value);
+    if (_editing && controller.text != value) {
+      _endEdit();
+      setState(() {});
+    }
+  }
+
+  @override
+  void submit() {
+    if (_editing) setState(_endEdit);
+    super.submit();
+  }
+
+  @override
+  void applyPastedText(String text) {
+    _editing = false;
+    if (notifier.miniApiStatus == ApiStatus.loading) {
+      notifier
+        ..resetDownload()
+        ..miniApiStatus = ApiStatus.init;
+    }
+    super.applyPastedText(text);
   }
 
   Future<void> _back(OdinNotifier n) async {
@@ -59,6 +180,7 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
   void _startOver() {
     _debounce.dispose(); // A lookup still waiting for the old text.
     controller.clear();
+    _editing = false;
     notifier
       ..resetDownload()
       ..miniApiStatus = ApiStatus.init;
@@ -123,7 +245,11 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
 
   Widget _entry(OdinNotifier n) {
     final text = controller.text;
-    final words = typedWords(text);
+    final words = core.ShareCode.typedWords(text);
+    final at = _editing ? _wordAtCaret() : null;
+    final before = at == null
+        ? null
+        : [for (final m in _letterRuns(at.textBefore(text))) m[0]!];
     final loading = n.miniApiStatus == ApiStatus.loading;
     final help = receiveHelper(text, n.miniApiStatus, n.fileInfoFailure);
     final error = help != null && help.error;
@@ -139,11 +265,7 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
           onChanged: onInputChanged,
           onSubmitted: (_) => submit(),
           // The words hide the caret, so a tap must not move it into one.
-          onTap: words == null
-              ? null
-              : () => controller.selection = TextSelection.collapsed(
-                  offset: controller.text.length,
-                ),
+          onTap: words == null ? null : () => setState(_endEdit),
           autocorrect: false,
           enableSuggestions: false,
           keyboardType: TextInputType.text,
@@ -204,13 +326,6 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
         else
           Stack(
             children: [
-              ExcludeSemantics(
-                child: _WordSlots(
-                  words: words,
-                  typing: focusNode.hasFocus && !loading,
-                  error: error ? help.text : null,
-                ),
-              ),
               Positioned.fill(
                 child: TextSelectionTheme(
                   data: const TextSelectionThemeData(
@@ -220,17 +335,37 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
                   child: field,
                 ),
               ),
+              _WordSlots(
+                words: at == null
+                    ? words
+                    : [
+                        ...before!,
+                        at.textInside(text),
+                        for (final m in _letterRuns(at.textAfter(text))) m[0]!,
+                      ].map((w) => w.toLowerCase()).toList(),
+                editing: before?.length,
+                selected: !controller.selection.isCollapsed,
+                typing: focusNode.hasFocus && !loading,
+                error: error ? help.text : null,
+                onTap: _editWord,
+              ),
             ],
           ),
         const SizedBox(height: 16),
         Body(
           loading
               ? 'Checking. This takes a second.'
+              : at != null && !error
+              ? 'Type the new word'
               : help?.text ?? (idle ? 'Tap to type the words' : ' '),
           size: 14.5,
           color: error ? Look.badText : null,
           live: true,
         ),
+        if (error && words != null) ...[
+          const SizedBox(height: 8),
+          const Body('Tap a word to change it.', size: 14.5),
+        ],
         if (error && lookupRetryable(n.fileInfoFailure))
           BigButton(
             'Try again',
@@ -404,6 +539,9 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
       headline: saving || total <= 0 ? text : left ?? 'Downloading…',
       detail: saving || total <= 0 ? null : [text, ?speed].join(' · '),
       label: 'Download progress',
+      warning: !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS
+          ? 'Keep Odin open until it’s done'
+          : null,
       trailing: IconTile(
         Icons.flag_outlined,
         tooltip: 'Report this file',
@@ -431,7 +569,10 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
           : percent > 0
           ? 'Paused at $percent%'
           : 'Download stopped',
-      body: downloadFailureMessage(failure, neededBytes: info.size),
+      body: downloadFailureMessage(
+        failure,
+        neededBytes: n.downloadSpaceNeeded ?? OdinNotifier.spaceNeeded(info),
+      ),
       onBack: () => _back(n),
       trailing: PillButton('Report', onPressed: () => showReportSheet(context)),
       actions: [
@@ -446,29 +587,41 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
   }
 }
 
-/// Five places for five words. A finished word lands as a sticker.
+/// Five places for five words. A finished word lands as a sticker, and a tap
+/// on it changes it. Taps anywhere else reach the text field underneath.
 class _WordSlots extends StatelessWidget {
   const _WordSlots({
     required this.words,
+    required this.editing,
+    required this.selected,
     required this.typing,
     required this.error,
+    required this.onTap,
   });
 
   final List<String> words;
+
+  /// The word being changed, and whether none of it was typed yet.
+  final int? editing;
+  final bool selected;
   final bool typing;
+  final ValueChanged<int>? onTap;
 
   /// The lookup's message, which quotes the word that is wrong.
   final String? error;
 
   @override
   Widget build(BuildContext context) {
-    bool landed(int i) =>
-        i < words.length - 1 ||
-        error != null ||
-        core.shareWords.contains(words[i]);
-    final next = words.isEmpty || landed(words.length - 1)
-        ? words.length
-        : words.length - 1;
+    bool landed(int i) => i == editing
+        ? !selected && core.shareWords.contains(words[i])
+        : i < words.length - 1 ||
+              error != null ||
+              core.shareWords.contains(words[i]);
+    final next =
+        editing ??
+        (words.isEmpty || landed(words.length - 1)
+            ? words.length
+            : words.length - 1);
     return SizedBox(
       width: double.infinity,
       child: Wrap(
@@ -482,51 +635,72 @@ class _WordSlots extends StatelessWidget {
               Enter(
                 key: ValueKey('$i ${words[i]}'),
                 slap: 1.3,
-                child: WordSticker(
-                  words[i],
-                  i,
-                  edge: true,
-                  bad: error?.contains('"${words[i]}"') ?? false,
-                ),
-              )
-            else
-              Container(
-                constraints: const BoxConstraints(minWidth: 94, minHeight: 47),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 13,
-                  vertical: 8,
-                ),
-                decoration: ShapeDecoration(
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    side: BorderSide(
-                      width: 2,
-                      color: i == next && typing
-                          ? Colors.white
-                          : const Color(0x4DFFFFFF),
+                child: Semantics(
+                  button: true,
+                  enabled: onTap != null,
+                  label: 'Change word ${i + 1}, ${words[i]}',
+                  excludeSemantics: true,
+                  onTap: onTap == null ? null : () => onTap!(i),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onTap == null ? null : () => onTap!(i),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
+                      child: Center(
+                        widthFactor: 1,
+                        heightFactor: 1,
+                        child: WordSticker(
+                          words[i],
+                          i,
+                          edge: true,
+                          bad: error?.contains('"${words[i]}"') ?? false,
+                        ),
+                      ),
                     ),
                   ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      i < words.length ? words[i] : '${i + 1}',
-                      style: Look.title(
-                        17,
-                        color: i < words.length
-                            ? Colors.white
-                            : const Color(0x80FFFFFF),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+              )
+            else
+              _slot(i, active: i == next && typing),
         ],
       ),
     );
   }
+
+  Widget _slot(int i, {required bool active}) => IgnorePointer(
+    child: ExcludeSemantics(
+      child: Container(
+        constraints: const BoxConstraints(minWidth: 94, minHeight: 48),
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+        decoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(
+              width: 2,
+              color: active ? Colors.white : const Color(0x4DFFFFFF),
+            ),
+          ),
+        ),
+        child: Center(
+          widthFactor: 1,
+          heightFactor: 1,
+          child: Text(
+            i < words.length && words[i].isNotEmpty ? words[i] : '${i + 1}',
+            textAlign: TextAlign.center,
+            style: Look.title(
+              17,
+              color: i < words.length && !(selected && i == editing)
+                  ? Colors.white
+                  : const Color(0x80FFFFFF),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 class _TurningLock extends StatelessWidget {
@@ -603,85 +777,77 @@ class _Delivered extends StatefulWidget {
 }
 
 class _DeliveredState extends State<_Delivered> {
-  Future<void> _openFile(core.DownloadResult success) async {
-    try {
-      final published = await OdinNotifier.openPublishedDownload(
-        success.path,
-        extracted: success.extracted,
-      );
-      if (published != null) {
-        if (published.isNotEmpty && mounted) _openFailed(published, success);
-        return;
-      }
-      final result = await OpenFilex.open(success.path);
-      if (result.type != ResultType.done && mounted) {
-        _openFailed(result.message, success);
-      }
-    } on Object catch (e) {
-      if (mounted) _openFailed('$e', success);
-    }
+  /// What Photos can take, on iPhone.
+  late final _media = PhotoLibrary.supported(
+    downloadedFiles(
+      widget.result.path,
+      extracted: widget.result.extracted,
+    ).map((f) => f.path),
+  );
+  bool _savingPhotos = false;
+  bool _photosSaved = false;
+  bool _picking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(ReceivedFiles.instance.add(widget.result));
   }
 
-  void _openFailed(String why, core.DownloadResult success) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          "Couldn't open it. ${savedWhereText(success, defaultTargetPlatform)}."
-          ' Tap Share to send it to another app.',
-        ),
-      ),
-    );
-  }
-
-  Future<void> _share(
-    core.DownloadResult success,
-    BuildContext btnContext,
-  ) async {
-    if (await OdinNotifier.sharePublishedDownload(
-      success.path,
-      extracted: success.extracted,
-    )) {
-      return;
-    }
-    if (!btnContext.mounted) return;
-    final box = btnContext.findRenderObject() as RenderBox?;
-    final sharePositionOrigin = box == null
-        ? null
-        : box.localToGlobal(Offset.zero) & box.size;
-
-    final xfiles = downloadedFiles(success);
-    if (xfiles.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('No files to share.')));
-      }
-      return;
-    }
-
-    final result = await share_plus.Share.shareXFiles(
-      xfiles,
-      sharePositionOrigin: sharePositionOrigin,
-    );
-
-    if (result.status == share_plus.ShareResultStatus.unavailable && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Sharing is not available on this device.'),
+  Future<void> _saveToPhotos() async {
+    setState(() => _savingPhotos = true);
+    final saved = await PhotoLibrary.save(_media);
+    if (!mounted) return;
+    setState(() {
+      _savingPhotos = false;
+      _photosSaved = saved == _media.length;
+    });
+    final all = widget.result.extracted ? widget.result.info.fileCount : 1;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(switch (saved) {
+            null => 'Odin isn’t allowed to add to Photos.',
+            0 => 'Photos couldn’t add this. It’s still in Files.',
+            _ when saved < all =>
+              'Saved $saved of $all to Photos. All of them are in Files.',
+            _ => 'Saved to Photos',
+          }),
+          action: saved == null
+              ? SnackBarAction(
+                  label: 'Settings',
+                  onPressed: () => launchUrl(Uri.parse('app-settings:')),
+                )
+              : null,
         ),
       );
-    }
   }
 
   @override
   Widget build(BuildContext context) {
     final r = widget.result;
     final lines = downloadSavedSubtitle(r, defaultTargetPlatform);
-    void home() => locator<AppRouter>().popUntilRoot();
+    Widget open(ButtonKind kind) => BigButton(
+      r.extracted ? 'Open folder' : 'Open file',
+      icon: kind == ButtonKind.primary ? Icons.folder_open_rounded : null,
+      kind: kind,
+      onPressed: () => openDownload(context, r.path, extracted: r.extracted),
+    );
+    final share = Builder(
+      builder: (button) => BigButton(
+        'Share',
+        kind: ButtonKind.soft,
+        onPressed: () => shareDownload(button, r.path, extracted: r.extracted),
+      ),
+    );
     return LookPage(
       full: true,
       overlay: const Confetti(),
-      trailing: PillButton('Done', onPressed: home),
+      trailing: PillButton(
+        'Done',
+        onPressed: () => locator<AppRouter>().popUntilRoot(),
+      ),
       children: [
         const Spacer(),
         const SizedBox(height: 16),
@@ -729,28 +895,44 @@ class _DeliveredState extends State<_Delivered> {
         const SizedBox(height: 8),
         Enter(order: 2, child: Body(lines, strong: lines.split('\n').first)),
         const SizedBox(height: 24),
-        BigButton(
-          r.extracted ? 'Open folder' : 'Open file',
-          icon: Icons.folder_open_rounded,
-          onPressed: () => _openFile(r),
-        ),
+        if (_media.isEmpty) ...[
+          open(ButtonKind.primary),
+          const SizedBox(height: 10),
+          share,
+        ] else ...[
+          BigButton(
+            _photosSaved ? 'Saved to Photos' : 'Save to Photos',
+            icon: _photosSaved ? Icons.check_rounded : Icons.photo_outlined,
+            busy: _savingPhotos,
+            onPressed: _savingPhotos || _photosSaved ? null : _saveToPhotos,
+          ),
+          const SizedBox(height: 10),
+          if (MediaQuery.textScalerOf(context).scale(10) > 13) ...[
+            open(ButtonKind.soft),
+            const SizedBox(height: 10),
+            share,
+          ] else
+            Row(
+              children: [
+                Expanded(child: open(ButtonKind.soft)),
+                const SizedBox(width: 10),
+                Expanded(child: share),
+              ],
+            ),
+        ],
         const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: Builder(
-                builder: (button) => BigButton(
-                  'Share',
-                  kind: ButtonKind.soft,
-                  onPressed: () => _share(r, button),
+        BigButton(
+          'Send something back',
+          kind: ButtonKind.soft,
+          busy: _picking,
+          onPressed: _picking
+              ? null
+              : () => sendSomethingBack(
+                  context,
+                  onBusy: (busy) {
+                    if (mounted) setState(() => _picking = busy);
+                  },
                 ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: BigButton('Home', kind: ButtonKind.soft, onPressed: home),
-            ),
-          ],
         ),
         BigButton(
           'Report this file',

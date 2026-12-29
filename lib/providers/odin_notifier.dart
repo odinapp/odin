@@ -1664,16 +1664,10 @@ class OdinNotifier with ChangeNotifier {
   }
 
   static bool _looksFinished(String input) {
-    if (!input.contains(RegExp('[0-9]')) &&
-        !RegExp('/d/', caseSensitive: false).hasMatch(input)) {
+    if (core.ShareCode.typedWords(input) case final words?) {
       // Words: done once the fifth word is a whole word, can't become one, or
       // is followed by a space, so the user isn't told "not a word" halfway
       // through typing it.
-      final words = input
-          .toLowerCase()
-          .split(RegExp('[^a-z]+'))
-          .where((w) => w.isNotEmpty)
-          .toList();
       return words.length > core.shareWordCount ||
           (words.length == core.shareWordCount &&
               // A whole word, or something no code word starts with.
@@ -1709,7 +1703,7 @@ class OdinNotifier with ChangeNotifier {
 
   /// Room a download of [info] needs: twice its size on Android (it is copied
   /// to Downloads) and for a zip (it is unpacked next to itself).
-  static int _spaceNeeded(core.FileInfo info) =>
+  static int spaceNeeded(core.FileInfo info) =>
       info.size * (info.zipped || (!kIsWeb && Platform.isAndroid) ? 2 : 1);
 
   static bool _isPartSidecarFile(File f) {
@@ -1783,7 +1777,7 @@ class OdinNotifier with ChangeNotifier {
       if (cancel != _cancelToken || cancel.isCancelled) return;
 
       // ponytail: counts the whole size even when a part file is resumed.
-      final needed = info == null ? null : _spaceNeeded(info);
+      final needed = info == null ? null : spaceNeeded(info);
       final free = needed == null ? null : await _freeSpace(saveDir);
       if (cancel != _cancelToken || cancel.isCancelled) return;
       if (needed != null && free != null && free < needed) {
@@ -1926,6 +1920,7 @@ class OdinNotifier with ChangeNotifier {
     fileInfoFailure = null;
     downloadResult = null;
     downloadFailure = null;
+    downloadSpaceNeeded = null;
   }
 
   // --- Pending uploads ---

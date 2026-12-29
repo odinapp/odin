@@ -1589,7 +1589,7 @@ void main() {
         extracted: true,
         info: _sampleFileInfo(zipped: true),
       );
-      expect(downloadedFiles(missingExtracted), isEmpty);
+      expect(downloadedFiles(missingExtracted.path, extracted: true), isEmpty);
     });
 
     testWidgets('the upload failure button says Back to home', (tester) async {
