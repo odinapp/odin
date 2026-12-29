@@ -53,8 +53,9 @@ class _ForegroundUpload {
 /// Returns the folders holding app-made copies of picked or shared files.
 ///
 /// Only Android (`<cache>/file_picker`, `<cache>/shared`) and iOS
-/// (`Directory.systemTemp`, top-level only) make copies; desktop platforms
-/// return direct user paths and must never treat temp folders as copy roots.
+/// (`Directory.systemTemp`, top-level only, and its `shared` folder) make
+/// copies; desktop platforms return direct user paths and must never treat temp
+/// folders as copy roots.
 Future<({List<String> recursive, List<String> direct})> defaultCopyRoots({
   required bool isWeb,
   required bool isAndroid,
@@ -91,6 +92,7 @@ Future<({List<String> recursive, List<String> direct})> defaultCopyRoots({
   }
   if (isIOS) {
     await addWithResolved(direct, systemTempPath());
+    await addWithResolved(recursive, p.join(systemTempPath(), 'shared'));
   }
   return (recursive: recursive, direct: direct);
 }

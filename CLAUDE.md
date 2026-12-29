@@ -130,6 +130,14 @@ Phones use Archivo Expanded (titles) and Onest (text) from `assets/fonts/`, decl
 
 Phone layouts (`isMobileLayout`) live in `widgets/mobile_*.dart` and are built from `lib/design/`; desktop and tablets keep their own bodies. Looping motion goes through `Loop`, which rests when the system asks for less motion and in tests (`test/flutter_test_config.dart`). After a visual change run `tool/screens/run.sh` and look at every screen.
 
+### Share menu (iOS)
+
+`ios/ShareExtension/` puts Odin in the share menu, for files, photos and videos only (bundle id `com.hash.odin.ShareExtension`). It copies what was shared into the App Group `group.com.hash.odin` (`ShareInbox.swift`, built into the extension and the app), then opens `odin-share://open`. `ios/Runner/ShareIntakeHost.swift` moves the files to `tmp/shared/` and answers the channel Android uses, so `lib/services/share_intake.dart` serves both.
+
+- Share extensions have no official way to open their app. If iOS refuses, the sheet says to open Odin, which takes waiting files whenever it comes to the front.
+- `SceneDelegate` keeps `odin-share` links away from Flutter: its deep linking would close open sheets and change the screen.
+- The app takes only finished shares: a folder with a leading dot is still being written.
+
 ### Live Activity (iOS)
 
 Uploads only. `lib/services/upload_activity.dart` sends a snapshot every second to `ios/Runner/UploadActivityHost.swift`, which updates the card in `ios/UploadActivity/` (a widget extension, bundle id `com.hash.odin.UploadActivity`, iOS 16.2+).
