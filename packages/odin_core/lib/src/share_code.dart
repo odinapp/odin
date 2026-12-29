@@ -48,6 +48,14 @@ final class ShareCode {
     ).join('-');
   }
 
+  /// A v3 code nobody has to type: 100 random bits, no slow key step.
+  factory ShareCode.random() {
+    final random = Random.secure();
+    String symbols(int n) =>
+        List.generate(n, (_) => _alphabet[random.nextInt(32)]).join();
+    return ShareCode(symbols(8), symbols(20));
+  }
+
   /// Reads a link or typed code without the slow key step, so it can run on
   /// every keystroke. Throws [FormatException] with text to show the user.
   /// A words code has no [id] yet: [parse] derives it.
