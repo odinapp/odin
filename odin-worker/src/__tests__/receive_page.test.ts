@@ -1855,6 +1855,193 @@ describe('photos in a share', () => {
   });
 });
 
+describe('one-download links in the receive page', () => {
+  it('shows the used-up message on open instead of the typo-check 404, and surfaces in_use with retry', async () => {
+    const g = globalThis as Record<string, any>;
+    const saved = {
+      document: g.document,
+      location: g.location,
+      history: g.history,
+      sessionStorage: g.sessionStorage,
+      addEventListener: g.addEventListener,
+      removeEventListener: g.removeEventListener,
+      fetch: g.fetch,
+    };
+    const makeEl = () => {
+      const listeners = new Map<string, ((ev: any) => void)[]>();
+      const attrs = new Map<string, string>();
+      const el: any = {
+        hidden: false,
+        disabled: false,
+        value: '',
+        textContent: '',
+        className: '',
+        href: '',
+        onclick: null,
+        focus() {},
+        select() {},
+        replaceChildren() {},
+        append() {},
+        querySelector: () => makeEl(),
+        setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => attrs.delete(k),
+        addEventListener: (t: string, fn: (ev: any) => void) => listeners.set(t, [...(listeners.get(t) ?? []), fn]),
+        dispatch: (t: string, ev: any = {}) => {
+          for (const fn of listeners.get(t) ?? []) fn({ type: t, preventDefault() {}, ...ev });
+        },
+      };
+      return el;
+    };
+    const ids = [
+      'code-form', 'code', 'card', 'retry', 'report-form', 'report-open', 'report-status', 'report-send',
+      'report-cancel', 'status', 'download', 'cancel', 'copy-link', 'get-app', 'open-app', 'photos-save',
+      'photos', 'photos-more', 'photos-zip', 'photo-list',
+    ];
+    async function openWith(href: string, res: () => Response) {
+      const els = new Map(ids.map((id) => [id, makeEl()]));
+      const u = new URL(href);
+      g.document = {
+        visibilityState: 'visible',
+        documentElement: { lang: 'en' },
+        getElementById: (id: string) => els.get(id) ?? makeEl(),
+        createElement: () => makeEl(),
+        querySelectorAll: () => [],
+        addEventListener() {},
+      };
+      g.location = { href: u.href, origin: u.origin, pathname: u.pathname, hash: u.hash, reload() {} };
+      g.history = { replaceState() {} };
+      g.sessionStorage = { getItem: () => null, setItem() {} };
+      g.addEventListener = () => {};
+      g.removeEventListener = () => {};
+      g.fetch = async () => res();
+      vi.resetModules();
+      await import('../../public/receive.js');
+      await expect.poll(() => els.get('status').textContent).not.toMatch(/^(|Opening…|Unlocking…)$/);
+      return els;
+    }
+    try {
+      const usedEls = await openWith('https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV', () =>
+        new Response(JSON.stringify({ error: 'used' }), { status: 404, headers: { 'Content-Type': 'application/json' } }),
+      );
+      expect(usedEls.get('status').textContent).toBe(httpError(404, 'used'));
+      expect(usedEls.get('retry').hidden).toBe(true);
+
+      const goneEls = await openWith('https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV', () =>
+        new Response(JSON.stringify({ error: 'not found' }), { status: 404, headers: { 'Content-Type': 'application/json' } }),
+      );
+      expect(goneEls.get('status').textContent).toBe(httpError(404));
+
+      const inUseEls = await openWith('https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV', () =>
+        new Response(JSON.stringify({ error: 'in_use' }), { status: 429, headers: { 'Content-Type': 'application/json' } }),
+      );
+      expect(inUseEls.get('status').textContent).toBe(httpError(429, 'in_use'));
+      expect(inUseEls.get('retry').hidden).toBe(false);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete g[k];
+        else g[k] = v;
+      }
+    }
+  });
+
+  it('surfaces 429 in_use and 404 used across Blob, file picker, OPFS worker and resumed fetchPayload, and never sends a token for normal links', async () => {
+    const plainSize = 16 * CHUNK_PT;
+    const ctSize = ctLen(plainSize);
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16));
+    const g = globalThis as Record<string, any>;
+    const realFetch = g.fetch;
+    const seenTokens: (string | null)[] = [];
+    try {
+      for (const [status, code] of [
+        [429, 'in_use'],
+        [404, 'used'],
+      ] as const) {
+        const mockRefusal = (_url: unknown, init: RequestInit) => {
+          seenTokens.push(new Headers(init.headers).get('X-Odin-Download'));
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: code }), { status, headers: { 'Content-Type': 'application/json' } }),
+          );
+        };
+        g.fetch = mockRefusal;
+        const share = { id: 'K7QM3XPA', info: { ctSize, once: true }, keys, manifest: { size: plainSize }, token: 'a'.repeat(64) };
+
+        // Blob (parallel)
+        const blobErr = await saveToBlob(share, () => {}, new AbortController().signal).catch((e) => e);
+        expect(downloadError(blobErr)).toBe(httpError(status, code));
+
+        // File picker (parallel WritableStream)
+        const pickerSink = new WritableStream({ write() {} });
+        const pickerErr = await pipeDecrypted(share, () => {}, new AbortController().signal, pickerSink).catch((e) => e);
+        expect(downloadError(pickerErr)).toBe(httpError(status, code));
+
+        // OPFS worker
+        const posted: Record<string, unknown>[] = [];
+        g.postMessage = (m: Record<string, unknown>) => posted.push(m);
+        const access = { truncate() {}, close() {} };
+        Object.defineProperty(g.navigator as object, 'storage', {
+          configurable: true,
+          value: { getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle: async () => access }) }) },
+        });
+        vi.resetModules();
+        g.onmessage = null;
+        await import('../../public/save-worker.js');
+        await (g.onmessage as (e: unknown) => Promise<void>)({
+          data: { id: 'K7QM3XPA', key: keys.payload, ctSize, plainSize, file: 'f', token: 'a'.repeat(64) },
+        });
+        expect(posted.at(-1)).toMatchObject({ status, code });
+        expect(downloadError(posted.at(-1))).toBe(httpError(status, code));
+
+        // Mid-stream resume refusal (single fetchPayload drops partway, then server refuses resume)
+        let call = 0;
+        let sentFirst = false;
+        g.fetch = (_url: unknown, init: RequestInit) => {
+          seenTokens.push(new Headers(init.headers).get('X-Odin-Download'));
+          if (++call === 1) {
+            return Promise.resolve(
+              new Response(
+                new ReadableStream({
+                  pull(c) {
+                    if (sentFirst) return c.error(new Error('drop'));
+                    sentFirst = true;
+                    c.enqueue(new Uint8Array(100));
+                  },
+                }),
+                { status: 200 },
+              ),
+            );
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: code }), { status, headers: { 'Content-Type': 'application/json' } }),
+          );
+        };
+        const res = await fetchPayload('K7QM3XPA', 1000, { token: 'a'.repeat(64), sleep: async () => {} });
+        const reader = res.body.getReader();
+        await reader.read();
+        const resumeErr = await reader.read().catch((e: unknown) => e);
+        expect(downloadError(resumeErr)).toBe(httpError(status, code));
+      }
+
+      // Every one-download request carried the token.
+      expect(seenTokens.every((tok) => tok === 'a'.repeat(64))).toBe(true);
+
+      // Normal link (token: null) never sends X-Odin-Download.
+      const normalHeaders: (string | null)[] = [];
+      g.fetch = (_url: unknown, init: RequestInit) => {
+        normalHeaders.push(new Headers(init.headers).get('X-Odin-Download'));
+        return Promise.resolve(new Response(null, { status: 404 }));
+      };
+      await fetchPayload('K7QM3XPA', 100, { token: null, sleep: async () => {} }).catch(() => {});
+      expect(normalHeaders).toEqual([null]);
+    } finally {
+      g.fetch = realFetch;
+      delete g.postMessage;
+      delete g.onmessage;
+      delete (g.navigator as Record<string, unknown>).storage;
+    }
+  });
+});
+
 describe('a code with no files behind it', () => {
   const secret = 'tiger-taco-squad-bunch-latch';
 
