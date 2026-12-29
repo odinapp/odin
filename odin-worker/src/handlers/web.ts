@@ -20,6 +20,7 @@ export const STATIC_FILES = new Set([
   '/save-worker.js',
   '/home.js',
   '/send.js',
+  '/qr.js',
   '/home.css',
   '/scene.js',
   '/archivo-800.woff2',

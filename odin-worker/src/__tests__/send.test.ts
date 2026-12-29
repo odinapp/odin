@@ -10,13 +10,32 @@ import {
   deriveKeys,
   newWords,
   openManifest,
+  parseShareCode,
   partCountFor,
   sealManifest,
   sealPart,
 } from '../../public/odin-v3.js';
 import { fromB64url, validateFileMeta } from '../../public/receive.js';
 import { WORDS } from '../../public/words.js';
-import { BROWSER_MAX, crc32, fileKinds, prepare, sendError, sendSize, tooBig, uniqueNames, uploadShare } from '../../public/send.js';
+import {
+  BROWSER_MAX,
+  MAX_FILES,
+  crc32,
+  endText,
+  fileKinds,
+  filePick,
+  folderPicks,
+  liveLinks,
+  prepare as preparePicks,
+  readFolder,
+  sendError,
+  sendSize as picksSize,
+  shareEntries,
+  tooBig,
+  uploadShare,
+  wordsMessage,
+} from '../../public/send.js';
+import { receivePath } from '../../public/home.js';
 
 const BASE = 'https://odin.test';
 const hex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
@@ -25,6 +44,29 @@ const sha256 = async (b: BufferSource) => hex(new Uint8Array(await crypto.subtle
 const bytes = (n: number) => Uint8Array.from({ length: n }, (_, j) => j % 251);
 const file = (name: string, content: string | Uint8Array, lastModified = Date.UTC(2026, 11, 23, 10, 20, 30)) =>
   new File([content], name, { lastModified });
+
+const prepare = (files: File[], signal?: AbortSignal) => preparePicks(files.map(filePick), signal);
+const sendSize = (files: File[]) => picksSize(files.map(filePick));
+const uniqueNames = (names: string[]) => shareEntries(names.map((n) => filePick(file(n, '')))).map((e: { path: string }) => e.path);
+
+/** A file as a folder input gives it. */
+const inFolder = (path: string, content: string) =>
+  Object.defineProperty(file(path.split('/').at(-1)!, content), 'webkitRelativePath', { value: path });
+
+type Tree = { [name: string]: string | Tree };
+/** A dropped folder as browsers give it: entries come in batches, and an empty batch ends the list. */
+function droppedFolder(name: string, tree: Tree, batch = 2): any {
+  return {
+    name,
+    isDirectory: true,
+    createReader() {
+      const left = Object.entries(tree).map(([n, v]) =>
+        typeof v === 'string' ? { name: n, isDirectory: false, file: (ok: (f: File) => void) => ok(file(n, v)) } : droppedFolder(n, v, batch),
+      );
+      return { readEntries: (ok: (e: unknown[]) => void) => ok(left.splice(0, batch)) };
+    },
+  };
+}
 
 type Req = { method: string; url: string; headers?: Record<string, string>; body?: BodyInit; signal?: AbortSignal; onProgress?: (n: number) => void };
 type Res = { status: number; json: any; retryAfter: number };
@@ -211,13 +253,95 @@ describe('preparing files', () => {
     await expect(prepare([file('a', 'x'), file('b', 'y')], c.signal)).rejects.toThrow();
   });
 
-  it('points to the app when files are too big for the page, unless the free limit is just as low', () => {
+  it('takes everything up to the free limit, and names Odin Pro above it', () => {
     const GB = 1024 ** 3;
-    expect(tooBig(BROWSER_MAX, GB)).toBeNull();
-    expect(tooBig(BROWSER_MAX + 1, GB)).toBe('This page sends up to 100 MB. The free app can send these.');
-    expect(tooBig(2 * GB, GB)).toBe('This page sends up to 100 MB.');
-    expect(tooBig(60 * 1024 ** 2, 50 * 1024 ** 2)).toBe('This page sends up to 50 MB.');
+    expect(tooBig(GB, GB)).toBeNull();
+    expect(tooBig(GB + 1, GB)).toBe('Free sends up to 1 GB. Odin Pro in the app sends up to 5 GB.');
+    expect(tooBig(60 * 1024 ** 2, 50 * 1024 ** 2)).toBe('Free sends up to 50 MB. Odin Pro in the app sends up to 5 GB.');
+    expect(tooBig(BROWSER_MAX + 1, 5 * GB)).toBe('This page sends up to 1 GB. The free app can send these.');
     expect(tooBig(5, Infinity)).toBeNull();
+  });
+});
+
+describe('folders', () => {
+  const tree = { 'a.txt': 'one', 'b.txt': 'two', 'c.txt': 'three', day2: { 'a.txt': 'four', deep: { 'd.txt': 'five' } }, empty: {} };
+  const paths = (picks: any) => shareEntries(picks).map((e: { path: string }) => e.path);
+
+  it('sends a dropped folder as a zip with its name, and every file in it', async () => {
+    const pick = await readFolder(droppedFolder('Trip', tree));
+    const { source, manifest } = await preparePicks([pick]);
+    expect(manifest).toMatchObject({ name: 'Trip.zip', zipped: true, fileCount: 5, size: source.size });
+    expect(manifest.files).toEqual([
+      { path: 'a.txt', size: 3 },
+      { path: 'b.txt', size: 3 },
+      { path: 'c.txt', size: 5 },
+      { path: 'day2/a.txt', size: 4 },
+      { path: 'day2/deep/d.txt', size: 4 },
+    ]);
+    expect(source.size).toBe(picksSize([pick]));
+    const zip = new TextDecoder().decode(await source.arrayBuffer());
+    expect(zip).toContain('day2/deep/d.txtfive');
+  });
+
+  it('reads the same folder the same way from the folder button', async () => {
+    const files = [inFolder('Trip/a.txt', 'one'), inFolder('Trip/day2/a.txt', 'four')];
+    const { manifest } = await preparePicks(folderPicks(files));
+    expect(manifest.name).toBe('Trip.zip');
+    expect(manifest.files.map((f: any) => f.path)).toEqual(['a.txt', 'day2/a.txt']);
+  });
+
+  it('gives plain files when the browser ignores the folder option', () => {
+    expect(folderPicks([file('a.txt', 'x')])).toMatchObject([{ name: 'a.txt', folder: false }]);
+  });
+
+  it('zips a folder that holds one file', async () => {
+    const { manifest } = await preparePicks([await readFolder(droppedFolder('One', { 'x.txt': 'x' }))]);
+    expect(manifest).toMatchObject({ name: 'One.zip', zipped: true, fileCount: 1 });
+  });
+
+  it('keeps folder names apart when more is sent, and never puts a file where a folder is', async () => {
+    const trip = () => readFolder(droppedFolder('Trip', { 'a.txt': '1' }));
+    expect(paths([await trip(), await trip(), filePick(file('Trip', 'x')), filePick(file('a.txt', 'y'))])).toEqual([
+      'Trip/a.txt',
+      'Trip (1)/a.txt',
+      'Trip (2)',
+      'a.txt',
+    ]);
+    const dotted = () => readFolder(droppedFolder('v1.2', { 'a.txt': '1' }));
+    expect(paths([await dotted(), await dotted()])).toEqual(['v1.2/a.txt', 'v1.2 (1)/a.txt']);
+  });
+
+  it('keeps a slash out of the names inside a folder', async () => {
+    expect(paths([await readFolder(droppedFolder('x', { '..\\up.txt': '1' }))])).toEqual(['.._up.txt']);
+  });
+
+  it('stops reading a folder with far too many files', async () => {
+    const many = Object.fromEntries(Array.from({ length: MAX_FILES + 500 }, (_, i) => [`${i}`, '']));
+    expect((await readFolder(droppedFolder('big', many, 100))).files).toHaveLength(MAX_FILES + 1);
+  });
+});
+
+describe('sharing a link', () => {
+  const words = 'tiger-taco-squad-bunch-latch';
+  const link = `https://odin.prismwalls.com/d/#${words}`;
+
+  it('says where to type the copied words, and still opens when all of it is pasted', () => {
+    const text = wordsMessage(words, 'odin.prismwalls.com', link);
+    expect(text).toMatch(/^tiger taco squad bunch latch\n.*odin\.prismwalls\.com/);
+    expect(parseShareCode(text)).toEqual({ id: null, secret: words });
+    expect(receivePath(text)).toBe(`/d/#${words}`);
+  });
+
+  it('says when a link ends', () => {
+    expect(endText('2026-12-30T14:47:00Z', 'UTC')).toMatch(/^Wednesday.* 2:47\sPM$/);
+  });
+
+  it('remembers only links that still work, and survives anything else in storage', () => {
+    const now = Date.parse('2026-12-29T12:00:00Z');
+    const live = { id: 'A', words, ownerSecret: 's', expiresAt: '2026-12-30T12:00:00Z', name: 'a.txt' };
+    const ended = { ...live, id: 'B', expiresAt: '2026-12-29T11:59:59Z' };
+    expect(liveLinks(JSON.stringify([live, ended, null, { id: 'C' }, { ...live, expiresAt: 'x' }]), now)).toEqual([live]);
+    for (const raw of [null, '', '{', '{}', '5', 'null']) expect(liveLinks(raw, now)).toEqual([]);
   });
 });
 
@@ -300,8 +424,57 @@ describe('uploadShare', { timeout: 60000 }, () => {
     expect(share.id).toBe(ids[1]);
   });
 
+  it('waits for its turn when the network has started too many uploads, then sends', async () => {
+    let refused = 0;
+    const turns: number[] = [];
+    const slept: number[] = [];
+    const { request } = client((r, go) =>
+      r.url === '/api/v3/uploads' && refused < 7
+        ? (refused++, Promise.resolve({ status: 429, json: { error: 'too many requests' }, retryAfter: 60 }))
+        : go(),
+    );
+    const share = await uploadShare({
+      ...(await prepare([file('a', 'hi')])),
+      request,
+      onTurn: (ms: number) => turns.push(ms),
+      sleep: async (ms: number) => void slept.push(ms),
+    });
+    expect(turns).toEqual(Array(7).fill(60_000));
+    expect(slept).toEqual(turns);
+    expect(new TextDecoder().decode((await receive(share.id, share.words)).plain)).toBe('hi');
+  });
+
+  it('stops waiting for a turn that never comes, and at once when cancelled', async () => {
+    let calls = 0;
+    const request = async () => (calls++, { status: 429, json: { error: 'too many requests' }, retryAfter: 60 });
+    const prepared = await prepare([file('a', 'hi')]);
+    await expect(uploadShare({ ...prepared, request, sleep })).rejects.toMatchObject({ status: 429 });
+    expect(calls).toBeGreaterThan(10);
+    expect(calls).toBeLessThan(30);
+
+    const c = new AbortController();
+    const sending = uploadShare({ ...prepared, request, signal: c.signal, onTurn: () => setTimeout(() => c.abort(), 5) });
+    await expect(sending).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('carries on after a connection that was gone for minutes', async () => {
+    let lost = 0;
+    let waited = 0;
+    const { request } = client((r, go) =>
+      r.url.endsWith('/parts/2') && lost < 40 ? (lost++, Promise.reject(new Error('network'))) : go(),
+    );
+    const content = bytes(2 * PART_SIZE);
+    const share = await uploadShare({
+      ...(await prepare([file('a', content)])),
+      request,
+      sleep: async (ms: number) => void (waited += ms),
+    });
+    expect(waited).toBeGreaterThan(4 * 60_000);
+    expect(await sha256((await receive(share.id, share.words)).plain)).toBe(await sha256(content));
+  });
+
   it('gives up at once on the daily limit and on a refusal, without uploading anything', async () => {
-    for (const [status, error, retryAfter] of [[429, 'daily_limit', 40000], [429, 'too many requests', 60], [413, 'file too large for tier', 0]] as const) {
+    for (const [status, error, retryAfter] of [[429, 'daily_limit', 40000], [413, 'file too large for tier', 0]] as const) {
       let calls = 0;
       const { request } = client(async () => (calls++, { status, json: { error }, retryAfter }));
       const failed = await uploadShare({ ...(await prepare([file('a', 'hi')])), request, sleep }).catch((e: unknown) => e);

@@ -75,6 +75,12 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 .files li:first-child { border-top: 0; }
 .files span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .files span:nth-child(2) { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.files small { display: block; color: var(--muted); }
+#send h3 { margin: 18px 0 0; font-size: 1rem; }
+.scan { display: flex; gap: 16px; align-items: center; margin-top: 14px; }
+.scan svg { flex: none; width: 132px; border-radius: 14px; background: #fff; fill: var(--ink); shape-rendering: crispEdges; }
+#send .scan p { margin: 0; }
+#send-forget { min-height: 0; padding: 0; }
 .words { display: flex; flex-wrap: wrap; gap: 7px; margin: 14px 0 0; padding: 0; list-style: none; }
 .words li { padding: 7px 13px 9px; border-radius: 13px; color: var(--ink); font: 800 1.1rem/1.1 var(--title); letter-spacing: -0.02em; }
 .words li:nth-child(1) { background: #ffd84d; }

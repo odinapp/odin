@@ -11,13 +11,19 @@ import {
   wordsId,
 } from './odin-v3.js';
 import { TransferRate, formatBytes, progressText, sanitizeDisplayText } from './format.js';
+import { qrPath } from './qr.js';
 
-/** The most this page sends. The app sends up to the free limit in /api/v3/config. */
-export const BROWSER_MAX = 100 * 1024 * 1024;
+/** The most this page sends, if /api/v3/config allows as much: the largest size tested, and too small to need zip64. */
+export const BROWSER_MAX = 1024 ** 3;
 /** Same as maxShareEntries in upload_preparation.dart. */
 export const MAX_FILES = 10000;
 const PARALLEL_PARTS = 3;
 const MAX_TRIES = 6;
+/** Tries for a request that gets no answer once the upload runs: over half an hour, so a dropped connection doesn't throw away 1 GB. */
+const MAX_LOST = 200;
+/** The server lets a network start a few uploads a minute. This many waits of a minute is a class of 50. */
+const MAX_TURNS = 10;
+const MAX_WAIT_S = 60;
 const STALL_MS = 60_000;
 const SHOWN_FILES = 100;
 
@@ -35,21 +41,81 @@ export function crc32(bytes, crc = 0) {
   return ~c >>> 0;
 }
 
-/**
- * "a.txt", then "a (1).txt" when the name is taken. Same as _uniqueName in upload_preparation.dart.
- * A "\" or "/" in a name becomes "_": receivers read both as a folder, so "a\" is lost and "..\a" stops the unpacking.
- */
-export function uniqueNames(names) {
+/** Receivers read "\" and "/" in a name as a folder, so "a\" is lost and "..\a" stops the unpacking. */
+const cleanName = (name) => name.replace(/[\\/]/g, '_');
+
+/** "a.txt", then "a (1).txt" when the name is taken. Same as _uniqueName in upload_preparation.dart. */
+function unique(paths, isFolder = () => false) {
   const used = new Set();
-  return names.map((raw) => {
-    const base = raw.replace(/[\\/]/g, '_');
-    const dot = base.lastIndexOf('.');
-    const cut = dot > 0 ? dot : base.length;
+  return paths.map((base, i) => {
+    const dot = isFolder(i) ? -1 : base.lastIndexOf('.');
+    const cut = dot > base.lastIndexOf('/') + 1 ? dot : base.length;
     let name = base;
-    for (let i = 1; used.has(name); i++) name = `${base.slice(0, cut)} (${i})${base.slice(cut)}`;
+    for (let n = 1; used.has(name); n++) name = `${base.slice(0, cut)} (${n})${base.slice(cut)}`;
     used.add(name);
     return name;
   });
+}
+
+/**
+ * One thing that was picked: a file, or a folder with every file under it. `path` is inside the folder.
+ * @typedef {{ name: string, folder: boolean, files: { file: File, path: string[] }[] }} Pick
+ */
+
+/** @returns {Pick} */
+export const filePick = (file) => ({ name: file.name, folder: false, files: [{ file, path: [] }] });
+
+/** Picks from a folder input. A browser that can't choose folders gives plain files. */
+export function folderPicks(files) {
+  const folders = new Map();
+  const picks = [];
+  for (const file of files) {
+    const [name, ...path] = (file.webkitRelativePath || '').split('/');
+    if (path.length === 0) {
+      picks.push(filePick(file));
+      continue;
+    }
+    if (!folders.has(name)) {
+      folders.set(name, { name, folder: true, files: [] });
+      picks.push(folders.get(name));
+    }
+    folders.get(name).files.push({ file, path });
+  }
+  return picks;
+}
+
+/** Reads a dropped folder (a FileSystemDirectoryEntry). Stops just past MAX_FILES, which is refused anyway. */
+export async function readFolder(root) {
+  const files = [];
+  const walk = async (dir, path) => {
+    const reader = dir.createReader();
+    const entries = [];
+    for (;;) {
+      const batch = await new Promise((ok, no) => reader.readEntries(ok, no)); // Chrome gives 100 at a time.
+      if (batch.length === 0) break;
+      entries.push(...batch);
+    }
+    for (const entry of entries) {
+      if (files.length > MAX_FILES) return;
+      const at = [...path, entry.name];
+      if (entry.isDirectory) await walk(entry, at);
+      else files.push({ file: await new Promise((ok, no) => entry.file(ok, no)), path: at });
+    }
+  };
+  await walk(root, []);
+  return { name: root.name, folder: true, files };
+}
+
+/** Every file with its name in the share. Same names as _collectInputs in upload_preparation.dart. */
+export function shareEntries(picks) {
+  const tops = unique(picks.map((p) => cleanName(p.name)), (i) => picks[i].folder);
+  const files = picks.flatMap((pick, i) => {
+    // The zip of a lone folder has the folder's name, and unpacks into a folder called that.
+    const root = pick.folder && picks.length === 1 ? [] : [tops[i]];
+    return pick.files.map(({ file, path }) => ({ file, path: [...root, ...path.map(cleanName)].join('/') }));
+  });
+  const paths = unique(files.map((f) => f.path));
+  return files.map(({ file }, i) => ({ file, path: paths[i] }));
 }
 
 function dosTime(ms) {
@@ -63,28 +129,29 @@ function dosTime(ms) {
   ];
 }
 
-/** Bytes that will be sent for these files: the file itself, or the size of the zip that zipFiles makes. */
-export function sendSize(files) {
-  if (files.length === 1) return files[0].size;
-  const names = uniqueNames(files.map((f) => f.name));
-  return files.reduce((n, f, i) => n + f.size + 76 + 2 * UTF8.encode(names[i]).length, 22);
+const isZipped = (picks) => picks.length > 1 || picks.some((p) => p.folder);
+
+/** Bytes that will be sent for these picks: the file itself, or the size of the zip that zipFiles makes. */
+export function sendSize(picks) {
+  if (!isZipped(picks)) return picks[0].files[0].file.size;
+  return shareEntries(picks).reduce((n, { file, path }) => n + file.size + 76 + 2 * UTF8.encode(path).length, 22);
 }
 
 /**
  * An uncompressed zip as a Blob that points at the files, so nothing is copied into memory. Same layout as
- * virtual_zip.dart, without zip64: this page sends far less than 4 GB.
+ * virtual_zip.dart, without zip64: BROWSER_MAX is far below 4 GB.
  */
-export async function zipFiles(files, names, signal) {
+export async function zipFiles(entries, signal) {
   const parts = [];
   const directory = [];
   let offset = 0;
-  for (const [i, file] of files.entries()) {
+  for (const { file, path } of entries) {
     let crc = 0;
     for (let at = 0; at < file.size; at += PART_SIZE) {
       signal?.throwIfAborted();
       crc = crc32(new Uint8Array(await file.slice(at, at + PART_SIZE).arrayBuffer()), crc);
     }
-    const name = UTF8.encode(names[i]);
+    const name = UTF8.encode(path);
     const [time, date] = dosTime(file.lastModified);
     // The 26 bytes both headers share: version, flags (0x0800 = UTF-8 name), store, time, sizes, name length.
     const common = new DataView(new ArrayBuffer(26));
@@ -105,26 +172,27 @@ export async function zipFiles(files, names, signal) {
   const directorySize = directory.reduce((n, p) => n + p.byteLength, 0);
   const end = new DataView(new ArrayBuffer(22));
   end.setUint32(0, 0x06054b50, true);
-  end.setUint16(8, files.length, true);
-  end.setUint16(10, files.length, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
   end.setUint32(12, directorySize, true);
   end.setUint32(16, offset, true);
   return new Blob([...parts, ...directory, end.buffer]);
 }
 
 /** What to encrypt and the manifest that describes it, as prepareVirtualSource in upload_preparation.dart. */
-export async function prepare(files, signal) {
-  const names = uniqueNames(files.map((f) => f.name));
-  const zipped = files.length > 1;
-  const source = zipped ? await zipFiles(files, names, signal) : files[0];
+export async function prepare(picks, signal) {
+  const entries = shareEntries(picks);
+  const zipped = isZipped(picks);
+  const source = zipped ? await zipFiles(entries, signal) : entries[0].file;
+  const zipName = picks.length === 1 ? `${cleanName(picks[0].name)}.zip` : 'Odin files.zip';
   return {
     source,
     manifest: {
-      name: zipped ? 'Odin files.zip' : names[0],
+      name: zipped ? zipName : entries[0].path,
       size: source.size,
       zipped,
-      fileCount: files.length,
-      files: files.map((f, i) => ({ path: names[i], size: f.size })),
+      fileCount: entries.length,
+      files: entries.map(({ file, path }) => ({ path, size: file.size })),
     },
   };
 }
@@ -193,21 +261,26 @@ function sendFailure(res) {
 
 /**
  * Encrypts `source` and uploads it as a new share. Returns {id, words, ownerSecret, expiresAt}.
- * A cancelled or failed upload is deleted from the server. `request` and `sleep` are replaced in tests.
+ * A cancelled or failed upload is deleted from the server. `onTurn` hears how long the server asks this network to
+ * wait before its next upload. `request` and `sleep` are replaced in tests.
  * @param {{
  *   source: Blob, manifest: Record<string, any>, signal?: AbortSignal, onProgress?: (done: number, total: number) => void,
+ *   onTurn?: (ms: number) => void,
  *   request?: (r: any) => Promise<any>, sleep?: (ms: number, signal?: AbortSignal) => Promise<void>,
  * }} options
  * @returns {Promise<{ id: string, words: string, ownerSecret: string, expiresAt: string }>}
  */
-export async function uploadShare({ source, manifest, signal, onProgress, request = xhrRequest, sleep = wait }) {
+export async function uploadShare({ source, manifest, signal, onProgress, onTurn, request = xhrRequest, sleep = wait }) {
   const stop = new AbortController(); // The user cancelling, or one part failing for good, stops every request.
   const cancel = () => stop.abort(signal.reason);
   signal?.throwIfAborted();
   signal?.addEventListener('abort', cancel);
 
-  async function call(options, maxWaitS = 60) {
-    for (let attempt = 1; ; attempt++) {
+  async function call(options, maxLost = MAX_LOST) {
+    let lost = 0;
+    let errors = 0;
+    let turns = 0;
+    for (;;) {
       let res = null;
       try {
         res = await request({ ...options, signal: stop.signal });
@@ -215,11 +288,21 @@ export async function uploadShare({ source, manifest, signal, onProgress, reques
         if (stop.signal.aborted) throw e;
       }
       if (res && res.status >= 200 && res.status < 300 && res.json) return res.json;
+      const after = res?.retryAfter ?? 0;
+      if (after > MAX_WAIT_S) throw sendFailure(res);
+      if (res?.status === 429 && after > 0 && turns < MAX_TURNS) {
+        turns++;
+        onTurn?.(after * 1000);
+        await sleep(after * 1000, stop.signal);
+        continue;
+      }
       // An unreadable 2xx is a broken reply from something in between: ask again.
       const retry = !res || res.status === 429 || res.status >= 500 || res.status < 300;
-      const after = res?.retryAfter ?? 0;
-      if (!retry || attempt >= MAX_TRIES || after > maxWaitS) throw sendFailure(res);
-      await sleep(Math.max(after * 1000, 1000 * 2 ** (attempt - 1) * (0.5 + Math.random() / 2)), stop.signal);
+      if (res) errors++;
+      else lost++;
+      if (!retry || errors >= MAX_TRIES || lost >= maxLost) throw sendFailure(res);
+      const backoff = Math.min(15_000, 1000 * 2 ** (lost + errors - 1)) * (0.5 + Math.random() / 2);
+      await sleep(Math.max(after * 1000, backoff), stop.signal);
     }
   }
 
@@ -248,7 +331,7 @@ export async function uploadShare({ source, manifest, signal, onProgress, reques
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         },
-        10, // Someone is waiting for the first byte: say "wait a minute" rather than hang for one.
+        MAX_TRIES, // Nothing is uploaded yet, so say soon that there is no connection.
       );
     } catch (e) {
       // Another share already uses these words: take new ones, and so a new key.
@@ -332,19 +415,46 @@ export function sendError(e) {
 export function tooBig(size, freeMax) {
   const max = Math.min(BROWSER_MAX, freeMax);
   if (size <= max) return null;
-  const limit = `This page sends up to ${formatBytes(max).replace('.0 ', ' ')}.`;
-  return size <= freeMax ? `${limit} The free app can send these.` : limit;
+  return size <= freeMax
+    ? `This page sends up to ${limitText(max)}. The free app can send these.`
+    : `Free sends up to ${limitText(max)}. Odin Pro in the app sends up to 5 GB.`;
+}
+
+const limitText = (bytes) => formatBytes(bytes).replace('.0 ', ' ');
+
+/** "Wednesday 2:47 PM". */
+export function endText(expiresAt, timeZone) {
+  const format = new Intl.DateTimeFormat('en', { weekday: 'long', hour: 'numeric', minute: '2-digit', timeZone });
+  return format.format(new Date(expiresAt));
+}
+
+/** The words and where to type them. With the link, because every receiver finds a link in pasted text, but not words. */
+export const wordsMessage = (words, host, link) => `${words.replaceAll('-', ' ')}\nType these 5 words at ${host}, or open ${link}`;
+
+/** The remembered shares in `raw` that still work. */
+export function liveLinks(raw, now = Date.now()) {
+  try {
+    return JSON.parse(raw ?? '[]').filter(
+      (v) => typeof v?.id === 'string' && typeof v.words === 'string' && Date.parse(v.expiresAt) > now,
+    );
+  } catch {
+    return [];
+  }
 }
 
 // ---- Page ------------------------------------------------------------------
 
 const $ = (id) => document.getElementById(id);
-const STORE_KEY = 'odin-sent'; // The last share, for this tab only, so a reload doesn't lose the words.
+const LINKS_KEY = 'odin-links'; // localStorage: the shares sent from this browser, newest first, until they end.
+const SHOWN_KEY = 'odin-shown'; // sessionStorage: the id of the share this tab shows, so a reload shows it again.
 
-let files = [];
+/** @type {Pick[]} */
+let picks = [];
+let reading = false; // Set while a dropped folder is read.
 let freeMax = Infinity;
 let ctrl = null; // Set while sending.
 let sent = null;
+let kept = true; // Whether this browser remembers `sent`.
 let wakeLock = null;
 
 /** Only the MIME types of up to 8 files, never their names, for the decorative 3D box. */
@@ -369,76 +479,178 @@ function say(text, error = false) {
   $('send-status').className = error ? 'error' : '';
 }
 
-function store(value) {
+function readLinks() {
   try {
-    if (value) sessionStorage.setItem(STORE_KEY, JSON.stringify(value));
-    else sessionStorage.removeItem(STORE_KEY);
+    return liveLinks(localStorage.getItem(LINKS_KEY));
+  } catch {
+    return [];
+  }
+}
+
+/** False when this browser can't keep them. */
+function saveLinks(links) {
+  try {
+    if (links.length) localStorage.setItem(LINKS_KEY, JSON.stringify(links));
+    else localStorage.removeItem(LINKS_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const dropLink = (id) => saveLinks(readLinks().filter((v) => v.id !== id));
+
+function setShown(id) {
+  try {
+    if (id) sessionStorage.setItem(SHOWN_KEY, id);
+    else sessionStorage.removeItem(SHOWN_KEY);
   } catch {}
 }
 
-function restore() {
+function getShown() {
   try {
-    const v = JSON.parse(sessionStorage.getItem(STORE_KEY) ?? 'null');
-    return v && typeof v.words === 'string' && Date.parse(v.expiresAt) > Date.now() ? v : null;
+    return sessionStorage.getItem(SHOWN_KEY);
   } catch {
     return null;
   }
 }
 
+function linkButton(text, label, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'link';
+  button.textContent = text;
+  button.setAttribute('aria-label', label);
+  button.addEventListener('click', onClick);
+  return button;
+}
+
+function renderLinks() {
+  const links = readLinks();
+  $('send-links').hidden = links.length === 0;
+  $('send-links-list').replaceChildren(
+    ...links.map((share) => {
+      const li = document.createElement('li');
+      const what = document.createElement('span');
+      const until = document.createElement('small');
+      const name = sanitizeDisplayText(share.name) || 'Your files';
+      until.textContent = `Until ${endText(share.expiresAt)}`;
+      what.append(name, until);
+      li.append(
+        what,
+        linkButton('Show', `Show the link for ${name}`, () => {
+          openShare(share);
+          $('send-title').focus();
+        }),
+        linkButton('Forget', `Forget the link for ${name}`, () => forget(share)),
+      );
+      return li;
+    }),
+  );
+}
+
+/** Another tab may have deleted or forgotten a share, and a page kept open must not show one that has ended. */
+function syncLinks() {
+  renderLinks();
+  if (!sent) return;
+  const gone = kept ? !readLinks().some((v) => v.id === sent.id) : !(Date.parse(sent.expiresAt) > Date.now());
+  if (gone) reset();
+}
+
+function forget(share) {
+  if (!confirm('Forget this link in this browser? It works until it ends, but you can no longer see it or delete the files here.')) return;
+  dropLink(share.id);
+  reset();
+  say('Forgotten. The link still works until it ends.');
+  $('send-choose').focus();
+}
+
 function renderFiles() {
-  if (files.length === 0) return show('pick');
-  const rows = files.slice(0, SHOWN_FILES).map((file, i) => {
+  if (picks.length === 0) return show('pick');
+  const rows = picks.slice(0, SHOWN_FILES).map((pick, i) => {
     const li = document.createElement('li');
     const name = document.createElement('span');
     const size = document.createElement('span');
-    const remove = document.createElement('button');
-    name.textContent = sanitizeDisplayText(file.name);
-    size.textContent = formatBytes(file.size);
-    remove.type = 'button';
-    remove.className = 'link';
-    remove.textContent = 'Remove';
-    remove.setAttribute('aria-label', `Remove ${name.textContent}`);
-    remove.addEventListener('click', () => {
-      files.splice(i, 1);
+    const label = sanitizeDisplayText(pick.name);
+    name.textContent = pick.folder ? `${label} (${countText(pick.files.length)})` : label;
+    size.textContent = formatBytes(pick.files.reduce((n, f) => n + f.file.size, 0));
+    const remove = linkButton('Remove', `Remove ${label}`, () => {
+      picks.splice(i, 1);
       say('');
       renderFiles();
-      (files.length ? $('send-title') : $('send-choose')).focus();
+      (picks.length ? $('send-title') : $('send-choose')).focus();
     });
     li.append(name, size, remove);
     return li;
   });
-  if (files.length > SHOWN_FILES) {
+  if (picks.length > SHOWN_FILES) {
     const li = document.createElement('li');
-    li.textContent = `and ${files.length - SHOWN_FILES} more`;
+    li.textContent = `and ${picks.length - SHOWN_FILES} more`;
     rows.push(li);
   }
   $('send-list').replaceChildren(...rows);
-  const size = sendSize(files);
-  $('send-total').textContent = `${files.length === 1 ? '1 file' : `${files.length} files`}, ${formatBytes(size)}`;
-  const problem = files.length > MAX_FILES ? 'That is more than 10,000 files. Send them in smaller groups.' : tooBig(size, freeMax);
+  const size = sendSize(picks);
+  const count = picks.reduce((n, p) => n + p.files.length, 0);
+  $('send-total').textContent = `${countText(count)}, ${formatBytes(size)}`;
+  const problem = count > MAX_FILES ? 'That is more than 10,000 files. Send them in smaller groups.' : tooBig(size, freeMax);
   $('send-over').hidden = problem === null;
   $('send-over-text').textContent = problem ?? '';
   $('send-go').disabled = problem !== null;
   show('ready');
 }
 
-function addFiles(list) {
-  if (ctrl || list.length === 0) return;
-  if (sent) return say('Choose “Send more files” first. This link is only kept here until then.');
-  files.push(...list);
-  say('');
+const countText = (n) => (n === 1 ? '1 file' : `${n.toLocaleString('en')} files`);
+
+/** @param {Pick[]} added */
+function addPicks(added) {
+  if (ctrl || added.length === 0) return;
+  if (sent && !kept) return say('Choose “Send more files” first. This browser can’t keep this link.');
+  if (sent) reset();
+  const full = added.filter((p) => p.files.length > 0);
+  const list = full.flatMap((p) => p.files.map((f) => f.file));
+  picks.push(...full);
+  say(full.length < added.length ? 'That folder is empty. Choose a folder with files in it.' : '', true);
   renderFiles();
+  if (list.length === 0) return;
   tell('odin-files', fileKinds(list));
   $('send-title').focus();
 }
 
+/** Files and folders from a drop. */
+async function addDropped(items) {
+  if (reading) return;
+  // Both are gone after this event.
+  const dropped = items
+    .map((i) => ({ entry: i.webkitGetAsEntry?.(), file: i.getAsFile() }))
+    .filter((d) => d.entry?.isDirectory || d.file);
+  if (!dropped.some((d) => d.entry?.isDirectory)) return addPicks(dropped.map((d) => filePick(d.file)));
+  reading = true;
+  say('Reading the folder…');
+  try {
+    addPicks(await Promise.all(dropped.map((d) => (d.entry?.isDirectory ? readFolder(d.entry) : filePick(d.file)))));
+  } catch {
+    say('This browser could not read that folder. Zip it, then choose the zip.', true);
+  } finally {
+    reading = false;
+  }
+}
+
 function reset() {
   sent = null;
-  files = [];
-  store(null);
+  kept = true;
+  picks = [];
+  setShown(null);
   say('');
+  renderLinks();
   show('pick');
   tell('odin-progress', 0);
+}
+
+function openShare(share) {
+  sent = share;
+  setShown(share.id);
+  say('');
+  showDone();
 }
 
 function showDone() {
@@ -449,9 +661,17 @@ function showDone() {
       return li;
     }),
   );
-  $('send-link').value = `${location.origin}/d/#${sent.words}`;
-  const until = new Intl.DateTimeFormat('en', { weekday: 'long', hour: 'numeric', minute: '2-digit' });
-  $('send-expiry').textContent = `They work until ${until.format(new Date(sent.expiresAt))}.`;
+  const link = `${location.origin}/d/#${sent.words}`;
+  const qr = qrPath(link);
+  $('send-link').value = link;
+  $('send-host').textContent = location.host;
+  $('send-qr').toggleAttribute('hidden', qr === null); // An SVG has no `hidden` property.
+  $('send-qr-path').setAttribute('d', qr ?? '');
+  $('send-expiry').textContent = `The link and the words work until ${endText(sent.expiresAt)}.`;
+  $('send-kept').textContent = kept
+    ? 'This browser keeps the link until it ends.'
+    : 'This browser can’t keep the link. Copy it before you close this page.';
+  $('send-forget').hidden = !kept;
   show('done');
 }
 
@@ -462,8 +682,12 @@ function copy(text, done) {
     $('send-link').select();
     say('Copying is blocked here. Copy the link from the box.');
   };
+  const copied = () => {
+    say(done);
+    $('send-status').scrollIntoView({ block: 'nearest' }); // The card can be taller than the window.
+  };
   try {
-    navigator.clipboard.writeText(text).then(() => say(done), failed);
+    navigator.clipboard.writeText(text).then(copied, failed);
   } catch {
     failed();
   }
@@ -482,15 +706,19 @@ async function keepAwake() {
 }
 
 async function send() {
-  if (ctrl || files.length === 0) return;
+  if (ctrl || reading || picks.length === 0) return;
   ctrl = new AbortController();
   const { signal } = ctrl;
   const bar = $('send-bar');
   const rate = new TransferRate();
   let done = 0;
   let total = 0;
+  let turnAt = 0;
   const draw = () => {
+    const turn = Math.ceil((turnAt - Date.now()) / 1000);
     if (total > 0) $('send-progress-text').textContent = done >= total ? 'Finishing…' : progressText(done, total, rate);
+    else if (turn > 0) $('send-progress-text').textContent = `Your turn in ${turn} ${turn === 1 ? 'second' : 'seconds'}`;
+    else if (turnAt > 0) $('send-progress-text').textContent = 'Starting…';
   };
   bar.removeAttribute('value');
   $('send-progress-text').textContent = 'Encrypting…';
@@ -501,12 +729,13 @@ async function send() {
   keepAwake();
   const timer = setInterval(draw, 1000); // Shows "Waiting for the network" when nothing moves.
   try {
-    const { source, manifest } = await prepare(files, signal);
+    const { source, manifest } = await prepare(picks, signal);
     const share = await uploadShare({
       source,
       manifest,
       signal,
       onProgress(bytes, all) {
+        if (total === 0) say('');
         // A resent part counts back; the bar never does.
         done = Math.max(done, bytes);
         total = all;
@@ -515,11 +744,16 @@ async function send() {
         tell('odin-progress', Math.max(0.01, done / total));
         draw();
       },
+      onTurn(ms) {
+        turnAt = Date.now() + ms;
+        if (total === 0) say('Other people on this network are sending too. Yours starts by itself, so keep this page open.');
+        draw();
+      },
     });
-    sent = share;
-    files = [];
-    store(share);
-    showDone();
+    const link = { ...share, name: manifest.name };
+    kept = saveLinks([link, ...readLinks()]);
+    picks = [];
+    openShare(link);
     tell('odin-sent');
   } catch (e) {
     renderFiles();
@@ -540,8 +774,10 @@ async function deleteSent() {
   $('send-delete').disabled = true;
   const { status } = await xhrRequest(deleteRequest(share)).catch(() => ({ status: 0 }));
   $('send-delete').disabled = false;
-  if (sent !== share) return; // "Send more files" was chosen while this ran: leave the new files alone.
-  if (status === 204 || status === 404) {
+  const deleted = status === 204 || status === 404;
+  if (deleted) dropLink(share.id);
+  if (sent?.id !== share.id) return renderLinks(); // Something else is on the screen by now: leave it alone.
+  if (deleted) {
     reset();
     say('Deleted. The link and the words no longer work.');
     $('send-choose').focus();
@@ -553,28 +789,37 @@ async function deleteSent() {
 export function setFreeMax(bytes) {
   if (!Number.isSafeInteger(bytes)) return;
   freeMax = bytes;
-  $('send-max').textContent = formatBytes(Math.min(BROWSER_MAX, freeMax)).replace('.0 ', ' ');
-  if (!ctrl && !sent && files.length) renderFiles();
+  $('send-max').textContent = limitText(Math.min(BROWSER_MAX, freeMax));
+  if (!ctrl && !sent && picks.length) renderFiles();
 }
 
 export function startSender() {
   const input = $('send-input');
   const choose = () => input.click();
   input.addEventListener('change', () => {
-    addFiles([...input.files]);
+    addPicks([...input.files].map(filePick));
     input.value = ''; // So the same file can be chosen again after it is removed.
   });
+  const folder = $('send-folder');
+  folder.addEventListener('change', () => {
+    addPicks(folderPicks([...folder.files]));
+    folder.value = '';
+  });
+  $('send-choose-folder').hidden = !('webkitdirectory' in folder);
+  $('send-choose-folder').addEventListener('click', () => folder.click());
   $('send-choose').addEventListener('click', choose);
   $('send-more').addEventListener('click', choose);
   $('send-go').addEventListener('click', send);
   $('send-cancel').addEventListener('click', () => ctrl?.abort());
-  $('send-copy').addEventListener('click', () => copy($('send-link').value, 'Link copied.'));
-  $('send-copy-words').addEventListener('click', () => copy(sent.words.replaceAll('-', ' '), 'Words copied.'));
+  $('send-copy').addEventListener('click', () => copy($('send-link').value, `Link copied. It works until ${endText(sent.expiresAt)}. Tell them soon.`));
+  $('send-copy-words').addEventListener('click', () => copy(wordsMessage(sent.words, location.host, $('send-link').value), 'Words copied, with where to type them.'));
   $('send-share').hidden = typeof navigator.share !== 'function';
   $('send-share').addEventListener('click', () => {
-    navigator.share({ title: 'Files for you', url: $('send-link').value }).catch(() => {});
+    const text = `I sent you files with Odin. The link works until ${endText(sent.expiresAt)}.`;
+    navigator.share({ title: 'Files for you', text, url: $('send-link').value }).catch(() => {});
   });
   $('send-delete').addEventListener('click', deleteSent);
+  $('send-forget').addEventListener('click', () => forget(sent));
   $('send-again').addEventListener('click', () => {
     reset();
     $('send-choose').focus();
@@ -596,21 +841,19 @@ export function startSender() {
     ev.preventDefault();
     $('send').classList.remove('over');
     if (ctrl) return;
-    const items = [...ev.dataTransfer.items].filter((i) => i.kind === 'file');
-    const isFolder = (i) => i.webkitGetAsEntry?.()?.isDirectory;
-    const plain = items.filter((i) => !isFolder(i)).map((i) => i.getAsFile()).filter(Boolean);
-    addFiles(plain);
-    if (items.some(isFolder)) say('Folders can’t be sent from this page. Choose the files inside, or zip the folder first.', true);
+    addDropped([...ev.dataTransfer.items].filter((i) => i.kind === 'file'));
   });
   addEventListener('beforeunload', (ev) => {
-    if (ctrl) ev.preventDefault();
+    if (ctrl || (sent && !kept)) ev.preventDefault();
   });
   document.addEventListener('visibilitychange', keepAwake);
-  // A page kept open, or brought back by the back button, must not show a share that has ended.
-  addEventListener('pageshow', () => {
-    if (sent && !(Date.parse(sent.expiresAt) > Date.now())) reset();
-  });
+  document.addEventListener('visibilitychange', syncLinks);
+  addEventListener('pageshow', syncLinks);
+  addEventListener('storage', syncLinks);
 
-  sent = restore();
-  if (sent) showDone();
+  const links = readLinks();
+  saveLinks(links); // Without the ones that have ended.
+  renderLinks();
+  const shown = links.find((v) => v.id === getShown());
+  if (shown) openShare(shown);
 }
