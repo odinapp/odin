@@ -510,6 +510,25 @@ void main() {
     );
 
     test(
+      'recordPendingUpload keeps once flag for one-download shares',
+      () async {
+        final storage = CliOdinStorage(homeDir: tempHome);
+        await recordPendingUpload(
+          storage,
+          UploadResult(
+            code: ShareCode('K7QM3XPA', '7XK2QF9MPR4TW8ZDH3NV'),
+            ownerSecret: 'owner-1',
+            expiresAt: DateTime.utc(2030, 1, 1),
+            once: true,
+          ),
+          'secret.txt',
+        );
+        final loaded = await storage.loadPendingUploads();
+        expect(loaded.single.once, isTrue);
+      },
+    );
+
+    test(
       'writes pending uploads atomically without leaving temp files',
       () async {
         final storage = CliOdinStorage(homeDir: tempHome);

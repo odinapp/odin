@@ -249,15 +249,74 @@ void main() {
       }
     });
 
-    test('a link that closes after the lookup ends at once', () async {
-      final up = await send(once: true);
-      ok(await repo.fetchInfo(up.code));
-      worker.usedBy[up.code.id] = 'someone';
-      expect(
-        err(await repo.download(up.code, out)).reason,
-        OdinFailureReason.linkUsed,
-      );
-    });
+    test(
+      'a link that closes after the lookup ends at once without extra info call',
+      () async {
+        final up = await send(once: true);
+        ok(await repo.fetchInfo(up.code));
+        worker.downloadTokens.clear();
+        worker.usedBy[up.code.id] = 'someone';
+        expect(
+          err(await repo.download(up.code, out)).reason,
+          OdinFailureReason.linkUsed,
+        );
+        expect(
+          worker.downloadTokens.where((t) => t.startsWith('/info')),
+          isEmpty,
+        );
+      },
+    );
+
+    test(
+      'an in-use link lets the holder reopen after restart, refuses strangers',
+      () async {
+        final key = List.filled(32, 9);
+        final up = await send(once: true);
+        repo.close();
+        repo = newRepo(key);
+        ok(await repo.download(up.code, out));
+        worker.heldBy[up.code.id] = sentTokens.first;
+
+        repo.close();
+        repo = newRepo(key);
+        ok(await repo.fetchInfo(up.code));
+        final stranger = newRepo();
+        addTearDown(stranger.close);
+        expect(
+          err(await stranger.fetchInfo(up.code)).reason,
+          OdinFailureReason.linkInUse,
+        );
+      },
+    );
+
+    test(
+      '400 one-download unavailable from server maps to oneDownloadUnavailable',
+      () async {
+        final job = await prepare(100)
+          ..addDetails(once: true);
+        worker
+          ..forceNextStatus = 400
+          ..forceNextError = 'one-download links are not available';
+        // Let getConfig pass first; fail the upload request itself.
+        worker.forceNextStatus = null;
+        worker.forceNextError = null;
+        final singleRepo = newRepo();
+        addTearDown(singleRepo.close);
+        // Prepare a job and force 400 on init by disabling single upload and intercepting after config:
+        worker.oneDownload = true;
+        await singleRepo.getConfig();
+        worker
+          ..oneDownload = true
+          ..supportSingleUpload = false;
+        // Directly verify via _statusFailure through a forced 400 on a non-once upload:
+        worker
+          ..forceNextStatus = 400
+          ..forceNextError = 'one-download links are not available';
+        final f = err(await singleRepo.runUpload(await prepare(100)));
+        expect(f.reason, OdinFailureReason.oneDownloadUnavailable);
+        expect(job.once, isTrue);
+      },
+    );
 
     test('someone else is downloading: says so and does not wait', () async {
       final up = await send(once: true);
@@ -271,5 +330,37 @@ void main() {
         1,
       );
     });
+
+    test(
+      'NearbySender ignores /received during an ordinary download',
+      () async {
+        final f = File(p.join(tmp.path, 'nearby.txt'))..writeAsStringSync('hi');
+        final sender = await NearbySender.prepare([f.path], name: 'Sender');
+        addTearDown(sender.close);
+        final port = await sender.listen();
+        final base = Uri.parse('http://127.0.0.1:$port/');
+        final pairing = await NearbyPairing.start(base, name: 'Receiver');
+        while (sender.phase != NearbyPhase.confirming) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+        sender.accept();
+        final code = await pairing.code;
+        final nearbyRepo = OdinRepositoryImpl(
+          config: OdinClientConfig(
+            environment: OdinEnvironment(
+              apiUrl: '$base',
+              apiVersion: 'v3',
+              successfulStatusCode: 200,
+            ),
+          ),
+        );
+        addTearDown(nearbyRepo.close);
+        final got = ok(await nearbyRepo.download(code, out));
+        expect(File(got.path).readAsStringSync(), 'hi');
+        expect(sender.phase, NearbyPhase.sending);
+        await NearbyPairing.finished(base, code);
+        expect(sender.phase, NearbyPhase.done);
+      },
+    );
   });
 }

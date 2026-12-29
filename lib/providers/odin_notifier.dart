@@ -635,8 +635,8 @@ class OdinNotifier with ChangeNotifier {
     if (!envService.isInitialized) {
       await envService.init();
     }
-    // No await below: two calls at once would each make a repository.
     final deviceKey = await _loadDeviceKey();
+    // No await below: two calls at once would each make a repository.
     final env = envService.environment;
     final version = _appVersion();
     final key = (
@@ -2245,7 +2245,6 @@ class OdinNotifier with ChangeNotifier {
       if (last != null && _now().difference(last) < activityRefreshInterval) {
         return Future<void>.value();
       }
-      _lastActivityRefresh = _now();
       final run = _refreshActivityRun(null);
       _activityRefresh = run;
       unawaited(
@@ -2262,6 +2261,7 @@ class OdinNotifier with ChangeNotifier {
     try {
       if (_disposed) return;
       await _ensurePendingLoaded();
+      if (_disposed) return;
       final now = _now();
       final targets = [
         for (final u in _pendingItems)
@@ -2275,7 +2275,9 @@ class OdinNotifier with ChangeNotifier {
             (id: u.id, ownerSecret: u.ownerSecret!),
       ];
       if (targets.isEmpty) return;
+      if (onlyId == null) _lastActivityRefresh = now;
       final repo = await _getRepository();
+      if (_disposed) return;
       var changed = false;
       var next = 0;
       Future<void> worker() async {
@@ -2285,12 +2287,15 @@ class OdinNotifier with ChangeNotifier {
           final target = targets[i];
           try {
             final res = await repo.linkActivity(target.id, target.ownerSecret);
-            if (_disposed) return;
+            if (_disposed || _deletedIds.contains(target.id)) return;
             if (res case core.Success(:final value) when value != null) {
               final idx = _pendingItems.indexWhere((u) => u.id == target.id);
-              if (idx >= 0 && _pendingItems[idx].activity != value) {
-                _pendingItems[idx] = _pendingItems[idx].withActivity(value);
-                changed = true;
+              if (idx >= 0 && _pendingItems[idx].isFinished) {
+                final current = _pendingItems[idx].activity;
+                if (current == null || value.index > current.index) {
+                  _pendingItems[idx] = _pendingItems[idx].withActivity(value);
+                  changed = true;
+                }
               }
             }
           } on Object {

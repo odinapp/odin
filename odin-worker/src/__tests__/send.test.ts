@@ -16,7 +16,7 @@ import {
 } from '../../public/odin-v3.js';
 import { fromB64url, validateFileMeta } from '../../public/receive.js';
 import { WORDS } from '../../public/words.js';
-import { BROWSER_MAX, crc32, fileKinds, prepare, sendError, sendSize, tooBig, uniqueNames, uploadShare } from '../../public/send.js';
+import { BROWSER_MAX, cleanSenderText, crc32, fileKinds, prepare, sendError, sendSize, tooBig, uniqueNames, uploadShare } from '../../public/send.js';
 
 const BASE = 'https://odin.test';
 const hex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
@@ -369,6 +369,7 @@ describe('uploadShare', { timeout: 60000 }, () => {
 
 describe('sendError', () => {
   it('explains each failure in plain words', () => {
+    expect(sendError({ status: 400, code: 'one-download links are not available' })).toMatch(/Untick/);
     expect(sendError({ status: 429, code: 'daily_limit' })).toMatch(/starts again tomorrow/);
     expect(sendError({ status: 429, code: 'too many requests' })).toMatch(/Wait a minute/);
     expect(sendError({ status: 413, code: '' })).toMatch(/too big/);
@@ -377,6 +378,13 @@ describe('sendError', () => {
     expect(sendError(new DOMException('x', 'NotReadableError'))).toMatch(/changed or was moved/);
     expect(sendError(new Error('The file changed.'))).toMatch(/changed or was moved/);
     expect(sendError(new TypeError('boom'))).toMatch(/in this browser/);
+  });
+
+  it('cleanSenderText strips invisible/bidi chars, trims line ends and caps code points', () => {
+    expect(cleanSenderText('  \u200b\u202e  ', 40)).toBeNull();
+    expect(cleanSenderText('  Zoë\u202e\nX  ', 40)).toBe('ZoëX');
+    expect(cleanSenderText('a  \r\nb\u200b  \nc', 300, true)).toBe('a\nb\nc');
+    expect(Array.from(cleanSenderText('🦉'.repeat(60), 40)!)).toHaveLength(40);
   });
 });
 

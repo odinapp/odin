@@ -1,6 +1,6 @@
 import type { Env, FileRecord } from '../types';
 import { downloadLimited, rateLimited } from '../lib/ratelimit';
-import { shareState, type ShareState } from '../lib/share_state';
+import { shareState, type ClaimResult, type ShareState } from '../lib/share_state';
 import { count } from '../lib/metrics';
 import { jsonError } from '../lib/response';
 
@@ -20,17 +20,39 @@ function downloadToken(req: Request): string {
   return TOKEN.test(token) ? token : '';
 }
 
+function claimFailure(claim: Extract<ClaimResult, { ok: false }>): Response {
+  if (claim.reason === 'used') return jsonError(404, 'used');
+  const res = jsonError(429, 'in_use');
+  res.headers.set('Retry-After', String(Math.ceil(claim.waitMs / 1000)));
+  return res;
+}
+
+function onceUnavailable(): Response {
+  const res = jsonError(503, 'one-download links are not available');
+  res.headers.set('Retry-After', '2');
+  return res;
+}
+
 export async function handleInfo(req: Request, env: Env, ctx: ExecutionContext, id: string): Promise<Response> {
   const limited = await rateLimited(env.RL_READ, req);
   if (limited) return limited;
   const rec = await completeRecord(env, id);
   if (!rec) return jsonError(404, 'not found');
-  const opened = shareState(env, rec)?.open(downloadToken(req), Date.parse(rec.expiresAt!), Date.now());
+  const state = shareState(env, rec);
   if (rec.once) {
-    if (!opened) return jsonError(503, 'one-download links are not available');
-    if (!(await opened)) return jsonError(404, 'used');
-  } else if (opened) {
-    ctx.waitUntil(opened.catch((e) => console.error('share state', e)));
+    if (!state) return onceUnavailable();
+    let opened: ClaimResult;
+    try {
+      opened = await state.open(downloadToken(req), Date.parse(rec.expiresAt!), Date.now());
+    } catch (e) {
+      console.error('share state', e);
+      return onceUnavailable();
+    }
+    if (!opened.ok) return claimFailure(opened);
+  } else if (state) {
+    ctx.waitUntil(
+      state.open(downloadToken(req), Date.parse(rec.expiresAt!), Date.now()).catch((e) => console.error('share state', e)),
+    );
   }
   return Response.json(
     {
@@ -72,45 +94,84 @@ export async function handleReceived(req: Request, env: Env, ctx: ExecutionConte
   const state = shareState(env, rec);
   const expiresAt = Date.parse(rec.expiresAt!);
   if (!rec.once) {
-    await state?.received(expiresAt);
-  } else if (await state?.receivedOnce(downloadToken(req), expiresAt)) {
-    // Nobody can ask for these bytes again. The bucket's lifecycle rule catches a failed delete.
-    ctx.waitUntil(env.R2_BUCKET.delete(rec.r2Key).catch((e) => console.error('one-download delete', e)));
+    await state?.received(expiresAt).catch((e) => console.error('share state', e));
+  } else {
+    try {
+      if (await state?.receivedOnce(downloadToken(req), expiresAt)) {
+        // Nobody can ask for these bytes again. The bucket's lifecycle rule catches a failed delete.
+        ctx.waitUntil(env.R2_BUCKET.delete(rec.r2Key).catch((e) => console.error('one-download delete', e)));
+      }
+    } catch (e) {
+      console.error('share state', e);
+    }
   }
   return new Response(null, { status: 204 });
 }
 
 /** Passes [body] on and tells [state] which bytes went out, while they go and when the stream ends or breaks. */
-function reportServed(
+export function reportServed(
   body: ReadableStream,
   ctx: ExecutionContext,
   length: number,
-  report: (sent: number) => Promise<void>,
+  report: (sent: number) => Promise<boolean>,
+  reportMs = REPORT_MS,
 ): ReadableStream {
   let sent = 0;
+  let reported = 0;
+  let lost = false;
+  let lastCheckAt = Date.now();
+  const stop = new AbortController();
+
+  async function sendReport(bytes: number, abortOnLoss: boolean): Promise<boolean> {
+    reported = Math.max(reported, bytes);
+    lastCheckAt = Date.now();
+    try {
+      const ok = await report(bytes);
+      if (!ok) {
+        lost = true;
+        if (abortOnLoss) stop.abort();
+      }
+      return ok;
+    } catch (e) {
+      console.error('share state', e);
+      return true;
+    }
+  }
+
   const counter = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      sent += chunk.byteLength;
+    async transform(chunk, controller) {
+      if (lost) throw new Error('claim lost');
+      // If the stream stalled long enough for someone else to take over, confirm we still own the claim first.
+      if (Date.now() - lastCheckAt >= reportMs && !(await sendReport(sent, false))) {
+        throw new Error('claim lost');
+      }
+      sent = Math.min(length, sent + chunk.byteLength);
       controller.enqueue(chunk);
     },
   });
   const out = new FixedLengthStream(length);
   let open = true;
-  const ended = body
-    .pipeThrough(counter)
-    .pipeTo(out.writable)
-    .catch(() => {})
-    .then(() => void (open = false));
+  const ended = Promise.all([
+    body.pipeTo(counter.writable, { signal: stop.signal }).catch(() => {}),
+    counter.readable.pipeTo(out.writable, { signal: stop.signal }).catch(() => {}),
+  ]).then(() => void (open = false));
   ctx.waitUntil(
     (async () => {
-      let reported = 0;
       while (open) {
-        await Promise.race([ended, scheduler.wait(REPORT_MS)]);
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        await Promise.race([
+          ended,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, reportMs);
+          }),
+        ]);
+        if (timer !== null) clearTimeout(timer);
         // A stalled stream reports nothing, so its claim goes quiet and someone else can take over.
-        if (sent === reported) continue;
-        reported = sent;
-        await report(sent).catch((e) => console.error('share state', e));
+        if (lost || sent <= reported) continue;
+        await sendReport(sent, true);
       }
+      // Final bytes may arrive while a periodic report is in flight.
+      if (!lost && sent > reported) await sendReport(sent, false);
     })(),
   );
   return out.readable;
@@ -140,14 +201,15 @@ export async function handlePayload(req: Request, env: Env, ctx: ExecutionContex
   let state: DurableObjectStub<ShareState> | null = null;
   if (rec.once) {
     state = shareState(env, rec);
-    if (!state) return jsonError(503, 'one-download links are not available');
-    const claim = await state.claim(token, expiresAt, Date.now());
-    if (!claim.ok) {
-      if (claim.reason === 'used') return jsonError(404, 'used');
-      const res = jsonError(429, 'in_use');
-      res.headers.set('Retry-After', String(Math.ceil(claim.waitMs / 1000)));
-      return res;
+    if (!state) return onceUnavailable();
+    let claim: ClaimResult;
+    try {
+      claim = await state.claim(token, expiresAt, Date.now());
+    } catch (e) {
+      console.error('share state', e);
+      return onceUnavailable();
     }
+    if (!claim.ok) return claimFailure(claim);
   }
 
   const obj = await env.R2_BUCKET.get(rec.r2Key, range ? { range } : {});

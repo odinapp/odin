@@ -1178,7 +1178,7 @@ describe('receive.js helpers', () => {
     expect(senderDetails({})).toEqual({ from: null, note: null });
     expect(senderDetails({ from: '  \u200b\u202e ', note: ' \n\t\u061c  ' })).toEqual({ from: null, note: null });
     expect(senderDetails({ from: 42, note: ['hi'] })).toEqual({ from: null, note: null });
-    expect(senderDetails({ from: '  Sam\u202e\u0007\nX  ', note: 'line 1\r\nline 2\u202e\u0000\nline 3  ' })).toEqual({
+    expect(senderDetails({ from: '  Sam\u202e\u0007\nX  ', note: 'line 1  \r\nline 2\u202e\u0000  \nline 3  ' })).toEqual({
       from: 'SamX',
       note: 'line 1\nline 2\nline 3',
     });

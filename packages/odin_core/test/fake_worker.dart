@@ -39,6 +39,9 @@ final class FakeWorker {
   /// Links someone else is downloading right now.
   final inUse = <String>{};
 
+  /// Links currently held by this token (others get 429 in_use on info & payload).
+  final heldBy = <String, String>{};
+
   /// The body of GET /uploads/:id.
   Map<String, Object?> activity = {};
 
@@ -215,6 +218,11 @@ final class FakeWorker {
         downloadTokens.add('${m[2] ?? '/info'} $token');
         final holder = usedBy[m[1]!];
         if (holder != null && holder != token) return _error(res, 404, 'used');
+        final activeHolder = heldBy[m[1]!];
+        if (activeHolder != null && activeHolder != token) {
+          res.headers.set(HttpHeaders.retryAfterHeader, '45');
+          return _error(res, 429, 'in_use');
+        }
         if (m[2] == '/payload' && inUse.contains(m[1]!)) {
           res.headers.set(HttpHeaders.retryAfterHeader, '45');
           return _error(res, 429, 'in_use');

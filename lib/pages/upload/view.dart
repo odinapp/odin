@@ -387,7 +387,7 @@ class _UploadPageState extends State<UploadPage> {
       expiryDays: _effectiveDays,
       from: _from,
       note: _note,
-      once: _notifier.oneDownloadAvailable && _once,
+      once: _once,
     );
   }
 
@@ -456,7 +456,7 @@ class _UploadPageState extends State<UploadPage> {
               from: _from,
               note: _note,
               once: _once,
-              oneDownloadAvailable: _notifier.oneDownloadAvailable,
+              oneDownloadAvailable: _notifier.oneDownloadAvailable || _once,
               onEditDetails: () =>
                   unawaited(_editDetails(context, color, true)),
               onToggleOnce: _toggleOnce,
@@ -484,7 +484,7 @@ class _UploadPageState extends State<UploadPage> {
               from: _from,
               note: _note,
               once: _once,
-              oneDownloadAvailable: _notifier.oneDownloadAvailable,
+              oneDownloadAvailable: _notifier.oneDownloadAvailable || _once,
               onEditDetails: () =>
                   unawaited(_editDetails(context, color, false)),
               onToggleOnce: _toggleOnce,

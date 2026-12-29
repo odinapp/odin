@@ -13,7 +13,7 @@ type Span = [from: number, to: number];
 type Claim =
   | { phase: 'held'; token: string; lastSeen: number; served: Span[] }
   /** Every byte was handed out. The tail may still be lost on the way, so the same downloader may ask again. */
-  | { phase: 'done'; token: string; at: number }
+  | { phase: 'done'; token: string; at?: number }
   /** The client has the file. */
   | { phase: 'closed' };
 
@@ -26,6 +26,7 @@ interface Saved {
 export type ClaimResult = { ok: true } | { ok: false; reason: 'used' } | { ok: false; reason: 'in_use'; waitMs: number };
 
 export function addSpan(spans: Span[], [from, to]: Span): Span[] {
+  if (to <= from) return spans;
   const out: Span[] = [];
   for (const s of [...spans, [from, to] as Span].sort((a, b) => a[0] - b[0])) {
     const last = out[out.length - 1];
@@ -38,13 +39,16 @@ export function addSpan(spans: Span[], [from, to]: Span): Span[] {
 function usedUp(claim: Claim | undefined, token: string, now: number): boolean {
   if (claim?.phase === 'closed') return true;
   if (claim?.phase !== 'done') return false;
-  return claim.token !== token || (token === '' && now - claim.at >= NO_TOKEN_GRACE_MS);
+  return claim.token !== token || (token === '' && now - (claim.at ?? 0) >= NO_TOKEN_GRACE_MS);
 }
 
 /**
  * What the sender may know about one upload (opened, downloaded: yes or no), and the claim on a one-download
  * link. A Durable Object, not KV: two people must not both take the only download. Never store an address or
  * anything about a person here: the privacy policy promises that.
+ *
+ * Methods may read and then write without a lock: no other call runs while one waits for storage. Keep it that
+ * way: never await anything but storage between the two.
  */
 export class ShareState extends DurableObject<Env> {
   private async load(): Promise<Saved> {
@@ -71,12 +75,17 @@ export class ShareState extends DurableObject<Env> {
     return { opened, downloaded };
   }
 
-  /** Someone opened the link. False: its only download is used up. */
-  async open(token: string, expiresAt: number, now: number): Promise<boolean> {
+  /** Someone opened the link. Refuses with `in_use` while another token holds it, or `used` once it is gone. */
+  async open(token: string, expiresAt: number, now: number): Promise<ClaimResult> {
     const state = await this.load();
-    if (usedUp(state.claim, token, now)) return false;
+    const { claim } = state;
+    if (usedUp(claim, token, now)) return { ok: false, reason: 'used' };
+    if (claim?.phase === 'held' && claim.token !== token) {
+      const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
+      if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+    }
     if (!state.opened) await this.save({ ...state, opened: true }, expiresAt);
-    return true;
+    return { ok: true };
   }
 
   /** Takes the only download for [token], or goes on with it. */
@@ -95,19 +104,28 @@ export class ShareState extends DurableObject<Env> {
     return { ok: true };
   }
 
-  /** Bytes [from, to) went out to [token]. Once all [size] bytes have, the link is closed to everyone else. */
-  async served(token: string, [from, to]: Span, size: number, expiresAt: number, now: number): Promise<void> {
+  /**
+   * Bytes [from, to) went out to [token]. Once all [size] bytes have, the link is closed to everyone else.
+   * Returns false once [token] no longer owns the claim (someone else took over, or the link closed).
+   */
+  async served(token: string, [from, to]: Span, size: number, expiresAt: number, now: number): Promise<boolean> {
     const state = await this.load();
     const { claim } = state;
-    if (claim?.phase !== 'held' || claim.token !== token) return;
-    const served = addSpan(claim.served, [from, to]);
+    if (!claim || claim.phase === 'closed' || claim.token !== token) return false;
+    if (claim.phase === 'done') return true;
+    const served = to > from ? addSpan(claim.served, [from, to]) : claim.served;
     const all = served.length === 1 && served[0][0] === 0 && served[0][1] >= size;
     await this.save(
       all
-        ? { ...state, downloaded: true, claim: { phase: 'done', token, at: now } }
+        ? {
+            ...state,
+            downloaded: true,
+            claim: token === '' ? { phase: 'done', token, at: now } : { phase: 'done', token },
+          }
         : { ...state, claim: { ...claim, lastSeen: now, served } },
       expiresAt,
     );
+    return true;
   }
 
   /** A client saved the whole file. */

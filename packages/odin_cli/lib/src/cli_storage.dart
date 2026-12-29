@@ -70,6 +70,7 @@ Future<List<PendingUpload>> recordPendingUpload(
       expiresAt: upload.expiresAt,
       createdAt: now,
       fileSummary: fileSummary,
+      once: upload.once,
     ),
     for (final u in await storage.loadPendingUploads())
       if (u.expiresAt.isAfter(now) && u.id != upload.code.id) u,

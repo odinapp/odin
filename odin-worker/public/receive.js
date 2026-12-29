@@ -245,19 +245,19 @@ export function expiresIn(iso, now = Date.now()) {
   return `Expires ${rtf.format(Math.round(ms / 86400000), 'day')}`;
 }
 
-/** Sender-typed name and note from a manifest, cleaned and capped. */
+/** Sender-typed name and note from a manifest, cleaned and capped. Matches senderText in file_info.dart. */
 export function senderDetails(manifest) {
   const fromRaw = typeof manifest?.from === 'string' ? sanitizeDisplayText(manifest.from).trim() : '';
-  const from = fromRaw ? Array.from(fromRaw).slice(0, 100).join('').trim() || null : null;
+  const from = fromRaw ? Array.from(fromRaw).slice(0, 100).join('').trimEnd() || null : null;
   const noteRaw =
     typeof manifest?.note === 'string'
       ? manifest.note
           .split(/\r\n|\r|\n/)
-          .map((line) => sanitizeDisplayText(line))
+          .map((line) => sanitizeDisplayText(line).trimEnd())
           .join('\n')
           .trim()
       : '';
-  const note = noteRaw ? Array.from(noteRaw).slice(0, 1000).join('').trim() || null : null;
+  const note = noteRaw ? Array.from(noteRaw).slice(0, 1000).join('').trimEnd() || null : null;
   return { from, note };
 }
 

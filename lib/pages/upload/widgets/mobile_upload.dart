@@ -191,7 +191,10 @@ class _MobileReady extends StatelessWidget {
                   // controls never squeeze the list away.
                   final pinned =
                       box.maxHeight >=
-                      492 + MediaQuery.textScalerOf(context).scale(200);
+                      492 +
+                          (onNearby != null ? 72 : 0) +
+                          (over ? 72 : 0) +
+                          MediaQuery.textScalerOf(context).scale(200);
                   final list = CustomScrollView(
                     slivers: [
                       SliverToBoxAdapter(child: head),
@@ -647,6 +650,9 @@ class _MobileSent extends StatelessWidget {
     final notifier = Provider.of<OdinNotifier>(context);
     final files = notifier.selectedFiles;
     final result = notifier.uploadResult!;
+    final closed = notifier.pendingItems.any(
+      (u) => u.id == result.code.id && isLinkClosed(u),
+    );
     return LookPage(
       full: true,
       overlay: const Confetti(),
@@ -695,7 +701,7 @@ class _MobileSent extends StatelessWidget {
         LinkSeen(result.code.id),
         const SizedBox(height: 14),
         const Spacer(),
-        LinkButtons(result),
+        if (!closed) LinkButtons(result),
         BigButton(
           'Send more files',
           kind: ButtonKind.quiet,

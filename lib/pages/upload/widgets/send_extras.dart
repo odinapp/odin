@@ -46,30 +46,39 @@ class SendExtrasRow extends StatelessWidget {
     );
     if (!oneDownloadAvailable) return detailsPanel;
     final onceLine = once ? 'Link stops after it' : 'Off';
+    final oncePanel = Semantics(
+      toggled: once,
+      button: true,
+      label: 'One download',
+      value: once ? 'On' : 'Off',
+      excludeSemantics: true,
+      onTap: enabled ? onToggleOnce : null,
+      child: _ExtrasPanel(
+        icon: Icons.looks_one_outlined,
+        title: 'One download',
+        subtitle: onceLine,
+        selected: once,
+        wrapSemantics: false,
+        onTap: enabled ? onToggleOnce : null,
+      ),
+    );
+    final stack =
+        MediaQuery.textScalerOf(context).scale(14) > 20 ||
+        MediaQuery.sizeOf(context).width < 340;
+    if (stack) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [detailsPanel, const SizedBox(height: 8), oncePanel],
+      );
+    }
     return IntrinsicHeight(
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Expanded(child: detailsPanel),
           const SizedBox(width: 8),
-          Expanded(
-            child: Semantics(
-              toggled: once,
-              button: true,
-              label: 'One download',
-              value: once ? 'On' : 'Off',
-              excludeSemantics: true,
-              onTap: enabled ? onToggleOnce : null,
-              child: _ExtrasPanel(
-                icon: Icons.looks_one_outlined,
-                title: 'One download',
-                subtitle: onceLine,
-                selected: once,
-                wrapSemantics: false,
-                onTap: enabled ? onToggleOnce : null,
-              ),
-            ),
-          ),
+          Expanded(child: oncePanel),
         ],
       ),
     );

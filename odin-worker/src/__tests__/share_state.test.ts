@@ -3,6 +3,7 @@ import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject,
 import worker from '../index';
 import { b64url } from '../lib/code';
 import { addSpan, CLAIM_IDLE_MS, NO_TOKEN_GRACE_MS, shareState } from '../lib/share_state';
+import { reportServed } from '../handlers/files';
 import type { Env, FileRecord } from '../types';
 
 const BASE = 'https://odin.test';
@@ -174,13 +175,22 @@ describe('one-download links', () => {
     }
   });
 
-  it('lets only one of two people start', async () => {
+  it('lets only one of two people start, and refuses info while the claim is held', async () => {
     const s = await share({ once: true });
     const both = await Promise.all([ANA, BEN].map((token) => payload(s, { token, range: '0-99' })));
     expect(both.map((r) => r.status).sort()).toEqual([206, 429]);
     const refused = both.find((r) => r.status === 429)!;
     expect(refused.error).toBe('in_use');
     expect(Number(refused.headers.get('Retry-After'))).toBeGreaterThan(CLAIM_IDLE_MS / 1000 - 5);
+
+    const holder = both[0].status === 206 ? ANA : BEN;
+    const other = holder === ANA ? BEN : ANA;
+    const otherInfo = await info(s, { token: other });
+    expect(otherInfo.status).toBe(429);
+    expect(otherInfo.error).toBe('in_use');
+    expect(Number(otherInfo.headers.get('Retry-After'))).toBeGreaterThan(0);
+    expect((await info(s)).status).toBe(429);
+    expect((await info(s, { token: holder })).status).toBe(200);
   });
 
   it('a dropped connection does not use it up: the same person goes on, even much later', async () => {
@@ -293,6 +303,108 @@ describe('one-download links', () => {
     expect((await init(replay)).status).toBe(200);
     expect((await init(replay)).status).toBe(200);
     expect((await init({ ...replay, once: undefined })).status).toBe(409);
+  });
+
+  it('stores no download timestamp in done phase when a token was sent', async () => {
+    const s = await share({ once: true });
+    expect((await payload(s, { token: ANA })).status).toBe(200);
+    await runInDurableObject(shareState(env, await record(s))!, async (_, state) => {
+      const saved = (await state.storage.get<any>('state'))!;
+      expect(saved.claim).toEqual({ phase: 'done', token: ANA });
+    });
+  });
+
+  it('handles Durable Object errors: fails closed on once, degrades on normal /received', async () => {
+    const broken = {
+      idFromName: () => ({}),
+      get: () => ({
+        open: async () => {
+          throw new Error('DO down');
+        },
+        claim: async () => {
+          throw new Error('DO down');
+        },
+        received: async () => {
+          throw new Error('DO down');
+        },
+        receivedOnce: async () => {
+          throw new Error('DO down');
+        },
+      }),
+    } as unknown as Env['SHARE_STATE'];
+    const brokenEnv = { ...env, SHARE_STATE: broken } as Env;
+    const req = (path: string, method = 'GET') =>
+      worker.fetch(
+        new Request(`${BASE}${path}`, { method, headers: { 'CF-Connecting-IP': freshIp() } }),
+        brokenEnv,
+        createExecutionContext(),
+      );
+
+    const normal = await share();
+    expect((await req(`/api/v3/files/${normal.id}/received`, 'POST')).status).toBe(204);
+
+    const once = await share({ once: true });
+    expect((await req(`/api/v3/files/${once.id}`)).status).toBe(503);
+    expect((await req(`/api/v3/files/${once.id}/payload`)).status).toBe(503);
+  });
+
+  it('reportServed flushes final bytes arriving during an in-flight report, and aborts after losing a claim', async () => {
+    // 1. Final bytes arrive while an earlier periodic report RPC is still in flight.
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const src = new ReadableStream<Uint8Array>({
+      start(c) {
+        ctrl = c;
+      },
+    });
+    const reported: number[] = [];
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((r) => (releaseFirst = r));
+    let firstSeen!: () => void;
+    const waitFirst = new Promise<void>((r) => (firstSeen = r));
+    const ctx1 = createExecutionContext();
+    const out1 = reportServed(
+      src,
+      ctx1,
+      100,
+      async (n) => {
+        reported.push(n);
+        if (reported.length === 1) {
+          firstSeen();
+          await firstBlocked;
+        }
+        return true;
+      },
+      15,
+    );
+    const reader1 = out1.getReader();
+    ctrl.enqueue(new Uint8Array(60));
+    await reader1.read();
+    await waitFirst;
+    ctrl.enqueue(new Uint8Array(40));
+    ctrl.close();
+    while (!(await reader1.read()).done) {}
+    releaseFirst();
+    await waitOnExecutionContext(ctx1);
+    expect(reported).toEqual([60, 100]);
+
+    // 2. A stalled stream whose claim was taken over aborts before delivering the rest of the file.
+    let ctrl2!: ReadableStreamDefaultController<Uint8Array>;
+    const src2 = new ReadableStream<Uint8Array>({
+      start(c) {
+        ctrl2 = c;
+      },
+    });
+    const ctx2 = createExecutionContext();
+    let owned = true;
+    const out2 = reportServed(src2, ctx2, 100, async () => owned, 15);
+    const reader2 = out2.getReader();
+    ctrl2.enqueue(new Uint8Array(20));
+    expect((await reader2.read()).value?.byteLength).toBe(20);
+    await new Promise((r) => setTimeout(r, 30));
+    owned = false;
+    ctrl2.enqueue(new Uint8Array(80));
+    await expect(reader2.read()).rejects.toThrow();
+    await waitOnExecutionContext(ctx2);
   });
 });
 

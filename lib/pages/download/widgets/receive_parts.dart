@@ -116,11 +116,13 @@ class _SenderNote extends StatefulWidget {
     this.note, {
     required this.style,
     required this.actionColor,
+    this.maxWidth,
   });
 
   final String note;
   final TextStyle style;
   final Color actionColor;
+  final double? maxWidth;
 
   @override
   State<_SenderNote> createState() => _SenderNoteState();
@@ -134,7 +136,8 @@ class _SenderNoteState extends State<_SenderNote> {
     final quoted = '“${widget.note}”';
     final scaler = MediaQuery.textScalerOf(context);
     final screenWidth = MediaQuery.sizeOf(context).width;
-    final maxWidth = (screenWidth > 480 ? 480.0 : screenWidth) - 76.0;
+    final maxWidth =
+        widget.maxWidth ?? ((screenWidth > 480 ? 480.0 : screenWidth) - 76.0);
     final painter = TextPainter(
       text: TextSpan(text: quoted, style: widget.style),
       textDirection: Directionality.of(context),
@@ -267,6 +270,7 @@ class _ReadyCard extends StatelessWidget {
                           fontSize: 14.toAutoScaledFont,
                         ),
                         actionColor: color.primaryText,
+                        maxWidth: 434.0,
                       ),
                     ),
                   ],

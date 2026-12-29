@@ -84,6 +84,7 @@ class _Repo extends Fake implements core.OdinRepository {
     this.oneDownload = false,
     this.onRunUpload,
     this.onActivity,
+    this.onDelete,
     this.fetchInfoResult,
   });
 
@@ -97,6 +98,8 @@ class _Repo extends Fake implements core.OdinRepository {
     String id,
   )?
   onActivity;
+  final Future<core.Result<void, core.OdinFailure>> Function(String id)?
+  onDelete;
   final core.Result<core.FileInfo, core.OdinFailure>? fetchInfoResult;
 
   final List<core.UploadJob> jobsSeen = [];
@@ -175,6 +178,14 @@ class _Repo extends Fake implements core.OdinRepository {
     core.UploadJob job, {
     CancelToken? cancelToken,
   }) async => const core.Success(null);
+
+  @override
+  Future<core.Result<void, core.OdinFailure>> delete(
+    String id,
+    String ownerSecret, {
+    DateTime? createdAt,
+    CancelToken? cancelToken,
+  }) async => onDelete != null ? onDelete!(id) : const core.Success(null);
 
   @override
   void close() {}
@@ -389,9 +400,10 @@ void main() {
         final f2 = notifier.refreshActivity();
         await Future<void>.delayed(Duration.zero);
         // Delete item2 mid-flight.
-        unawaited(notifier.deletePendingUpload(item2));
+        final deleted = notifier.deletePendingUpload(item2);
         deleteGate.complete();
         await Future.wait([f1, f2]);
+        expect(await deleted, isTrue);
 
         expect(r.activityCalls.where((id) => id == 'P2TQ6WSD'), isEmpty);
         expect(r.activityCalls.where((id) => id == 'RSTVWXYZ'), isEmpty);
@@ -418,6 +430,93 @@ void main() {
         now = now.add(const Duration(seconds: 6));
         await notifier.refreshActivity();
         expect(r.activityCalls, isNotEmpty);
+      },
+    );
+
+    test(
+      'refreshActivity never regresses activity, ignores in-flight deletes, and does not throttle after empty run',
+      () async {
+        var now = DateTime(2026, 12, 29, 12, 0);
+        final slowOpened =
+            Completer<core.Result<core.LinkActivity?, core.OdinFailure>>();
+        final slowItem2 =
+            Completer<core.Result<core.LinkActivity?, core.OdinFailure>>();
+        final item2Started = Completer<void>();
+        final deleteGate = Completer<core.Result<void, core.OdinFailure>>();
+        var callsFor1 = 0;
+        final item1 = _pending(
+          _id1,
+          expiresAt: now.add(const Duration(hours: 2)),
+        );
+        final item2 = _pending(
+          _id2,
+          expiresAt: now.add(const Duration(hours: 2)),
+        );
+        final repo = _Repo(
+          onActivity: (id) async {
+            if (id == _id1) {
+              callsFor1++;
+              if (callsFor1 == 1) return slowOpened.future;
+              return const core.Success(core.LinkActivity.downloaded);
+            }
+            if (!item2Started.isCompleted) item2Started.complete();
+            return slowItem2.future;
+          },
+          onDelete: (_) => deleteGate.future,
+        );
+        // Empty run must not throttle a real refresh right after an upload finishes.
+        final (emptyNotifier, emptyRepo, _) = await _setup(
+          repo: _Repo(
+            onActivity: (_) async =>
+                const core.Success(core.LinkActivity.opened),
+          ),
+          initial: const [],
+          clock: () => now,
+        );
+        addTearDown(emptyNotifier.dispose);
+        await emptyNotifier.refreshActivity();
+        expect(emptyRepo.activityCalls, isEmpty);
+        await emptyNotifier.upload([_FakeFile('/tmp/a.bin', 100)]);
+        await emptyNotifier.refreshActivity();
+        expect(emptyRepo.activityCalls, contains(_id1));
+
+        // Now test monotonic + in-flight delete on n2.
+        final (n2, r2, _) = await _setup(
+          repo: repo,
+          initial: [item1, item2],
+          clock: () => now,
+        );
+        addTearDown(n2.dispose);
+
+        final first = n2.refreshActivity();
+        await item2Started.future;
+        // Start deleting item2 while its network DELETE is still in flight.
+        final deleting = n2.deletePendingUpload(item2);
+        // Now item2's in-flight linkActivity finishes while DELETE is still running.
+        slowItem2.complete(const core.Success(core.LinkActivity.downloaded));
+        // A newer per-id poll returns downloaded before the older poll finishes.
+        await n2.refreshActivity(_id1);
+        expect(
+          n2.pendingItems.firstWhere((u) => u.id == _id1).activity,
+          core.LinkActivity.downloaded,
+        );
+        // Now the older response arrives with `opened`: must NOT regress downloaded.
+        slowOpened.complete(const core.Success(core.LinkActivity.opened));
+        await first;
+        expect(
+          n2.pendingItems.firstWhere((u) => u.id == _id1).activity,
+          core.LinkActivity.downloaded,
+        );
+        // item2 was in _deletedIds while deleteGate was open, so its activity was not updated.
+        expect(
+          n2.pendingItems.firstWhere((u) => u.id == _id2).activity,
+          isNull,
+        );
+        // Finish the delete.
+        deleteGate.complete(const core.Success(null));
+        expect(await deleting, isTrue);
+        expect(n2.pendingItems.any((u) => u.id == _id2), isFalse);
+        expect(r2.activityCalls, isNotEmpty);
       },
     );
   });
@@ -664,5 +763,96 @@ void main() {
         expect(find.text('Try again'), findsNothing);
       },
     );
+
+    testWidgets(
+      'Ready to send never silently drops once when config flips, and stacks extras at 320px/2x scale',
+      (tester) async {
+        var linkDownloaded = false;
+        final (notifier, repo, _) = await _setup(
+          repo: _Repo(
+            oneDownload: true,
+            onActivity: (_) async => core.Success(
+              linkDownloaded
+                  ? core.LinkActivity.downloaded
+                  : core.LinkActivity.notOpened,
+            ),
+          ),
+        );
+        addTearDown(notifier.dispose);
+        await notifier.checkMinVersion();
+        expect(notifier.oneDownloadAvailable, isTrue);
+
+        tester.view.physicalSize = const Size(320, 568);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp(
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(320, 568),
+                  textScaler: TextScaler.linear(2.0),
+                ),
+                child: Scaffold(
+                  body: UploadPage(uploadFiles: [_FakeFile('/tmp/a.bin', 100)]),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(
+          tester.getTopLeft(find.text('One download')).dy,
+          greaterThan(tester.getBottomLeft(find.text('Name and note')).dy),
+        );
+
+        await tester.ensureVisible(find.text('One download'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('One download'));
+        await tester.pumpAndSettle();
+        expect(find.text('Link stops after it'), findsOneWidget);
+
+        // Server stops supporting one-download: toggle stays visible and Send still requests once: true.
+        notifier.oneDownloadAvailable = false;
+        notifier.notifyListeners();
+        await tester.pumpAndSettle();
+        expect(find.text('One download'), findsOneWidget);
+
+        await tester.ensureVisible(find.textContaining('Send '));
+        await tester.pumpAndSettle();
+        await tester.tap(find.textContaining('Send '));
+        await tester.pumpAndSettle();
+        expect(repo.jobsSeen.single.once, isTrue);
+
+        // Once the one-download link is marked downloaded, _MobileSent hides Share/Copy buttons.
+        expect(find.text('Share link'), findsOneWidget);
+        linkDownloaded = true;
+        await notifier.refreshActivity(_id1);
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Downloaded. The link has stopped working.'),
+          findsOneWidget,
+        );
+        expect(find.text('Share link'), findsNothing);
+      },
+    );
+
+    testWidgets('LinkSeen cancels its timer cleanly on dispose', (
+      tester,
+    ) async {
+      final item = _pending(_id1);
+      final (notifier, _, _) = await _setup(initial: [item]);
+      addTearDown(notifier.dispose);
+      await notifier.refreshPendingUploads();
+
+      await tester.pumpWidget(_app(notifier, const LinkSeen(_id1)));
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 20));
+      expect(tester.takeException(), isNull);
+    });
   });
 }

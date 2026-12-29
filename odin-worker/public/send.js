@@ -319,6 +319,9 @@ export function sendError(e) {
     return 'A file changed or was moved. Remove it from the list and choose it again.';
   }
   if (/name is too long/.test(e?.message ?? '')) return 'That file name is too long. Rename the file and choose it again.';
+  if (e?.code === 'one-download links are not available') {
+    return "One-download links don't work right now. Untick that option and send again.";
+  }
   if (e?.code === 'daily_limit') {
     return 'People on this network have sent a lot today. Free sending starts again tomorrow.';
   }
@@ -535,6 +538,17 @@ async function keepAwake() {
   } catch {}
 }
 
+/** Cleans and caps a sender-typed name or note before sealing. Matches senderText in file_info.dart. */
+export function cleanSenderText(raw, max, lines = false) {
+  if (typeof raw !== 'string') return null;
+  const clean = (lines ? raw.split(/\r\n|\r|\n/) : [raw])
+    .map((line) => sanitizeDisplayText(line).trimEnd())
+    .join('\n')
+    .trim();
+  if (!clean) return null;
+  return Array.from(clean).slice(0, max).join('').trimEnd() || null;
+}
+
 async function send() {
   if (ctrl || files.length === 0) return;
   ctrl = new AbortController();
@@ -556,8 +570,8 @@ async function send() {
   const timer = setInterval(draw, 1000); // Shows "Waiting for the network" when nothing moves.
   try {
     const { source, manifest } = await prepare(files, signal);
-    const from = $('send-from').value.trim();
-    const note = $('send-note').value.trim();
+    const from = cleanSenderText($('send-from').value, 40);
+    const note = cleanSenderText($('send-note').value, 300, true);
     if (from) manifest.from = from;
     if (note) manifest.note = note;
     const once = !$('send-once-row').hidden && $('send-once').checked;

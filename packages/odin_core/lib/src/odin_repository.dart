@@ -1658,8 +1658,11 @@ class OdinRepositoryImpl implements OdinRepository {
     var r = await get();
     if (r.statusCode != 200) {
       final failure = _httpFailure(r);
-      if (failure.reason != OdinFailureReason.linkUsed) return Failure(failure);
-      // Perhaps by this device, which lost the last bytes on the way.
+      if (failure.reason != OdinFailureReason.linkUsed &&
+          failure.reason != OdinFailureReason.linkInUse) {
+        return Failure(failure);
+      }
+      // Perhaps by this device, which holds the claim or lost the last bytes.
       r = await get(await _downloadToken(code.id));
       if (r.statusCode != 200) return Failure(_httpFailure(r));
     }
@@ -2225,6 +2228,12 @@ class OdinRepositoryImpl implements OdinRepository {
           errBody = await _readErrorBody(resp, timeout: _stallTimeout);
           consumed = true;
           if (cancelToken?.isCancelled ?? false) return _cancelled;
+          final parsed = _statusFailure(
+            resp.statusCode,
+            body: errBody,
+            retryAfterHeader: resp.retryAfterHeader,
+          );
+          if (parsed.reason == OdinFailureReason.linkUsed) return parsed;
           gone = await _isGone(id, cancelToken);
           if (cancelToken?.isCancelled ?? false) return _cancelled;
         }
@@ -2551,6 +2560,16 @@ class OdinRepositoryImpl implements OdinRepository {
             if (workerCancel.isCancelled ||
                 inner.isCancelled ||
                 (cancelToken?.isCancelled ?? false)) {
+              return;
+            }
+            final parsed = _statusFailure(
+              resp.statusCode,
+              body: errBody,
+              retryAfterHeader: resp.retryAfterHeader,
+            );
+            if (parsed.reason == OdinFailureReason.linkUsed) {
+              failure ??= parsed;
+              if (!inner.isCancelled) inner.cancel();
               return;
             }
             gone = await (goneCheck ??= _isGone(id, inner));
@@ -3750,6 +3769,8 @@ OdinFailure _statusFailure(
     404 when message == 'used' => OdinFailureReason.linkUsed,
     // 401 is an expired upload token: the upload is gone.
     401 || 404 => OdinFailureReason.notFound,
+    400 when message == 'one-download links are not available' =>
+      OdinFailureReason.oneDownloadUnavailable,
     400 || 411 => OdinFailureReason.invalidRequest,
     403 => OdinFailureReason.wrongCode,
     413 => OdinFailureReason.tooLarge,
