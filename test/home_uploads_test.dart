@@ -148,6 +148,12 @@ void main() {
     await locator.reset();
   });
 
+  testWidgets('home has a Help link without any Pro screen', (tester) async {
+    await pumpHome(tester);
+    expect(find.text('Get Pro'), findsNothing);
+    expect(find.text('Help'), findsOneWidget);
+  });
+
   testWidgets('Home shows paused and finished uploads as cards', (
     tester,
   ) async {

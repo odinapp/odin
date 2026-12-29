@@ -19,6 +19,7 @@ import 'package:odin/pages/download/widgets/report_sheet.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/rating_prompt.dart';
 import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
 import 'package:odin/utilities/byte_formatter.dart';
@@ -234,6 +235,9 @@ class _DownloadPageState extends State<DownloadPage> {
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) return;
           final notifier = locator<OdinNotifier>();
+          if (notifier.downloadResult != null) {
+            unawaited(RatingPrompt.receiveFinished());
+          }
           if (notifier.apiStatus == ApiStatus.loading) {
             notifier.cancelCurrentRequest();
           }

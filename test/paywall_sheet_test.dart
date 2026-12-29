@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/sharing_policy.dart';
@@ -18,6 +19,13 @@ const _yearly = ProPlan(
   trialDays: 7,
   productId: 'odin_pro_yearly',
 );
+const _yearlyNoTrial = ProPlan(
+  tier: SharingPolicy.month,
+  isYearly: true,
+  priceString: r'$29.99',
+  price: 29.99,
+  productId: 'odin_pro_yearly',
+);
 const _monthly = ProPlan(
   tier: SharingPolicy.month,
   priceString: r'$4.99',
@@ -31,6 +39,7 @@ class _Billing extends BillingService {
   }
 
   bool offeringsFail = false;
+  bool trial = true;
   String? active;
 
   @override
@@ -54,7 +63,7 @@ class _Billing extends BillingService {
   @override
   Future<List<ProPlan>> offerings() async {
     if (offeringsFail) throw StateError('offline');
-    return const [_yearly, _monthly];
+    return [trial ? _yearly : _yearlyNoTrial, _monthly];
   }
 
   @override
@@ -107,7 +116,7 @@ void main() {
     await _open(tester, _Billing(), neededBytes: 2000 * _mib);
     expect(
       find.text(
-        'Your files are 2.0 GB. Free sends up to 1 GB. Odin Pro sends up to '
+        'You’re sending 2.0 GB. Free sends up to 1 GB. Odin Pro sends up to '
         '5 GB.',
       ),
       findsOneWidget,
@@ -122,10 +131,72 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(r'Subscribe · $4.99 per month'), findsOneWidget);
     expect(
+      find.textContaining('Only need this once? Cancel after sending.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('someone with one big file is told how to pay only once', (
+    tester,
+  ) async {
+    await _open(tester, _Billing(), neededBytes: 2000 * _mib);
+    expect(
+      find.text(
+        'Only need this once? Cancel after sending. Your link stays up until '
+        'it expires.',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('without a trial, yearly points to monthly for one file', (
+    tester,
+  ) async {
+    await _open(tester, _Billing()..trial = false, neededBytes: 2000 * _mib);
+    expect(find.textContaining('trial'), findsNothing);
+    expect(
+      find.textContaining('Pick monthly, and cancel after sending.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('opened from the Pro page, it says nothing about one file', (
+    tester,
+  ) async {
+    await _open(tester, _Billing());
+    expect(find.textContaining('Only need this once?'), findsNothing);
+    await tester.tap(find.text('Monthly'));
+    await tester.pumpAndSettle();
+    expect(
       find.textContaining("Links you've already sent keep working"),
       findsOneWidget,
     );
   });
+
+  testWidgets(
+    'says before buying where Pro works, and names no rival on iOS',
+    (tester) async {
+      await _open(tester, _Billing());
+      expect(find.textContaining('the website or a computer'), findsOneWidget);
+      final ios = defaultTargetPlatform == TargetPlatform.iOS;
+      expect(
+        find.textContaining(
+          ios
+              ? 'Pro works on iPhone and iPad only'
+              : 'Pro works on Android only, not on iPhone',
+        ),
+        findsOneWidget,
+      );
+      if (ios) {
+        expect(find.textContaining('Android'), findsNothing);
+        expect(find.textContaining('Google'), findsNothing);
+      }
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.iOS,
+      TargetPlatform.android,
+    }),
+  );
 
   testWidgets('without neededBytes the top line is plain', (tester) async {
     await _open(tester, _Billing());
@@ -195,6 +266,7 @@ void main() {
     final billing = _Billing()..purchaseGate = Completer<BillingResult>();
     await _open(tester, billing);
 
+    await tester.ensureVisible(find.text('Try 7 days free'));
     await tester.tap(find.text('Try 7 days free'));
     await tester.pump();
     expect(find.byTooltip('Close'), findsOneWidget);
@@ -243,11 +315,5 @@ void main() {
     expect(billing.defaultExpiryDays, 7);
     await billing.setDefaultExpiryDays(1);
     expect(billing.defaultExpiryDays, 1);
-  });
-
-  test('the support link carries the app user id', () {
-    final uri = supportUri(r'$RCAnonymousID:abc');
-    expect(uri.scheme, 'mailto');
-    expect(uri.queryParameters['body'], contains(r'$RCAnonymousID:abc'));
   });
 }

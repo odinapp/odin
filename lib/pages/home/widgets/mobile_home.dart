@@ -82,8 +82,13 @@ class _MobileBodyState extends State<_MobileBody> {
               Expanded(flex: 12, child: receive),
             ],
           ),
-        const SizedBox(height: 10),
-        const _Limits(),
+        const Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Flexible(child: _Limits()),
+            SupportLink(label: 'Help'),
+          ],
+        ),
       ],
     );
   }

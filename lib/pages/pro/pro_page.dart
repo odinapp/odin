@@ -5,6 +5,7 @@ import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/services/app_icon.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/widgets/support_link.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// The "Odin Pro" screen: current plan, default link duration, app icon,
@@ -87,6 +88,8 @@ class _ProPageState extends State<ProPage> {
           '${SharingPolicy.expiryLabel(tier.expiryDays.last)}.',
           strong: '$plan.',
         ),
+        const SizedBox(height: 10),
+        const ProReach(),
         const SizedBox(height: 24),
         const Padding(
           padding: EdgeInsets.only(left: 6, bottom: 8),
@@ -141,7 +144,7 @@ class _ProPageState extends State<ProPage> {
               _restoring ? 'Restoring…' : 'Restore purchases',
               onPressed: _restoring ? null : _restore,
             ),
-            SupportLink(appUserId: _billing.appUserId),
+            const SupportLink(label: 'Contact support'),
           ],
         ),
       ],
