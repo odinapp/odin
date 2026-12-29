@@ -310,7 +310,7 @@ describe('GET /d/:id', () => {
     expect(html).not.toContain('og:url');
     expect(html).toContain('<label for="code">Paste the link or type the 5 words</label>');
     expect(html).toMatch(/<button id="retry" type="button" class="primary" hidden>Try again<\/button>/);
-    for (const id of ['open-app', 'get-app', 'copy-link', 'note']) expect(html).toContain(`id="${id}"`);
+    for (const id of ['open-app', 'get-app', 'copy-link', 'note', 'photos-zip']) expect(html).toContain(`id="${id}"`);
   });
 
   it('returns 500 with security headers when ASSETS is missing or returns non-200', async () => {
@@ -1274,6 +1274,246 @@ describe('a download over a bad connection', () => {
     expect(failed.name).toBe('AbortError');
     expect(s.ranges).toHaveLength(1);
   });
+
+  it('wakes immediately when the body is cancelled during a long retry wait', async () => {
+    let calls = 0;
+    const mockFetch = async () => {
+      calls++;
+      if (calls === 1) {
+        let sent = false;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (!sent) c.enqueue(CT.slice(0, 500));
+              else c.error(new TypeError('network error'));
+              sent = true;
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+    };
+    const started = Date.now();
+    await withFetch(mockFetch, async () => {
+      const res = await fetchPayload('K7QM3XPA', CT.length);
+      const reader = res.body.getReader();
+      expect((await reader.read()).value).toEqual(CT.slice(0, 500));
+      const pendingRead = reader.read().catch(() => null);
+      await new Promise((r) => setTimeout(r, 20));
+      await reader.cancel();
+      await pendingRead;
+    });
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  it('stops a tiny-progress drop loop instead of retrying endlessly', async () => {
+    const s = server(Array(50).fill(100));
+    const failed = await withFetch(s.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body).catch((e) => e),
+    );
+    expect(failed.name).toBe('NetworkError');
+    expect(s.ranges.length).toBeLessThan(12);
+  });
+
+  it('caps 429 retries and rejects unreasonable Retry-After waits', async () => {
+    const waits: number[] = [];
+    const huge = async () => new Response(null, { status: 429, headers: { 'Retry-After': '3600' } });
+    const errHuge = await withFetch(huge, () =>
+      fetchPayload('K7QM3XPA', CT.length, { sleep: async (ms) => void waits.push(ms) }).catch((e) => e),
+    );
+    expect(errHuge.status).toBe(429);
+    expect(waits).toEqual([]);
+
+    let calls = 0;
+    const always429 = async () => (calls++, new Response(null, { status: 429, headers: { 'Retry-After': '5' } }));
+    const errCap = await withFetch(always429, () =>
+      fetchPayload('K7QM3XPA', CT.length, { sleep: async (ms) => void waits.push(ms) }).catch((e) => e),
+    );
+    expect(errCap.status).toBe(429);
+    expect(calls).toBe(3); // initial + 2 retries
+    expect(waits).toEqual([5000, 5000]);
+  });
+
+  it('handles 404 and 5xx in the middle of a resumed download', async () => {
+    let midCode = 404;
+    let reqs = 0;
+    const s = server([1000], () => (++reqs === 1 ? 200 : midCode));
+    const gone = await withFetch(s.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body).catch((e) => e),
+    );
+    expect(gone.status).toBe(404);
+    expect(downloadError(gone)).toBe(httpError(404));
+    expect(reqs).toBe(2);
+
+    midCode = 503;
+    reqs = 0;
+    const s5 = server([1000], () => (++reqs === 1 ? 200 : reqs === 2 ? midCode : 200));
+    const recovered = await withFetch(s5.fetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body),
+    );
+    expect(recovered).toEqual(CT);
+  });
+
+  it('errors instead of truncating when a server ignores Range on mid-stream resume, and recovers at byte 0', async () => {
+    let calls = 0;
+    const ignoreRangeMid = async () => {
+      calls++;
+      if (calls === 1) {
+        let sent = false;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (!sent) c.enqueue(CT.slice(0, 1000));
+              else c.error(new TypeError('drop'));
+              sent = true;
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      // Server ignores Range and sends 200 from byte 0.
+      return new Response(CT, { status: 200 });
+    };
+    const err = await withFetch(ignoreRangeMid, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body).catch((e) => e),
+    );
+    expect(err.name).toBe('NetworkError');
+
+    // Drop before any byte arrived: retries without Range and accepts 200.
+    calls = 0;
+    const ranges: (string | null)[] = [];
+    const ignoreRangeAtZero = async (_url: unknown, init?: RequestInit) => {
+      ranges.push(new Headers(init?.headers).get('Range'));
+      calls++;
+      if (calls === 1) {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              c.error(new TypeError('drop'));
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(CT, { status: 200 });
+    };
+    const got = await withFetch(ignoreRangeAtZero, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body),
+    );
+    expect(got).toEqual(CT);
+    expect(ranges).toEqual([null, null]);
+  });
+
+  it('recovers from a stalled stream after stallMs without unhandled rejections', async () => {
+    let calls = 0;
+    const mockFetch = async (_url: unknown, init?: RequestInit) => {
+      calls++;
+      if (calls === 1) {
+        let sent = false;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              if (!sent) {
+                sent = true;
+                c.enqueue(CT.slice(0, 1200));
+                return;
+              }
+              return new Promise(() => {}); // Stalls forever unless aborted.
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      const range = new Headers(init?.headers).get('Range')!;
+      const [from, to] = range.slice(6).split('-').map(Number);
+      return new Response(CT.slice(from, to + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${from}-${to}/${CT.length}` },
+      });
+    };
+    const got = await withFetch(mockFetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait, stallMs: 25 })).body),
+    );
+    expect(got).toEqual(CT);
+    expect(calls).toBe(2);
+  });
+
+  it('bounds offline retries instead of looping forever, and recovers when back online', async () => {
+    const nav = (globalThis as Record<string, unknown>).navigator as Record<string, unknown>;
+    const origDesc = Object.getOwnPropertyDescriptor(nav, 'onLine');
+    const setOnline = (v: boolean) => Object.defineProperty(nav, 'onLine', { configurable: true, get: () => v });
+    try {
+      setOnline(false);
+      let calls = 0;
+      const alwaysDown = async () => (calls++, Promise.reject(new TypeError('offline')));
+      const err = await withFetch(alwaysDown, () =>
+        fetchPayload('K7QM3XPA', CT.length, { sleep: noWait }).catch((e) => e),
+      );
+      expect(err.name).toBe('NetworkError');
+      expect(calls).toBe(20);
+
+      // Coming back online after 10 offline failures still has a full online retry budget.
+      calls = 0;
+      const flaky = async () => {
+        calls++;
+        if (calls <= 10) throw new TypeError('offline');
+        if (calls === 11) setOnline(true);
+        if (calls <= 14) throw new TypeError('transient');
+        return new Response(CT, { status: 200 });
+      };
+      const got = await withFetch(flaky, async () =>
+        read((await fetchPayload('K7QM3XPA', CT.length, { sleep: noWait })).body),
+      );
+      expect(got).toEqual(CT);
+    } finally {
+      if (origDesc) Object.defineProperty(nav, 'onLine', origDesc);
+      else delete nav.onLine;
+    }
+  });
+
+  it('cancels already-open sibling range bodies when one parallel range fails with 404', async () => {
+    const plain = new Uint8Array(16 * CHUNK_PT);
+    const keys = await deriveKeys('7XK2QF9MPR4TW8ZDH3NV', new Uint8Array(16).fill(9));
+    const ctSize = ctLen(plain.length);
+    const cancelledRanges: string[] = [];
+    let idx = 0;
+    const mockFetch = async (_url: unknown, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get('Range')!;
+      const n = idx++;
+      if (n === 3) return new Response(null, { status: 404 });
+      const [from, to] = range.slice(6).split('-').map(Number);
+      const body = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelledRanges.push(range);
+        },
+      });
+      return new Response(body, {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${from}-${to}/${ctSize}` },
+      });
+    };
+    const shareObj = { id: 'K7QM3XPA', info: { ctSize }, keys, manifest: { size: plain.length } };
+    const err = await withFetch(mockFetch, () =>
+      saveToBlob(shareObj, () => {}, new AbortController().signal).catch((e) => e),
+    );
+    expect(err.status).toBe(404);
+    expect(cancelledRanges).toHaveLength(3);
+  });
+
+  it('rejects reading a mismatched 206 Content-Range instead of returning wrong bytes', async () => {
+    const mockFetch = async () =>
+      new Response(CT.slice(0, 500), {
+        status: 206,
+        headers: { 'Content-Range': `bytes 0-499/${CT.length}` },
+      });
+    const err = await withFetch(mockFetch, async () =>
+      read((await fetchPayload('K7QM3XPA', CT.length, { range: { byteStart: 1000, byteEnd: 1999 }, sleep: noWait })).body).catch(
+        (e) => e,
+      ),
+    );
+    expect(err.name).toBe('NetworkError');
+  });
 });
 
 describe('photos in a share', () => {
@@ -1324,6 +1564,112 @@ describe('photos in a share', () => {
     expect(await zipMedia(new Blob(['not a zip']))).toEqual([]);
     expect(await zipMedia(new Blob([]))).toEqual([]);
     expect(await zipMedia(zip.slice(60))).toEqual([]);
+  });
+
+  it('rejects hostile zips: huge directory, zip64 sentinels, overlap bombs, encrypted/mismatched entries and spoofed dirs', async () => {
+    // 1. Huge dirSize (> 16 MiB) must bail without allocating the central directory.
+    const eocdHuge = new Uint8Array(22);
+    const dvHuge = new DataView(eocdHuge.buffer);
+    dvHuge.setUint32(0, 0x06054b50, true);
+    dvHuge.setUint16(8, 1, true);
+    dvHuge.setUint16(10, 1, true);
+    dvHuge.setUint32(12, 64 * 1024 * 1024, true); // 64 MiB dirSize
+    dvHuge.setUint32(16, 0, true);
+    const fakeGiantZip = {
+      size: 100 * 1024 * 1024,
+      slice(from: number, to: number) {
+        if (to - from > 1024 * 1024) throw new Error('tried to allocate huge central directory');
+        return new Blob([eocdHuge]);
+      },
+    };
+    expect(await zipMedia(fakeGiantZip as unknown as Blob)).toEqual([]);
+
+    // 2. Overlapping-entry zip bomb: 20 entries all pointing to the same 100-byte payload (2000 > dirAt).
+    const payload = new Uint8Array(100).fill(0xab);
+    const nameBytes = new TextEncoder().encode('bomb.jpg');
+    const local = new Uint8Array(30 + nameBytes.length + payload.length);
+    const ldv = new DataView(local.buffer);
+    ldv.setUint32(0, 0x04034b50, true);
+    ldv.setUint32(18, payload.length, true);
+    ldv.setUint32(22, payload.length, true);
+    ldv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    local.set(payload, 30 + nameBytes.length);
+
+    const cdParts: Uint8Array[] = [];
+    for (let i = 0; i < 20; i++) {
+      const cd = new Uint8Array(46 + nameBytes.length);
+      const cdv = new DataView(cd.buffer);
+      cdv.setUint32(0, 0x02014b50, true);
+      cdv.setUint32(20, payload.length, true);
+      cdv.setUint32(24, payload.length, true);
+      cdv.setUint16(28, nameBytes.length, true);
+      cdv.setUint32(42, 0, true); // all point at offset 0
+      cd.set(nameBytes, 46);
+      cdParts.push(cd);
+    }
+    const cdSize = cdParts.reduce((n, p) => n + p.length, 0);
+    const eocdBomb = new Uint8Array(22);
+    const edv = new DataView(eocdBomb.buffer);
+    edv.setUint32(0, 0x06054b50, true);
+    edv.setUint16(8, 20, true);
+    edv.setUint16(10, 20, true);
+    edv.setUint32(12, cdSize, true);
+    edv.setUint32(16, local.length, true);
+    expect(await zipMedia(new Blob([local, ...cdParts, eocdBomb]))).toEqual([]);
+
+    // 3. Encrypted entry, compSize mismatch, directory entry "dir.jpg/", duplicate names, and EOCD signature in comment.
+    const makeEntry = (name: string, data: Uint8Array, { flags = 0, compSize = data.length, uncompSize = data.length } = {}) => {
+      const nb = new TextEncoder().encode(name);
+      const lh = new Uint8Array(30 + nb.length + data.length);
+      const ld = new DataView(lh.buffer);
+      ld.setUint32(0, 0x04034b50, true);
+      ld.setUint16(6, flags, true);
+      ld.setUint32(18, compSize, true);
+      ld.setUint32(22, uncompSize, true);
+      ld.setUint16(26, nb.length, true);
+      lh.set(nb, 30);
+      lh.set(data, 30 + nb.length);
+      return { nb, lh, flags, compSize, uncompSize };
+    };
+    const specs = [
+      makeEntry('a/pic.jpg', new TextEncoder().encode('one')),
+      makeEntry('b/pic.jpg', new TextEncoder().encode('two')),
+      makeEntry('secret.jpg', new TextEncoder().encode('enc'), { flags: 1 }),
+      makeEntry('mismatch.jpg', new TextEncoder().encode('bad'), { compSize: 1, uncompSize: 3 }),
+      makeEntry('folder.jpg/', new Uint8Array(0)),
+    ];
+    let offset = 0;
+    const locals: Uint8Array[] = [];
+    const cds: Uint8Array[] = [];
+    for (const s of specs) {
+      locals.push(s.lh);
+      const cd = new Uint8Array(46 + s.nb.length);
+      const cdv = new DataView(cd.buffer);
+      cdv.setUint32(0, 0x02014b50, true);
+      cdv.setUint16(8, s.flags, true);
+      cdv.setUint32(20, s.compSize, true);
+      cdv.setUint32(24, s.uncompSize, true);
+      cdv.setUint16(28, s.nb.length, true);
+      cdv.setUint32(42, offset, true);
+      cd.set(s.nb, 46);
+      cds.push(cd);
+      offset += s.lh.length;
+    }
+    const comment = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0, 0]); // fake EOCD bytes inside zip comment
+    const eocd = new Uint8Array(22 + comment.length);
+    const eodv = new DataView(eocd.buffer);
+    eodv.setUint32(0, 0x06054b50, true);
+    eodv.setUint16(8, specs.length, true);
+    eodv.setUint16(10, specs.length, true);
+    eodv.setUint32(12, cds.reduce((n, p) => n + p.length, 0), true);
+    eodv.setUint32(16, offset, true);
+    eodv.setUint16(20, comment.length, true);
+    eocd.set(comment, 22);
+
+    const media = await zipMedia(new Blob([...locals, ...cds, eocd]));
+    expect(media.map((f: File) => f.name)).toEqual(['pic.jpg', 'pic (1).jpg']);
+    expect(await Promise.all(media.map((f: File) => f.text()))).toEqual(['one', 'two']);
   });
 });
 
@@ -1386,6 +1732,8 @@ describe('languages', () => {
     try {
       setLanguage('es', table.es);
       expect(t('{n} photos', { n: 3 })).toBe('3 fotos');
+      expect(t('toString')).toBe('toString');
+      expect(t('constructor', { toString: 'ignored' })).toBe('constructor');
       expect(expiresIn('2026-12-15T03:00:00Z', now)).toContain('dentro de 3 horas');
       expect(translateProgress('1.0 MB of 2.0 MB · 1.0 MB/s · about 2 min left')).not.toMatch(/ of |about|left/);
       expect(downloadError(new TypeError('Load failed'))).toBe(

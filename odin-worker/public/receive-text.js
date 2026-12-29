@@ -474,7 +474,7 @@ export const TEXT = {
     'This link is missing the part after the # that unlocks the file. Ask the sender to send the whole link again, then paste it in the box above.': 'Bagian setelah # yang membuka file tidak ada di link ini. Minta pengirim mengirim link lengkapnya lagi, lalu tempel di kotak di atas.',
     "This tab can't save a file this big. If it is a private tab, open the link in a normal tab. You can also open it in the Odin app or on a computer.": 'Tab ini tidak bisa menyimpan file sebesar ini. Jika ini tab pribadi, buka link di tab biasa. Anda juga bisa membukanya di aplikasi Odin atau di komputer.',
     'Too many requests. Try again in a minute.': 'Terlalu banyak permintaan. Coba lagi dalam satu menit.',
-    'Too many tries, wait a minute.': 'Terlalu banyak percobaan, tunggu sebentar.',
+    'Too many tries, wait a minute.': 'Terlalu banyak percobaan, tunggu satu menit.',
     'Try again': 'Coba lagi',
     'Type the 5 words, or paste the link.': 'Ketik 5 kata (bahasa Inggris) atau tempel link.',
     'Unlocking…': 'Membuka…',

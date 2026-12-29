@@ -70,13 +70,20 @@ onmessage = async ({ data }) => {
     const runParallel = async () => {
       const ranges = planRanges(data.ctSize, data.plainSize, PARALLEL_STREAMS);
       const ac = new AbortController();
-      let responses;
-      try {
-        responses = await Promise.all(ranges.map((range) => fetchPayload(data.id, data.ctSize, { range, signal: ac.signal })));
-      } catch (e) {
-        ac.abort();
-        throw e;
+      const settled = await Promise.allSettled(
+        ranges.map((range) =>
+          fetchPayload(data.id, data.ctSize, { range, signal: ac.signal }).catch((e) => {
+            ac.abort();
+            throw e;
+          }),
+        ),
+      );
+      const failed = settled.find((s) => s.status === 'rejected');
+      if (failed) {
+        await Promise.all(settled.map((s) => (s.status === 'fulfilled' ? s.value.body?.cancel().catch(() => {}) : null)));
+        throw failed.reason;
       }
+      const responses = settled.map((s) => s.value);
       if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], data.ctSize))) {
         if (responses[0].status === 200 && responses[0].body) {
           await Promise.all(responses.slice(1).map((res) => res.body?.cancel().catch(() => {})));

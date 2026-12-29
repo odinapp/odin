@@ -36,6 +36,8 @@ const PLAIN_ZIP_NAME = 'Odin files.zip';
 const SHOWN_FILES = 5;
 const SHOWN_PHOTOS = 60;
 const THUMB_PX = 320;
+const MAX_ZIP_DIR_BYTES = 16 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 10_000;
 /** What a phone keeps in its photo library. No SVG: it can hold scripts. */
 const MEDIA_TYPES = {
   jpg: 'image/jpeg',
@@ -53,6 +55,7 @@ const MEDIA_TYPES = {
 const WORD_SET = new Set(WORDS);
 const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)/i;
 const UTF8 = new TextEncoder();
+const UTF8_DECODE = new TextDecoder();
 
 // ---- Language ------------------------------------------------------------
 
@@ -75,11 +78,15 @@ export function setLanguage(code, table = {}) {
 
 /** `english` in the page's language, with {name} filled in from `vars`. */
 export function t(english, vars = {}) {
-  return (texts[english] ?? english).replace(/\{(\w+)\}/g, (all, k) => (Array.isArray(vars[k]) ? vars[k].join(` ${t('or')} `) : (vars[k] ?? all)));
+  const text = Object.prototype.hasOwnProperty.call(texts, english) ? texts[english] : english;
+  return text.replace(/\{(\w+)\}/g, (all, k) => {
+    if (!Object.prototype.hasOwnProperty.call(vars, k)) return all;
+    return Array.isArray(vars[k]) ? vars[k].join(` ${t('or')} `) : (vars[k] ?? all);
+  });
 }
 
 /** The message of an error that may come from odin-v3.js, which only knows English. */
-const explain = (e) => (e.text ? t(e.text, e.vars) : t(e.message));
+const explain = (e) => (e.user ? e.message : e.text ? t(e.text, e.vars) : t(e.message));
 
 /** progressText (shared with the front page) writes English; this translates its parts. */
 export function translateProgress(line) {
@@ -212,36 +219,91 @@ export function saveName(m, now = new Date()) {
   return safeName(`${countText(m)} ${date}.zip`, true);
 }
 
+function uniqueSafeName(raw, used) {
+  const base = safeName(raw);
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : '';
+  for (let i = 1; ; i++) {
+    const suffix = ` (${i})${ext}`;
+    const suffixBytes = UTF8.encode(suffix).length;
+    const head = tailUtf8(stem, Math.max(1, 200 - suffixBytes));
+    const candidate = safeName(`${head}${suffix}`);
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+}
+
 /**
  * The photos and videos in a zip made by Odin, as files that point into `zip`, so nothing is copied into memory.
- * ponytail: stored entries only, and no zip64 (a zip over 4 GB). Such a zip gives [] and is saved whole.
+ * Note: stored entries only, and no zip64 (a zip over 4 GB). Such a zip gives [] and is saved whole.
  */
 export async function zipMedia(zip) {
+  if (!zip || !Number.isSafeInteger(zip.size) || zip.size < 22) return [];
   const view = async (from, to) => new DataView(await zip.slice(from, to).arrayBuffer());
-  const tail = await view(Math.max(0, zip.size - 65557), zip.size);
+  const tailStart = Math.max(0, zip.size - 65557);
+  const tail = await view(tailStart, zip.size);
   let end = tail.byteLength - 22;
-  while (end >= 0 && tail.getUint32(end, true) !== 0x06054b50) end--;
+  while (
+    end >= 0 &&
+    (tail.getUint32(end, true) !== 0x06054b50 || end + 22 + tail.getUint16(end + 20, true) !== tail.byteLength)
+  ) {
+    end--;
+  }
   if (end < 0) return [];
+  const diskNum = tail.getUint16(end + 4, true);
+  const dirDisk = tail.getUint16(end + 6, true);
+  const totalEntries = tail.getUint16(end + 10, true);
   const dirSize = tail.getUint32(end + 12, true);
   const dirAt = tail.getUint32(end + 16, true);
-  if (dirAt + dirSize > zip.size) return [];
+  const eocdAt = tailStart + end;
+  if (
+    diskNum !== 0 ||
+    dirDisk !== 0 ||
+    totalEntries === 0xffff ||
+    totalEntries > MAX_ZIP_ENTRIES ||
+    dirSize === 0 ||
+    dirSize === 0xffffffff ||
+    dirAt === 0xffffffff ||
+    dirSize > MAX_ZIP_DIR_BYTES ||
+    dirAt + dirSize > eocdAt
+  ) {
+    return [];
+  }
   const dir = await view(dirAt, dirAt + dirSize);
   const out = [];
+  const usedNames = new Set();
+  let entries = 0;
+  let totalBytes = 0;
   for (let at = 0; at + 46 <= dir.byteLength && dir.getUint32(at, true) === 0x02014b50; ) {
+    if (++entries > MAX_ZIP_ENTRIES) return [];
+    const flags = dir.getUint16(at + 8, true);
     const stored = dir.getUint16(at + 10, true) === 0;
+    const compSize = dir.getUint32(at + 20, true);
     const size = dir.getUint32(at + 24, true);
     const nameLen = dir.getUint16(at + 28, true);
     const headerAt = dir.getUint32(at + 42, true);
     const next = at + 46 + nameLen + dir.getUint16(at + 30, true) + dir.getUint16(at + 32, true);
-    if (next > dir.byteLength) break;
-    const name = safeName(new TextDecoder().decode(new Uint8Array(dir.buffer, at + 46, nameLen)));
+    if (next > dir.byteLength) return [];
+    const rawName = UTF8_DECODE.decode(new Uint8Array(dir.buffer, dir.byteOffset + at + 46, nameLen));
     at = next;
-    const type = mediaType(name);
-    if (!stored || !type) continue;
+    if ((flags & 0x0001) !== 0 || !stored || rawName.endsWith('/') || rawName.endsWith('\\')) continue;
+    if (compSize !== size || size === 0xffffffff || headerAt === 0xffffffff || headerAt + 30 > dirAt) continue;
+    const type = mediaType(safeName(rawName));
+    if (!type) continue;
     const header = await view(headerAt, headerAt + 30);
     if (header.byteLength < 30 || header.getUint32(0, true) !== 0x04034b50) continue;
     const from = headerAt + 30 + header.getUint16(26, true) + header.getUint16(28, true);
-    if (from + size <= dirAt) out.push(new File([zip.slice(from, from + size)], name, { type }));
+    if (from + size > dirAt) continue;
+    totalBytes += size;
+    if (totalBytes > dirAt) return [];
+    out.push(new File([zip.slice(from, from + size)], uniqueSafeName(rawName, usedNames), { type }));
   }
   return out;
 }
@@ -408,6 +470,9 @@ let activeOpfs = null; // OPFS name of the last saved file
 let wakeLock = null;
 let opfsProbe = null;
 let photos = []; // Photos and videos of the last saved share, as Files.
+let savedGen = 0; // Incremented on releaseSaved so in-flight Save-all loops stop.
+let savingAll = false;
+const photoUrls = new Map(); // Object URL -> revoke timer, cleared on releaseSaved.
 
 async function removeOpfs(name) {
   try {
@@ -429,12 +494,27 @@ async function cleanupOpfs() {
 }
 
 function releaseSaved() {
+  savedGen++;
   if (activeUrl !== null) URL.revokeObjectURL(activeUrl);
   activeUrl = null;
+  for (const [url, timer] of photoUrls) {
+    clearTimeout(timer);
+    URL.revokeObjectURL(url);
+  }
+  photoUrls.clear();
   if (activeOpfs !== null) removeOpfs(activeOpfs);
   activeOpfs = null;
   photos = [];
+  savingAll = false;
+  if (typeof document === 'undefined') return;
   $('photos').hidden = true;
+  $('photos-save').hidden = true;
+  $('photos-save').disabled = false;
+  $('photos-more').hidden = true;
+  $('photos-zip').hidden = true;
+  $('photos-zip').removeAttribute('href');
+  $('photos-zip').removeAttribute('download');
+  $('photo-list').replaceChildren();
 }
 
 function setStatus(text, { error = false, link = null } = {}) {
@@ -509,6 +589,8 @@ async function saveCaps(picker) {
 }
 
 async function open(code, raw) {
+  ctrl?.abort();
+  releaseSaved();
   share = null;
   shareLink = null;
   const form = $('code-form');
@@ -732,14 +814,21 @@ async function fetchRanges(id, ranges, ctSize, signal) {
   else signal?.addEventListener('abort', onAbort, { once: true });
   const cleanup = () => signal?.removeEventListener('abort', onAbort);
 
-  let responses;
-  try {
-    responses = await Promise.all(ranges.map((range) => fetchPayload(id, ctSize, { range, signal: localCtrl.signal })));
-  } catch (e) {
-    localCtrl.abort();
+  const settled = await Promise.allSettled(
+    ranges.map((range) =>
+      fetchPayload(id, ctSize, { range, signal: localCtrl.signal }).catch((e) => {
+        localCtrl.abort();
+        throw e;
+      }),
+    ),
+  );
+  const failed = settled.find((s) => s.status === 'rejected');
+  if (failed) {
     cleanup();
-    throw e;
+    await Promise.all(settled.map((s) => (s.status === 'fulfilled' ? s.value.body?.cancel().catch(() => {}) : null)));
+    throw failed.reason;
   }
+  const responses = settled.map((s) => s.value);
   if (responses.every((res, idx) => rangeMatches(res, ranges[idx], ctSize))) return { responses, localCtrl, cleanup };
   const whole = responses[0].status === 200;
   await Promise.all(responses.slice(whole ? 1 : 0).map((res) => res.body.cancel().catch(() => {})));
@@ -998,9 +1087,18 @@ function offerFile(file, name) {
 }
 
 /** The iPhone share sheet is the only way from a web page into Photos. A download there lands in Files. */
-const sharesTo = (files) => PLATFORM === 'ios' && navigator.canShare?.({ files }) === true;
+function sharesTo(files) {
+  if (PLATFORM !== 'ios' || !files.length) return false;
+  try {
+    return navigator.canShare?.({ files }) === true;
+  } catch {
+    return false;
+  }
+}
 
-async function savePhotos(files) {
+async function savePhotos(files, all = false) {
+  if (!files.length) return;
+  if (all && savingAll) return;
   if (sharesTo(files)) {
     try {
       await navigator.share({ files });
@@ -1009,23 +1107,45 @@ async function savePhotos(files) {
     }
     return;
   }
-  for (const file of files) {
-    const url = URL.createObjectURL(file);
-    clickDownload(url, file.name);
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    await new Promise((resolve) => setTimeout(resolve, 400)); // Browsers drop downloads that start together.
+  const gen = savedGen;
+  if (all) {
+    savingAll = true;
+    $('photos-save').disabled = true;
+  }
+  try {
+    for (let i = 0; i < files.length; i++) {
+      if (gen !== savedGen) return;
+      const file = files[i];
+      const url = URL.createObjectURL(file);
+      clickDownload(url, file.name);
+      const timer = setTimeout(() => {
+        photoUrls.delete(url);
+        URL.revokeObjectURL(url);
+      }, 60_000);
+      photoUrls.set(url, timer);
+      if (i + 1 < files.length) await new Promise((resolve) => setTimeout(resolve, 400)); // Browsers drop downloads that start together.
+    }
+  } finally {
+    if (all && gen === savedGen) {
+      savingAll = false;
+      $('photos-save').disabled = false;
+    }
   }
 }
 
 /** Draws the middle square of a photo. Throws for videos and for types this browser can't read. */
 async function drawThumb(canvas, file) {
   const image = await createImageBitmap(file);
-  const side = Math.min(image.width, image.height);
-  canvas.width = canvas.height = THUMB_PX;
-  canvas
-    .getContext('2d')
-    .drawImage(image, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, THUMB_PX, THUMB_PX);
-  image.close();
+  try {
+    const side = Math.min(image.width, image.height);
+    if (!(side > 0)) throw new Error('empty');
+    canvas.width = canvas.height = THUMB_PX;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('no context');
+    ctx.drawImage(image, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, THUMB_PX, THUMB_PX);
+  } finally {
+    image.close();
+  }
 }
 
 async function showPhotos(files) {
@@ -1057,6 +1177,7 @@ async function showPhotos(files) {
     if (photos !== files) return;
     try {
       await drawThumb(canvas, file);
+      if (photos !== files) return;
       canvas.hidden = false;
       name.hidden = true;
     } catch {}
@@ -1128,11 +1249,13 @@ async function download() {
       const media = !file ? [] : manifest.zipped ? await zipMedia(file).catch(() => []) : type ? [new File([file], name, { type })] : [];
       const apart = !writable && savesPhotos(manifest) && media.length === fileCount(manifest);
       if (apart) {
-        activeUrl = URL.createObjectURL(file);
-        setStatus(
-          t('Ready. Save them from the previews above.'),
-          manifest.zipped ? { link: { href: activeUrl, download: name, text: t('Save as one .zip') } } : {},
-        );
+        if (manifest.zipped) {
+          activeUrl = URL.createObjectURL(file);
+          $('photos-zip').href = activeUrl;
+          $('photos-zip').download = name;
+          $('photos-zip').hidden = false;
+        }
+        setStatus(t('Ready. Save them from the previews above.'));
       } else if (!writable) {
         offerFile(file, name);
       }
@@ -1157,7 +1280,10 @@ async function download() {
     $('progress-row').hidden = true;
     $('card').removeAttribute('aria-busy');
     $('download').disabled = false;
-    if (returnFocus) $('download').focus();
+    if (returnFocus) {
+      if (!$('download').hidden) $('download').focus();
+      else (!$('photos-save').hidden ? $('photos-save') : $('photo-list').querySelector('button') ?? (!$('photos-zip').hidden ? $('photos-zip') : null))?.focus();
+    }
   }
 }
 
@@ -1226,7 +1352,8 @@ function prewarmWords(value) {
 
 /** Loads the browser's language and puts it in place of the English text in receive.html. */
 async function translatePage() {
-  const code = pickLanguage(navigator.languages);
+  const wanted = navigator.languages?.length ? navigator.languages : navigator.language ? [navigator.language] : [];
+  const code = pickLanguage(wanted);
   if (code === 'en') return;
   try {
     setLanguage(code, (await import('./receive-text.js')).TEXT[code]);
@@ -1298,7 +1425,7 @@ async function main() {
   // Copy first, so the app can offer "Open the link you copied?" once it is installed.
   $('get-app').addEventListener('click', () => copyLink(false));
   $('open-app').addEventListener('click', () => copyLink(false));
-  $('photos-save').addEventListener('click', () => savePhotos(photos));
+  $('photos-save').addEventListener('click', () => savePhotos(photos, true));
   $('report-open').addEventListener('click', () => {
     $('report-status').textContent = '';
     $('report-send').hidden = false;
