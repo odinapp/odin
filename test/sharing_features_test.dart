@@ -640,6 +640,37 @@ void main() {
       );
     });
 
+    testWidgets(
+      'closed one-download row on desktop neither opens details nor repeats Send again',
+      (tester) async {
+        final closed = _pending(
+          _id1,
+          once: true,
+          activity: core.LinkActivity.downloaded,
+        );
+        final (notifier, _, _) = await _setup(initial: [closed]);
+        addTearDown(notifier.dispose);
+        await notifier.refreshPendingUploads();
+
+        await tester.pumpWidget(
+          _app(notifier, PendingUploadsHomeSection(color: OColor())),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Downloaded, link closed'), findsOneWidget);
+        expect(find.text('Send again'), findsOneWidget);
+        expect(find.text('Share'), findsNothing);
+
+        await tester.tap(find.text('Downloaded, link closed'));
+        await tester.pumpAndSettle();
+        expect(find.text('QR code'), findsNothing);
+
+        await tester.tap(find.byIcon(Icons.more_vert_rounded));
+        await tester.pumpAndSettle();
+        expect(find.text('Copy link'), findsNothing);
+        expect(find.text('Send again'), findsOneWidget); // Only the row button.
+      },
+    );
+
     testWidgets('closed one-download card hides Share and Copy link', (
       tester,
     ) async {

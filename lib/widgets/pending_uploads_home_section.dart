@@ -182,7 +182,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                 borderRadius: BorderRadius.circular(12),
                 child: InkWell(
                   borderRadius: BorderRadius.circular(12),
-                  onTap: canOpen
+                  onTap: canOpen && !closed
                       ? () => showUploadDetailsSheet(context, color, u)
                       : null,
                   child: Container(
@@ -325,7 +325,7 @@ class _PendingUploadsHomeSectionState extends State<PendingUploadsHomeSection> {
                                     value: 'copy',
                                     child: Text('Copy link'),
                                   ),
-                                if (canOpenNow)
+                                if (canOpenNow && !closed)
                                   const PopupMenuItem(
                                     value: 'again',
                                     child: Text('Send again'),
