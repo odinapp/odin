@@ -1246,7 +1246,9 @@ async function download() {
       } else {
         file = path === 'opfs' ? await saveToOpfs(share, onProgress, signal) : await saveToBlob(share, onProgress, signal);
       }
-      const type = manifest.zipped ? null : mediaType(name);
+      let type = manifest.zipped ? undefined : mediaType(name);
+      // A single video that is saved as usual has nothing to preview.
+      if (type?.startsWith('video/') && !savesPhotos(manifest)) type = undefined;
       const media = !file ? [] : manifest.zipped ? await zipMedia(file).catch(() => []) : type ? [new File([file], name, { type })] : [];
       const apart = !writable && savesPhotos(manifest) && media.length === fileCount(manifest);
       if (apart) {
