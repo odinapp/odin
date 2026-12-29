@@ -178,7 +178,8 @@ class LinkReminders {
                 'at': remindAt(entry.value).millisecondsSinceEpoch,
                 'title': 'A link ends soon',
                 'text':
-                    'It stops working ${linkExpiryLabel(entry.value, now)}. '
+                    'It expires '
+                    '${linkExpiryLabel(entry.value, remindAt(entry.value))}. '
                     'Check that they got your files.',
               },
           ];

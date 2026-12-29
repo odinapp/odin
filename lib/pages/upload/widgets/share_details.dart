@@ -1,63 +1,42 @@
 part of '../view.dart';
 
-/// "Thu 3:45 PM", or "Dec 28, 3:45 PM" when it is more than 5 days away.
+/// When a link that still works expires, to put after "expires": "in 40
+/// minutes", "in 5 hours", "tomorrow" or "in 7 days", by this device's
+/// calendar. The website's endText (send.js) follows the same rules.
 String linkExpiryLabel(DateTime expiresAt, [DateTime? now]) {
-  final local = expiresAt.toLocal();
-  final near = local.difference(now ?? DateTime.now()).inDays.abs() < 5;
-  return DateFormat(near ? 'E h:mm a' : 'MMM d, h:mm a').format(local);
-}
-
-/// "GMT", "GMT+5:30", or "GMT-5".
-String gmtOffsetLabel(Duration offset) {
-  final minutes = offset.inMinutes.abs();
-  if (minutes == 0) return 'GMT';
-  final sign = offset.isNegative ? '-' : '+';
-  final hours = minutes ~/ 60;
-  final rem = minutes % 60;
-  return rem == 0
-      ? 'GMT$sign$hours'
-      : 'GMT$sign$hours:${'$rem'.padLeft(2, '0')}';
-}
-
-/// [linkExpiryLabel] for someone who may live elsewhere: "Thu 3:45 PM
-/// (GMT+5:30)".
-String linkExpiryAbroad(DateTime expiresAt, [DateTime? now]) {
-  final offset = expiresAt.toLocal().timeZoneOffset;
-  return '${linkExpiryLabel(expiresAt, now)} (${gmtOffsetLabel(offset)})';
-}
-
-/// "24 hours", "7 days" or "40 minutes" from [now].
-String linkLifeLabel(DateTime expiresAt, [DateTime? now]) {
-  final minutes = expiresAt.difference(now ?? DateTime.now()).inSeconds / 60;
-  final (count, unit) = minutes < 90
-      ? (math.max(1, minutes.round()), 'minute')
-      : minutes < 47.5 * 60
-      ? ((minutes / 60).round(), 'hour')
-      : ((minutes / 60 / 24).round(), 'day');
-  return '$count $unit${count == 1 ? '' : 's'}';
+  final today = (now ?? DateTime.now()).toLocal();
+  final end = expiresAt.toLocal();
+  String within(int n, String unit) => 'in $n $unit${n == 1 ? '' : 's'}';
+  final minutes = math.max(1, (end.difference(today).inSeconds / 60).round());
+  if (minutes < 60) return within(minutes, 'minute');
+  final hours = (minutes / 60).round();
+  // UTC, because a local day is 23 or 25 hours long when the clocks change.
+  final days = DateTime.utc(
+    end.year,
+    end.month,
+    end.day,
+  ).difference(DateTime.utc(today.year, today.month, today.day)).inDays;
+  if (days < 1 || hours < 12) return within(hours, 'hour');
+  return days == 1 ? 'tomorrow' : within(days, 'day');
 }
 
 /// What the OS share sheet sends along with the link.
 String shareMessage(String link, DateTime expiresAt, [DateTime? now]) {
   final t = now ?? DateTime.now();
-  final until = linkExpiryAbroad(expiresAt, t);
-  if (!expiresAt.isAfter(t)) {
-    return 'I sent you files with Odin. Open the link on any phone or '
-        'computer, no app needed. It worked until $until:\n$link';
-  }
+  final expiry = expiresAt.isAfter(t)
+      ? 'The link expires ${linkExpiryLabel(expiresAt, t)}'
+      : 'The link has expired';
   return 'I sent you files with Odin. Open the link on any phone or computer, '
-      'no app needed. It works for ${linkLifeLabel(expiresAt, t)}, until '
-      '$until:\n$link';
+      'no app needed. $expiry:\n$link';
 }
 
 /// Said after copying: the copied text itself has no end time.
 String copiedMessage(String what, DateTime expiresAt, [DateTime? now]) {
   final t = now ?? DateTime.now();
-  if (!expiresAt.isAfter(t)) {
-    return '$what copied. This link has ended.';
-  }
-  return '$what copied. Works until ${linkExpiryLabel(expiresAt, t)}. '
-      'Tell them soon.';
+  return expiresAt.isAfter(t)
+      ? '$what copied. The link expires ${linkExpiryLabel(expiresAt, t)}. '
+            'Tell them soon.'
+      : '$what copied. This link has expired.';
 }
 
 /// The finished upload: share and copy the link, the words to read out, a QR
@@ -93,7 +72,7 @@ class ShareDetails extends StatelessWidget {
     final link = result.code.link(linkBase).toString();
     final typed = result.code.typed;
     final words = result.code.isWords;
-    final until = 'link works until ${linkExpiryLabel(result.expiresAt)}';
+    final until = 'link expires ${linkExpiryLabel(result.expiresAt)}';
     final count = fileCount ?? 0;
     final summary = count > 0
         ? '$count ${count == 1 ? 'file' : 'files'}'

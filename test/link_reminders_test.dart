@@ -4,7 +4,6 @@ import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:odin/pages/upload/view.dart' show linkExpiryLabel;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/link_reminders.dart';
@@ -189,8 +188,7 @@ void main() {
     expect(entry['title'], 'A link ends soon');
     expect(
       entry['text'],
-      'It stops working ${linkExpiryLabel(expires, now)}. '
-      'Check that they got your files.',
+      'It expires in 3 hours. Check that they got your files.',
     );
     final combined = '${entry['title']} ${entry['text']}';
     expect(combined, isNot(contains(item.fileSummary!)));

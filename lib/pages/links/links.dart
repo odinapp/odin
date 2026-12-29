@@ -10,12 +10,7 @@ import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/home/home_page.dart'
     show pickFilesToSend, showOdinHomeSnackBar;
 import 'package:odin/pages/upload/view.dart'
-    show
-        copiedMessage,
-        linkExpiryAbroad,
-        linkExpiryLabel,
-        shareMessage,
-        uploadFailureMessage;
+    show copiedMessage, linkExpiryLabel, shareMessage, uploadFailureMessage;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/link_reminders.dart';
@@ -223,9 +218,8 @@ class _Status {
     final size = bytes == null ? null : formatBytes(bytes, 0);
     detail = [
       ?size,
-      if (u.isFinished)
-        '${ended ? 'worked' : 'works'} until '
-            '${linkExpiryLabel(u.expiresAt, now)}',
+      if (u.isFinished && !ended)
+        'expires ${linkExpiryLabel(u.expiresAt, now)}',
     ].join(', ');
   }
 
@@ -713,7 +707,7 @@ class _Notes extends StatelessWidget {
 String allLinksMessage(List<core.PendingUpload> links, Uri base) => [
   'My Odin links',
   for (final u in links)
-    '${_name(u)}, works until ${linkExpiryAbroad(u.expiresAt)}:\n'
+    '${_name(u)}, expires ${linkExpiryLabel(u.expiresAt)}:\n'
         '${u.code!.link(base)}',
 ].join('\n\n');
 
@@ -887,7 +881,7 @@ class LinkTicket extends StatelessWidget {
     const grey = Color(0xFF5C5768);
     final base = context.read<OdinNotifier>().linkBase;
     final code = result.code;
-    final until = linkExpiryLabel(result.expiresAt);
+    final expiry = linkExpiryLabel(result.expiresAt);
     final size = (bytes ?? 0) > 0 ? '${formatBytes(bytes!, 0)} · ' : '';
     return Stack(
       clipBehavior: Clip.none,
@@ -911,7 +905,7 @@ class LinkTicket extends StatelessWidget {
               NameTag(name),
               const SizedBox(height: 10),
               Body(
-                '${size}works until $until',
+                '${size}expires $expiry',
                 strong: null,
                 size: 13,
                 color: grey,
@@ -1186,7 +1180,7 @@ class QrPage extends StatelessWidget {
           const BigTitle('Point a camera here'),
           const SizedBox(height: 8),
           Body(
-            'Any phone camera opens it, no app needed. It works until '
+            'Any phone camera opens it, no app needed. The link expires '
             '${linkExpiryLabel(result.expiresAt)}.',
           ),
           const SizedBox(height: 22),

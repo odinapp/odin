@@ -424,7 +424,10 @@ void main() {
     await pumpHome(tester, items: [_finished()]);
     await tester.tap(find.byTooltip('Copy link'));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.textContaining('Link copied. Works until '), findsOneWidget);
+    expect(
+      find.textContaining('Link copied. The link expires '),
+      findsOneWidget,
+    );
     await tester.pumpAndSettle();
   });
 
@@ -432,8 +435,7 @@ void main() {
     final text = allLinksMessage([
       _finished(),
     ], Uri.parse('https://odin.prismwalls.com/'));
-    expect(text, contains('Holiday.zip, works until '));
-    expect(text, contains('(GMT'));
+    expect(text, contains('Holiday.zip, expires '));
     expect(
       text,
       contains('https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV'),

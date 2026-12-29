@@ -882,7 +882,7 @@ void main() {
       }
       // Read out once, as a whole, not word by word.
       expect(find.bySemanticsLabel('The 5 words: $_words'), findsOneWidget);
-      expect(find.textContaining('3 MB · works until'), findsOne);
+      expect(find.textContaining('3 MB · expires'), findsOne);
       expect(find.text('Copy words'), findsOneWidget);
 
       // The QR code is right there, and opens large.
@@ -898,67 +898,39 @@ void main() {
       expect(router.pops, 1);
     });
 
-    test('the share message names the expiry and holds the link', () {
-      final expires = DateTime(2026, 12, 17, 15, 45); // A Thursday.
-      final label = linkExpiryAbroad(expires, DateTime(2026, 12, 16, 15, 45));
-      expect(label, matches(r'^Thu 3:45 PM \(GMT([+-]\d+(:\d\d)?)?\)$'));
-      expect(
-        shareMessage(
-          'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
-          expires,
-          DateTime(2026, 12, 16, 15, 45),
-        ),
-        'I sent you files with Odin. Open the link on any phone or computer, '
-        'no app needed. It works for 24 hours, until $label:\n'
-        'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
-      );
-    });
-
-    test('how long a link works reads as hours, days or minutes', () {
+    test('the share message says when the link expires and holds it', () {
       final now = DateTime(2026, 12, 16, 15, 45);
-      String life(Duration d) => linkLifeLabel(now.add(d), now);
-      expect(life(const Duration(hours: 23, minutes: 59)), '24 hours');
-      expect(life(const Duration(days: 7, seconds: -2)), '7 days');
-      expect(life(const Duration(days: 30)), '30 days');
-      expect(life(const Duration(minutes: 40)), '40 minutes');
-      expect(life(const Duration(seconds: 5)), '1 minute');
-    });
-
-    test('GMT offset labels cover zero, negative and fractional zones', () {
-      expect(gmtOffsetLabel(Duration.zero), 'GMT');
-      expect(gmtOffsetLabel(const Duration(hours: -5)), 'GMT-5');
+      String message(DateTime expires) =>
+          shareMessage('https://odin.prismwalls.com/d/#words', expires, now);
       expect(
-        gmtOffsetLabel(const Duration(hours: -3, minutes: -30)),
-        'GMT-3:30',
-      );
-      expect(gmtOffsetLabel(const Duration(hours: 5, minutes: 30)), 'GMT+5:30');
-      expect(gmtOffsetLabel(const Duration(hours: 5, minutes: 45)), 'GMT+5:45');
-      expect(gmtOffsetLabel(const Duration(hours: 1, minutes: 5)), 'GMT+1:05');
-    });
-
-    test('past dates use past wording in share and copy messages', () {
-      final now = DateTime(2026, 12, 17, 15, 45);
-      final ended = DateTime(2026, 12, 16, 15, 45); // A Wednesday.
-      final abroad = linkExpiryAbroad(ended, now);
-      expect(
-        shareMessage('https://odin.prismwalls.com/d/#words', ended, now),
+        message(DateTime(2026, 12, 17, 15, 45)),
         'I sent you files with Odin. Open the link on any phone or computer, '
-        'no app needed. It worked until $abroad:\n'
+        'no app needed. The link expires tomorrow:\n'
         'https://odin.prismwalls.com/d/#words',
       );
+      expect(message(now), contains('The link has expired:\n'));
       expect(
-        copiedMessage('Link', ended, now),
-        'Link copied. This link has ended.',
-      );
-      // 4 days past uses weekday; 6 days past uses month and day.
-      expect(
-        linkExpiryLabel(now.subtract(const Duration(days: 4)), now),
-        'Sun 3:45 PM',
+        copiedMessage('Words', DateTime(2026, 12, 23, 15, 45), now),
+        'Words copied. The link expires in 7 days. Tell them soon.',
       );
       expect(
-        linkExpiryLabel(now.subtract(const Duration(days: 6)), now),
-        'Dec 11, 3:45 PM',
+        copiedMessage('Link', now, now),
+        'Link copied. This link has expired.',
       );
+    });
+
+    test('when a link expires reads as minutes, hours, tomorrow or days', () {
+      final now = DateTime(2026, 12, 29, 14, 47);
+      String at(int day, int hour, [int minute = 0]) =>
+          linkExpiryLabel(DateTime(2026, 12, day, hour, minute), now);
+      expect(at(29, 14, 47), 'in 1 minute');
+      expect(at(29, 15, 27), 'in 40 minutes');
+      expect(at(29, 15, 47), 'in 1 hour');
+      expect(at(29, 19, 47), 'in 5 hours');
+      expect(at(30, 1, 47), 'in 11 hours'); // Tonight for most people.
+      expect(at(30, 14, 46), 'tomorrow');
+      expect(at(31, 0, 5), 'in 2 days');
+      expect(at(36, 14, 46), 'in 7 days');
     });
   });
 }
