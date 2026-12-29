@@ -461,7 +461,7 @@ export async function start(el) {
     document.documentElement.classList.remove('turning');
   };
   addEventListener('pointerdown', (e) => {
-    if (held !== null || !e.isPrimary || e.button || width === 0 || height === 0 || e.target?.closest?.('a, button, input, label, #send')) return;
+    if (held !== null || !e.isPrimary || e.button || width === 0 || height === 0 || e.target?.closest?.('a, button, input, label, #send, dialog')) return;
     hitPos.set((e.clientX / width) * 2 - 1, 1 - (e.clientY / height) * 2);
     if (e.pointerType === 'mouse') mouse.copy(hitPos);
     ray.setFromCamera(hitPos, camera);

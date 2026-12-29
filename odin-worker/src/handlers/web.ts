@@ -11,6 +11,7 @@ export const HOME_CSP = PAGE_CSP.replace('img-src data:', "img-src 'self' data:"
 // The only files in public/ that are served. Everything else (dotfiles, future additions) stays private.
 export const STATIC_FILES = new Set([
   '/receive.js',
+  '/receive-text.js',
   '/format.js',
   '/receive.css',
   '/odin-v3.js',
@@ -20,6 +21,7 @@ export const STATIC_FILES = new Set([
   '/save-worker.js',
   '/home.js',
   '/send.js',
+  '/qr.js',
   '/home.css',
   '/scene.js',
   '/archivo-800.woff2',

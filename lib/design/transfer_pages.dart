@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:odin/design/design.dart';
 import 'package:odin/design/stickers.dart';
+import 'package:odin/widgets/support_link.dart';
 
 /// Something went wrong: a picture, what happened, and the ways on.
 class OopsPage extends StatelessWidget {
@@ -44,6 +45,7 @@ class OopsPage extends StatelessWidget {
         if (i > 0) const SizedBox(height: 10),
         action,
       ],
+      const SupportLink(),
     ],
   );
 }

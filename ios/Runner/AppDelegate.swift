@@ -4,6 +4,7 @@ import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private var shareIntake: ShareIntakeHost?
   private var uploadActivity: UploadActivityHost?
   private var nearby: NearbyHost?
 
@@ -17,12 +18,25 @@ import UserNotifications
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let messenger = engineBridge.applicationRegistrar.messenger()
+    shareIntake = ShareIntakeHost(messenger: messenger)
     uploadActivity = UploadActivityHost(messenger: messenger)
     nearby = NearbyHost(messenger: messenger)
     FlutterMethodChannel(name: "com.odin.odin/app_icon", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleAppIcon)
     FlutterMethodChannel(name: "com.odin.odin/link_reminders", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleLinkReminders)
+    FlutterMethodChannel(name: "com.odin.odin/clipboard", binaryMessenger: messenger)
+      .setMethodCallHandler(Self.handleClipboard)
+  }
+
+  /// Whether the clipboard holds a web link (lib/services/clipboard_pickup.dart). iOS answers
+  /// from the pattern alone, so nothing is read and no paste prompt shows.
+  private static func handleClipboard(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    guard call.method == "hasLink" else { return result(FlutterMethodNotImplemented) }
+    UIPasteboard.general.detectPatterns(for: [.probableWebURL]) { found in
+      let hasLink = (try? found.get())?.contains(.probableWebURL) ?? false
+      DispatchQueue.main.async { result(hasLink) }
+    }
   }
 
   /// The icon picked on the Odin Pro page (lib/services/app_icon.dart). The names are the

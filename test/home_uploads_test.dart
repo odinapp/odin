@@ -185,6 +185,28 @@ void main() {
     await locator.reset();
   });
 
+  testWidgets('home has a Help link without any Pro screen', (tester) async {
+    await pumpHome(tester);
+    expect(find.text('Get Pro'), findsNothing);
+    expect(find.text('Help'), findsOneWidget);
+  });
+
+  testWidgets('home Help link fits a small phone at large text without '
+      'touching the buttons above', (tester) async {
+    await pumpHome(tester, size: const Size(960, 1704), textScale: 2.0);
+    expect(tester.takeException(), isNull);
+    final receiveRect = tester.getRect(
+      find.ancestor(
+        of: find.text('Receive'),
+        matching: find.byType(ElevatedButton),
+      ),
+    );
+    final limitsRect = tester.getRect(find.textContaining('Free: up to'));
+    final helpRect = tester.getRect(find.text('Help'));
+    expect(limitsRect.top, greaterThan(receiveRect.bottom));
+    expect(helpRect.top, greaterThanOrEqualTo(limitsRect.bottom));
+  });
+
   testWidgets('Home shows paused and finished uploads as cards', (
     tester,
   ) async {

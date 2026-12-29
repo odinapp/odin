@@ -589,6 +589,45 @@ void main() {
         expect(fetchedCodes, [core.ShareCode(_id1, _secret1)]);
       },
     );
+
+    testWidgets(
+      'cold-start odin-share://open lands on HomePage without opening DownloadPage',
+      (tester) async {
+        tester.view.physicalSize = const Size(1200, 2400);
+        tester.view.devicePixelRatio = 3;
+        addTearDown(tester.view.reset);
+
+        final (router, notifier, fetchedCodes) = await setUpRouter();
+        addTearDown(() {
+          router.dispose();
+          notifier.dispose();
+        });
+
+        final provider = _TestRouteInformationProvider(
+          RouteInformation(uri: Uri.parse('odin-share://open')),
+        );
+        addTearDown(provider.dispose);
+
+        await tester.pumpWidget(
+          ChangeNotifierProvider<OdinNotifier>.value(
+            value: notifier,
+            child: MaterialApp.router(
+              theme: ThemeData.dark(),
+              routerDelegate: router.delegate(
+                deepLinkBuilder: shareLinkDeepLink,
+              ),
+              routeInformationParser: router.defaultRouteParser(),
+              routeInformationProvider: provider,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(HomePage), findsOneWidget);
+        expect(find.byType(DownloadPage), findsNothing);
+        expect(fetchedCodes, isEmpty);
+      },
+    );
   });
 
   group('OdinStorageImpl v1 -> v3 migration and resilience', () {
@@ -3360,7 +3399,7 @@ void main() {
           temporaryDir: fakeTemp,
           systemTempPath: () => '/private/var/mobile/tmp',
         );
-        expect(ios.recursive, isEmpty);
+        expect(ios.recursive, ['/private/var/mobile/tmp/shared']);
         expect(ios.direct, ['/private/var/mobile/tmp']);
       },
     );
