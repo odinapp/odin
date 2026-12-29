@@ -132,6 +132,12 @@ Phones use Archivo Expanded (titles) and Onest (text) from `assets/fonts/`, decl
 
 Phone layouts (`isMobileLayout`) live in `widgets/mobile_*.dart` and are built from `lib/design/`; desktop and tablets keep their own bodies. Looping motion goes through `Loop`, which rests when the system asks for less motion and in tests (`test/flutter_test_config.dart`). After a visual change run `tool/screens/run.sh` and look at every screen.
 
+### Choosing what to send (phones)
+
+`pickFilesToSend` (`lib/pages/home/home_page.dart`) asks for a source, then shows a page with progress and Cancel until the files are ready. The native side is the `com.odin.odin/picker` channel: `ios/Runner/PickerHost.swift` (photos, videos, folders) and `FolderPicker.kt` (Android folders). Don't swap these for the plugins: `image_picker` can't cancel on iOS and gives an old pick's files to the next one, and `file_picker` returns a folder path that phones don't let Odin read. Copies go to `tmp/picked` (iOS) and `cache/shared` (Android), which `defaultCopyRoots` cleans up.
+
+A 429 on upload init makes `OdinNotifier` wait and try again by itself (`uploadTurnIn` is the countdown). The daily limit does not wait.
+
 ### Share menu (iOS)
 
 `ios/ShareExtension/` puts Odin in the share menu, for files, photos and videos only (bundle id `com.hash.odin.ShareExtension`). It copies what was shared into the App Group `group.com.hash.odin` (`ShareInbox.swift`, built into the extension and the app), then opens `odin-share://open`. `ios/Runner/ShareIntakeHost.swift` moves the files to `tmp/shared/` and answers the channel Android uses, so `lib/services/share_intake.dart` serves both.

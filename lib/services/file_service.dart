@@ -1,10 +1,14 @@
+import 'dart:async' show unawaited;
 import 'dart:io';
 
 // import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, ValueNotifier, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/services.dart' show MethodChannel, PlatformException;
 import 'package:image_picker/image_picker.dart';
+import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin_core/odin_core.dart' as core;
 // import 'package:odin/services/download_service.dart';
 // import 'package:odin/services/encryption_service.dart';
 // import 'package:odin/services/github_service.dart';
@@ -51,12 +55,25 @@ const _noneUsableMessage =
     "Couldn't open what you picked. If it's in iCloud or another cloud app, "
     'download it to this device first, then try again.';
 
+const _diskFullMessage =
+    'Your phone is out of space. Free up some room, then try again.';
+
+const _folderUnreadableMessage =
+    'Couldn’t open that folder. If it’s in iCloud or another cloud app, '
+    'download it to this phone first, then try again.';
+
+/// Shown when the user starts another pick while a cancelled one is still
+/// being copied by the OS.
+const stillFinishingMessage =
+    'Still finishing the last one. Try again in a moment.';
+
 String _mediaErrorMessage(String code) => switch (code) {
   'photo_access_denied' =>
     'Photo library access is turned off. Allow access for Odin in Settings.',
   'photo_access_restricted' =>
     'Photo library access is restricted on this device.',
   'invalid_image' || 'flutter_image_picker_copy_video_error' => _iCloudMessage,
+  'disk_full' => _diskFullMessage,
   _ => 'Could not open the photo library. Try again, or restart the app.',
 };
 
@@ -65,14 +82,54 @@ String _cameraErrorMessage(String code) => switch (code) {
     'Could not open the camera. Check camera access for Odin in Settings.',
   'camera_access_restricted' => 'Camera access is restricted on this device.',
   'invalid_image' => 'Could not save the photo. Try again.',
+  'flutter_image_picker_copy_video_error' =>
+    'Could not save the video. Try again.',
   _ => 'Could not open the camera. Try again.',
+};
+
+String _folderErrorMessage(String code) => switch (code) {
+  'too_many' => core.tooManyFilesMessage,
+  'too_large' =>
+    'Odin can’t send folders over ${SharingPolicy.month.maxLabel} yet.',
+  'disk_full' => _diskFullMessage,
+  _ => _folderUnreadableMessage,
 };
 
 class FileService {
   FileService({ImagePicker? imagePicker})
     : _imagePicker = imagePicker ?? ImagePicker();
 
+  static const _pickerChannel = MethodChannel('com.odin.odin/picker');
+
   final ImagePicker _imagePicker;
+  bool _handlerSet = false;
+
+  /// Copy progress from the native picker (0..1), or null when unknown.
+  final progress = ValueNotifier<double?>(null);
+
+  void _ensureHandler() {
+    if (_handlerSet) return;
+    _handlerSet = true;
+    _pickerChannel.setMethodCallHandler((call) async {
+      if (call.method == 'progress') {
+        final v = call.arguments;
+        progress.value = v is num ? v.toDouble().clamp(0.0, 1.0) : null;
+      }
+    });
+  }
+
+  /// Stops a running native photo or folder pick on phones.
+  void cancelPick() {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.iOS &&
+            defaultTargetPlatform != TargetPlatform.android)) {
+      return;
+    }
+    _ensureHandler();
+    unawaited(
+      _pickerChannel.invokeMethod<void>('cancel').catchError((Object _) {}),
+    );
+  }
 
   // final _shortenerService = locator<ShortenerService>();
   // final _githubService = locator<GithubService>();
@@ -117,6 +174,9 @@ class FileService {
 
   /// Picks one or more photos or videos from the photo library.
   Future<FilePickResult> pickMedia() async {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+      return _pickPhotosNative();
+    }
     try {
       final picked = await _imagePicker.pickMultipleMedia(
         requestFullMetadata: false,
@@ -132,8 +192,11 @@ class FileService {
       }
       return FilePickResult(files: files);
     } on PlatformException catch (e, st) {
-      if (e.code == 'multiple_request' || e.code == 'already_active') {
+      if (e.code == 'multiple_request') {
         return const FilePickResult();
+      }
+      if (e.code == 'already_active') {
+        return const FilePickResult(errorMessage: stillFinishingMessage);
       }
       logger.e('$e', error: e, stackTrace: st);
       return FilePickResult(errorMessage: _mediaErrorMessage(e.code));
@@ -146,20 +209,71 @@ class FileService {
     }
   }
 
-  /// Takes one photo with the camera (iOS Send menu).
-  Future<FilePickResult> takePhoto() async {
+  Future<FilePickResult> _pickPhotosNative() async {
+    _ensureHandler();
+    progress.value = null;
     try {
-      final photo = await _imagePicker.pickImage(
-        source: ImageSource.camera,
-        requestFullMetadata: false,
-      );
-      if (photo == null || photo.path.isEmpty) {
+      final picked = await _pickerChannel.invokeListMethod<String>('photos');
+      if (picked == null) return const FilePickResult();
+      final files = picked.where((p) => p.isNotEmpty).map(File.new).toList();
+      if (files.isEmpty) {
+        return picked.isEmpty
+            ? const FilePickResult()
+            : const FilePickResult(errorMessage: _noneUsableMessage);
+      }
+      return FilePickResult(files: files);
+    } on PlatformException catch (e, st) {
+      if (e.code == 'multiple_request') {
         return const FilePickResult();
       }
-      return FilePickResult(files: [File(photo.path)]);
-    } on PlatformException catch (e, st) {
-      if (e.code == 'multiple_request' || e.code == 'already_active') {
+      if (e.code == 'already_active') {
+        return const FilePickResult(errorMessage: stillFinishingMessage);
+      }
+      logger.e('$e', error: e, stackTrace: st);
+      return FilePickResult(errorMessage: _mediaErrorMessage(e.code));
+    } catch (e, st) {
+      logger.e('$e', error: e, stackTrace: st);
+      return const FilePickResult(
+        errorMessage:
+            'Could not open the photo library. Try again, or restart the app.',
+      );
+    } finally {
+      progress.value = null;
+    }
+  }
+
+  /// Takes one photo with the camera.
+  Future<FilePickResult> takePhoto() => _capture(
+    () => _imagePicker.pickImage(
+      source: ImageSource.camera,
+      requestFullMetadata: false,
+    ),
+  );
+
+  /// Records one video with the camera.
+  Future<FilePickResult> takeVideo() => _capture(
+    () => _imagePicker.pickVideo(
+      source: ImageSource.camera,
+      // Without a limit iOS stops recording after 10 minutes.
+      maxDuration: !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS
+          ? const Duration(hours: 4)
+          : null,
+    ),
+  );
+
+  Future<FilePickResult> _capture(Future<XFile?> Function() action) async {
+    try {
+      final item = await action();
+      if (item == null || item.path.isEmpty) {
         return const FilePickResult();
+      }
+      return FilePickResult(files: [File(item.path)]);
+    } on PlatformException catch (e, st) {
+      if (e.code == 'multiple_request') {
+        return const FilePickResult();
+      }
+      if (e.code == 'already_active') {
+        return const FilePickResult(errorMessage: stillFinishingMessage);
       }
       logger.e('$e', error: e, stackTrace: st);
       return FilePickResult(errorMessage: _cameraErrorMessage(e.code));
@@ -208,6 +322,9 @@ class FileService {
       if (e.code == 'multiple_request') {
         return const FilePickResult();
       }
+      if (e.code == 'already_active') {
+        return const FilePickResult(errorMessage: stillFinishingMessage);
+      }
       logger.e('$e', error: e, stackTrace: st);
       return const FilePickResult(
         errorMessage:
@@ -222,8 +339,41 @@ class FileService {
     }
   }
 
-  /// Picks one folder (desktop). Odin zips it before sending.
+  /// Picks one folder. On phones Odin copies it into app storage via the
+  /// native picker; on desktop it passes the folder path directly. Odin zips
+  /// it before sending.
   Future<FilePickResult> pickDirectory() async {
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.android)) {
+      _ensureHandler();
+      progress.value = null;
+      try {
+        final path = await _pickerChannel.invokeMethod<String>('folder', {
+          'maxFiles': core.maxShareEntries,
+          'maxBytes': SharingPolicy.month.maxBytes,
+        });
+        if (path == null) return const FilePickResult();
+        if (path.isEmpty) {
+          return const FilePickResult(errorMessage: _noneUsableMessage);
+        }
+        return FilePickResult(files: [File(path)]);
+      } on PlatformException catch (e, st) {
+        if (e.code == 'multiple_request') {
+          return const FilePickResult();
+        }
+        if (e.code == 'already_active') {
+          return const FilePickResult(errorMessage: stillFinishingMessage);
+        }
+        logger.e('$e', error: e, stackTrace: st);
+        return FilePickResult(errorMessage: _folderErrorMessage(e.code));
+      } catch (e, st) {
+        logger.e('$e', error: e, stackTrace: st);
+        return const FilePickResult(errorMessage: _folderUnreadableMessage);
+      } finally {
+        progress.value = null;
+      }
+    }
     try {
       final path = await FilePicker.platform.getDirectoryPath();
       if (path == null) return const FilePickResult();

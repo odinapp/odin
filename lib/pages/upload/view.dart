@@ -54,6 +54,47 @@ part 'widgets/share_details.dart';
 
 String _fileBaseName(String path) => path.split(RegExp(r'[/\\]')).last;
 
+final _isFolderCache = Expando<bool>('isFolder');
+
+bool _isFolder(File file) =>
+    !kIsWeb &&
+    (_isFolderCache[file] ??= FileSystemEntity.isDirectorySync(file.path));
+
+String _countText(List<File> files) => files.length == 1
+    ? _isFolder(files.single)
+          ? '1 folder'
+          : '1 file'
+    : _manyText(files);
+
+String _manyText(List<File> files) =>
+    '${files.length} ${files.any(_isFolder) ? 'items' : 'files'}';
+
+String _turnText(Duration left) {
+  final seconds = math.max(1, (left.inMilliseconds / 1000).ceil());
+  return 'Your turn in $seconds second${seconds == 1 ? '' : 's'}';
+}
+
+/// Why [files] can't go, and what would help.
+String _overLimitText({
+  required List<File> files,
+  required int total,
+  required SharingTier tier,
+  required bool canBuy,
+  required bool sellable,
+}) {
+  final max = SharingPolicy.month;
+  final single = files.length == 1;
+  if (single && total > max.maxBytes) {
+    final noun = _isFolder(files.single) ? 'folders' : 'files';
+    return 'Odin can’t send $noun over ${max.maxLabel} yet.';
+  }
+  final sends =
+      '${tier.isPaid ? 'Odin Pro' : 'Free'} sends up to ${tier.maxLabel}.';
+  if (single || sellable) return sends;
+  return '$sends${canBuy ? ' Odin Pro sends up to ${max.maxLabel}.' : ''}'
+      ' Remove some files to send the rest.';
+}
+
 /// Set once the page starts leaving, so a double tap pops only once.
 bool _leaving = false;
 
@@ -241,8 +282,11 @@ class _UploadPageState extends State<UploadPage> {
   @override
   void dispose() {
     if (identical(_readyPage, this)) _readyPage = null;
-    // Left without sending: the shared copies in Odin's cache can go.
-    if (!_started) unawaited(_discard(_files));
+    // Left without sending, or after a failure: the copies in Odin's cache can
+    // go, except those a saved upload still needs.
+    if (!_started || _notifier.uploadFailure != null) {
+      unawaited(_discard(_files));
+    }
     super.dispose();
   }
 

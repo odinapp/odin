@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:odin/constants/app.dart';
 import 'package:odin/constants/sharing_policy.dart';
+import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/pro/paywall_sheet.dart';
 import 'package:odin/pages/upload/view.dart';
 import 'package:odin/providers/odin_notifier.dart';
@@ -71,6 +72,13 @@ class _Repo extends Fake implements core.OdinRepository {
   Completer<void>? prepareGate;
   Completer<void>? runGate;
 
+  /// When set, runUpload returns this instead of succeeding.
+  Future<core.Result<core.UploadResult, core.OdinFailure>> Function(
+    core.UploadJob job,
+    CancelToken? cancelToken,
+  )?
+  onRun;
+
   @override
   Future<core.Result<core.UploadJob, core.OdinFailure>> prepareUpload(
     List<String> inputPaths, {
@@ -106,6 +114,7 @@ class _Repo extends Fake implements core.OdinRepository {
     FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
     String? customerId,
   }) async {
+    if (onRun case final handler?) return handler(job, cancelToken);
     onProgress?.call(5, 10);
     await runGate?.future;
     if (failNext case final f?) {
@@ -141,17 +150,21 @@ class _Repo extends Fake implements core.OdinRepository {
 }
 
 class _FakeFile extends Fake implements File {
-  _FakeFile(this.path, this._len);
+  _FakeFile(this.path, this._len, {this.failSync = false});
 
   @override
   final String path;
   final int _len;
+  final bool failSync;
 
   @override
   Future<int> length() async => _len;
 
   @override
-  int lengthSync() => _len;
+  int lengthSync() {
+    if (failSync) throw const FileSystemException('unavailable');
+    return _len;
+  }
 }
 
 /// One folder whose listing the test finishes by hand.
@@ -186,7 +199,7 @@ class _FakeDir extends Fake implements Directory {
 }
 
 class _Notifier extends OdinNotifier {
-  _Notifier({super.repositoryFactory, super.billing});
+  _Notifier({super.repositoryFactory, super.billing, super.clock});
 
   final discarded = <String>[];
 
@@ -249,6 +262,7 @@ void main() {
     final notifier = _Notifier(
       repositoryFactory: (_) => theRepo,
       billing: billing,
+      clock: () => tester.binding.clock.now(),
     );
     addTearDown(() {
       // Let a held upload finish so nothing is left pending.
@@ -809,11 +823,116 @@ void main() {
         send: false,
       );
       expect(find.text('Send with Odin Pro'), findsNothing);
-      expect(find.textContaining('Odin Pro sends up to 5 GB'), findsOneWidget);
+      expect(find.text('Odin can’t send files over 5 GB yet.'), findsOneWidget);
       await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
       await tester.pumpAndSettle();
       expect(find.byType(PaywallSheet), findsNothing);
       expect(repo.prepared, 0);
+    });
+
+    testWidgets('too big failure over 5 GB hides See Odin Pro and uses Pick '
+        'another file for one entry', (tester) async {
+      final repo = _Repo()
+        ..failNext = const core.OdinFailure(core.OdinFailureReason.tooLarge);
+      await pump(
+        tester,
+        repo: repo,
+        billing: _Billing(SharingPolicy.free),
+        files: [_FakeFile('/virtual/huge.bin', 6000 * _mib, failSync: true)],
+      );
+      expect(find.text('See Odin Pro'), findsNothing);
+      expect(find.text('Odin can’t send files over 5 GB yet.'), findsOneWidget);
+      expect(find.text('Pick another file'), findsOneWidget);
+      expect(find.text('too big'), findsOneWidget);
+      expect(find.text('Choose fewer files'), findsNothing);
+    });
+
+    testWidgets('desktop too big failure over 5 GB hides See Odin Pro', (
+      tester,
+    ) async {
+      final repo = _Repo()
+        ..failNext = const core.OdinFailure(core.OdinFailureReason.tooLarge);
+      await pump(
+        tester,
+        repo: repo,
+        size: const Size(1280, 800),
+        billing: _Billing(SharingPolicy.free),
+        files: [_FakeFile('/virtual/huge.bin', 6000 * _mib, failSync: true)],
+      );
+      expect(find.text('See Odin Pro'), findsNothing);
+      expect(find.text('Odin can’t send files over 5 GB yet.'), findsOneWidget);
+    });
+
+    test('tooLarge and dailyLimit failure messages for every case', () {
+      const tooLarge = core.OdinFailure(core.OdinFailureReason.tooLarge);
+      const daily = core.OdinFailure(core.OdinFailureReason.dailyLimit);
+      const sixGb = 6 * (1 << 30);
+      const twoGb = 2 * (1 << 30);
+
+      // No billing registered: _canBuyPro() == false, tier == free.
+      expect(
+        uploadFailureMessage(tooLarge, bytes: sixGb, single: true),
+        'Odin can’t send files over 5 GB yet.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: twoGb, single: true),
+        'That is 2 GB. Free sends up to 1 GB.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: 0, single: true),
+        'That is over the 1 GB limit.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: twoGb, single: false),
+        'That is 2 GB. Free sends up to 1 GB. Choose fewer files.',
+      );
+      expect(
+        uploadFailureMessage(daily),
+        'Everyone on this network shares one free limit. Switch to another '
+        'network, like mobile data, then try again. Or wait until tomorrow.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: sixGb),
+        'That is 6 GB. Free sends up to 1 GB. Choose fewer files.',
+      );
+      expect(uploadFailureTitle(daily), "This network's free limit is used up");
+
+      // With Pro available on Free.
+      locator.registerSingleton<BillingService>(_Billing(SharingPolicy.free));
+      expect(
+        uploadFailureMessage(tooLarge, bytes: twoGb),
+        'That is 2 GB. Free sends up to 1 GB. Choose fewer files or get Pro.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: sixGb),
+        'That is 6 GB. Free sends up to 1 GB. Choose fewer files.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: twoGb, single: true),
+        'That is 2 GB. Free sends up to 1 GB. Get Pro to send it.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: sixGb, single: true),
+        'Odin can’t send files over 5 GB yet.',
+      );
+      expect(
+        uploadFailureMessage(daily),
+        'Everyone on this network shares one free limit. Switch to another '
+        'network, like mobile data, then try again. Or wait until tomorrow, '
+        'or keep going with Odin Pro.',
+      );
+
+      // As Pro.
+      locator.unregister<BillingService>();
+      locator.registerSingleton<BillingService>(_Billing(SharingPolicy.month));
+      expect(
+        uploadFailureMessage(tooLarge, bytes: sixGb, single: true),
+        'Odin can’t send files over 5 GB yet.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: 0, single: true),
+        'That is over the 5 GB limit.',
+      );
     });
 
     testWidgets('a free limit the server raised since launch is used before '
@@ -851,16 +970,31 @@ void main() {
       expect(repo.prepared, 1);
     });
 
-    testWidgets('the daily limit offers Pro first, then Try again', (
+    testWidgets('the daily limit offers Pro first, then I switched retry', (
       tester,
     ) async {
       final repo = _Repo()
         ..failNext = const core.OdinFailure(core.OdinFailureReason.dailyLimit);
       await pump(tester, repo: repo, billing: _Billing(SharingPolicy.free));
-      expect(find.text('that’s it for today'), findsOneWidget);
-      expect(find.textContaining('starts again tomorrow'), findsOneWidget);
+      expect(find.text('this network is done for today'), findsOneWidget);
+      expect(
+        find.textContaining('Everyone on this network shares one free limit.'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining(
+          'Switch to another network, like mobile data, then try again.',
+        ),
+        findsOneWidget,
+      );
       expect(find.text('Keep going with Odin Pro'), findsOneWidget);
-      expect(find.text('Try again'), findsOneWidget);
+      expect(find.text('I switched, try again'), findsOneWidget);
+
+      await tester.ensureVisible(find.text('I switched, try again'));
+      await tester.tap(find.text('I switched, try again'));
+      await tester.pumpAndSettle();
+      expect(repo.prepared, 2);
+      expect(find.text('your link is ready'), findsOneWidget);
     });
   });
 
@@ -931,6 +1065,293 @@ void main() {
       expect(at(30, 14, 46), 'tomorrow');
       expect(at(31, 0, 5), 'in 2 days');
       expect(at(36, 14, 46), 'in 7 days');
+    });
+  });
+
+  test('a cancelled upload only promises to resume when it is saved', () {
+    const cancelled = core.OdinFailure(core.OdinFailureReason.cancelled);
+    expect(uploadFailureMessage(cancelled), contains('resume it from'));
+    expect(
+      uploadFailureMessage(cancelled, resumable: false),
+      'Upload stopped. Try again to start over.',
+    );
+  });
+
+  testWidgets('stopping an upload the server never got does not say resume', (
+    tester,
+  ) async {
+    final repo = _Repo()..prepareGate = Completer<void>();
+    final (_, _, notifier) = await pump(tester, repo: repo, settle: false);
+    notifier.cancelCurrentRequest();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(
+      find.text('Upload stopped. Try again to start over.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a folder and a file count as items', (tester) async {
+    final folder = _SlowFolder('/virtual/Trip');
+    IOOverrides.global = folder;
+    addTearDown(() => IOOverrides.global = null);
+    await pump(
+      tester,
+      send: false,
+      settle: false,
+      files: [File(folder.path), _FakeFile('/virtual/a.bin', 3 * _mib)],
+    );
+    await folder.listing.close();
+    await tester.pumpAndSettle();
+    expect(
+      find.text('2 items. Encrypted on this phone first.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('leaving a failed upload discards the copies', (tester) async {
+    final repo = _Repo()
+      ..failNext = const core.OdinFailure(core.OdinFailureReason.dailyLimit);
+    final (_, _, notifier) = await pump(tester, repo: repo);
+    expect(notifier.discarded, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    expect(notifier.discarded, ['/virtual/a.bin']);
+  });
+
+  testWidgets('leaving a finished upload discards nothing', (tester) async {
+    final (_, _, notifier) = await pump(tester);
+    expect(find.text('your link is ready'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    expect(notifier.discarded, isEmpty);
+  });
+
+  testWidgets('a folder that is too big offers another folder', (tester) async {
+    final folder = _SlowFolder('/virtual/Trip');
+    IOOverrides.global = folder;
+    addTearDown(() => IOOverrides.global = null);
+    final repo = _Repo()
+      ..failNext = const core.OdinFailure(core.OdinFailureReason.tooLarge);
+    await pump(
+      tester,
+      repo: repo,
+      send: false,
+      settle: false,
+      files: [File(folder.path)],
+    );
+    await folder.listing.close();
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
+    await tester.pumpAndSettle();
+    expect(find.text('Pick another folder'), findsOneWidget);
+  });
+
+  group('waiting for a turn', () {
+    testWidgets('fits 320x568 at text x2 and Cancel stays reachable', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearAllTestValues);
+      final repo = _Repo()
+        ..onRun = (job, cancel) async => const core.Failure(
+          core.OdinFailure(
+            core.OdinFailureReason.rateLimited,
+            statusCode: 429,
+            retryAfter: Duration(seconds: 40),
+          ),
+        );
+      final (_, _, notifier) = await pump(
+        tester,
+        repo: repo,
+        size: const Size(320, 568),
+        send: false,
+      );
+      await tester.ensureVisible(find.textContaining(RegExp(r'^Send( |$)')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.textContaining('your turn in'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.ensureVisible(find.text('Cancel'));
+      await tester.pump();
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Cancel upload'), findsOneWidget);
+      unawaited(notifier.cancelUpload());
+      await tester.pump();
+    });
+
+    testWidgets('phone shows countdown and announces only the body', (
+      tester,
+    ) async {
+      var attempts = 0;
+      final repo = _Repo()
+        ..onRun = (job, cancel) async {
+          attempts++;
+          if (attempts == 1) {
+            return const core.Failure(
+              core.OdinFailure(
+                core.OdinFailureReason.rateLimited,
+                statusCode: 429,
+                retryAfter: Duration(seconds: 3),
+              ),
+            );
+          }
+          return core.Success(
+            core.UploadResult(
+              code: core.ShareCode.restore('0123456789ABCDEF', _words),
+              ownerSecret: 'owner',
+              expiresAt: DateTime.now().add(const Duration(days: 1)),
+            ),
+          );
+        };
+      await pump(tester, repo: repo, settle: false);
+
+      expect(find.textContaining('your turn in'), findsOneWidget);
+      expect(
+        find.textContaining(
+          'Several people on this network are sending right now.',
+        ),
+        findsOneWidget,
+      );
+      final live = find.semantics
+          .byPredicate((n) => n.getSemanticsData().flagsCollection.isLiveRegion)
+          .evaluate();
+      final liveLabels = [for (final n in live) n.label];
+      expect(
+        liveLabels.any((l) => l.contains('Several people on this network')),
+        isTrue,
+      );
+      expect(liveLabels.any((l) => l.contains('Your turn in')), isFalse);
+
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.text('your link is ready'), findsOneWidget);
+    });
+
+    testWidgets('desktop shows countdown header and info line', (tester) async {
+      var attempts = 0;
+      final repo = _Repo()
+        ..onRun = (job, cancel) async {
+          attempts++;
+          if (attempts == 1) {
+            return const core.Failure(
+              core.OdinFailure(
+                core.OdinFailureReason.rateLimited,
+                statusCode: 429,
+                retryAfter: Duration(seconds: 3),
+              ),
+            );
+          }
+          return core.Success(
+            core.UploadResult(
+              code: core.ShareCode.restore('0123456789ABCDEF', _words),
+              ownerSecret: 'owner',
+              expiresAt: DateTime.now().add(const Duration(days: 1)),
+            ),
+          );
+        };
+      await pump(
+        tester,
+        repo: repo,
+        size: const Size(1280, 800),
+        settle: false,
+      );
+
+      expect(find.textContaining('Your turn in'), findsOneWidget);
+      expect(
+        find.text(
+          'Several people on this network are sending right now. '
+          'Odin sends yours by itself.',
+        ),
+        findsOneWidget,
+      );
+
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.text('Your files are ready to share'), findsOneWidget);
+    });
+  });
+
+  group('folders', () {
+    testWidgets('shows folder row, card, count, and discards on close', (
+      tester,
+    ) async {
+      final folder = _SlowFolder('/virtual/Release.v1.2');
+      IOOverrides.global = folder;
+      addTearDown(() => IOOverrides.global = null);
+
+      final (repo, _, notifier) = await pump(
+        tester,
+        send: false,
+        settle: false,
+        files: [File(folder.path)],
+      );
+      await folder.listing.close();
+      await tester.pumpAndSettle();
+      expect(
+        find.text('1 folder. Encrypted on this phone first.'),
+        findsOneWidget,
+      );
+      final card = tester.widget<ParcelCard>(find.byType(ParcelCard));
+      expect(card.kind, ParcelKind.many);
+
+      // Leaving Ready to send disposes the page and discards the folder path.
+      await tester.tap(find.byTooltip('Close'));
+      await tester.pumpWidget(const SizedBox());
+      expect(notifier.discarded, [folder.path]);
+      expect(repo.prepared, 0);
+    });
+
+    testWidgets('single folder packing says It goes as one ZIP', (
+      tester,
+    ) async {
+      final folder = _SlowFolder('/virtual/Trip');
+      IOOverrides.global = folder;
+      addTearDown(() => IOOverrides.global = null);
+      final repo = _Repo()..prepareGate = Completer<void>();
+      await pump(
+        tester,
+        repo: repo,
+        send: false,
+        settle: false,
+        files: [File(folder.path)],
+      );
+      await folder.listing.close();
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
+      await tester.pump();
+      await tester.pump();
+      expect(
+        find.textContaining('It goes as one ZIP, and the link lasts 24 hours.'),
+        findsOneWidget,
+      );
+      repo.prepareGate!.complete();
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('single folder over 5 GB says folders, not files', (
+      tester,
+    ) async {
+      final folder = _SlowFolder('/virtual/Trip.2026');
+      IOOverrides.global = folder;
+      addTearDown(() => IOOverrides.global = null);
+      final (repo, _, _) = await pump(
+        tester,
+        send: false,
+        settle: false,
+        billing: _Billing(SharingPolicy.free),
+        files: [File(folder.path)],
+      );
+      folder.listing.add(_FakeFile('${folder.path}/big.mov', 6000 * _mib));
+      await folder.listing.close();
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Odin can’t send folders over 5 GB yet.'),
+        findsOneWidget,
+      );
+      expect(repo.prepared, 0);
     });
   });
 }

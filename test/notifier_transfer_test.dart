@@ -5,6 +5,8 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fake_async/fake_async.dart';
+import 'package:odin/pages/pro/paywall_sheet.dart' show knownUploadBytes;
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/environment_service.dart';
 import 'package:odin/services/locator.dart';
@@ -218,6 +220,38 @@ class _Adapter implements HttpClientAdapter {
   void close({bool force = false}) {}
 }
 
+/// Reports a whole body sent, then refuses it with [retryAfter]; accepts
+/// attempt number [acceptAt].
+class _BusyRepo extends _Repo {
+  _BusyRepo(super.calls, {required this.retryAfter, this.acceptAt = 0});
+
+  final Duration retryAfter;
+  final int acceptAt;
+  int attempts = 0;
+
+  @override
+  Future<core.Result<core.UploadResult, core.OdinFailure>> runUpload(
+    core.UploadJob job, {
+    core.OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
+    String? customerId,
+  }) async {
+    onProgress?.call(job.ctSize, job.ctSize);
+    if (++attempts != acceptAt) {
+      return core.Failure(
+        core.OdinFailure(
+          core.OdinFailureReason.rateLimited,
+          statusCode: 429,
+          retryAfter: retryAfter,
+        ),
+      );
+    }
+    await _init(job, onJobUpdate);
+    return core.Success(_done(job));
+  }
+}
+
 class _Host implements TransferHost {
   @override
   Future<void> start(String text, {required bool upload}) async {}
@@ -411,8 +445,8 @@ void main() {
           1,
           failure: const core.Failure(
             core.OdinFailure(
-              core.OdinFailureReason.rateLimited,
-              statusCode: 429,
+              core.OdinFailureReason.unknown,
+              statusCode: 503,
               retryAfter: Duration(hours: 1),
             ),
           ),
@@ -456,6 +490,373 @@ void main() {
       await again.future.timeout(const Duration(seconds: 5));
       expect(cancelled, [false, true]);
     });
+
+    test(
+      'rate-limited upload waits, counts down, and retries until accepted',
+      () {
+        fakeAsync((async) {
+          final start = DateTime(2026, 12, 29, 12, 0, 0);
+          var attempts = 0;
+          final n = OdinNotifier(
+            repositoryFactory: (_) => _Repo(
+              calls,
+              run: (job, cancel, onJobUpdate) async {
+                attempts++;
+                await _init(job, onJobUpdate);
+                if (attempts <= 2) {
+                  return const core.Failure(
+                    core.OdinFailure(
+                      core.OdinFailureReason.rateLimited,
+                      statusCode: 429,
+                      retryAfter: Duration(seconds: 3),
+                    ),
+                  );
+                }
+                return core.Success(_done(job));
+              },
+            ),
+            saveDirProvider: () async => tmp.path,
+            transferHost: _Host(),
+            cachedCopyRoots: const [],
+            appVersion: () => '9.9.9',
+            keepScreenOn: (_) async {},
+            clock: () => start.add(async.elapsed),
+          );
+          addTearDown(n.dispose);
+
+          final seen = <Duration?>[];
+          n.addListener(() => seen.add(n.uploadTurnIn));
+
+          var done = false;
+          final files = [file()];
+          knownUploadBytes[files] = 5;
+          unawaited(n.upload(files).then((_) => done = true));
+          async.flushMicrotasks();
+
+          expect(attempts, 1);
+          expect(n.uploadTurnIn, const Duration(seconds: 3));
+          expect(done, isFalse);
+
+          async.elapse(const Duration(seconds: 1));
+          expect(n.uploadTurnIn, const Duration(seconds: 2));
+
+          async.elapse(const Duration(seconds: 1));
+          expect(n.uploadTurnIn, const Duration(seconds: 1));
+
+          async.elapse(const Duration(seconds: 1));
+          expect(attempts, 2);
+          expect(n.uploadTurnIn, const Duration(seconds: 3));
+
+          async.elapse(const Duration(seconds: 3));
+          expect(attempts, 3);
+          expect(done, isTrue);
+          expect(n.uploadTurnIn, isNull);
+          expect(n.apiStatus, ApiStatus.success);
+          expect(seen.contains(const Duration(seconds: 2)), isTrue);
+          expect(seen.contains(const Duration(seconds: 1)), isTrue);
+        });
+      },
+    );
+
+    test(
+      'cancelling during rate-limit wait ends at once and sends nothing more',
+      () {
+        fakeAsync((async) {
+          final start = DateTime(2026, 12, 29, 12, 0, 0);
+          var attempts = 0;
+          final n = OdinNotifier(
+            repositoryFactory: (_) => _Repo(
+              calls,
+              run: (job, cancel, onJobUpdate) async {
+                attempts++;
+                await _init(job, onJobUpdate);
+                return const core.Failure(
+                  core.OdinFailure(
+                    core.OdinFailureReason.rateLimited,
+                    statusCode: 429,
+                    retryAfter: Duration(seconds: 30),
+                  ),
+                );
+              },
+            ),
+            saveDirProvider: () async => tmp.path,
+            transferHost: _Host(),
+            cachedCopyRoots: const [],
+            appVersion: () => '9.9.9',
+            keepScreenOn: (_) async {},
+            clock: () => start.add(async.elapsed),
+          );
+          addTearDown(n.dispose);
+
+          var uploadDone = false;
+          final files = [file()];
+          knownUploadBytes[files] = 5;
+          unawaited(n.upload(files).then((_) => uploadDone = true));
+          async.flushMicrotasks();
+          expect(attempts, 1);
+          expect(n.uploadTurnIn, const Duration(seconds: 30));
+
+          var cancelDone = false;
+          unawaited(n.cancelUpload().then((_) => cancelDone = true));
+          async.flushMicrotasks();
+          expect(uploadDone, isTrue);
+          expect(cancelDone, isTrue);
+          expect(n.uploadTurnIn, isNull);
+
+          async.elapse(const Duration(minutes: 2));
+          expect(attempts, 1);
+        });
+      },
+    );
+
+    test(
+      'leaving the page during rate-limit wait finishes in the background',
+      () {
+        fakeAsync((async) {
+          final start = DateTime(2026, 12, 29, 12, 0, 0);
+          var attempts = 0;
+          final n = OdinNotifier(
+            repositoryFactory: (_) => _Repo(
+              calls,
+              run: (job, cancel, onJobUpdate) async {
+                attempts++;
+                await _init(job, onJobUpdate);
+                if (attempts == 1) {
+                  return const core.Failure(
+                    core.OdinFailure(
+                      core.OdinFailureReason.rateLimited,
+                      statusCode: 429,
+                      retryAfter: Duration(seconds: 2),
+                    ),
+                  );
+                }
+                return core.Success(_done(job));
+              },
+            ),
+            saveDirProvider: () async => tmp.path,
+            transferHost: _Host(),
+            cachedCopyRoots: const [],
+            appVersion: () => '9.9.9',
+            keepScreenOn: (_) async {},
+            clock: () => start.add(async.elapsed),
+          );
+          addTearDown(n.dispose);
+
+          var done = false;
+          final files = [file()];
+          knownUploadBytes[files] = 5;
+          unawaited(n.upload(files).then((_) => done = true));
+          async.flushMicrotasks();
+          expect(n.uploadTurnIn, const Duration(seconds: 2));
+
+          n.leaveUpload();
+          expect(n.uploadTurnIn, isNull);
+          expect(done, isFalse);
+
+          async.elapse(const Duration(seconds: 1));
+          expect(n.uploadTurnIn, isNull);
+
+          async.elapse(const Duration(seconds: 1));
+          expect(attempts, 2);
+          expect(done, isTrue);
+          expect(n.pendingItems.single.job, isNull);
+        });
+      },
+    );
+
+    /// An upload of one file against [repo], inside [async].
+    OdinNotifier busyUpload(
+      FakeAsync async,
+      _BusyRepo repo, {
+      TransferHost? host,
+      Duration Function()? clockShift,
+    }) {
+      final start = DateTime(2026, 12, 29, 12);
+      final n = OdinNotifier(
+        repositoryFactory: (_) => repo,
+        saveDirProvider: () async => tmp.path,
+        transferHost: host ?? _Host(),
+        cachedCopyRoots: const [],
+        appVersion: () => '9.9.9',
+        keepScreenOn: (_) async {},
+        clock: () =>
+            start.add(async.elapsed + (clockShift?.call() ?? Duration.zero)),
+      );
+      addTearDown(n.dispose);
+      final files = [file()];
+      knownUploadBytes[files] = 5;
+      unawaited(n.upload(files));
+      async.flushMicrotasks();
+      return n;
+    }
+
+    test('a clock set back does not stretch the rate-limit wait', () {
+      fakeAsync((async) {
+        var shift = Duration.zero;
+        final repo = _BusyRepo(
+          calls,
+          retryAfter: const Duration(seconds: 40),
+          acceptAt: 2,
+        );
+        final n = busyUpload(async, repo, clockShift: () => shift);
+        final seen = <Duration>[];
+        n.addListener(() => seen.add(n.uploadTurnIn ?? Duration.zero));
+        async.elapse(const Duration(seconds: 10));
+        shift = const Duration(hours: -1);
+        async.elapse(const Duration(seconds: 41));
+        expect(seen.every((d) => d <= const Duration(seconds: 40)), isTrue);
+        expect(repo.attempts, 2);
+        expect(n.apiStatus, ApiStatus.success);
+      });
+    });
+
+    test('a zero Retry-After still leaves a second between tries', () {
+      fakeAsync((async) {
+        final repo = _BusyRepo(calls, retryAfter: Duration.zero, acceptAt: 50);
+        busyUpload(async, repo);
+        expect(repo.attempts, 1);
+        async.elapse(const Duration(seconds: 3));
+        expect(repo.attempts, 4);
+      });
+    });
+
+    test('a refused upload shows no progress while it waits', () {
+      fakeAsync((async) {
+        final repo = _BusyRepo(calls, retryAfter: const Duration(seconds: 40));
+        final n = busyUpload(async, repo);
+        expect(n.uploadTurnIn, const Duration(seconds: 40));
+        expect((n.progress, n.progressPercentage, n.transferDone), (0, 0, 0));
+        expect(n.uploadPhase, UploadPhase.uploading);
+      });
+    });
+
+    test('Android ending the service during the wait does not promise a saved '
+        'upload the server never got', () {
+      fakeAsync((async) {
+        final host = _EventsHost();
+        final repo = _BusyRepo(calls, retryAfter: const Duration(seconds: 40));
+        final n = busyUpload(async, repo, host: host);
+        host.listener!('timeout');
+        async.flushMicrotasks();
+        expect(n.apiStatus, ApiStatus.failed);
+        expect(n.uploadFailure?.reason, core.OdinFailureReason.cancelled);
+        expect(n.uploadSaved, isFalse);
+        expect(n.pendingItems, isEmpty);
+        async.elapse(const Duration(minutes: 2));
+        expect(repo.attempts, 1);
+      });
+    });
+
+    test('dailyLimit never waits and fails at once', () {
+      fakeAsync((async) {
+        var attempts = 0;
+        final n = OdinNotifier(
+          repositoryFactory: (_) => _Repo(
+            calls,
+            run: (job, cancel, onJobUpdate) async {
+              attempts++;
+              return const core.Failure(
+                core.OdinFailure(
+                  core.OdinFailureReason.dailyLimit,
+                  statusCode: 429,
+                  retryAfter: Duration(hours: 12),
+                ),
+              );
+            },
+          ),
+          saveDirProvider: () async => tmp.path,
+          transferHost: _Host(),
+          cachedCopyRoots: const [],
+          appVersion: () => '9.9.9',
+          keepScreenOn: (_) async {},
+        );
+        addTearDown(n.dispose);
+
+        var done = false;
+        final files = [file()];
+        knownUploadBytes[files] = 5;
+        unawaited(n.upload(files).then((_) => done = true));
+        async.flushMicrotasks();
+
+        expect(attempts, 1);
+        expect(done, isTrue);
+        expect(n.uploadTurnIn, isNull);
+        expect(n.apiStatus, ApiStatus.failed);
+        expect(n.uploadFailure?.reason, core.OdinFailureReason.dailyLimit);
+      });
+    });
+
+    test('opening Odin does not end a rate-limit wait', () {
+      fakeAsync((async) {
+        final start = DateTime(2026, 12, 29, 12, 0, 0);
+        var attempts = 0;
+        final n = OdinNotifier(
+          repositoryFactory: (_) => _Repo(
+            calls,
+            run: (job, cancel, onJobUpdate) async {
+              attempts++;
+              await _init(job, onJobUpdate);
+              if (attempts == 1) {
+                return const core.Failure(
+                  core.OdinFailure(
+                    core.OdinFailureReason.rateLimited,
+                    statusCode: 429,
+                    retryAfter: Duration(seconds: 5),
+                  ),
+                );
+              }
+              return core.Success(_done(job));
+            },
+          ),
+          saveDirProvider: () async => tmp.path,
+          transferHost: _Host(),
+          uploadActivity: activity,
+          cachedCopyRoots: const [],
+          appVersion: () => '9.9.9',
+          keepScreenOn: (_) async {},
+          clock: () => start.add(async.elapsed),
+        )..autoResume(const Stream.empty());
+        addTearDown(n.dispose);
+
+        var done = false;
+        final files = [file()];
+        knownUploadBytes[files] = 5;
+        unawaited(n.upload(files).then((_) => done = true));
+        async.flushMicrotasks();
+        expect(attempts, 1);
+        expect(n.uploadTurnIn, const Duration(seconds: 5));
+
+        goTo(AppLifecycleState.hidden);
+        goTo(AppLifecycleState.inactive);
+        goTo(AppLifecycleState.resumed);
+        async.flushMicrotasks();
+
+        expect(attempts, 1);
+        expect(done, isFalse);
+        expect(n.uploadTurnIn, const Duration(seconds: 5));
+
+        async.elapse(const Duration(seconds: 5));
+        expect(attempts, 2);
+        expect(done, isTrue);
+      });
+    });
+
+    test(
+      'uploading an unmeasured folder does not throw on file.length()',
+      () async {
+        final folder = Directory('${tmp.path}/Trip')..createSync();
+        File('${folder.path}/a.txt').writeAsStringSync('hi');
+        final n = make(
+          run: (job, cancel, onJobUpdate) async {
+            await _init(job, onJobUpdate);
+            return core.Success(_done(job));
+          },
+        );
+        await n.upload([File(folder.path)]);
+        expect(n.apiStatus, ApiStatus.success);
+        expect(n.selectedFilesSize, 0);
+      },
+    );
 
     core.OdinRepository realRepo(_Server server) => core.OdinRepositoryImpl(
       config: core.OdinClientConfig(

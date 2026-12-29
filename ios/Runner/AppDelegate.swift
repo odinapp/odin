@@ -4,6 +4,7 @@ import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private var picker: PickerHost?
   private var shareIntake: ShareIntakeHost?
   private var uploadActivity: UploadActivityHost?
   private var nearby: NearbyHost?
@@ -18,6 +19,7 @@ import UserNotifications
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let messenger = engineBridge.applicationRegistrar.messenger()
+    picker = PickerHost(messenger: messenger)
     shareIntake = ShareIntakeHost(messenger: messenger)
     uploadActivity = UploadActivityHost(messenger: messenger)
     nearby = NearbyHost(messenger: messenger)
