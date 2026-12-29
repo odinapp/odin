@@ -37,7 +37,7 @@ html { scroll-behavior: smooth; }
 .intro { max-width: 27vw; } /* the box stands next to it */
 .intro .lede { max-width: 25em; margin-bottom: 22px; font-size: 1.15rem; }
 .intro .button { min-height: 52px; padding-inline: 22px; }
-#no-app-store { margin-top: 14px; }
+#no-app-store { max-width: 34em; margin-top: 14px; }
 
 .beat { justify-items: start; }
 .beat > * { width: min(44vw, 500px); }
@@ -52,11 +52,13 @@ html { scroll-behavior: smooth; }
 .open-form input { flex: 1 1 240px; background: #17141dcc; }
 .open-form .primary { flex: 0 1 auto; }
 .open-form [role='status'] { min-height: 1.5em; margin: 10px 0 0; }
-#words-box { width: min(520px, 100% - 32px); max-width: none; margin: 84px auto auto; padding: 0; border: 1px solid #ffffff1a; border-radius: 28px; background: var(--card); color: var(--text); }
+#words-box { width: min(520px, 100% - 32px); max-width: none; max-height: calc(100dvh - 24px); margin: clamp(12px, 10dvh, 84px) auto auto; padding: 0; border: 1px solid #ffffff1a; border-radius: 28px; background: var(--card); color: var(--text); overflow: auto; }
+#words-box:not([open]) { display: none; }
 #words-box::backdrop { background: #050407b3; }
 #words-box form { padding: 14px 22px 16px; }
 #words-box .between { margin: 0 0 8px; }
 #words-box h2 { font-size: 1.4rem; line-height: 1.1; letter-spacing: -0.02em; }
+#words-box input { background: #0b090f; }
 .facts { display: grid; gap: 18px; margin: 0; }
 .facts dt { font-weight: 700; }
 .facts dd { margin: 2px 0 0; color: var(--muted); }
@@ -95,7 +97,7 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 @media (max-aspect-ratio: 1/1) {
   .home .hero { min-height: 0; grid-template: none / minmax(0, 1fr); gap: 32px; }
   /* The box stands under it and ends 59% down a canvas of 100lvh. The rest is the header and the two lines above. */
-  .home h1 { margin-bottom: calc(57.5lvh - 21.3vw - 104px); font-size: 11.2vw; }
+  .home h1 { margin-bottom: max(0px, 57.5lvh - 21.3vw - 104px); font-size: 11.2vw; }
   .intro { display: contents; }
   .intro .lede { margin: 0 0 -14px; font-size: 1.0625rem; line-height: 1.4; }
   .box-line { display: none; }
@@ -112,10 +114,12 @@ footer a { display: inline-flex; align-items: center; min-height: 44px; }
 /* No 3D: no space kept for the box. */
 .no-gl .home h1 { margin-bottom: 0; }
 .no-gl .home .intro { max-width: none; }
+.no-gl .box-line { display: none; }
 .no-gl .home section[data-scene] { min-height: 0; padding-block: 56px; }
 @media (scripting: none) {
   .home h1 { margin-bottom: 0; }
   .home .intro { max-width: none; }
+  .box-line { display: none; }
   .home section[data-scene] { min-height: 0; padding-block: 56px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

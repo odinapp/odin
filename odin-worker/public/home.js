@@ -39,12 +39,117 @@ async function startScene() {
  * Keep the list the same as the app's availability in App Store Connect.
  */
 export function noAppStore(trace) {
-  return /^loc=(CN|FR)$/m.test(trace);
+  return typeof trace === 'string' && /^loc=(CN|FR)$/m.test(trace);
 }
 
 /** Front-page hashes other than the page's own #receive carry words or a secret for /d/. */
 export function hashRedirect(hash) {
   return typeof hash === 'string' && hash.length > 1 && hash !== '#receive' ? `/d/${hash}` : null;
+}
+
+/** Wires the "I have 5 words" dialog and both open-by-code forms, including cleanup on Back navigation. */
+export function wireWordsForms(doc = document, win = globalThis, navigate = (path) => location.assign(path)) {
+  const forms = [...doc.querySelectorAll('.open-form')];
+  const clearForm = (form, clearValue = false) => {
+    const input = form.querySelector('input');
+    const status = form.querySelector('[role="status"]');
+    if (clearValue && input) input.value = '';
+    input?.removeAttribute('aria-invalid');
+    if (status) status.textContent = '';
+  };
+
+  for (const form of forms) {
+    const input = form.querySelector('input');
+    const status = form.querySelector('[role="status"]');
+    input.addEventListener('input', () => clearForm(form));
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const path = receivePath(input.value);
+      if (path) {
+        clearForm(form);
+        navigate(path);
+      } else {
+        input.setAttribute('aria-invalid', 'true');
+        status.textContent = 'Paste the link or type the 5 words first.';
+        input.focus();
+      }
+    });
+  }
+
+  const box = doc.getElementById('words-box');
+  const openBtn = doc.getElementById('words-open');
+  const closeBtn = doc.getElementById('words-close');
+  let silentClose = false;
+  let backdropDown = false;
+
+  if (box && openBtn && typeof box.showModal === 'function') {
+    const boxForm = box.querySelector('.open-form');
+    const boxInput = box.querySelector('input');
+    openBtn.setAttribute('role', 'button');
+    openBtn.setAttribute('aria-haspopup', 'dialog');
+    openBtn.setAttribute('aria-controls', box.id);
+
+    const openBox = (ev) => {
+      ev.preventDefault();
+      if (boxForm) clearForm(boxForm);
+      if (!box.open) box.showModal();
+      boxInput?.focus();
+    };
+    const isOutside = (ev) => {
+      const r = box.getBoundingClientRect?.();
+      if (!r || (r.width === 0 && r.height === 0)) return true;
+      return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
+    };
+
+    openBtn.addEventListener('click', openBox);
+    openBtn.addEventListener('keydown', (ev) => {
+      if (ev.key === ' ') openBox(ev);
+    });
+    closeBtn?.addEventListener('click', () => box.close());
+    box.addEventListener('pointerdown', (ev) => {
+      backdropDown = ev.target === box && isOutside(ev);
+    });
+    box.addEventListener('click', (ev) => {
+      if (backdropDown && ev.target === box && isOutside(ev)) box.close();
+      backdropDown = false;
+    });
+    box.addEventListener('close', () => {
+      backdropDown = false;
+      if (!silentClose) openBtn.focus({ preventScroll: true });
+    });
+  }
+
+  const resetOnLeave = () => {
+    if (box?.open) {
+      silentClose = true;
+      try {
+        box.close();
+      } finally {
+        silentClose = false;
+      }
+    }
+    for (const form of forms) clearForm(form, true);
+  };
+  win.addEventListener('pagehide', resetOnLeave);
+  win.addEventListener('pageshow', (ev) => {
+    if (ev?.persisted) resetOnLeave();
+  });
+}
+
+/** Hides the App Store links when Cloudflare's /cdn-cgi/trace puts the visitor in France or China. */
+export async function applyAppStoreAvailability(doc = document, load = fetch) {
+  try {
+    const r = await load('/cdn-cgi/trace');
+    if (!r?.ok) return false;
+    const trace = await r.text();
+    if (!noAppStore(trace)) return false;
+    for (const el of doc.querySelectorAll('.app-store, a[href^="https://apps.apple.com/"]')) el.hidden = true;
+    const note = doc.getElementById('no-app-store');
+    if (note) note.hidden = false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function main() {
@@ -58,24 +163,7 @@ function main() {
     const to = hashRedirect(location.hash);
     if (to) location.replace(to);
   });
-  for (const form of document.querySelectorAll('.open-form')) {
-    form.addEventListener('submit', (ev) => {
-      ev.preventDefault();
-      const path = receivePath(form.querySelector('input').value);
-      if (path) location.assign(path);
-      else form.querySelector('[role="status"]').textContent = 'Paste the link or type the 5 words first.';
-    });
-  }
-  const box = document.getElementById('words-box');
-  document.getElementById('words-open').addEventListener('click', (ev) => {
-    if (!box.showModal) return; // An old browser follows the link to the form at the end of the page.
-    ev.preventDefault();
-    box.showModal();
-  });
-  document.getElementById('words-close').addEventListener('click', () => box.close());
-  box.addEventListener('click', (ev) => {
-    if (ev.target === box) box.close(); // The form fills the box, so this is a click outside it.
-  });
+  wireWordsForms();
   startSender();
   startScene();
   fetch('/api/v3/config')
@@ -86,14 +174,7 @@ function main() {
       if (label) document.getElementById('free-max').textContent = label;
     })
     .catch(() => {});
-  fetch('/cdn-cgi/trace')
-    .then((r) => r.text())
-    .then((trace) => {
-      if (!noAppStore(trace)) return;
-      for (const el of document.querySelectorAll('.app-store, a[href^="https://apps.apple.com/"]')) el.hidden = true;
-      document.getElementById('no-app-store').hidden = false;
-    })
-    .catch(() => {});
+  applyAppStoreAvailability();
 }
 
 if (typeof document !== 'undefined') main();
