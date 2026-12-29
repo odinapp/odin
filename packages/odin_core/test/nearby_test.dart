@@ -325,21 +325,29 @@ void main() {
       ..writeAsBytesSync(Uint8List(size));
     await offer([file]);
     final code = await pair();
-    // Reads nothing at first, so the sender stops part of the way through.
+    // Reads a little and then nothing, so the sender stops part of the way
+    // through. Not nothing at first: the system may buffer less than a chunk.
     final socket = await Socket.connect('127.0.0.1', base.port);
     var got = 0;
+    var paused = false;
     final ended = Completer<void>();
-    final reading = socket.listen(
-      (piece) => got += piece.length,
+    late final StreamSubscription<Uint8List> reading;
+    reading = socket.listen(
+      (piece) {
+        got += piece.length;
+        if (paused || got < 2 << 20) return;
+        paused = true;
+        reading.pause();
+      },
       onDone: ended.complete,
       onError: (Object _) => ended.complete(),
-    )..pause();
+    );
     socket.write(
       'GET /api/v3/files/${code.id}/payload HTTP/1.1\r\n'
       'host: odin\r\nconnection: close\r\n\r\n',
     );
     await socket.flush();
-    await until(() => sender.done > 0);
+    await until(() => paused && sender.done > 0);
     await Future<void>.delayed(const Duration(milliseconds: 300));
     expect(sender.done, lessThan(sender.total));
     file.setLastModifiedSync(DateTime(2001));
