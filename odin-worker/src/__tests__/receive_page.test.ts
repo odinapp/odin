@@ -1590,7 +1590,7 @@ describe('photos in a share', () => {
       new File([''], 'empty.png'),
       new File(['a video'], 'clip.MOV'),
     ];
-    const media = await zipMedia(await zipFiles(files, files.map((f) => f.name)));
+    const media = await zipMedia(await zipFiles(files.map((file) => ({ file, path: file.name }))));
     expect(media.map((f: File) => [f.name, f.type])).toEqual([
       ['été.jpg', 'image/jpeg'],
       ['empty.png', 'image/png'],
@@ -1600,7 +1600,10 @@ describe('photos in a share', () => {
   });
 
   it('finds nothing in a file that is not a whole zip', async () => {
-    const zip = await zipFiles([new File(['x'], 'a.jpg'), new File(['y'], 'b.jpg')], ['a.jpg', 'b.jpg']);
+    const zip = await zipFiles([
+      { file: new File(['x'], 'a.jpg'), path: 'a.jpg' },
+      { file: new File(['y'], 'b.jpg'), path: 'b.jpg' },
+    ]);
     expect(await zipMedia(new Blob(['not a zip']))).toEqual([]);
     expect(await zipMedia(new Blob([]))).toEqual([]);
     expect(await zipMedia(zip.slice(60))).toEqual([]);
