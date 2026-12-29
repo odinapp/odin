@@ -13,12 +13,14 @@ import 'package:odin/constants/app.dart';
 import 'package:odin/constants/colors.dart';
 import 'package:odin/constants/images.dart';
 import 'package:odin/design/design.dart';
+import 'package:odin/design/nearby_parts.dart';
 import 'package:odin/design/stickers.dart';
 import 'package:odin/design/transfer_pages.dart';
 import 'package:odin/pages/download/widgets/report_sheet.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/router/router.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/nearby_host.dart';
 import 'package:odin/services/rating_prompt.dart';
 import 'package:odin/widgets/keep_transfer_on_back.dart';
 import 'package:odin/constants/size.dart';
@@ -33,6 +35,7 @@ import 'package:share_plus/share_plus.dart' as share_plus;
 
 part 'widgets/desktop_download_flow.dart';
 part 'widgets/mobile_receive.dart';
+part 'widgets/nearby_receive.dart';
 part 'widgets/receive_logic.dart';
 part 'widgets/receive_parts.dart';
 

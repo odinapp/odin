@@ -4,6 +4,7 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var uploadActivity: UploadActivityHost?
+  private var nearby: NearbyHost?
 
   override func application(
     _ application: UIApplication,
@@ -16,6 +17,7 @@ import UIKit
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     let messenger = engineBridge.applicationRegistrar.messenger()
     uploadActivity = UploadActivityHost(messenger: messenger)
+    nearby = NearbyHost(messenger: messenger)
     FlutterMethodChannel(name: "com.odin.odin/app_icon", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleAppIcon)
     FlutterMethodChannel(name: "com.odin.odin/clipboard", binaryMessenger: messenger)
