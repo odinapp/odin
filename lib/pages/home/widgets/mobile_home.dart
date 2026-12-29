@@ -69,6 +69,7 @@ class _MobileBodyState extends State<_MobileBody> {
           const SizedBox(height: 14),
           const Spacer(),
         ],
+        const ReceivedPill(),
         // Side by side, until large text needs the room.
         if (MediaQuery.textScalerOf(context).scale(10) > 13) ...[
           send,
