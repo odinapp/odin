@@ -10,12 +10,19 @@ private let maxBytes = 5 << 30
 @objc(ShareViewController)
 final class ShareViewController: UIViewController {
   private let sheet = Sheet()
+  private lazy var files = (extensionContext?.inputItems ?? [])
+    .compactMap { ($0 as? NSExtensionItem)?.attachments }
+    .joined()
+    .filter {
+      $0.hasFileURL || $0.hasImage || ShareInbox.dataType(in: $0.registeredTypeIdentifiers) != nil
+    }
   private var work: Task<Void, Never>?
   private var box: ShareInbox.Box?
   private var closed = false
 
   override func viewDidLoad() {
     super.viewDidLoad()
+    sheet.state = .adding(files.count)
     let host = UIHostingController(
       rootView: SheetView(sheet: sheet) { [weak self] in self?.close() })
     addChild(host)
@@ -37,14 +44,6 @@ final class ShareViewController: UIViewController {
   }
 
   private func add() async {
-    let files = (extensionContext?.inputItems ?? [])
-      .compactMap { ($0 as? NSExtensionItem)?.attachments }
-      .joined()
-      .filter {
-        $0.hasFileURL || $0.hasImage
-          || ShareInbox.dataType(in: $0.registeredTypeIdentifiers) != nil
-      }
-    sheet.state = .adding(files.count)
     do {
       guard let box = try ShareInbox.shared?.newBox() else { return show(.failed) }
       self.box = box
