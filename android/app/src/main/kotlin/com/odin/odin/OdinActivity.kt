@@ -362,8 +362,8 @@ class OdinActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == FolderPicker.REQUEST) folderPicker?.onResult(resultCode, data)
-        else super.onActivityResult(requestCode, resultCode, data)
+        if (folderPicker?.onResult(requestCode, resultCode, data) == true) return
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onNewIntent(intent: Intent) {
