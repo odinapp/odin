@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:auto_route/auto_route.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -31,14 +33,15 @@ part 'widgets/divider.dart';
 part 'widgets/secondary_button.dart';
 
 bool _pickFilesInFlight = false;
+final _abandoned = <_Source>{};
 
 /// Opens the Send picker. On phones a page asks what to send first
-/// (the document picker can't reach the photo library or the camera). Returns
-/// null when the user cancels. [onBusy] is true while the chosen picker works.
+/// (the document picker can't reach the photo library or the camera), then
+/// shows progress with Cancel while the phone copies the selection. Returns
+/// null when the user cancels.
 Future<FilePickResult?> pickFilesToSend(
   BuildContext context, {
   bool? isWeb,
-  ValueChanged<bool>? onBusy,
 }) async {
   if (_pickFilesInFlight) return null;
   _pickFilesInFlight = true;
@@ -50,6 +53,7 @@ Future<FilePickResult?> pickFilesToSend(
     if ((isWeb ?? kIsWeb) || !phone) {
       return await picker.pickMultipleFiles();
     }
+    final rootNav = Navigator.of(context, rootNavigator: true);
     var chosen = false;
     final source = await showGeneralDialog<_Source>(
       context: context,
@@ -62,18 +66,87 @@ Future<FilePickResult?> pickFilesToSend(
       ),
     );
     if (source == null) return null;
-    onBusy?.call(true);
-    try {
-      return await switch (source) {
-        _Source.media => picker.pickMedia(),
-        _Source.files => picker.pickMultipleFiles(),
-        _Source.camera => picker.takePhoto(),
-      };
-    } finally {
-      onBusy?.call(false);
+    if (_abandoned.contains(source)) {
+      return const FilePickResult(errorMessage: stillFinishingMessage);
     }
+    return await _runWithGetting(rootNav, picker, source);
   } finally {
     _pickFilesInFlight = false;
+  }
+}
+
+Future<FilePickResult?> _runWithGetting(
+  NavigatorState rootNav,
+  FileService picker,
+  _Source source,
+) async {
+  late final RawDialogRoute<void> route;
+  route = RawDialogRoute<void>(
+    transitionDuration: Duration.zero,
+    barrierDismissible: false,
+    barrierColor: Colors.black,
+    pageBuilder: (_, _, _) => _Getting(
+      source: source,
+      progress: picker.progress,
+      onCancel: () {
+        if (route.isCurrent) rootNav.pop();
+      },
+    ),
+  );
+  rootNav.push(route);
+  final Future<FilePickResult> picking;
+  try {
+    picking = switch (source) {
+      _Source.media => picker.pickMedia(),
+      _Source.files => picker.pickMultipleFiles(),
+      _Source.folder => picker.pickDirectory(),
+      _Source.camera => picker.takePhoto(),
+      _Source.video => picker.takeVideo(),
+    };
+  } catch (_) {
+    if (route.isActive) rootNav.removeRoute(route);
+    rethrow;
+  }
+  var givenUp = false;
+  final outcome = Completer<FilePickResult?>();
+  picking.then(
+    (result) {
+      _abandoned.remove(source);
+      if (givenUp) {
+        final files = result.files;
+        if (files != null &&
+            files.isNotEmpty &&
+            locator.isRegistered<OdinNotifier>()) {
+          unawaited(
+            locator<OdinNotifier>()
+                .discardSharedCopies(files)
+                .catchError((Object _) {}),
+          );
+        }
+        return;
+      }
+      if (!outcome.isCompleted) outcome.complete(result);
+    },
+    onError: (Object error, StackTrace st) {
+      _abandoned.remove(source);
+      if (givenUp) return;
+      if (!outcome.isCompleted) outcome.completeError(error, st);
+    },
+  );
+  route.popped.whenComplete(() {
+    if (outcome.isCompleted) return;
+    givenUp = true;
+    _abandoned.add(source);
+    picker.cancelPick();
+    outcome.complete(null);
+  });
+  try {
+    final result = await outcome.future;
+    if (!givenUp && route.isActive) rootNav.removeRoute(route);
+    return result;
+  } catch (_) {
+    if (route.isActive) rootNav.removeRoute(route);
+    rethrow;
   }
 }
 
@@ -115,16 +188,7 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  bool _busy = false;
-
-  Future<void> _onSend() => _handle(
-    pickFilesToSend(
-      context,
-      onBusy: (b) {
-        if (mounted) setState(() => _busy = b);
-      },
-    ),
-  );
+  Future<void> _onSend() => _handle(pickFilesToSend(context));
 
   Future<void> _onSendFolder() =>
       _handle(locator<FileService>().pickDirectory());
@@ -148,35 +212,17 @@ class _HomePageState extends State<HomePage> {
 
     return Scaffold(
       backgroundColor: color.background,
-      body: Stack(
-        children: [
-          Positioned.fill(
-            child: Container(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [color.background, color.backgroundContainer],
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                ),
-              ),
-              child: isMobileLayout(context)
-                  ? _MobileBody(onSend: _onSend)
-                  : _Body(onSend: _onSend, onSendFolder: _onSendFolder),
-            ),
+      body: Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            colors: [color.background, color.backgroundContainer],
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
           ),
-          if (_busy)
-            Positioned.fill(
-              child: ColoredBox(
-                color: Colors.black.withValues(alpha: 0.35),
-                child: Center(
-                  child: Semantics(
-                    label: 'Getting your files',
-                    child: const CircularProgressIndicator(),
-                  ),
-                ),
-              ),
-            ),
-        ],
+        ),
+        child: isMobileLayout(context)
+            ? _MobileBody(onSend: _onSend)
+            : _Body(onSend: _onSend, onSendFolder: _onSendFolder),
       ),
     );
   }

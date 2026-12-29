@@ -54,7 +54,7 @@ class OdinActivity : FlutterActivity() {
             sharesDir(cacheDir).listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
         }
 
-        private fun safeName(raw: String?): String {
+        fun safeName(raw: String?): String {
             val name = raw.orEmpty().substringAfterLast('/').substringAfterLast('\\')
                 .map { if (it < ' ' || it == '\u007F') '_' else it }
                 .joinToString("")
@@ -162,6 +162,7 @@ class OdinActivity : FlutterActivity() {
     private var transferChannel: MethodChannel? = null
     private var downloadsChannel: MethodChannel? = null
     private var iconChannel: MethodChannel? = null
+    private var folderPicker: FolderPicker? = null
     private var frameworkHandlesBack = false
     private var duplicate = false
     private val onTransferActiveChanged: () -> Unit = { syncBackHandling() }
@@ -260,6 +261,7 @@ class OdinActivity : FlutterActivity() {
                 }
             }
         }
+        folderPicker = FolderPicker(this, messenger)
         iconChannel = MethodChannel(messenger, "com.odin.odin/app_icon").apply {
             setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -306,6 +308,7 @@ class OdinActivity : FlutterActivity() {
         transferChannel?.setMethodCallHandler(null)
         downloadsChannel?.setMethodCallHandler(null)
         iconChannel?.setMethodCallHandler(null)
+        folderPicker?.dispose()
         if (activeShareChannel === shareChannel) {
             activeShareChannel = null
             TransferService.setActiveListener(null)
@@ -316,6 +319,7 @@ class OdinActivity : FlutterActivity() {
         transferChannel = null
         downloadsChannel = null
         iconChannel = null
+        folderPicker = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -354,6 +358,12 @@ class OdinActivity : FlutterActivity() {
     override fun onDestroy() {
         super.onDestroy()
         if (owner?.get() === this) owner = null
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == FolderPicker.REQUEST) folderPicker?.onResult(resultCode, data)
+        else super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onNewIntent(intent: Intent) {
