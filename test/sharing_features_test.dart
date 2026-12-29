@@ -811,6 +811,15 @@ void main() {
 
         await tester.ensureVisible(find.text('One download'));
         await tester.pumpAndSettle();
+        final toggle = find.semantics.byLabel('One download');
+        expect(
+          toggle,
+          isSemantics(
+            hasToggledState: true,
+            isEnabled: true,
+            hasTapAction: true,
+          ),
+        );
         await tester.tap(find.text('One download'));
         await tester.pumpAndSettle();
         expect(find.text('Link stops after it'), findsOneWidget);

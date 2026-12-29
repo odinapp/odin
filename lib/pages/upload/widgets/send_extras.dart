@@ -48,7 +48,7 @@ class SendExtrasRow extends StatelessWidget {
     final onceLine = once ? 'Link stops after it' : 'Off';
     final oncePanel = Semantics(
       toggled: once,
-      button: true,
+      enabled: enabled, // Or iOS calls the switch dimmed.
       label: 'One download',
       value: once ? 'On' : 'Off',
       excludeSemantics: true,

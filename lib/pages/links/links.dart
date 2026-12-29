@@ -750,7 +750,7 @@ class LinkTicket extends StatelessWidget {
               const SizedBox(height: 10),
               Body(
                 result.once
-                    ? '${size}works for one download, until $until'
+                    ? '${size}one download, until $until'
                     : '${size}works until $until',
                 strong: null,
                 size: 13,
