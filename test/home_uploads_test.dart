@@ -502,40 +502,46 @@ void main() {
     );
     router.pushGate = Completer<void>();
     await tester.tap(find.text('Send again'));
-    await tester.pump();
     await tester.tap(find.text('Send again'));
     await tester.pump();
-    router.pushGate!.complete();
-    await tester.pumpAndSettle();
-
     expect(router.pushed, hasLength(1));
     final route = router.pushed.single as UploadRoute;
     expect(route.args!.uploadFiles.single.path, dir.path);
-  });
 
-  testWidgets('Send again does not navigate if unmounted while picking', (
-    tester,
-  ) async {
-    await pumpHome(
-      tester,
-      items: [
-        _over(sources: ['/gone/Old.zip']),
-      ],
-    );
-    files.gate = Completer<FilePickResult>();
-    await tester.tap(find.text('Send again'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Pick the files'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Files'));
+    // It works again even when that page never reports back.
     await tester.pump();
-    expect(files.picks, 1);
-
-    await tester.pumpWidget(const SizedBox.shrink());
-    files.gate!.complete(FilePickResult(files: [File('/picked/Late.zip')]));
+    await tester.tap(find.text('Send again'));
+    await tester.pump();
+    expect(router.pushed, hasLength(2));
+    router.pushGate!.complete();
     await tester.pumpAndSettle();
-    expect(router.pushed, isEmpty);
   });
+
+  testWidgets(
+    'Send again keeps the picked files when its card is gone by then',
+    (tester) async {
+      await pumpHome(
+        tester,
+        items: [
+          _over(sources: ['/gone/Old.zip']),
+        ],
+      );
+      files.gate = Completer<FilePickResult>();
+      await tester.tap(find.text('Send again'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pick the files'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Files'));
+      await tester.pump();
+      expect(files.picks, 1);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      files.gate!.complete(FilePickResult(files: [File('/picked/Late.zip')]));
+      await tester.pumpAndSettle();
+      final route = router.pushed.single as UploadRoute;
+      expect(route.args!.uploadFiles.single.path, '/picked/Late.zip');
+    },
+  );
 
   testWidgets('ended link overflow menu fits a 320 px phone at 200% text', (
     tester,

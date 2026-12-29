@@ -164,11 +164,12 @@ Future<void> sendAgain(BuildContext context, core.PendingUpload u) async {
       if (pick?.errorMessage case final message? when context.mounted) {
         showOdinHomeSnackBar(context, message);
       }
-      if (!context.mounted) return;
       files = pick?.files ?? const [];
     }
-    if (files.isEmpty || !context.mounted) return;
-    await locator<AppRouter>().push(UploadRoute(uploadFiles: files));
+    if (files.isEmpty) return;
+    // Not awaited: it never ends when a shared file replaces that page.
+    unawaited(locator<AppRouter>().push(UploadRoute(uploadFiles: files)));
+    await WidgetsBinding.instance.endOfFrame;
   } finally {
     _sendingAgain = false;
   }
