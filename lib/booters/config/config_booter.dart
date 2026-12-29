@@ -5,6 +5,7 @@ import 'package:odin/booters/booter.dart';
 import 'package:odin/providers/odin_notifier.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/environment_service.dart';
+import 'package:odin/services/link_reminders.dart';
 import 'package:odin/services/locator.dart';
 import 'package:odin/services/logger.dart';
 import 'package:odin_core/odin_core.dart' as core;
@@ -28,6 +29,7 @@ class ConfigBooter implements Booter<void> {
     // Forced-update check: short timeout, never blocks boot.
     unawaited(notifier.checkMinVersion());
     await notifier.refreshPendingUploads();
+    locator<LinkReminders>().follow(notifier);
     // Uploads the app was killed in the middle of carry on in the background,
     // and again whenever the app comes back or the network returns.
     unawaited(notifier.resumePendingUploads());

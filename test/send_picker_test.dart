@@ -1280,6 +1280,14 @@ void main() {
         ),
         isFalse,
       );
+      expect(
+        isCachedCopy(
+          '/private/var/mobile/tmp/shared/box-uuid/0/IMG.jpg',
+          roots.recursive,
+          directRoots: roots.direct,
+        ),
+        isTrue,
+      );
     },
   );
 }

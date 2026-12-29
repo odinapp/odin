@@ -1016,7 +1016,7 @@ void main() {
       }
       // Read out once, as a whole, not word by word.
       expect(find.bySemanticsLabel('The 5 words: $_words'), findsOneWidget);
-      expect(find.textContaining('3 MB · works until'), findsOne);
+      expect(find.textContaining('3 MB · expires'), findsOne);
       expect(find.text('Copy words'), findsOneWidget);
 
       // The QR code is right there, and opens large.
@@ -1032,18 +1032,39 @@ void main() {
       expect(router.pops, 1);
     });
 
-    test('the share message names the expiry and holds the link', () {
-      final expires = DateTime(2026, 12, 17, 15, 45); // A Thursday.
+    test('the share message says when the link expires and holds it', () {
+      final now = DateTime(2026, 12, 16, 15, 45);
+      String message(DateTime expires) =>
+          shareMessage('https://odin.prismwalls.com/d/#words', expires, now);
       expect(
-        shareMessage(
-          'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
-          expires,
-          DateTime(2026, 12, 16, 15, 45),
-        ),
+        message(DateTime(2026, 12, 17, 15, 45)),
         'I sent you files with Odin. Open the link on any phone or computer, '
-        'no app needed. It works until Thu 3:45 PM:\n'
-        'https://odin.prismwalls.com/d/#acid-acorn-acre-acts-afar',
+        'no app needed. The link expires tomorrow:\n'
+        'https://odin.prismwalls.com/d/#words',
       );
+      expect(message(now), contains('The link has expired:\n'));
+      expect(
+        copiedMessage('Words', DateTime(2026, 12, 23, 15, 45), now),
+        'Words copied. The link expires in 7 days. Tell them soon.',
+      );
+      expect(
+        copiedMessage('Link', now, now),
+        'Link copied. This link has expired.',
+      );
+    });
+
+    test('when a link expires reads as minutes, hours, tomorrow or days', () {
+      final now = DateTime(2026, 12, 29, 14, 47);
+      String at(int day, int hour, [int minute = 0]) =>
+          linkExpiryLabel(DateTime(2026, 12, day, hour, minute), now);
+      expect(at(29, 14, 47), 'in 1 minute');
+      expect(at(29, 15, 27), 'in 40 minutes');
+      expect(at(29, 15, 47), 'in 1 hour');
+      expect(at(29, 19, 47), 'in 5 hours');
+      expect(at(30, 1, 47), 'in 11 hours'); // Tonight for most people.
+      expect(at(30, 14, 46), 'tomorrow');
+      expect(at(31, 0, 5), 'in 2 days');
+      expect(at(36, 14, 46), 'in 7 days');
     });
   });
 

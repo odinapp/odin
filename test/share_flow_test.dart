@@ -26,7 +26,7 @@ void main() {
     final result = core.UploadResult(
       code: core.ShareCode('K7QM3XPA', '7XK2QF9MPR4TW8ZDH3NV'),
       ownerSecret: 'owner',
-      expiresAt: DateTime.utc(2026, 12, 16, 12),
+      expiresAt: DateTime.now().add(const Duration(hours: 24)),
     );
     await tester.pumpWidget(
       MaterialApp(
@@ -66,6 +66,11 @@ void main() {
     await tester.tap(find.text('Copy link'));
     await tester.pump();
     expect(copied, link);
+    expect(
+      find.textContaining('Link copied. The link expires '),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Tell them soon.'), findsOneWidget);
   });
 
   group('download input', () {

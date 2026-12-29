@@ -602,9 +602,7 @@ void main() {
     },
   );
 
-  testWidgets('addToReadySend returns false while NearbySend is open', (
-    tester,
-  ) async {
+  testWidgets('a share waits while NearbySend is open', (tester) async {
     tester.view.physicalSize = const Size(780, 1688);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -615,10 +613,13 @@ void main() {
     final b = File('${tmp.path}/b.txt')..writeAsStringSync('world');
     await show(tester, UploadPage(uploadFiles: [a]));
     await tester.pumpAndSettle();
+    expect(isSendingNearby, isFalse);
     await tester.tap(find.text('Send to a nearby iPhone'));
     await tester.pump();
+    expect(isSendingNearby, isTrue);
     expect(addToReadySend([b]), isFalse);
     await tester.pumpWidget(const SizedBox());
+    expect(isSendingNearby, isFalse);
     debugDefaultTargetPlatformOverride = null;
   });
 

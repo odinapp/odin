@@ -23,6 +23,7 @@ import 'package:odin/constants/size.dart';
 import 'package:odin/utilities/mobile_a11y.dart';
 import 'package:odin/utilities/responsive.dart';
 import 'package:odin/widgets/pending_uploads_home_section.dart';
+import 'package:odin/widgets/support_link.dart';
 import 'package:provider/provider.dart';
 import 'package:odin/providers/odin_notifier.dart';
 

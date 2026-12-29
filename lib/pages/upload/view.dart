@@ -225,6 +225,10 @@ class _ScrollFill extends StatelessWidget {
 
 _UploadPageState? _readyPage;
 
+/// The open upload page is handing its files to a nearby iPhone, which a new
+/// upload page would end.
+bool get isSendingNearby => _readyPage?._nearby ?? false;
+
 /// Adds files shared from another app to the open "Ready to send" list. False
 /// when there is none, or its upload already started.
 bool addToReadySend(List<File> files) {

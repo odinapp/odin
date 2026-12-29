@@ -49,8 +49,9 @@ not even the server.
 - **Resumable.** Interrupted uploads and downloads continue where they stopped.
 - **Expiry and delete.** Free shares hold up to 1 GB and expire after 24 hours. Delete them sooner from
   "Your links".
-- **Android extras.** Share files into Odin from any app, transfers keep going in the background with a
-  progress notification, and Odin links open in the app.
+- **In the share menu.** On Android and iPhone, share photos or files from any app straight into Odin.
+- **Android extras.** Transfers keep going in the background with a progress notification, and Odin links
+  open in the app.
 - **iPhone Live Activity.** An upload shows on the Lock Screen and in the Dynamic Island. On iOS 26 and
   later it keeps going after you leave Odin; before that, iOS pauses it after about 30 seconds and it goes
   on when you come back.
@@ -75,7 +76,7 @@ and pinned by test vectors. Privacy policy: <https://odin.prismwalls.com/privacy
 | [`lib/`](lib) | Flutter app (Android, iOS, macOS, Windows, Linux) |
 | [`packages/odin_core/`](packages/odin_core) | Shared Dart client: encryption, share codes, upload and download |
 | [`packages/odin_cli/`](packages/odin_cli) | Terminal client with a TUI and a headless mode |
-| [`odin-worker/`](odin-worker) | Cloudflare Workers backend and the website: send up to 100 MB, and receive |
+| [`odin-worker/`](odin-worker) | Cloudflare Workers backend and the website: send up to 1 GB, and receive |
 | [`metadata/`](metadata) | Store listing text and screenshots |
 | [`docs/release.md`](docs/release.md) | How releases are made |
 
@@ -109,7 +110,7 @@ Android release builds need your own signing key (`make android-keystore`, then
 - [x] Android share target and background transfers
 - [x] Paid tiers: 5 GB uploads, 7 and 30 day expiry
 - [x] iOS App Store release
-- [x] Send from the browser, up to 100 MB
+- [x] Send files and folders from the browser, up to 1 GB
 
 Ideas and bugs: [open an issue](https://github.com/odinapp/odin/issues).
 
