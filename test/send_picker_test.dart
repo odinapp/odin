@@ -24,6 +24,7 @@ import 'package:odin/router/router.dart';
 import 'package:odin/services/cache_sweeper.dart';
 import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/share_intake.dart' show sharedUploadRoute;
 import 'package:odin_core/odin_core.dart' as core;
 import 'package:provider/provider.dart';
 
@@ -370,6 +371,127 @@ void main() {
       expect(fake.calls, ['folder', 'files', 'folder']);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+    testWidgets('a page opened over the picker can pick for itself', (
+      tester,
+    ) async {
+      final open = await harness(tester);
+      final nav = tester.state<NavigatorState>(find.byType(Navigator));
+      final pending = Completer<FilePickResult>();
+      fake.onPickDirectory = () => pending.future;
+
+      // Over "What are we sending?", then over the copying page.
+      for (final copying in [false, true]) {
+        final first = open();
+        await tester.pumpAndSettle();
+        if (copying) {
+          await tester.tap(find.text('Folder'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+        }
+        unawaited(
+          nav.push<void>(MaterialPageRoute(builder: (_) => const Text('on'))),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+
+        final second = open();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(find.text('what are we sending?'), findsOneWidget);
+        expect(await first, isNull);
+        // The replaced pick is over; this one still guards against a double tap.
+        expect(await open(), isNull);
+        await tester.tap(find.text('Files'));
+        await tester.pumpAndSettle();
+        expect((await second)?.files?.single.path, '/tmp/a.bin');
+        expect(find.text('on'), findsOneWidget);
+        nav.pop();
+        await tester.pumpAndSettle();
+        expect(find.text('getting your folder'), findsNothing);
+      }
+      expect(fake.cancelCalls, 1);
+      pending.complete(FilePickResult(files: [File('/tmp/late')]));
+      await tester.pumpAndSettle();
+      expect(notifier.discarded, ['/tmp/late']);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('replacing the pages under a running pick cancels it', (
+      tester,
+    ) async {
+      final pages = ValueNotifier<int>(0);
+      addTearDown(pages.dispose);
+      late BuildContext ctx;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ValueListenableBuilder<int>(
+            valueListenable: pages,
+            builder: (_, page, _) => const SizedBox(),
+          ),
+          builder: (_, _) => ValueListenableBuilder<int>(
+            valueListenable: pages,
+            builder: (_, page, _) => Navigator(
+              pages: [
+                MaterialPage<void>(
+                  key: ValueKey(page),
+                  child: Builder(
+                    builder: (c) {
+                      ctx = c;
+                      return Text('page $page');
+                    },
+                  ),
+                ),
+              ],
+              onDidRemovePage: (_) {},
+            ),
+          ),
+        ),
+      );
+      final pending = Completer<FilePickResult>();
+      fake.onPickFiles = () => pending.future;
+      final first = pickFilesToSend(ctx);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Files'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('getting your files'), findsOneWidget);
+
+      pages.value = 1;
+      await tester.pumpAndSettle();
+      expect(await first, isNull);
+      expect(fake.cancelCalls, 1);
+      expect(find.text('page 1'), findsOneWidget);
+      expect(find.text('getting your files'), findsNothing);
+      pending.complete(FilePickResult(files: [File('/tmp/late')]));
+      await tester.pumpAndSettle();
+      expect(notifier.discarded, ['/tmp/late']);
+      expect(find.text('page 1'), findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    testWidgets('the copying page fits 320x568 at text x2', (tester) async {
+      final open = await harness(
+        tester,
+        size: const Size(320, 568),
+        textScale: 2,
+      );
+      final pending = Completer<FilePickResult>();
+      fake.onPickDirectory = () => pending.future;
+      final result = open();
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Folder'));
+      await tester.tap(find.text('Folder'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      fake.progress.value = .43;
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      await tester.ensureVisible(find.text('Cancel'));
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(await result, isNull);
+      pending.complete(const FilePickResult());
+      await tester.pumpAndSettle();
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     testWidgets(
       'Android back button cancels like Cancel and discards late files',
       (tester) async {
@@ -667,6 +789,63 @@ void main() {
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
+  });
+
+  group('a share opens the upload page while files are copied', () {
+    testWidgets('the copied files join its list, not a second page', (
+      tester,
+    ) async {
+      final fake = _FakeFileService();
+      final pending = Completer<FilePickResult>();
+      fake.onPickDirectory = () => pending.future;
+      final router = AppRouter();
+      final notifier = _RecordingOdinNotifier();
+      locator
+        ..registerSingleton<core.OdinStorage>(_EmptyOdinStorage())
+        ..registerSingleton<FileService>(fake)
+        ..registerSingleton<AppRouter>(router)
+        ..registerSingleton<OdinNotifier>(notifier);
+      addTearDown(() async {
+        oApp.currentContext = null;
+        router.dispose();
+        notifier.dispose();
+        await locator.reset();
+      });
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        ChangeNotifierProvider<OdinNotifier>.value(
+          value: notifier,
+          child: MaterialApp.router(
+            theme: ThemeData.dark(),
+            routerConfig: router.config(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Send files'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Folder'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      unawaited(router.push(sharedUploadRoute([File('/tmp/shared.pdf')])));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      pending.complete(FilePickResult(files: [File('/tmp/Trip')]));
+      await tester.pumpAndSettle();
+
+      expect(router.stack.map((r) => r.name), [
+        HomeRoute.name,
+        UploadRoute.name,
+      ]);
+      expect(find.text('shared.pdf'), findsOneWidget);
+      expect(find.text('Trip', skipOffstage: false), findsOneWidget);
+      await tester.tap(find.byTooltip('Close'));
+      await tester.pumpAndSettle();
+      expect(router.current.name, HomeRoute.name);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   });
 
   group('FileService', () {

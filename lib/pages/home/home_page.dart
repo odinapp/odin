@@ -13,10 +13,12 @@ import 'package:odin/design/design.dart';
 import 'package:odin/design/stickers.dart';
 import 'package:odin/pages/links/links.dart';
 import 'package:odin/pages/pro/pro_page.dart';
+import 'package:odin/pages/upload/view.dart' show addToReadySend;
 import 'package:odin/router/router.dart';
 import 'package:odin/services/billing_service.dart';
 import 'package:odin/services/file_service.dart';
 import 'package:odin/services/locator.dart';
+import 'package:odin/services/share_intake.dart';
 import 'package:odin/constants/size.dart';
 import 'package:odin/utilities/mobile_a11y.dart';
 import 'package:odin/utilities/responsive.dart';
@@ -32,7 +34,9 @@ part 'widgets/header_title.dart';
 part 'widgets/divider.dart';
 part 'widgets/secondary_button.dart';
 
-bool _pickFilesInFlight = false;
+/// The running pick and the page it shows, if any.
+Object? _pickInFlight;
+Route<Object?>? _pickRoute;
 final _abandoned = <_Source>{};
 
 /// Opens the Send picker. On phones a page asks what to send first
@@ -43,8 +47,14 @@ Future<FilePickResult?> pickFilesToSend(
   BuildContext context, {
   bool? isWeb,
 }) async {
-  if (_pickFilesInFlight) return null;
-  _pickFilesInFlight = true;
+  if (_pickInFlight != null) {
+    final open = _pickRoute;
+    if (open == null || !open.isActive || open.isCurrent) return null;
+    // A share or link opened a page over that pick: this one replaces it.
+    open.navigator?.removeRoute(open);
+  }
+  final pick = _pickInFlight = Object();
+  _pickRoute = null;
   try {
     final picker = locator<FileService>();
     final phone =
@@ -55,8 +65,8 @@ Future<FilePickResult?> pickFilesToSend(
     }
     final rootNav = Navigator.of(context, rootNavigator: true);
     var chosen = false;
-    final source = await showGeneralDialog<_Source>(
-      context: context,
+    final chooser = RawDialogRoute<_Source>(
+      barrierDismissible: false,
       pageBuilder: (_, _, _) => _SourcePicker(
         onPick: (page, source) {
           if (chosen) return; // A double tap must not pop twice.
@@ -65,13 +75,18 @@ Future<FilePickResult?> pickFilesToSend(
         },
       ),
     );
+    _pickRoute = chooser;
+    final source = await rootNav.push(chooser);
     if (source == null) return null;
     if (_abandoned.contains(source)) {
       return const FilePickResult(errorMessage: stillFinishingMessage);
     }
     return await _runWithGetting(rootNav, picker, source);
   } finally {
-    _pickFilesInFlight = false;
+    if (identical(_pickInFlight, pick)) {
+      _pickInFlight = null;
+      _pickRoute = null;
+    }
   }
 }
 
@@ -93,6 +108,7 @@ Future<FilePickResult?> _runWithGetting(
       },
     ),
   );
+  _pickRoute = route;
   rootNav.push(route);
   final Future<FilePickResult> picking;
   try {
@@ -202,7 +218,21 @@ class _HomePageState extends State<HomePage> {
     }
     final files = pick.files;
     if (files == null || files.isEmpty) return;
-    locator<AppRouter>().push(UploadRoute(uploadFiles: files));
+    // A share may have opened the upload page while the files were copied.
+    final router = locator<AppRouter>();
+    final notifier = locator<OdinNotifier>();
+    final onUpload =
+        router.stack.isNotEmpty && router.current.name == UploadRoute.name;
+    openSharedUpload(
+      files: files,
+      hasForegroundTransfer: onUpload && notifier.hasForegroundTransfer,
+      isOnUploadRoute: onUpload,
+      pushUpload: (f) => router.push(UploadRoute(uploadFiles: f)),
+      replaceUpload: (f) => router.replace(sharedUploadRoute(f)),
+      showMessage: (message) => showOdinHomeSnackBar(context, message),
+      queue: notifier.queueShare,
+      addToOpen: addToReadySend,
+    );
   }
 
   @override

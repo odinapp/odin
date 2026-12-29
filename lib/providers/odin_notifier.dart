@@ -55,7 +55,8 @@ class _ForegroundUpload {
 
 /// Returns the folders holding app-made copies of picked or shared files.
 ///
-/// Only Android (`<cache>/file_picker`, `<cache>/shared`) and iOS
+/// Only Android (`<cache>` top-level, `<cache>/file_picker` and
+/// `<cache>/shared` recursively) and iOS
 /// (`Directory.systemTemp` top-level, `<systemTemp>/picked` recursively) make
 /// copies; desktop platforms return direct user paths and must never treat
 /// temp folders as copy roots.
@@ -88,6 +89,8 @@ Future<({List<String> recursive, List<String> direct})> defaultCopyRoots({
       if (cache != null && cache.isNotEmpty) {
         await addWithResolved(recursive, p.join(cache, 'file_picker'));
         await addWithResolved(recursive, p.join(cache, 'shared'));
+        // The camera's photos and videos (image_picker).
+        await addWithResolved(direct, cache);
       }
     } on Object {
       // No path_provider (tests, unsupported platform).
@@ -292,6 +295,9 @@ class OdinNotifier with ChangeNotifier {
 
   /// The server id of the last failed foreground upload, for [retryUpload].
   String? _retryId;
+
+  /// Whether the upload that stopped is in Your uploads, to be resumed.
+  bool get uploadSaved => _retryId != null;
 
   /// Uploads the user paused or stopped. Saved, so a restart never resumes
   /// them on its own; resuming one by hand clears it.
@@ -956,6 +962,11 @@ class OdinNotifier with ChangeNotifier {
         if (failure == null) break;
         if (failure.reason == core.OdinFailureReason.rateLimited) {
           if (cancel.isCancelled) break;
+          if (job.id == null) {
+            // The refused body was sent, but nothing of it was kept.
+            transfers.progress(transfer, 0, job.ctSize);
+            onProgress?.call(0, job.ctSize);
+          }
           await _waitForTurn(
             failure.retryAfter ?? const Duration(seconds: 60),
             cancel,
@@ -1050,12 +1061,16 @@ class OdinNotifier with ChangeNotifier {
 
   /// Waits [delay] against the wall clock (so iOS suspension counts toward
   /// it), ticking once a second for the countdown until [cancel] or dispose.
+  /// At least a second, so a zero `Retry-After` never becomes a tight loop.
   Future<void> _waitForTurn(
     Duration delay,
     CancelToken cancel, {
     void Function(DateTime? at)? onTurnAt,
   }) async {
-    final until = _now().add(delay);
+    final wait = delay < const Duration(seconds: 1)
+        ? const Duration(seconds: 1)
+        : delay;
+    var until = _now().add(wait);
     onTurnAt?.call(until);
     notifyListeners();
     final over = Completer<void>();
@@ -1065,7 +1080,13 @@ class OdinNotifier with ChangeNotifier {
 
     Timer? timer;
     void schedule() {
-      final left = until.difference(_now());
+      var left = until.difference(_now());
+      if (left > wait) {
+        // The clock was set back: never wait longer than asked.
+        left = wait;
+        until = _now().add(wait);
+        onTurnAt?.call(until);
+      }
       if (left <= Duration.zero || cancel.isCancelled || _disposed) {
         end();
         return;
@@ -1078,8 +1099,8 @@ class OdinNotifier with ChangeNotifier {
           end();
           return;
         }
-        notifyListeners();
         schedule();
+        notifyListeners();
       });
     }
 

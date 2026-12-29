@@ -1,8 +1,7 @@
 part of '../view.dart';
 
-String _filesName(List<File> files) => files.length == 1
-    ? _fileBaseName(files.first.path)
-    : '${files.length} files';
+String _filesName(List<File> files) =>
+    files.length == 1 ? _fileBaseName(files.first.path) : _manyText(files);
 
 /// The card picture for [files]: the photo itself when it is one.
 (ParcelKind, ImageProvider?) _filesArt(List<File> files) =>
@@ -756,13 +755,14 @@ class _MobileNotSent extends StatelessWidget {
       percent: percent,
       bytes: notifier.selectedFilesSize,
       single: single,
+      resumable: notifier.uploadSaved,
     );
     final offline = message.startsWith('Lost connection');
 
     final (String title, Widget art) = switch (reason) {
       _ when limited => ('This network is done for today', const _Asleep()),
       _ when tooBig => (
-        uploadFailureTitle(failure),
+        uploadFailureTitle(failure, bytes: notifier.selectedFilesSize),
         Sticker(StickerArt.box, Look.fit(context, 210), angle: -5, float: true),
       ),
       core.OdinFailureReason.sourceMissing => (
@@ -816,7 +816,11 @@ class _MobileNotSent extends StatelessWidget {
           ),
         if (tooBig)
           action(
-            single ? 'Pick another file' : 'Choose fewer files',
+            !single
+                ? 'Choose fewer files'
+                : _isFolder(notifier.selectedFiles.single)
+                ? 'Pick another folder'
+                : 'Pick another file',
             single ? onPickAgain : onEdit,
           ),
         if (gone) action('Pick it again', onPickAgain),

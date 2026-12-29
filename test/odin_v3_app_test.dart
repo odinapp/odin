@@ -3349,7 +3349,8 @@ void main() {
           '/data/user/0/com.odin.odin/cache/file_picker',
           '/data/user/0/com.odin.odin/cache/shared',
         ]);
-        expect(android.direct, isEmpty);
+        // Camera captures land right in the cache folder.
+        expect(android.direct, ['/data/user/0/com.odin.odin/cache']);
 
         final ios = await defaultCopyRoots(
           isWeb: false,

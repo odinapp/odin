@@ -843,6 +843,7 @@ void main() {
       expect(find.text('See Odin Pro'), findsNothing);
       expect(find.text('Odin can’t send files over 5 GB yet.'), findsOneWidget);
       expect(find.text('Pick another file'), findsOneWidget);
+      expect(find.text('too big'), findsOneWidget);
       expect(find.text('Choose fewer files'), findsNothing);
     });
 
@@ -883,17 +884,29 @@ void main() {
       );
       expect(
         uploadFailureMessage(tooLarge, bytes: twoGb, single: false),
-        'That is 2 GB. Free sends up to 1 GB. Choose fewer files or get Pro.',
+        'That is 2 GB. Free sends up to 1 GB. Choose fewer files.',
       );
       expect(
         uploadFailureMessage(daily),
         'Everyone on this network shares one free limit. Switch to another '
         'network, like mobile data, then try again. Or wait until tomorrow.',
       );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: sixGb),
+        'That is 6 GB. Free sends up to 1 GB. Choose fewer files.',
+      );
       expect(uploadFailureTitle(daily), "This network's free limit is used up");
 
       // With Pro available on Free.
       locator.registerSingleton<BillingService>(_Billing(SharingPolicy.free));
+      expect(
+        uploadFailureMessage(tooLarge, bytes: twoGb),
+        'That is 2 GB. Free sends up to 1 GB. Choose fewer files or get Pro.',
+      );
+      expect(
+        uploadFailureMessage(tooLarge, bytes: sixGb),
+        'That is 6 GB. Free sends up to 1 GB. Choose fewer files.',
+      );
       expect(
         uploadFailureMessage(tooLarge, bytes: twoGb, single: true),
         'That is 2 GB. Free sends up to 1 GB. Get Pro to send it.',
@@ -1034,7 +1047,120 @@ void main() {
     });
   });
 
+  test('a cancelled upload only promises to resume when it is saved', () {
+    const cancelled = core.OdinFailure(core.OdinFailureReason.cancelled);
+    expect(uploadFailureMessage(cancelled), contains('resume it from'));
+    expect(
+      uploadFailureMessage(cancelled, resumable: false),
+      'Upload stopped. Try again to start over.',
+    );
+  });
+
+  testWidgets('stopping an upload the server never got does not say resume', (
+    tester,
+  ) async {
+    final repo = _Repo()..prepareGate = Completer<void>();
+    final (_, _, notifier) = await pump(tester, repo: repo, settle: false);
+    notifier.cancelCurrentRequest();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(
+      find.text('Upload stopped. Try again to start over.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a folder and a file count as items', (tester) async {
+    final folder = _SlowFolder('/virtual/Trip');
+    IOOverrides.global = folder;
+    addTearDown(() => IOOverrides.global = null);
+    await pump(
+      tester,
+      send: false,
+      settle: false,
+      files: [File(folder.path), _FakeFile('/virtual/a.bin', 3 * _mib)],
+    );
+    await folder.listing.close();
+    await tester.pumpAndSettle();
+    expect(
+      find.text('2 items. Encrypted on this phone first.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('leaving a failed upload discards the copies', (tester) async {
+    final repo = _Repo()
+      ..failNext = const core.OdinFailure(core.OdinFailureReason.dailyLimit);
+    final (_, _, notifier) = await pump(tester, repo: repo);
+    expect(notifier.discarded, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    expect(notifier.discarded, ['/virtual/a.bin']);
+  });
+
+  testWidgets('leaving a finished upload discards nothing', (tester) async {
+    final (_, _, notifier) = await pump(tester);
+    expect(find.text('your link is ready'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    expect(notifier.discarded, isEmpty);
+  });
+
+  testWidgets('a folder that is too big offers another folder', (tester) async {
+    final folder = _SlowFolder('/virtual/Trip');
+    IOOverrides.global = folder;
+    addTearDown(() => IOOverrides.global = null);
+    final repo = _Repo()
+      ..failNext = const core.OdinFailure(core.OdinFailureReason.tooLarge);
+    await pump(
+      tester,
+      repo: repo,
+      send: false,
+      settle: false,
+      files: [File(folder.path)],
+    );
+    await folder.listing.close();
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
+    await tester.pumpAndSettle();
+    expect(find.text('Pick another folder'), findsOneWidget);
+  });
+
   group('waiting for a turn', () {
+    testWidgets('fits 320x568 at text x2 and Cancel stays reachable', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearAllTestValues);
+      final repo = _Repo()
+        ..onRun = (job, cancel) async => const core.Failure(
+          core.OdinFailure(
+            core.OdinFailureReason.rateLimited,
+            statusCode: 429,
+            retryAfter: Duration(seconds: 40),
+          ),
+        );
+      final (_, _, notifier) = await pump(
+        tester,
+        repo: repo,
+        size: const Size(320, 568),
+        send: false,
+      );
+      await tester.ensureVisible(find.textContaining(RegExp(r'^Send( |$)')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining(RegExp(r'^Send( |$)')));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.textContaining('your turn in'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.ensureVisible(find.text('Cancel'));
+      await tester.pump();
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Cancel upload'), findsOneWidget);
+      unawaited(notifier.cancelUpload());
+      await tester.pump();
+    });
+
     testWidgets('phone shows countdown and announces only the body', (
       tester,
     ) async {

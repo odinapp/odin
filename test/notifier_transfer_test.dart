@@ -202,6 +202,38 @@ class _Adapter implements HttpClientAdapter {
   void close({bool force = false}) {}
 }
 
+/// Reports a whole body sent, then refuses it with [retryAfter]; accepts
+/// attempt number [acceptAt].
+class _BusyRepo extends _Repo {
+  _BusyRepo(super.calls, {required this.retryAfter, this.acceptAt = 0});
+
+  final Duration retryAfter;
+  final int acceptAt;
+  int attempts = 0;
+
+  @override
+  Future<core.Result<core.UploadResult, core.OdinFailure>> runUpload(
+    core.UploadJob job, {
+    core.OdinProgress? onProgress,
+    CancelToken? cancelToken,
+    FutureOr<void> Function(core.UploadJob job)? onJobUpdate,
+    String? customerId,
+  }) async {
+    onProgress?.call(job.ctSize, job.ctSize);
+    if (++attempts != acceptAt) {
+      return core.Failure(
+        core.OdinFailure(
+          core.OdinFailureReason.rateLimited,
+          statusCode: 429,
+          retryAfter: retryAfter,
+        ),
+      );
+    }
+    await _init(job, onJobUpdate);
+    return core.Success(_done(job));
+  }
+}
+
 class _Host implements TransferHost {
   @override
   Future<void> start(String text, {required bool upload}) async {}
@@ -613,6 +645,89 @@ void main() {
         });
       },
     );
+
+    /// An upload of one file against [repo], inside [async].
+    OdinNotifier busyUpload(
+      FakeAsync async,
+      _BusyRepo repo, {
+      TransferHost? host,
+      Duration Function()? clockShift,
+    }) {
+      final start = DateTime(2026, 12, 29, 12);
+      final n = OdinNotifier(
+        repositoryFactory: (_) => repo,
+        saveDirProvider: () async => tmp.path,
+        transferHost: host ?? _Host(),
+        cachedCopyRoots: const [],
+        appVersion: () => '9.9.9',
+        keepScreenOn: (_) async {},
+        clock: () =>
+            start.add(async.elapsed + (clockShift?.call() ?? Duration.zero)),
+      );
+      addTearDown(n.dispose);
+      final files = [file()];
+      knownUploadBytes[files] = 5;
+      unawaited(n.upload(files));
+      async.flushMicrotasks();
+      return n;
+    }
+
+    test('a clock set back does not stretch the rate-limit wait', () {
+      fakeAsync((async) {
+        var shift = Duration.zero;
+        final repo = _BusyRepo(
+          calls,
+          retryAfter: const Duration(seconds: 40),
+          acceptAt: 2,
+        );
+        final n = busyUpload(async, repo, clockShift: () => shift);
+        final seen = <Duration>[];
+        n.addListener(() => seen.add(n.uploadTurnIn ?? Duration.zero));
+        async.elapse(const Duration(seconds: 10));
+        shift = const Duration(hours: -1);
+        async.elapse(const Duration(seconds: 41));
+        expect(seen.every((d) => d <= const Duration(seconds: 40)), isTrue);
+        expect(repo.attempts, 2);
+        expect(n.apiStatus, ApiStatus.success);
+      });
+    });
+
+    test('a zero Retry-After still leaves a second between tries', () {
+      fakeAsync((async) {
+        final repo = _BusyRepo(calls, retryAfter: Duration.zero, acceptAt: 50);
+        busyUpload(async, repo);
+        expect(repo.attempts, 1);
+        async.elapse(const Duration(seconds: 3));
+        expect(repo.attempts, 4);
+      });
+    });
+
+    test('a refused upload shows no progress while it waits', () {
+      fakeAsync((async) {
+        final repo = _BusyRepo(calls, retryAfter: const Duration(seconds: 40));
+        final n = busyUpload(async, repo);
+        expect(n.uploadTurnIn, const Duration(seconds: 40));
+        expect((n.progress, n.progressPercentage, n.transferDone), (0, 0, 0));
+        expect(n.uploadPhase, UploadPhase.uploading);
+      });
+    });
+
+    test('Android ending the service during the wait does not promise a saved '
+        'upload the server never got', () {
+      fakeAsync((async) {
+        final host = _EventsHost();
+        final repo = _BusyRepo(calls, retryAfter: const Duration(seconds: 40));
+        final n = busyUpload(async, repo, host: host);
+        host.listener!('timeout');
+        async.flushMicrotasks();
+        expect(n.apiStatus, ApiStatus.failed);
+        expect(n.uploadFailure?.reason, core.OdinFailureReason.cancelled);
+        expect(n.uploadSaved, isFalse);
+        expect(n.pendingItems, isEmpty);
+        async.elapse(const Duration(minutes: 2));
+        expect(repo.attempts, 1);
+      });
+    });
 
     test('dailyLimit never waits and fails at once', () {
       fakeAsync((async) {
