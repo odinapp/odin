@@ -10,18 +10,12 @@
 //
 // Messages in:  {probe: true} | {id, key, ctSize, plainSize, file}
 // Messages out: {ready: bool} | {done: bytes} | {saved: true} | {error, name, status?}
-import { decryptStream, PARALLEL_MIN_BYTES, PARALLEL_STREAMS, planRanges } from './odin-v3.js';
+import { decryptStream, fetchPayload, PARALLEL_MIN_BYTES, PARALLEL_STREAMS, planRanges, rangeMatches } from './odin-v3.js';
 
 const PROGRESS_MS = 60;
 
 function nowMs() {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
-}
-
-function rangeMatches(res, r, ctSize) {
-  if (res.status !== 206) return false;
-  const cr = res.headers?.get?.('Content-Range');
-  return cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
 }
 
 onmessage = async ({ data }) => {
@@ -56,19 +50,7 @@ onmessage = async ({ data }) => {
     };
 
     const runSingle = async (initialRes) => {
-      let res = initialRes;
-      if (!res) {
-        try {
-          res = await fetch(`/api/v3/files/${data.id}/payload`, { cache: 'no-store' });
-        } catch {
-          throw Object.assign(new Error('network'), { name: 'NetworkError' });
-        }
-      }
-      if (!res.ok || !res.body) {
-        await res.body?.cancel().catch(() => {});
-        postMessage({ error: 'http', status: res.status });
-        return false;
-      }
+      const res = initialRes ?? (await fetchPayload(data.id, data.ctSize));
       let at = 0;
       await res.body.pipeThrough(decryptStream({ payload: data.key }, { ctSize: data.ctSize, plainSize: data.plainSize })).pipeTo(
         new WritableStream({
@@ -83,36 +65,17 @@ onmessage = async ({ data }) => {
         }),
       );
       reportProgress(true);
-      return true;
     };
 
     const runParallel = async () => {
       const ranges = planRanges(data.ctSize, data.plainSize, PARALLEL_STREAMS);
       const ac = new AbortController();
-      const settled = await Promise.allSettled(
-        ranges.map((r) =>
-          fetch(`/api/v3/files/${data.id}/payload`, {
-            cache: 'no-store',
-            headers: { Range: `bytes=${r.byteStart}-${r.byteEnd}` },
-            signal: ac.signal,
-          }),
-        ),
-      );
-      const responses = [];
-      for (const s of settled) {
-        if (s.status === 'fulfilled') responses.push(s.value);
-      }
-      if (responses.length !== ranges.length) {
+      let responses;
+      try {
+        responses = await Promise.all(ranges.map((range) => fetchPayload(data.id, data.ctSize, { range, signal: ac.signal })));
+      } catch (e) {
         ac.abort();
-        await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
-        throw Object.assign(new Error('network'), { name: 'NetworkError' });
-      }
-      const failed = responses.find((res) => !res.ok || !res.body);
-      if (failed) {
-        ac.abort();
-        await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
-        postMessage({ error: 'http', status: failed.status });
-        return false;
+        throw e;
       }
       if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], data.ctSize))) {
         if (responses[0].status === 200 && responses[0].body) {
@@ -163,7 +126,6 @@ onmessage = async ({ data }) => {
         );
         await writeChain;
         reportProgress(true);
-        return true;
       } catch (e) {
         ac.abort();
         await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
@@ -171,15 +133,15 @@ onmessage = async ({ data }) => {
       }
     };
 
-    const ok = data.ctSize >= PARALLEL_MIN_BYTES ? await runParallel() : await runSingle(null);
-    if (!ok) return;
+    if (data.ctSize >= PARALLEL_MIN_BYTES) await runParallel();
+    else await runSingle(null);
     await access.flush();
     // Close before reporting: the page reads the file next, and terminates this worker.
     await access.close();
     access = null;
     postMessage({ saved: true });
   } catch (e) {
-    postMessage({ error: String(e?.message ?? e), name: e?.name ?? 'Error' });
+    postMessage({ error: String(e?.message ?? e), name: e?.name ?? 'Error', status: e?.status });
   } finally {
     await access?.close();
   }

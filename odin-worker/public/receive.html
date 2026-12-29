@@ -48,6 +48,12 @@
           <button id="cancel" type="button" class="link">Cancel</button>
         </div>
       </div>
+      <section id="photos" class="photos" hidden aria-labelledby="photos-title">
+        <h3 id="photos-title">Previews</h3>
+        <button id="photos-save" type="button" class="primary wide" hidden>Save all</button>
+        <ul id="photo-list"></ul>
+        <p id="photos-more" class="muted" hidden></p>
+      </section>
       <div id="apps" class="apps">
         <a id="open-app" class="button" href="#" target="_blank" rel="noopener" hidden>Open in the Odin app</a>
         <a id="get-app" class="button" href="#" target="_blank" rel="noopener" hidden>Get the Odin app</a>
@@ -57,7 +63,8 @@
       <section id="invite" class="invite" hidden aria-labelledby="invite-title">
         <h3 id="invite-title">Need to send something back?</h3>
         <p class="muted">Send big files free. No account.</p>
-        <a id="invite-link" class="button filled" href="/" target="_blank" rel="noopener">Get Odin</a>
+        <a id="invite-link" class="button filled" href="/" target="_blank" rel="noopener">Send files from here</a>
+        <a id="invite-app" class="button" href="#" target="_blank" rel="noopener" hidden>Get the Odin app</a>
       </section>
       <button id="report-open" type="button" class="link report-link" aria-expanded="false" aria-controls="report-form">Report this file</button>
       <form id="report-form" hidden>

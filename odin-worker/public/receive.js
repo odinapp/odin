@@ -1,5 +1,5 @@
-// Odin receive page. Plain ES module, no build step. The secret is read from
-// location.hash, removed from the address bar once the file opens, and only ever used here.
+// Odin receive page. Plain ES module, no build step. The secret is read from location.hash and only ever
+// used here. It stays in the address bar, so that copying, bookmarking or "open in browser" keeps the link whole.
 import {
   CHUNK_PT,
   PARALLEL_MIN_BYTES,
@@ -7,9 +7,12 @@ import {
   ctLen,
   decryptStream,
   deriveKeys,
+  fetchPayload,
+  isWordsSecret,
   openManifest,
   parseShareCode,
   planRanges,
+  rangeMatches,
   wordsId,
   wordsRoot,
 } from './odin-v3.js';
@@ -25,11 +28,71 @@ export const OPFS_MARGIN = 32 * 1024 * 1024;
 export const APP_STORE = 'https://apps.apple.com/app/id6761715226';
 export const PLAY_STORE = 'https://play.google.com/store/apps/details?id=com.odin.odin';
 export const MISSING_SECRET =
-  'This link is missing the part after the # that unlocks the file. Ask the sender to send the whole link again, or paste it below.';
+  'This link is missing the part after the # that unlocks the file. Ask the sender to send the whole link again, then paste it in the box above.';
+/** Languages in receive-text.js. Everything else gets English. */
+export const LANGUAGES = ['es', 'hi', 'fr', 'pt', 'id'];
+/** The name the app and the front page give to a zip of several files. */
+const PLAIN_ZIP_NAME = 'Odin files.zip';
 const SHOWN_FILES = 5;
+const SHOWN_PHOTOS = 60;
+const THUMB_PX = 320;
+/** What a phone keeps in its photo library. No SVG: it can hold scripts. */
+const MEDIA_TYPES = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+};
 const WORD_SET = new Set(WORDS);
 const WINDOWS_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)/i;
 const UTF8 = new TextEncoder();
+
+// ---- Language ------------------------------------------------------------
+
+let lang = 'en';
+let texts = {}; // English text to `lang`, from receive-text.js. Empty for English.
+
+/** The first of the browser's languages this page has. */
+export function pickLanguage(wanted) {
+  for (const tag of wanted ?? []) {
+    const base = String(tag).toLowerCase().split('-')[0];
+    if (base === 'en' || LANGUAGES.includes(base)) return base;
+  }
+  return 'en';
+}
+
+export function setLanguage(code, table = {}) {
+  lang = code;
+  texts = table;
+}
+
+/** `english` in the page's language, with {name} filled in from `vars`. */
+export function t(english, vars = {}) {
+  return (texts[english] ?? english).replace(/\{(\w+)\}/g, (all, k) => (Array.isArray(vars[k]) ? vars[k].join(` ${t('or')} `) : (vars[k] ?? all)));
+}
+
+/** The message of an error that may come from odin-v3.js, which only knows English. */
+const explain = (e) => (e.text ? t(e.text, e.vars) : t(e.message));
+
+/** progressText (shared with the front page) writes English; this translates its parts. */
+export function translateProgress(line) {
+  return line
+    .split(' · ')
+    .map((part) => {
+      const of = /^(.+) of (.+)$/.exec(part);
+      if (of) return t('{done} of {total}', { done: of[1], total: of[2] });
+      const left = /^about (.+) left$/.exec(part);
+      return left ? t('about {time} left', { time: left[1] }) : t(part);
+    })
+    .join(' · ');
+}
 
 // ---- Pure helpers (tested in src/__tests__/receive_page.test.ts) ----------
 
@@ -122,6 +185,65 @@ export function safeName(name, zipped = false) {
   if (!s || s === '.' || s === '..') s = 'odin-download';
   if (zipped && !/\.zip$/i.test(s)) s += '.zip';
   return s;
+}
+
+const mediaType = (name) => MEDIA_TYPES[/\.(\w+)$/.exec(String(name ?? ''))?.[1].toLowerCase()];
+
+const fileCount = (m) => (Number.isInteger(m.fileCount) && m.fileCount > 0 ? m.fileCount : 1);
+
+/** Whether the manifest lists nothing but photos and videos. */
+export function onlyMedia(m) {
+  if (!m.zipped) return mediaType(m.name) !== undefined;
+  return Array.isArray(m.files) && m.files.length === fileCount(m) && m.files.every((f) => mediaType(f?.path));
+}
+
+/** "3 photos", "1 file". */
+function countText(m) {
+  const n = fileCount(m);
+  if (n === 1) return t('1 file');
+  const photos = m.zipped && onlyMedia(m) && m.files.every((f) => mediaType(f.path).startsWith('image/'));
+  return photos ? t('{n} photos', { n }) : t('{n} files', { n });
+}
+
+/** The name to save under. A zip that only has the stock name gets its contents and the date: "3 photos 2026-12-29.zip". */
+export function saveName(m, now = new Date()) {
+  if (!m.zipped || m.name !== PLAIN_ZIP_NAME) return safeName(m.name, m.zipped);
+  const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+  return safeName(`${countText(m)} ${date}.zip`, true);
+}
+
+/**
+ * The photos and videos in a zip made by Odin, as files that point into `zip`, so nothing is copied into memory.
+ * ponytail: stored entries only, and no zip64 (a zip over 4 GB). Such a zip gives [] and is saved whole.
+ */
+export async function zipMedia(zip) {
+  const view = async (from, to) => new DataView(await zip.slice(from, to).arrayBuffer());
+  const tail = await view(Math.max(0, zip.size - 65557), zip.size);
+  let end = tail.byteLength - 22;
+  while (end >= 0 && tail.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) return [];
+  const dirSize = tail.getUint32(end + 12, true);
+  const dirAt = tail.getUint32(end + 16, true);
+  if (dirAt + dirSize > zip.size) return [];
+  const dir = await view(dirAt, dirAt + dirSize);
+  const out = [];
+  for (let at = 0; at + 46 <= dir.byteLength && dir.getUint32(at, true) === 0x02014b50; ) {
+    const stored = dir.getUint16(at + 10, true) === 0;
+    const size = dir.getUint32(at + 24, true);
+    const nameLen = dir.getUint16(at + 28, true);
+    const headerAt = dir.getUint32(at + 42, true);
+    const next = at + 46 + nameLen + dir.getUint16(at + 30, true) + dir.getUint16(at + 32, true);
+    if (next > dir.byteLength) break;
+    const name = safeName(new TextDecoder().decode(new Uint8Array(dir.buffer, at + 46, nameLen)));
+    at = next;
+    const type = mediaType(name);
+    if (!stored || !type) continue;
+    const header = await view(headerAt, headerAt + 30);
+    if (header.byteLength < 30 || header.getUint32(0, true) !== 0x04034b50) continue;
+    const from = headerAt + 30 + header.getUint16(26, true) + header.getUint16(28, true);
+    if (from + size <= dirAt) out.push(new File([zip.slice(from, from + size)], name, { type }));
+  }
+  return out;
 }
 
 /**
@@ -224,37 +346,51 @@ export function userError(message, extra = {}) {
 export function downloadError(e) {
   const message = String(e?.message ?? '');
   if (e?.user) return message;
-  if (e?.name === 'QuotaExceededError') return "There isn't enough free space on this device to save this file.";
+  if (e?.status) return httpError(e.status) ?? httpError(500);
+  if (e?.name === 'QuotaExceededError') return t("There isn't enough free space on this device to save this file.");
   if (/failed authentication|truncated|Trailing bytes/.test(message)) {
-    return 'This file looks damaged or incomplete. Ask the sender to send it again.';
+    return t('This file looks damaged or incomplete. Ask the sender to send it again.');
   }
   if (e?.name === 'TypeError' || e?.name === 'NetworkError' || /network|load failed|reach Odin/i.test(message)) {
-    return 'The connection dropped. Keep this page open and tap Download to try again.';
+    return t('The connection dropped. Keep this page open and tap Download to try again.');
   }
-  return 'Something went wrong. Tap Download to try again.';
+  return t('Something went wrong. Tap Download to try again.');
 }
 
 export function expiresIn(iso, now = Date.now()) {
   const ms = Date.parse(iso) - now;
-  if (!(ms > 0)) return 'Expires soon';
-  const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+  if (!(ms > 0)) return t('Expires soon');
+  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: 'auto' });
   const minutes = Math.round(ms / 60000);
-  if (minutes < 60) return `Expires ${rtf.format(Math.max(1, minutes), 'minute')}`;
   const hours = Math.round(ms / 3600000);
-  if (hours < 48) return `Expires ${rtf.format(hours, 'hour')}`;
-  return `Expires ${rtf.format(Math.round(ms / 86400000), 'day')}`;
+  let when = rtf.format(Math.round(ms / 86400000), 'day');
+  if (minutes < 60) when = rtf.format(Math.max(1, minutes), 'minute');
+  else if (hours < 48) when = rtf.format(hours, 'hour');
+  return t('Expires {when}', { when });
 }
 
 /** User-facing message for a failed API response, or null when it is fine. */
 export function httpError(status) {
-  if (status === 404) {
-    return "We couldn't find this file. It may have expired or been deleted, or the code has a typo. Ask the sender to send it again.";
-  }
-  if (status === 429) return 'Too many tries, wait a minute.';
-  if (status < 200 || status >= 300) return 'Something went wrong on our side. Try again in a moment.';
+  if (status === 404) return t('This link has ended, or the files were deleted. Ask the sender to send them again.');
+  if (status === 429) return t('Too many tries, wait a minute.');
+  if (status < 200 || status >= 300) return t('Something went wrong on our side. Try again in a moment.');
   return null;
 }
 
+/**
+ * What to say when the server has no files for a code. Words may be misheard, also in a link: the front page turns
+ * typed words into one.
+ */
+export function notFound(secret, raw) {
+  if (!isWordsSecret(secret)) {
+    if (/\/d\//i.test(raw ?? '')) return httpError(404);
+    return t('Nothing was found for this code. Check it with the sender first. If it is right, the link has ended: ask them to send the files again.');
+  }
+  return t(
+    'Nothing was found for the words “{words}”. Read them back to the sender first. If all 5 are right, the link has ended: ask them to send the files again.',
+    { words: secret.replaceAll('-', ' ') },
+  );
+}
 
 // ---- Page ----------------------------------------------------------------
 
@@ -262,7 +398,6 @@ const $ = (id) => document.getElementById(id);
 const UA = typeof navigator === 'undefined' ? '' : navigator.userAgent;
 const PLATFORM = typeof navigator === 'undefined' ? 'desktop' : platformOf(UA, navigator.maxTouchPoints);
 const IN_APP = isInAppBrowser(UA);
-const STORE_KEY = 'odin-share'; // {path, link} for this tab, so a reload or crash after the hash is gone can reopen it
 const OPFS_PREFIX = 'odin-dl-';
 
 let share = null; // {id, info, keys, manifest, path}
@@ -272,22 +407,7 @@ let activeUrl = null; // object URL of the last saved file, kept for "Save again
 let activeOpfs = null; // OPFS name of the last saved file
 let wakeLock = null;
 let opfsProbe = null;
-
-function store(value) {
-  try {
-    if (value) sessionStorage.setItem(STORE_KEY, JSON.stringify(value));
-    else sessionStorage.removeItem(STORE_KEY);
-  } catch {}
-}
-
-function restore() {
-  try {
-    const v = JSON.parse(sessionStorage.getItem(STORE_KEY) ?? 'null');
-    return v && v.path === location.pathname && typeof v.link === 'string' ? v.link : null;
-  } catch {
-    return null;
-  }
-}
+let photos = []; // Photos and videos of the last saved share, as Files.
 
 async function removeOpfs(name) {
   try {
@@ -313,6 +433,8 @@ function releaseSaved() {
   activeUrl = null;
   if (activeOpfs !== null) removeOpfs(activeOpfs);
   activeOpfs = null;
+  photos = [];
+  $('photos').hidden = true;
 }
 
 function setStatus(text, { error = false, link = null } = {}) {
@@ -334,10 +456,10 @@ async function getJson(url) {
   try {
     res = await fetch(url, { cache: 'no-store' });
   } catch {
-    throw userError("Couldn't reach Odin. Check your connection and try again.", { retry: true });
+    throw userError(t("Couldn't reach Odin. Check your connection and try again."), { retry: true });
   }
   const err = httpError(res.status);
-  if (err) throw userError(err, { retry: res.status !== 404, gone: res.status === 404 });
+  if (err) throw userError(err, { retry: res.status !== 404, status: res.status });
   return res.json();
 }
 
@@ -367,9 +489,14 @@ function probeOpfs() {
   return opfsProbe;
 }
 
-async function saveCaps() {
+/** A phone keeps photos in its photo library, so there they are saved one by one instead of as a .zip in Files. */
+const savesPhotos = (m) => (PLATFORM === 'ios' || (PLATFORM === 'android' && m.zipped)) && onlyMedia(m);
+
+const hasPicker = () => typeof window.showSaveFilePicker === 'function';
+
+async function saveCaps(picker) {
   const blobMax = PLATFORM === 'ios' ? BLOB_MAX_IOS : BLOB_MAX;
-  if (typeof window.showSaveFilePicker === 'function') return { picker: true, blobMax };
+  if (picker) return { picker, blobMax };
   const opfs = await probeOpfs();
   let free = Infinity; // Safari before 17 has no estimate(); a full disk then fails during the write.
   if (opfs) {
@@ -393,27 +520,26 @@ async function open(code, raw) {
   $('report-form').hidden = true;
   $('report-open').hidden = false;
   $('report-open').setAttribute('aria-expanded', 'false');
-  setStatus('Opening…');
+  setStatus(t('Opening…'));
   try {
     if (code.id === null) {
       // Words code: the id comes from the words (Argon2id, about a second).
-      setStatus('Unlocking…');
+      setStatus(t('Unlocking…'));
       code = { id: await wordsId(code.secret), secret: code.secret };
     }
     const info = await getJson(`/api/v3/files/${code.id}`);
     if (!info || typeof info !== 'object' || info.v !== 3) {
-      throw userError('This file could not be opened. Ask the sender to send it again.');
+      throw userError(t('This file could not be opened. Ask the sender to send it again.'));
     }
     const keys = await deriveKeys(code.secret, fromB64url(info.salt));
     const manifest = await openManifest(keys, fromB64url(info.manifest));
     validateFileMeta(info, manifest);
-    const path = savePath(manifest.size, await saveCaps(), info.ctSize);
+    let path = savePath(manifest.size, await saveCaps(hasPicker() && !savesPhotos(manifest)), info.ctSize);
+    if (hasPicker() && (path === 'too-big' || path === 'no-space')) path = 'picker';
     share = { id: code.id, info, keys, manifest, path };
-    const where = code.secret.includes('-') ? '/d/' : `/d/${code.id}`;
-    shareLink = `${location.origin}${where}#${code.secret}`;
-    // Only now, with the file open, take the secret out of the address bar (history, bookmarks, screenshots).
-    history.replaceState(null, '', where);
-    store({ path: where, link: shareLink });
+    const where = `${isWordsSecret(code.secret) ? '/d/' : `/d/${code.id}`}#${code.secret}`;
+    shareLink = location.origin + where;
+    history.replaceState(null, '', where); // Typed codes too: from here on the address is the whole link.
     showCard();
     setStatus('');
     $('code').removeAttribute('aria-invalid');
@@ -421,11 +547,10 @@ async function open(code, raw) {
     form.hidden = true;
     $('download').focus();
   } catch (e) {
-    if (e.gone) store(null);
     form.hidden = false;
-    $('code').value = raw ?? '';
+    $('code').value = e.status === 404 && isWordsSecret(code.secret) ? code.secret.replaceAll('-', ' ') : (raw ?? '');
     $('code').setAttribute('aria-invalid', 'true');
-    setStatus(e.message, { error: true });
+    setStatus(e.status === 404 ? notFound(code.secret, raw) : explain(e), { error: true });
     if (e.retry) {
       $('retry').hidden = false;
       $('retry').onclick = () => open(code, raw);
@@ -438,17 +563,15 @@ async function open(code, raw) {
 
 function showCard() {
   const m = share.manifest;
-  const count = Number.isInteger(m.fileCount) && m.fileCount > 0 ? m.fileCount : 1;
-  $('name').textContent = safeName(m.name, m.zipped);
-  $('meta').textContent = [
-    `${count} ${count === 1 ? 'file' : 'files'}`,
-    formatBytes(m.size),
-    m.zipped ? 'saved as a .zip' : null,
-  ]
+  const count = fileCount(m);
+  const apart = m.zipped && savesPhotos(m);
+  $('name').textContent = apart ? countText(m) : saveName(m);
+  $('meta').textContent = [apart ? null : countText(m), formatBytes(m.size), m.zipped && !apart ? t('saved as a .zip') : null]
     .filter(Boolean)
     .join(' · ');
   const list = $('files');
   list.replaceChildren();
+  list.hidden = false;
   const files = m.zipped && Array.isArray(m.files) ? m.files : [];
   let shown = 0;
   for (const f of files.slice(0, SHOWN_FILES)) {
@@ -464,7 +587,7 @@ function showCard() {
   }
   if (shown > 0 && count > shown) {
     const li = document.createElement('li');
-    li.textContent = `and ${count - shown} more`;
+    li.textContent = t('and {n} more', { n: count - shown });
     list.append(li);
   }
   $('expiry').textContent = expiresIn(share.info.expiresAt);
@@ -473,39 +596,42 @@ function showCard() {
   const blocked = share.path === 'too-big' || share.path === 'no-space';
   let note = null;
   if (share.path === 'no-space') {
-    note = `There isn't enough free space on this device for this file (${formatBytes(m.size)}). Free up some space, or open it in the Odin app.`;
+    note = t("There isn't enough free space on this device for this file ({size}). Free up some space, or open it in the Odin app.", {
+      size: formatBytes(m.size),
+    });
   } else if (share.path === 'too-big') {
     note =
       PLATFORM === 'desktop'
-        ? "This browser can't save a file this big. Copy the link and open it in Chrome or Edge."
-        : "This browser can't save a file this big. Open it in the Odin app, or copy the link and open it on a computer.";
+        ? t("This browser can't save a file this big. Copy the link and open it in Chrome or Edge.")
+        : t("This tab can't save a file this big. If it is a private tab, open the link in a normal tab. You can also open it in the Odin app or on a computer.");
   }
   if (IN_APP) {
-    const browser = PLATFORM === 'ios' ? 'Safari' : 'Chrome';
-    const tip = `Downloads often don't work inside other apps. Open this page in ${browser}: tap the menu and choose to open it in your browser, or copy the link.`;
+    const tip = t("Downloads often don't work inside other apps. Open this page in {browser}: tap the menu and choose to open it in your browser, or copy the link.", {
+      browser: PLATFORM === 'ios' ? 'Safari' : 'Chrome',
+    });
     note = note ? `${note} ${tip}` : tip;
   }
   $('note').textContent = note ?? '';
   $('note').hidden = note === null;
   $('download').hidden = blocked;
-  $('download').textContent = 'Download';
+  $('download').textContent = t('Download');
 
   const links = appLinks(shareLink, PLATFORM, navigator.userAgent);
   $('open-app').hidden = links.open === null;
   $('get-app').hidden = links.store === null;
   if (links.open) $('open-app').href = links.open;
   if (links.store) $('get-app').href = links.store;
-  $('copy-link').textContent = PLATFORM === 'desktop' ? 'Copy link' : 'Copy link to open on a computer';
+  $('copy-link').textContent = PLATFORM === 'desktop' ? t('Copy link') : t('Copy link to open on a computer');
   $('link-out').hidden = true;
   $('invite').hidden = true;
-  $('invite-link').href = links.store ?? '/';
-  $('invite-link').textContent = links.store ? 'Get Odin' : 'Send files'; // The front page sends from a computer.
+  $('invite-app').hidden = links.store === null;
+  if (links.store) $('invite-app').href = links.store;
   $('card').hidden = false;
 }
 
 /** Copies the share link. Must run inside the tap, or browsers refuse the clipboard. */
 function copyLink(announce) {
-  const done = () => announce && setStatus('Link copied.');
+  const done = () => announce && setStatus(t('Link copied.'));
   const failed = () => {
     if (!announce) return;
     const out = $('link-out');
@@ -513,7 +639,7 @@ function copyLink(announce) {
     out.hidden = false;
     out.focus();
     out.select();
-    setStatus("Couldn't copy. Copy the link from the box above.");
+    setStatus(t("Couldn't copy. Copy the link from the box above."));
   };
   try {
     navigator.clipboard.writeText(shareLink).then(done, failed);
@@ -551,12 +677,11 @@ async function saveToOpfs({ id, info, keys, manifest }, onProgress, signal) {
       w.onmessage = ({ data }) => {
         if (data.done !== undefined) onProgress(data.done);
         else if (data.saved) resolve();
-        else if (data.error === 'http') reject(userError(httpError(data.status) ?? httpError(500)));
-        else reject(Object.assign(new Error(data.error), { name: data.name }));
+        else reject(Object.assign(new Error(data.error), { name: data.name, status: data.status }));
       };
       w.onerror = (e) => {
         e.preventDefault();
-        reject(userError("This browser couldn't start the download. Reload the page and try again."));
+        reject(userError(t("This browser couldn't start the download. Reload the page and try again.")));
       };
       w.postMessage({ id, key: keys.payload, ctSize: info.ctSize, plainSize: manifest.size, file: name });
     });
@@ -600,12 +725,6 @@ function makeProgress(onProgress, plainSize) {
   };
 }
 
-function rangeMatches(res, r, ctSize) {
-  if (res.status !== 206) return false;
-  const cr = res.headers?.get?.('Content-Range');
-  return cr === `bytes ${r.byteStart}-${r.byteEnd}/${ctSize}`;
-}
-
 async function fetchRanges(id, ranges, ctSize, signal) {
   const localCtrl = new AbortController();
   const onAbort = () => localCtrl.abort(signal.reason);
@@ -613,61 +732,22 @@ async function fetchRanges(id, ranges, ctSize, signal) {
   else signal?.addEventListener('abort', onAbort, { once: true });
   const cleanup = () => signal?.removeEventListener('abort', onAbort);
 
-  const settled = await Promise.allSettled(
-    ranges.map((r) =>
-      fetch(`/api/v3/files/${id}/payload`, {
-        cache: 'no-store',
-        headers: { Range: `bytes=${r.byteStart}-${r.byteEnd}` },
-        signal: localCtrl.signal,
-      }),
-    ),
-  );
-  const responses = [];
-  for (const s of settled) {
-    if (s.status === 'fulfilled') responses.push(s.value);
-  }
-  if (responses.length !== ranges.length) {
+  let responses;
+  try {
+    responses = await Promise.all(ranges.map((range) => fetchPayload(id, ctSize, { range, signal: localCtrl.signal })));
+  } catch (e) {
     localCtrl.abort();
     cleanup();
-    await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
-    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
-    throw userError('The connection dropped. Keep this page open and tap Download to try again.');
+    throw e;
   }
-  const failed = responses.find((res) => httpError(res.status) || !res.body);
-  if (failed) {
-    localCtrl.abort();
-    cleanup();
-    await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
-    throw userError(httpError(failed.status) ?? httpError(500));
-  }
-  if (!responses.every((res, idx) => rangeMatches(res, ranges[idx], ctSize))) {
-    if (responses[0].status === 200 && responses[0].body) {
-      await Promise.all(responses.slice(1).map((res) => res.body?.cancel().catch(() => {})));
-      return { fallback: responses[0], cleanup };
-    }
-    localCtrl.abort();
-    cleanup();
-    await Promise.all(responses.map((res) => res.body?.cancel().catch(() => {})));
-    return { fallback: null, cleanup };
-  }
-  return { responses, localCtrl, cleanup };
+  if (responses.every((res, idx) => rangeMatches(res, ranges[idx], ctSize))) return { responses, localCtrl, cleanup };
+  const whole = responses[0].status === 200;
+  await Promise.all(responses.slice(whole ? 1 : 0).map((res) => res.body.cancel().catch(() => {})));
+  return { fallback: whole ? responses[0] : null, cleanup };
 }
 
 async function pipeSingleDecrypted({ id, info, keys, manifest }, onProgress, signal, sink, initialRes = null) {
-  let res = initialRes;
-  if (!res) {
-    try {
-      res = await fetch(`/api/v3/files/${id}/payload`, { cache: 'no-store', signal });
-    } catch (e) {
-      if (e.name === 'AbortError') throw e;
-      throw userError('The connection dropped. Keep this page open and tap Download to try again.');
-    }
-  }
-  const err = httpError(res.status);
-  if (err || !res.body) {
-    await res.body?.cancel().catch(() => {});
-    throw userError(err ?? httpError(500));
-  }
+  const res = initialRes ?? (await fetchPayload(id, info.ctSize, { signal }));
   const progress = makeProgress(onProgress, manifest.size);
   try {
     await res.body
@@ -700,7 +780,7 @@ export async function saveToBlob(s, onProgress, signal) {
       } finally {
         fetched.cleanup();
       }
-      if (typeof document !== 'undefined') setStatus('Preparing your file…');
+      if (typeof document !== 'undefined') setStatus(t('Preparing your file…'));
       return new Blob(parts, { type: 'application/octet-stream' });
     }
     const { responses, localCtrl, cleanup } = fetched;
@@ -732,7 +812,7 @@ export async function saveToBlob(s, onProgress, signal) {
         }),
       );
       progress.flush();
-      if (typeof document !== 'undefined') setStatus('Preparing your file…');
+      if (typeof document !== 'undefined') setStatus(t('Preparing your file…'));
       return new Blob(parts, { type: 'application/octet-stream' });
     } catch (e) {
       localCtrl.abort();
@@ -744,7 +824,7 @@ export async function saveToBlob(s, onProgress, signal) {
   }
   const parts = [];
   await pipeSingleDecrypted(s, onProgress, signal, new WritableStream({ write: (c) => void parts.push(c) }));
-  if (typeof document !== 'undefined') setStatus('Preparing your file…');
+  if (typeof document !== 'undefined') setStatus(t('Preparing your file…'));
   return new Blob(parts, { type: 'application/octet-stream' });
 }
 
@@ -898,18 +978,89 @@ export async function pipeDecrypted(s, onProgress, signal, sink) {
   }
 }
 
-/** Hands a finished file to the browser's download, and keeps a "Save again" link in case nothing happened. */
-function offerFile(file, name) {
-  activeUrl = URL.createObjectURL(file);
+/** Must run inside a tap, or soon after one. */
+function clickDownload(href, name) {
   const a = document.createElement('a');
-  a.href = activeUrl;
+  a.href = href;
   a.download = name;
   document.body.append(a);
   a.click();
   a.remove();
-  setStatus(`Your browser should ask to save ${name}. Nothing happened?`, {
-    link: { href: activeUrl, download: name, text: 'Save again' },
+}
+
+/** Hands a finished file to the browser's download, and keeps a "Save again" link in case nothing happened. */
+function offerFile(file, name) {
+  activeUrl = URL.createObjectURL(file);
+  clickDownload(activeUrl, name);
+  setStatus(t('Your browser should ask to save {name}. Nothing happened?', { name }), {
+    link: { href: activeUrl, download: name, text: t('Save again') },
   });
+}
+
+/** The iPhone share sheet is the only way from a web page into Photos. A download there lands in Files. */
+const sharesTo = (files) => PLATFORM === 'ios' && navigator.canShare?.({ files }) === true;
+
+async function savePhotos(files) {
+  if (sharesTo(files)) {
+    try {
+      await navigator.share({ files });
+    } catch (e) {
+      if (e?.name !== 'AbortError') setStatus(t("Couldn't save. Try again."), { error: true });
+    }
+    return;
+  }
+  for (const file of files) {
+    const url = URL.createObjectURL(file);
+    clickDownload(url, file.name);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 400)); // Browsers drop downloads that start together.
+  }
+}
+
+/** Draws the middle square of a photo. Throws for videos and for types this browser can't read. */
+async function drawThumb(canvas, file) {
+  const image = await createImageBitmap(file);
+  const side = Math.min(image.width, image.height);
+  canvas.width = canvas.height = THUMB_PX;
+  canvas
+    .getContext('2d')
+    .drawImage(image, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, THUMB_PX, THUMB_PX);
+  image.close();
+}
+
+async function showPhotos(files) {
+  photos = files;
+  $('photos').hidden = files.length === 0;
+  $('photos-save').hidden = files.length < 2 || PLATFORM === 'desktop' || (PLATFORM === 'ios' && !sharesTo(files));
+  const tiles = files.slice(0, SHOWN_PHOTOS).map((file) => {
+    const li = document.createElement('li');
+    const canvas = document.createElement('canvas');
+    const name = document.createElement('span');
+    const save = document.createElement('button');
+    canvas.hidden = true;
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', file.name);
+    name.textContent = file.name;
+    save.type = 'button';
+    save.className = 'button';
+    save.textContent = t('Save');
+    save.setAttribute('aria-label', `${t('Save')} ${file.name}`);
+    save.addEventListener('click', () => savePhotos([file]));
+    li.append(canvas, name, save);
+    return { li, canvas, name, file };
+  });
+  $('photo-list').replaceChildren(...tiles.map(({ li }) => li));
+  $('photos-more').hidden = files.length <= SHOWN_PHOTOS;
+  $('photos-more').textContent = t('and {n} more', { n: files.length - SHOWN_PHOTOS });
+  // One at a time: a full-size photo takes about 50 MB while it is being drawn.
+  for (const { canvas, name, file } of tiles) {
+    if (photos !== files) return;
+    try {
+      await drawThumb(canvas, file);
+      canvas.hidden = false;
+      name.hidden = true;
+    } catch {}
+  }
 }
 
 async function download() {
@@ -919,19 +1070,19 @@ async function download() {
   if (path === 'too-big' || path === 'no-space') return;
   $('download').disabled = true;
   $('card').setAttribute('aria-busy', 'true');
-  const name = safeName(manifest.name, manifest.zipped);
+  const name = saveName(manifest);
 
   let writable = null;
+  let handle = null;
   try {
     if (path === 'picker') {
-      let handle = null;
       try {
         // Called before any other await so it still counts as the click's user gesture.
         handle = await window.showSaveFilePicker({ suggestedName: name });
       } catch (e) {
         if (e?.name === 'AbortError') return;
         if (e?.name !== 'SecurityError' || manifest.size > BLOB_MAX || info.ctSize > ctLen(BLOB_MAX)) {
-          setStatus("Couldn't save the file there. Try another folder.", { error: true });
+          setStatus(t("Couldn't save the file there. Try another folder."), { error: true });
           return;
         }
         path = 'blob';
@@ -940,7 +1091,7 @@ async function download() {
         try {
           writable = await handle.createWritable();
         } catch {
-          setStatus("Couldn't save the file there. Try another folder.", { error: true });
+          setStatus(t("Couldn't save the file there. Try another folder."), { error: true });
           return;
         }
       }
@@ -955,30 +1106,46 @@ async function download() {
       done = n;
       rate.add(n);
       $('progress').value = manifest.size ? n / manifest.size : 1;
-      $('progress-text').textContent = progressText(n, manifest.size, rate);
+      $('progress-text').textContent = translateProgress(progressText(n, manifest.size, rate));
     };
     // Refresh between chunks too, so a stall turns into "Waiting for the network…".
-    const tick = setInterval(() => ($('progress-text').textContent = progressText(done, manifest.size, rate)), 1000);
+    const tick = setInterval(() => ($('progress-text').textContent = translateProgress(progressText(done, manifest.size, rate))), 1000);
     $('progress-row').hidden = false;
     onProgress(0);
-    setStatus('Downloading and decrypting…');
+    setStatus(t('Downloading and decrypting…'));
     keepAwake(true);
     addEventListener('beforeunload', warnOnLeave);
     try {
+      let file;
       if (writable) {
         await pipeDecrypted(share, onProgress, signal, writable);
-        setStatus(`Saved ${name}.`);
+        setStatus(t('Saved {name}.', { name }));
+        file = await handle.getFile().catch(() => null);
       } else {
-        const file = path === 'opfs' ? await saveToOpfs(share, onProgress, signal) : await saveToBlob(share, onProgress, signal);
+        file = path === 'opfs' ? await saveToOpfs(share, onProgress, signal) : await saveToBlob(share, onProgress, signal);
+      }
+      const type = manifest.zipped ? null : mediaType(name);
+      const media = !file ? [] : manifest.zipped ? await zipMedia(file).catch(() => []) : type ? [new File([file], name, { type })] : [];
+      const apart = !writable && savesPhotos(manifest) && media.length === fileCount(manifest);
+      if (apart) {
+        activeUrl = URL.createObjectURL(file);
+        setStatus(
+          t('Ready. Save them from the previews above.'),
+          manifest.zipped ? { link: { href: activeUrl, download: name, text: t('Save as one .zip') } } : {},
+        );
+      } else if (!writable) {
         offerFile(file, name);
       }
-      $('download').textContent = 'Download again';
+      showPhotos(media);
+      $('files').hidden = apart; // The previews show the same files.
+      $('download').hidden = apart;
+      $('download').textContent = t('Download again');
       $('invite').hidden = false;
       $('get-app').hidden = true; // The invite has the same link.
     } catch (e) {
       if (writable) await writable.abort().catch(() => {});
-      if (signal.aborted) setStatus('Download cancelled.');
-      else setStatus(`Download failed. ${downloadError(e)}`, { error: true });
+      if (signal.aborted) setStatus(t('Download cancelled.'));
+      else setStatus(`${t('Download failed.')} ${downloadError(e)}`, { error: true });
     } finally {
       clearInterval(tick);
       removeEventListener('beforeunload', warnOnLeave);
@@ -1009,7 +1176,7 @@ async function sendReport(ev) {
   const status = $('report-status');
   send.disabled = true;
   status.className = '';
-  status.textContent = 'Sending…';
+  status.textContent = t('Sending…');
   try {
     const res = await fetch('/api/v3/reports', {
       method: 'POST',
@@ -1027,19 +1194,19 @@ async function sendReport(ev) {
     });
     if (res.status === 202) {
       $('report-form').reset();
-      status.textContent = 'Thanks. Your report was sent.';
+      status.textContent = t('Thanks. Your report was sent.');
       send.hidden = true;
-      $('report-cancel').textContent = 'Close';
+      $('report-cancel').textContent = t('Close');
     } else if (res.status === 429) {
-      throw new Error('Too many requests. Try again in a minute.');
+      throw new Error(t('Too many requests. Try again in a minute.'));
     } else if (res.status === 404) {
-      throw new Error('This file is no longer available.');
+      throw new Error(t('This file is no longer available.'));
     } else {
-      throw new Error("Couldn't send the report. Try again.");
+      throw new Error(t("Couldn't send the report. Try again."));
     }
   } catch (e) {
     status.className = 'error';
-    status.textContent = e instanceof TypeError ? "Couldn't reach Odin. Check your connection and try again." : e.message;
+    status.textContent = e instanceof TypeError ? t("Couldn't reach Odin. Check your connection and try again.") : e.message;
   } finally {
     send.disabled = false;
   }
@@ -1057,13 +1224,31 @@ function prewarmWords(value) {
   }, 150);
 }
 
-function main() {
+/** Loads the browser's language and puts it in place of the English text in receive.html. */
+async function translatePage() {
+  const code = pickLanguage(navigator.languages);
+  if (code === 'en') return;
+  try {
+    setLanguage(code, (await import('./receive-text.js')).TEXT[code]);
+  } catch {
+    return; // English is better than nothing.
+  }
+  document.documentElement.lang = code;
+  const nodes = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT);
+  while (nodes.nextNode()) {
+    const english = nodes.currentNode.data.trim();
+    if (english) nodes.currentNode.data = nodes.currentNode.data.replace(english, () => t(english));
+  }
+  for (const el of document.querySelectorAll('[aria-label]')) el.setAttribute('aria-label', t(el.getAttribute('aria-label')));
+}
+
+async function main() {
   cleanupOpfs();
-  if (typeof window !== 'undefined' && typeof window.showSaveFilePicker !== 'function') probeOpfs();
+  probeOpfs();
+  await translatePage();
   // A link whose # became %23 (some apps encode it) still carries the secret, in the path.
   const linked = location.hash.length > 1 || /%23/i.test(location.pathname);
-  const restored = linked ? null : restore();
-  const raw = linked ? extractShareInput(location.href) : restored;
+  const raw = linked ? extractShareInput(location.href) : null;
   let code = null;
   let problem = null;
   let notice = null;
@@ -1071,13 +1256,12 @@ function main() {
     try {
       code = parseShareCode(raw);
     } catch (e) {
-      problem = e.message;
-      if (restored) store(null);
+      problem = explain(e);
     }
   } else if (/^\/d\/([0-9A-Za-z]{8})?$/i.test(location.pathname)) {
-    problem = MISSING_SECRET;
+    problem = t(MISSING_SECRET);
   } else if (!/^\/(d\/?)?$/i.test(location.pathname)) {
-    notice = "We couldn't find that page. If someone sent you files, paste the link below.";
+    notice = t("We couldn't find that page. If someone sent you files, paste the link in the box above.");
   }
 
   $('code').addEventListener('input', () => {
@@ -1091,7 +1275,7 @@ function main() {
       typed = parseShareCode(extractShareInput($('code').value));
     } catch (e) {
       $('code').setAttribute('aria-invalid', 'true');
-      setStatus(e.message, { error: true });
+      setStatus(explain(e), { error: true });
       return;
     }
     $('code').removeAttribute('aria-invalid');
@@ -1099,7 +1283,8 @@ function main() {
   });
   // A new link in the same tab only changes the hash, so start over from it.
   addEventListener('hashchange', () => location.reload());
-  addEventListener('pagehide', releaseSaved);
+  // A persisted page can come back with the back button, and its previews with it.
+  addEventListener('pagehide', (ev) => ev.persisted || releaseSaved());
   document.addEventListener('visibilitychange', () => {
     // The browser drops the wake lock when the tab is hidden; take it again on return.
     if (ctrl && document.visibilityState === 'visible') {
@@ -1113,10 +1298,11 @@ function main() {
   // Copy first, so the app can offer "Open the link you copied?" once it is installed.
   $('get-app').addEventListener('click', () => copyLink(false));
   $('open-app').addEventListener('click', () => copyLink(false));
+  $('photos-save').addEventListener('click', () => savePhotos(photos));
   $('report-open').addEventListener('click', () => {
     $('report-status').textContent = '';
     $('report-send').hidden = false;
-    $('report-cancel').textContent = 'Cancel';
+    $('report-cancel').textContent = t('Cancel');
     setReportOpen(true);
   });
   $('report-cancel').addEventListener('click', () => setReportOpen(false));
