@@ -225,19 +225,58 @@ class DownloadPage extends StatefulWidget {
 }
 
 class _DownloadPageState extends State<DownloadPage> {
+  static final _lastCounted = Expando<core.DownloadResult>();
+  OdinNotifier? _notifier;
+  core.DownloadResult? _finishedDownload;
+  bool _ready = false;
+
+  void _countFinishedDownload() {
+    final notifier = _notifier;
+    final result = _finishedDownload;
+    _finishedDownload = null;
+    if (notifier == null ||
+        result == null ||
+        identical(_lastCounted[notifier], result)) {
+      return;
+    }
+    _lastCounted[notifier] = result;
+    unawaited(RatingPrompt.receiveFinished());
+  }
+
+  @override
+  void didUpdateWidget(DownloadPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialCode != oldWidget.initialCode) {
+      _countFinishedDownload();
+      _ready = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _countFinishedDownload();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     oApp.currentContext = context;
     final OColor color = OColor.withContext(context);
+    final notifier = context.read<OdinNotifier>();
+    _notifier = notifier;
+    final result = context.select<OdinNotifier, core.DownloadResult?>(
+      (n) => n.downloadResult,
+    );
+    if (_ready && result != null) {
+      _finishedDownload = result;
+    }
+    _ready = true;
 
     return KeepTransferOnBack(
       child: PopScope(
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) return;
-          final notifier = locator<OdinNotifier>();
-          if (notifier.downloadResult != null) {
-            unawaited(RatingPrompt.receiveFinished());
-          }
+          _countFinishedDownload();
           if (notifier.apiStatus == ApiStatus.loading) {
             notifier.cancelCurrentRequest();
           }

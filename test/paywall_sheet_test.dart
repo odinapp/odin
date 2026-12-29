@@ -40,6 +40,7 @@ class _Billing extends BillingService {
 
   bool offeringsFail = false;
   bool trial = true;
+  bool includeMonthly = true;
   String? active;
 
   @override
@@ -63,7 +64,7 @@ class _Billing extends BillingService {
   @override
   Future<List<ProPlan>> offerings() async {
     if (offeringsFail) throw StateError('offline');
-    return [trial ? _yearly : _yearlyNoTrial, _monthly];
+    return [trial ? _yearly : _yearlyNoTrial, if (includeMonthly) _monthly];
   }
 
   @override
@@ -160,6 +161,40 @@ void main() {
     );
   });
 
+  testWidgets('without a monthly plan, yearly does not say to pick monthly', (
+    tester,
+  ) async {
+    await _open(
+      tester,
+      _Billing()
+        ..trial = false
+        ..includeMonthly = false,
+      neededBytes: 2000 * _mib,
+    );
+    expect(find.textContaining('Pick monthly'), findsNothing);
+    expect(
+      find.textContaining('Only need this once? Cancel after sending.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'a weekly subscriber or a file over 5 GB does not see one-file advice',
+    (tester) async {
+      await _open(
+        tester,
+        _Billing(initial: SharingPolicy.week),
+        neededBytes: 2000 * _mib,
+      );
+      expect(find.textContaining('Only need this once?'), findsNothing);
+
+      await tester.tap(find.byTooltip('Close'));
+      await tester.pumpAndSettle();
+      await _open(tester, _Billing(), neededBytes: 6 * 1024 * _mib);
+      expect(find.textContaining('Only need this once?'), findsNothing);
+    },
+  );
+
   testWidgets('opened from the Pro page, it says nothing about one file', (
     tester,
   ) async {
@@ -218,6 +253,7 @@ void main() {
     expect(find.text('Try again'), findsOneWidget);
     expect(find.text('Restore purchases'), findsOneWidget);
     expect(find.text('Privacy'), findsOneWidget);
+    expect(find.textContaining('the website or a computer'), findsOneWidget);
 
     await tester.tap(find.text('Send anyway'));
     await tester.pumpAndSettle();

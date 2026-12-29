@@ -387,6 +387,119 @@ void main() {
     expect(prefs.getInt(RatingPrompt.sendsKey), 1);
   });
 
+  testWidgets(
+    'replacing a finished download page counts it once, and popping two pages '
+    'does not double count',
+    (tester) async {
+      tester.view.physicalSize = const Size(1170, 2400);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final notifier = await _setup(_Repo());
+      addTearDown(notifier.dispose);
+      final prefs = await SharedPreferences.getInstance();
+
+      core.DownloadResult makeResult(String name) => core.DownloadResult(
+        path: '/tmp/$name',
+        extracted: false,
+        info: core.FileInfo(
+          name: name,
+          size: 2048,
+          zipped: false,
+          fileCount: 1,
+          files: [core.FileEntry(path: name, size: 2048)],
+          ctSize: 2080,
+          expiresAt: DateTime.now().add(const Duration(hours: 5)),
+        ),
+      );
+
+      // Replacing the route (as a deep link does) resets downloadResult on the
+      // new page before the old page disposes, yet still counts the download.
+      await tester.pumpWidget(_app(notifier, const SizedBox()));
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const DownloadPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      notifier.downloadResult = makeResult('one.jpg');
+      notifier.notifyListeners();
+      await tester.pumpAndSettle();
+
+      unawaited(
+        navigator.pushReplacement(
+          MaterialPageRoute<void>(builder: (_) => const DownloadPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(prefs.getInt(RatingPrompt.sendsKey), 1);
+
+      // A second DownloadPage pushed on top and popped together with the first
+      // via popUntil counts a finished download only once.
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const DownloadPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      notifier.downloadResult = makeResult('two.jpg');
+      notifier.notifyListeners();
+      await tester.pumpAndSettle();
+
+      navigator.popUntil((route) => route.isFirst);
+      await tester.pumpAndSettle();
+      expect(prefs.getInt(RatingPrompt.sendsKey), 2);
+    },
+  );
+
+  testWidgets('a deep link updating DownloadPage in place counts the finished '
+      'download once', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final notifier = await _setup(_Repo());
+    addTearDown(notifier.dispose);
+    final prefs = await SharedPreferences.getInstance();
+    final code = ValueNotifier<String>(_link);
+    addTearDown(code.dispose);
+
+    await tester.pumpWidget(
+      _app(
+        notifier,
+        ValueListenableBuilder<String>(
+          valueListenable: code,
+          builder: (_, value, _) => DownloadPage(initialCode: value),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    notifier.downloadResult = core.DownloadResult(
+      path: '/tmp/photo.jpg',
+      extracted: false,
+      info: core.FileInfo(
+        name: 'photo.jpg',
+        size: 2048,
+        zipped: false,
+        fileCount: 1,
+        files: [core.FileEntry(path: 'photo.jpg', size: 2048)],
+        ctSize: 2080,
+        expiresAt: DateTime.now().add(const Duration(hours: 5)),
+      ),
+    );
+    notifier.notifyListeners();
+    await tester.pumpAndSettle();
+
+    // Reusing the same DownloadPage state with a new initialCode (deep link).
+    code.value = 'https://odin.prismwalls.com/d/NEW';
+    await tester.pumpAndSettle();
+    expect(prefs.getInt(RatingPrompt.sendsKey), 1);
+
+    // Leaving without completing the second download does not recount.
+    await tester.pumpWidget(_app(notifier, const SizedBox()));
+    await tester.pumpAndSettle();
+    expect(prefs.getInt(RatingPrompt.sendsKey), 1);
+  });
+
   testWidgets('a failed report keeps the sheet open with the error', (
     tester,
   ) async {

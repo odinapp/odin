@@ -20,21 +20,24 @@ Uri supportUri(String? appUserId) => Uri(
 );
 
 /// Opens a mail to support, or shows the address when no mail app can.
-Future<void> openSupport(BuildContext context) async {
-  final messenger = ScaffoldMessenger.of(context);
+Future<void> openSupport(
+  BuildContext context, {
+  Future<bool> Function(Uri)? launch,
+}) async {
+  final messenger = ScaffoldMessenger.maybeOf(context);
   final appUserId = locator.isRegistered<BillingService>()
       ? locator<BillingService>().appUserId
       : null;
+  final uri = supportUri(appUserId);
   try {
-    if (await launchUrl(
-      supportUri(appUserId),
-      mode: LaunchMode.externalApplication,
-    )) {
-      return;
-    }
-  } on Exception {
+    final opened = launch != null
+        ? await launch(uri)
+        : await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (opened) return;
+  } on Object {
     // No mail app: show the address below.
   }
+  if (messenger == null || !context.mounted || !messenger.mounted) return;
   messenger
     ..hideCurrentSnackBar()
     ..showSnackBar(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -54,4 +56,84 @@ void main() {
     await tester.tap(find.text('Copy'));
     expect(copied, supportEmail);
   });
+
+  testWidgets(
+    'openSupport catches non-Exception errors and skips an unmounted page',
+    (tester) async {
+      late BuildContext pageContext;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                pageContext = context;
+                return const SizedBox();
+              },
+            ),
+          ),
+        ),
+      );
+
+      // A successful launch shows no fallback.
+      await openSupport(pageContext, launch: (_) async => true);
+      await tester.pumpAndSettle();
+      expect(find.text('Write to $supportEmail'), findsNothing);
+
+      // An Error (not Exception) falls back to showing the address.
+      await openSupport(
+        pageContext,
+        launch: (_) async => throw UnsupportedError('no mail'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Write to $supportEmail'), findsOneWidget);
+
+      // Clear the previous snackbar, then unmount the page while launch waits.
+      ScaffoldMessenger.of(pageContext).clearSnackBars();
+      await tester.pumpAndSettle();
+      final gate = Completer<bool>();
+      final pending = openSupport(pageContext, launch: (_) => gate.future);
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: SizedBox())),
+      );
+      gate.complete(false);
+      await pending;
+      await tester.pumpAndSettle();
+      expect(find.text('Write to $supportEmail'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'openSupport shows the address on a pushed page with its own Scaffold',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => Scaffold(
+                      body: Builder(
+                        builder: (inner) => TextButton(
+                          onPressed: () =>
+                              openSupport(inner, launch: (_) async => false),
+                          child: const Text('Help'),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Help'));
+      await tester.pumpAndSettle();
+      expect(find.text('Write to $supportEmail'), findsOneWidget);
+    },
+  );
 }

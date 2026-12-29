@@ -67,6 +67,25 @@ void main() {
       clipboard(hasLink: false);
       expect(await clipboardMayHoldLink(), isTrue);
     });
+
+    test('a missing channel or platform error returns false quietly', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      messenger.setMockMethodCallHandler(native, null);
+      expect(await clipboardMayHoldLink(), isFalse);
+
+      messenger.setMockMethodCallHandler(
+        native,
+        (_) async => throw PlatformException(code: 'boom'),
+      );
+      expect(await clipboardMayHoldLink(), isFalse);
+
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (_) async => throw PlatformException(code: 'boom'),
+      );
+      expect(await clipboardMayHoldLink(), isFalse);
+    });
   });
 
   group('ClipboardPickup', () {
@@ -130,6 +149,25 @@ void main() {
     test('marks done, but does not ask, when the clipboard is empty', () async {
       await make(hasText: false).run();
       expect(log, ['done', 'mayHoldLink']);
+    });
+
+    test('does not throw or ask when checking the clipboard fails', () async {
+      final pickup = ClipboardPickup(
+        isFirstRun: () async => true,
+        markDone: () async => log.add('done'),
+        canPrompt: () => true,
+        hosts: _hosts,
+        mayHoldLink: () async => throw StateError('no channel'),
+        readText: () async => throw StateError('must not read'),
+        ask: () async {
+          log.add('ask');
+          return true;
+        },
+        open: opened.add,
+      );
+      await pickup.run();
+      expect(log, ['done']);
+      expect(opened, isEmpty);
     });
 
     test('does not ask when the app opened on a deep link', () async {

@@ -252,6 +252,8 @@ class _PaywallSheetState extends State<PaywallSheet> {
           Body(_reason, color: Colors.white),
           const SizedBox(height: 20),
           const _FreeAndPro(),
+          const SizedBox(height: 10),
+          const ProReach(),
           const SizedBox(height: 20),
           const Spacer(),
           BigButton('Try again', onPressed: _busy ? null : _load),
@@ -330,7 +332,11 @@ class _PaywallSheetState extends State<PaywallSheet> {
           _Terms(
             plan: selected,
             trialDays: selected == null ? null : _trialDays(selected),
-            once: needed != null,
+            once:
+                needed != null &&
+                needed <= SharingPolicy.month.maxBytes &&
+                !widget.billing.tier.isPaid,
+            hasMonthly: plans.any((p) => p.isMonthly),
           ),
           const SizedBox(height: 14),
           const Spacer(),
@@ -423,6 +429,7 @@ class _Terms extends StatelessWidget {
     required this.plan,
     required this.trialDays,
     required this.once,
+    required this.hasMonthly,
   });
 
   final ProPlan? plan;
@@ -430,6 +437,7 @@ class _Terms extends StatelessWidget {
 
   /// Files over the free limit brought the user here, maybe only this time.
   final bool once;
+  final bool hasMonthly;
 
   static const _once = 'Only need this once?';
 
@@ -451,7 +459,7 @@ class _Terms extends StatelessWidget {
         );
       }
       return _onceBody(
-        plan.isYearly
+        plan.isYearly && hasMonthly
             ? 'Pick monthly, and cancel after sending.'
             : 'Cancel after sending.',
       );

@@ -7,19 +7,37 @@ import 'package:shared_preferences/shared_preferences.dart';
 abstract final class RatingPrompt {
   static const sendsKey = 'finished_sends';
   static const _askAfter = 2;
+  static Future<bool>? _counting;
 
   /// Call when the user leaves a finished share, never while they still need
   /// the link. [ask] is for tests.
   static Future<void> sendFinished({Future<void> Function()? ask}) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final sends = (prefs.getInt(sendsKey) ?? 0) + 1;
-      if (sends > _askAfter) return;
-      await prefs.setInt(sendsKey, sends);
-      if (sends == _askAfter) await (ask ?? _ask)();
+      final prev = _counting;
+      late final Future<bool> count;
+      count =
+          (prev == null
+                  ? _increment()
+                  : prev.then(
+                      (_) => _increment(),
+                      onError: (_) => _increment(),
+                    ))
+              .whenComplete(() {
+                if (identical(_counting, count)) _counting = null;
+              });
+      _counting = count;
+      if (await count) await (ask ?? _ask)();
     } on Object catch (e) {
       logger.d('[rating] skipped: $e');
     }
+  }
+
+  static Future<bool> _increment() async {
+    final prefs = await SharedPreferences.getInstance();
+    final sends = (prefs.getInt(sendsKey) ?? 0) + 1;
+    if (sends > _askAfter) return false;
+    await prefs.setInt(sendsKey, sends);
+    return sends == _askAfter;
   }
 
   /// The same for a finished download: it counts like a send.
