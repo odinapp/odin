@@ -140,6 +140,14 @@ input:focus-visible { outline-offset: 0; }
 #files li span:first-child { overflow-wrap: anywhere; }
 #files li span:last-child { color: var(--muted); white-space: nowrap; }
 
+.photos { margin-top: 20px; }
+.photos h3 { margin: 0; font-size: 1.05rem; }
+.card .photos .wide { margin-top: 12px; }
+#photo-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 12px; margin: 12px 0; padding: 0; list-style: none; }
+#photo-list li { display: flex; flex-direction: column; justify-content: flex-end; gap: 8px; min-width: 0; }
+#photo-list canvas { width: 100%; aspect-ratio: 1; border-radius: 18px; background: #0b090f; }
+#photo-list span { display: grid; place-items: center; aspect-ratio: 1; padding: 10px; overflow: hidden; border-radius: 18px; background: #0b090f; color: var(--muted); font-size: 0.85rem; text-align: center; overflow-wrap: break-word; overflow-wrap: anywhere; }
+
 #progress-row { margin-top: 20px; }
 progress {
   width: 100%;
