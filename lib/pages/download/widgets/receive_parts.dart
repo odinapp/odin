@@ -270,14 +270,7 @@ class _DownloadFailureNote extends StatelessWidget {
       child: Semantics(
         liveRegion: true,
         child: Text(
-          downloadFailureMessage(
-            failure,
-            neededBytes:
-                notifier.downloadSpaceNeeded ??
-                (notifier.fileInfo == null
-                    ? null
-                    : OdinNotifier.spaceNeeded(notifier.fileInfo!)),
-          ),
+          downloadFailureMessage(failure, neededBytes: notifier.roomNeeded),
           style: color.textStyle(
             color: color.error,
             fontSize: 14.toAutoScaledFont,

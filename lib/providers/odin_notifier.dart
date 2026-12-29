@@ -400,6 +400,9 @@ class OdinNotifier with ChangeNotifier {
   /// The share the running download is fetching.
   core.ShareCode? _downloadingCode;
 
+  /// Leads to the nearby phone the share comes from. Null: Odin's server.
+  Future<Uri> Function()? _nearby;
+
   /// The last download finished but could not be moved to the public
   /// Downloads folder (Android), so it is saved inside Odin only.
   bool publishFailed = false;
@@ -407,6 +410,13 @@ class OdinNotifier with ChangeNotifier {
   /// Bytes of free space the last download needed when it stopped because
   /// the disk is full (before it started, or part way). Null otherwise.
   int? downloadSpaceNeeded;
+
+  /// The room to ask for when a download did not fit.
+  int? get roomNeeded => switch ((downloadSpaceNeeded, fileInfo)) {
+    (final needed?, _) => needed,
+    (_, final info?) => _spaceNeeded(info),
+    _ => null,
+  };
 
   final _expiredController =
       StreamController<List<core.PendingUpload>>.broadcast();
@@ -1615,6 +1625,7 @@ class OdinNotifier with ChangeNotifier {
     fileInfoFailure = null;
     downloadFailure = null;
     _code = null;
+    _nearby = null;
 
     try {
       core.ShareCode.check(input);
@@ -1703,7 +1714,7 @@ class OdinNotifier with ChangeNotifier {
 
   /// Room a download of [info] needs: twice its size on Android (it is copied
   /// to Downloads) and for a zip (it is unpacked next to itself).
-  static int spaceNeeded(core.FileInfo info) =>
+  static int _spaceNeeded(core.FileInfo info) =>
       info.size * (info.zipped || (!kIsWeb && Platform.isAndroid) ? 2 : 1);
 
   static bool _isPartSidecarFile(File f) {
@@ -1730,11 +1741,34 @@ class OdinNotifier with ChangeNotifier {
     }
   }
 
-  /// Downloads the share found by [lookUp].
+  /// Gets a share straight from a nearby phone. [connect] opens the way to it
+  /// and runs again for every retry with [download].
+  Future<void> downloadNearby(
+    core.ShareCode code,
+    Future<Uri> Function() connect,
+  ) {
+    resetDownload();
+    _code = code;
+    _nearby = connect;
+    return download();
+  }
+
+  /// The nearby screen closed, and the way to the phone with it: stops that
+  /// download and forgets the share, so no other screen shows or retries it.
+  void leaveNearby() {
+    if (_disposed || _nearby == null) return;
+    if (_activeOp == _ForegroundOp.download) cancelCurrentRequest();
+    resetDownload();
+    notifyListeners();
+  }
+
+  /// Downloads the share found by [lookUp] or given to [downloadNearby].
   Future<void> download() async {
     final code = _code;
     if (code == null) return;
-    final info = fileInfo;
+    final nearby = _nearby;
+    core.OdinRepository? nearbyRepo;
+    var info = fileInfo;
     if (_activeOp == _ForegroundOp.upload) {
       leaveUpload(); // e.g. a share link opened over the upload page.
     } else {
@@ -1772,15 +1806,35 @@ class OdinNotifier with ChangeNotifier {
       }
       if (cancel != _cancelToken || cancel.isCancelled) return;
 
-      final repo = await _getRepository();
+      final Uri? phone = await nearby?.call();
+      if (cancel != _cancelToken || cancel.isCancelled) return;
+      final core.OdinRepository repo;
+      core.OdinFailure? unreachable;
+      if (phone == null) {
+        repo = await _getRepository();
+      } else {
+        repo = nearbyRepo = _nearbyRepository(phone);
+        switch (await repo.fetchInfo(code, cancelToken: cancel)) {
+          case core.Success(:final value):
+            info = value;
+          case core.Failure(:final value):
+            unreachable = value;
+        }
+      }
       final saveDir = await getSaveDirectory();
       if (cancel != _cancelToken || cancel.isCancelled) return;
+      if (phone != null && info != null) {
+        fileInfo = info;
+        notifyListeners();
+      }
 
       // ponytail: counts the whole size even when a part file is resumed.
-      final needed = info == null ? null : spaceNeeded(info);
+      final needed = info == null ? null : _spaceNeeded(info);
       final free = needed == null ? null : await _freeSpace(saveDir);
       if (cancel != _cancelToken || cancel.isCancelled) return;
-      if (needed != null && free != null && free < needed) {
+      if (unreachable != null) {
+        result = core.Failure(unreachable);
+      } else if (needed != null && free != null && free < needed) {
         downloadSpaceNeeded = needed;
         result = core.Failure(
           core.OdinFailure(_diskFullReason, message: 'Not enough free space.'),
@@ -1808,6 +1862,9 @@ class OdinNotifier with ChangeNotifier {
         }
       }
       if (result case core.Success(:final value) when cancel == _cancelToken) {
+        if (phone != null) {
+          unawaited(core.NearbyPairing.finished(phone, code));
+        }
         result = core.Success(await _publish(value));
         saved = true;
       }
@@ -1818,6 +1875,7 @@ class OdinNotifier with ChangeNotifier {
         core.OdinFailure(core.OdinFailureReason.unknown, message: '$e'),
       );
     } finally {
+      nearbyRepo?.close();
       transfers.end(
         transfer,
         outcome: saved ? TransferOutcome.done : TransferOutcome.paused,
@@ -1842,6 +1900,19 @@ class OdinNotifier with ChangeNotifier {
     }
     // Download UI checks downloadResult/downloadFailure rather than apiStatus.
     apiStatus = ApiStatus.init;
+  }
+
+  core.OdinRepository _nearbyRepository(Uri phone) {
+    final config = core.OdinClientConfig(
+      environment: core.OdinEnvironment(
+        apiUrl: '$phone',
+        apiVersion: 'v3',
+        successfulStatusCode: 200,
+      ),
+      appVersion: _appVersion(),
+    );
+    return _repositoryFactory?.call(config) ??
+        core.OdinRepositoryImpl(config: config);
   }
 
   /// The share opened by [lookUp], kept through a finished download so the
@@ -1916,6 +1987,7 @@ class OdinNotifier with ChangeNotifier {
     _lookupToken = CancelToken();
     if (_activeOp == _ForegroundOp.download) return;
     _code = null;
+    _nearby = null;
     fileInfo = null;
     fileInfoFailure = null;
     downloadResult = null;
