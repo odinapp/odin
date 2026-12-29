@@ -5,6 +5,7 @@ import UIKit
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var picker: PickerHost?
   private var uploadActivity: UploadActivityHost?
+  private var nearby: NearbyHost?
 
   override func application(
     _ application: UIApplication,
@@ -18,6 +19,7 @@ import UIKit
     let messenger = engineBridge.applicationRegistrar.messenger()
     picker = PickerHost(messenger: messenger)
     uploadActivity = UploadActivityHost(messenger: messenger)
+    nearby = NearbyHost(messenger: messenger)
     FlutterMethodChannel(name: "com.odin.odin/app_icon", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleAppIcon)
   }

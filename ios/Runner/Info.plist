@@ -78,6 +78,12 @@
 	<string>Odin uses the microphone only for the sound of a video you record to send.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Odin doesn't use your location. The file picker it uses includes camera geotagging support, so iOS needs this note.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Odin looks for the other iPhone only while you send or receive files nearby.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_odin-share._tcp</string>
+	</array>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
