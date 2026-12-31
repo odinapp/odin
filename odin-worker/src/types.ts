@@ -1,4 +1,5 @@
 import type { FreeQuota } from './lib/quota';
+import type { ShareDO } from './lib/share_do';
 import type { ShareState } from './lib/share_state';
 import type { TierName } from './lib/tier';
 
@@ -13,7 +14,9 @@ export interface Env {
   ASSETS: Fetcher;
   /** Daily free allowance per network. Optional so a deploy without the binding keeps working (no allowance). */
   FREE_QUOTA?: DurableObjectNamespace<FreeQuota>;
-  /** Opened and downloaded per link, and one-download links. Optional: without it neither works. */
+  /** Unified strongly-consistent share state + metadata + R2 expiry alarm per share id. Replaces KV for new uploads. */
+  SHARE_DO?: DurableObjectNamespace<ShareDO>;
+  /** Legacy opened/downloaded + one-download state for pre-ShareDO KV records. Optional. */
   SHARE_STATE?: DurableObjectNamespace<ShareState>;
   /** Anonymous totals. Optional: without it nothing is counted. */
   METRICS?: AnalyticsEngineDataset;

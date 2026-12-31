@@ -64,6 +64,16 @@ class_name = "ShareState"
 tag = "v2"
 new_sqlite_classes = ["ShareState"]
 
+# Unified strongly-consistent share metadata, status, one-download claims, and alarm-driven R2 cleanup per id.
+# Replaces KV for new uploads; reads still fall back to KV_METADATA + SHARE_STATE for pre-migration records.
+[[durable_objects.bindings]]
+name = "SHARE_DO"
+class_name = "ShareDO"
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["ShareDO"]
+
 # Anonymous totals (uploads, downloads, refusals, errors); read them with tool/admin/stats.sh. Optional.
 [[analytics_engine_datasets]]
 binding = "METRICS"

@@ -8,6 +8,7 @@ import { count } from './lib/metrics';
 import { jsonError } from './lib/response';
 
 export { FreeQuota } from './lib/quota';
+export { ShareDO } from './lib/share_do';
 export { ShareState } from './lib/share_state';
 
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";

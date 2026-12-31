@@ -5,7 +5,8 @@ import { signUploadToken, verifyUploadToken } from '../lib/upload_token';
 import { fromB64url, b64url } from '../lib/code';
 import { clientKey } from '../lib/ratelimit';
 import { parseRange } from '../handlers/files';
-import { handleComplete, handleDelete, handlePart, handleSingleUpload } from '../handlers/uploads';
+import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUpload } from '../handlers/uploads';
+import { getShareRecord } from '../lib/share_store';
 import worker from '../index';
 import { TIERS } from '../lib/tier';
 import lifecycle from '../../r2-lifecycle.json';
@@ -120,7 +121,7 @@ describe('POST /api/v3/uploads', () => {
     expect(u.partCount).toBe(1);
     expect(u.partSize).toBe(PART_SIZE);
     expect(fromB64url(u.ownerSecret)).toHaveLength(32);
-    const rec = (await env.KV_METADATA.get<FileRecord>(u.id, 'json'))!;
+    const rec = (await getShareRecord(env, u.id))!.record;
     expect(rec.status).toBe('uploading');
     expect(rec.r2Key).toMatch(new RegExp(`^d1/${u.id}/[0-9a-f]{16}$`));
     expect(JSON.stringify(rec)).not.toContain(u.ownerSecret);
@@ -132,7 +133,7 @@ describe('POST /api/v3/uploads', () => {
     expect(res.status).toBe(200);
     const u: InitRes = await res.json();
     expect(u.id).toBe(id);
-    expect((await env.KV_METADATA.get<FileRecord>(id, 'json'))!.status).toBe('uploading');
+    expect((await getShareRecord(env, id))!.record.status).toBe('uploading');
     expect((await init({ ctSize: 100, id, salt: OTHER_SALT })).status).toBe(409);
     expect((await putPart(u, 1, bytes(100))).status).toBe(200);
     expect((await SELF.fetch(`${BASE}/api/v3/files/${id}`, { headers: { 'CF-Connecting-IP': freshIp() } })).status).toBe(404);
@@ -156,7 +157,7 @@ describe('POST /api/v3/uploads', () => {
     expect((await complete(u, [{ n: 1, etag }])).status).toBe(200);
     // A finished file is never replaced, even by the same salt and manifest.
     expect((await init({ ctSize: 100, id })).status).toBe(409);
-    expect((await env.KV_METADATA.get<FileRecord>(id, 'json'))!.status).toBe('complete');
+    expect((await getShareRecord(env, id))!.record.status).toBe('complete');
   });
 
   it('400 for a malformed client id', async () => {
@@ -257,7 +258,7 @@ describe('round trip', () => {
 
     const done = await complete(u, parts);
     expect(done.status).toBe(200);
-    const rec = (await env.KV_METADATA.get<FileRecord>(u.id, 'json'))!;
+    const rec = (await getShareRecord(env, u.id))!.record;
     expect(rec.status).toBe('complete');
     const expiresMs = Date.parse(rec.expiresAt!);
     expect(Math.abs(expiresMs - Date.now() - 86400_000)).toBeLessThan(10_000);
@@ -358,7 +359,7 @@ describe('round trip', () => {
     const res = await complete(u, parts);
     expect(res.status).toBe(422);
     expect(await env.R2_BUCKET.head(claims.r2Key)).toBeNull();
-    expect(await env.KV_METADATA.get(u.id)).toBeNull();
+    expect(await getShareRecord(env, u.id)).toBeNull();
   });
 });
 
@@ -514,7 +515,29 @@ describe('swarm hardening', () => {
   });
 
   it('a DELETE that lands during KV_METADATA.put rolls back the KV write and returns 404', async () => {
-    const { u, parts } = await uploadAll(bytes(500));
+    const legacyEnv = { ...env, SHARE_DO: undefined };
+    const initJson = JSON.stringify({ ctSize: 500, expiryDays: 1, salt: SALT, manifest: MANIFEST });
+    const u: InitRes = await (
+      await handleInit(
+        new Request(`${BASE}/api/v3/uploads`, {
+          method: 'POST',
+          headers: { 'Content-Length': String(initJson.length), 'CF-Connecting-IP': freshIp() },
+          body: initJson,
+        }),
+        legacyEnv,
+      )
+    ).json();
+    const pRes = await handlePart(
+      new Request(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': '500', 'CF-Connecting-IP': freshIp() },
+        body: bytes(500),
+      }),
+      legacyEnv,
+      u.id,
+      '1',
+    );
+    const parts = [(await pRes.json()) as { n: number; etag: string }];
     let putCalls = 0;
     const kv = {
       get: (key: string, type?: 'json') => env.KV_METADATA.get(key, type as 'json'),
@@ -525,7 +548,7 @@ describe('swarm hardening', () => {
             method: 'DELETE',
             headers: { Authorization: `Bearer ${u.ownerSecret}`, 'CF-Connecting-IP': freshIp() },
           }),
-          env,
+          legacyEnv,
           u.id,
         );
         expect(d.status).toBe(204);
@@ -539,7 +562,7 @@ describe('swarm hardening', () => {
       headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
       body: json,
     });
-    const res = await handleComplete(req, { ...env, KV_METADATA: kv }, u.id);
+    const res = await handleComplete(req, { ...legacyEnv, KV_METADATA: kv }, u.id);
     expect(res.status).toBe(404);
     expect(putCalls).toBe(1);
     expect(await env.KV_METADATA.get(u.id)).toBeNull();
@@ -547,7 +570,29 @@ describe('swarm hardening', () => {
   });
 
   it('a DELETE during KV_METADATA.put still returns 404 if the rollback KV delete throws', async () => {
-    const { u, parts } = await uploadAll(bytes(500));
+    const legacyEnv = { ...env, SHARE_DO: undefined };
+    const initJson = JSON.stringify({ ctSize: 500, expiryDays: 1, salt: SALT, manifest: MANIFEST });
+    const u: InitRes = await (
+      await handleInit(
+        new Request(`${BASE}/api/v3/uploads`, {
+          method: 'POST',
+          headers: { 'Content-Length': String(initJson.length), 'CF-Connecting-IP': freshIp() },
+          body: initJson,
+        }),
+        legacyEnv,
+      )
+    ).json();
+    const pRes = await handlePart(
+      new Request(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': '500', 'CF-Connecting-IP': freshIp() },
+        body: bytes(500),
+      }),
+      legacyEnv,
+      u.id,
+      '1',
+    );
+    const parts = [(await pRes.json()) as { n: number; etag: string }];
     const kv = {
       get: (key: string, type?: 'json') => env.KV_METADATA.get(key, type as 'json'),
       put: async (key: string, value: string, options?: KVNamespacePutOptions) => {
@@ -556,7 +601,7 @@ describe('swarm hardening', () => {
             method: 'DELETE',
             headers: { Authorization: `Bearer ${u.ownerSecret}`, 'CF-Connecting-IP': freshIp() },
           }),
-          env,
+          legacyEnv,
           u.id,
         );
         expect(d.status).toBe(204);
@@ -570,7 +615,7 @@ describe('swarm hardening', () => {
       headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(json.length) },
       body: json,
     });
-    const res = await handleComplete(req, { ...env, KV_METADATA: kv }, u.id);
+    const res = await handleComplete(req, { ...legacyEnv, KV_METADATA: kv }, u.id);
     expect(res.status).toBe(404);
     await env.KV_METADATA.delete(u.id);
   });
@@ -695,7 +740,18 @@ describe('swarm hardening', () => {
   });
 
   it('PUT part with mismatched uploadId in KV returns 404', async () => {
-    const u = await start(100);
+    const legacyEnv = { ...env, SHARE_DO: undefined };
+    const initJson = JSON.stringify({ ctSize: 100, expiryDays: 1, salt: SALT, manifest: MANIFEST });
+    const u: InitRes = await (
+      await handleInit(
+        new Request(`${BASE}/api/v3/uploads`, {
+          method: 'POST',
+          headers: { 'Content-Length': String(initJson.length), 'CF-Connecting-IP': freshIp() },
+          body: initJson,
+        }),
+        legacyEnv,
+      )
+    ).json();
     const rec = (await env.KV_METADATA.get<FileRecord>(u.id, 'json'))!;
     await env.KV_METADATA.put(u.id, JSON.stringify({ ...rec, uploadId: 'different-upload-id' }));
     const boom = {
@@ -710,7 +766,7 @@ describe('swarm hardening', () => {
       headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': '100' },
       body: bytes(100),
     });
-    const res = await handlePart(req, { ...env, R2_BUCKET: boom }, u.id, '1');
+    const res = await handlePart(req, { ...legacyEnv, R2_BUCKET: boom }, u.id, '1');
     expect(res.status).toBe(404);
   });
 
@@ -806,8 +862,34 @@ describe('swarm hardening', () => {
       }
     });
 
+    const uploadAllLegacy = async (ct: Uint8Array) => {
+      const legacyEnv = { ...env, SHARE_DO: undefined };
+      const initJson = JSON.stringify({ ctSize: ct.length, expiryDays: 1, salt: SALT, manifest: MANIFEST });
+      const u: InitRes = await (
+        await handleInit(
+          new Request(`${BASE}/api/v3/uploads`, {
+            method: 'POST',
+            headers: { 'Content-Length': String(initJson.length), 'CF-Connecting-IP': freshIp() },
+            body: initJson,
+          }),
+          legacyEnv,
+        )
+      ).json();
+      const pRes = await handlePart(
+        new Request(`${BASE}/api/v3/uploads/${u.id}/parts/1`, {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${u.uploadToken}`, 'Content-Length': String(ct.length), 'CF-Connecting-IP': freshIp() },
+          body: ct,
+        }),
+        legacyEnv,
+        u.id,
+        '1',
+      );
+      return { u, parts: [(await pRes.json()) as { n: number; etag: string }], legacyEnv };
+    };
+
     it('is a 404 when the record is gone', async () => {
-      const { u, parts } = await uploadAll(bytes(500));
+      const { u, parts, legacyEnv } = await uploadAllLegacy(bytes(500));
       // The record vanishes (deleted) after the first read, before the fallback check.
       let reads = 0;
       const kv = {
@@ -816,12 +898,12 @@ describe('swarm hardening', () => {
           return null;
         },
       } as unknown as KVNamespace;
-      const res = await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
+      const res = await handleComplete(completeReq(u, parts), { ...legacyEnv, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
       expect(res.status).toBe(404);
     });
 
     it('is a 404 when the fallback KV record has a mismatched uploadId', async () => {
-      const { u, parts } = await uploadAll(bytes(500));
+      const { u, parts, legacyEnv } = await uploadAllLegacy(bytes(500));
       let reads = 0;
       const kv = {
         get: async (key: string, type?: string) => {
@@ -830,12 +912,12 @@ describe('swarm hardening', () => {
           return rec ? { ...rec, uploadId: 'other-upload-id' } : null;
         },
       } as unknown as KVNamespace;
-      const res = await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
+      const res = await handleComplete(completeReq(u, parts), { ...legacyEnv, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
       expect(res.status).toBe(404);
     });
 
     it('is a 200 when the fallback KV record is already complete', async () => {
-      const { u, parts } = await uploadAll(bytes(500));
+      const { u, parts, legacyEnv } = await uploadAllLegacy(bytes(500));
       const expiresAt = new Date(Date.now() + 86400_000).toISOString();
       let reads = 0;
       const kv = {
@@ -845,14 +927,14 @@ describe('swarm hardening', () => {
           return rec ? { ...rec, status: 'complete', expiresAt } : null;
         },
       } as unknown as KVNamespace;
-      const res = await handleComplete(completeReq(u, parts), { ...env, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
+      const res = await handleComplete(completeReq(u, parts), { ...legacyEnv, R2_BUCKET: failing(), KV_METADATA: kv }, u.id);
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ id: u.id, expiresAt });
     });
 
     it('is a retryable 503 when head() throws at any stage of complete', async () => {
       // Stage 1: head() throws in catch recovery after complete() throws.
-      const { u: u1, parts: p1 } = await uploadAll(bytes(500));
+      const { u: u1, parts: p1, legacyEnv } = await uploadAllLegacy(bytes(500));
       const failCatchHead = {
         head: async () => {
           throw new Error('r2 head down');
@@ -863,25 +945,25 @@ describe('swarm hardening', () => {
           },
         }),
       } as unknown as R2Bucket;
-      const r1 = await handleComplete(completeReq(u1, p1), { ...env, R2_BUCKET: failCatchHead }, u1.id);
+      const r1 = await handleComplete(completeReq(u1, p1), { ...legacyEnv, R2_BUCKET: failCatchHead }, u1.id);
       expect(r1.status).toBe(503);
       expect(r1.headers.get('Retry-After')).toBe('2');
 
       // Stage 2: head() throws pre-KV-put (1st head call on happy path, right after complete() succeeds).
-      const { u: u2, parts: p2 } = await uploadAll(bytes(500));
+      const { u: u2, parts: p2 } = await uploadAllLegacy(bytes(500));
       const failPrePutHead = {
         head: async () => {
           throw new Error('r2 head down');
         },
         resumeMultipartUpload: (key: string, id: string) => env.R2_BUCKET.resumeMultipartUpload(key, id),
       } as unknown as R2Bucket;
-      const r2 = await handleComplete(completeReq(u2, p2), { ...env, R2_BUCKET: failPrePutHead }, u2.id);
+      const r2 = await handleComplete(completeReq(u2, p2), { ...legacyEnv, R2_BUCKET: failPrePutHead }, u2.id);
       expect(r2.status).toBe(503);
       expect(r2.headers.get('Retry-After')).toBe('2');
       expect((await env.KV_METADATA.get<FileRecord>(u2.id, 'json'))?.status).toBe('uploading');
 
       // Stage 3: head() throws post-KV-put (2nd head call on happy path, right after KV_METADATA.put).
-      const { u: u3, parts: p3 } = await uploadAll(bytes(500));
+      const { u: u3, parts: p3 } = await uploadAllLegacy(bytes(500));
       let h3 = 0;
       const failPostPutHead = {
         head: async (key: string) => {
@@ -890,7 +972,7 @@ describe('swarm hardening', () => {
         },
         resumeMultipartUpload: (key: string, id: string) => env.R2_BUCKET.resumeMultipartUpload(key, id),
       } as unknown as R2Bucket;
-      const r3 = await handleComplete(completeReq(u3, p3), { ...env, R2_BUCKET: failPostPutHead }, u3.id);
+      const r3 = await handleComplete(completeReq(u3, p3), { ...legacyEnv, R2_BUCKET: failPostPutHead }, u3.id);
       expect(r3.status).toBe(503);
       expect(r3.headers.get('Retry-After')).toBe('2');
       const rec3 = await env.KV_METADATA.get<FileRecord>(u3.id, 'json');
@@ -1010,7 +1092,7 @@ describe('POST /api/v3/uploads/single', () => {
     expect(fromB64url(done.ownerSecret)).toHaveLength(32);
     expect(Math.abs(Date.parse(done.expiresAt) - Date.now() - 86400_000)).toBeLessThan(10_000);
 
-    const rec = (await env.KV_METADATA.get<FileRecord>(done.id, 'json'))!;
+    const rec = (await getShareRecord(env, done.id))!.record;
     expect(rec.status).toBe('complete');
     expect(rec.partCount).toBe(1);
     expect(rec.r2Key).toMatch(new RegExp(`^d1/${done.id}/[0-9a-f]{16}$`));

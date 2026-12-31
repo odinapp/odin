@@ -3,10 +3,12 @@ import { PART_SIZE, UPLOAD_TTL_S, ctLen, partCountFor, partLength } from '../lib
 import { resolveTier, tiersFor, type TierName } from '../lib/tier';
 import { takeFreeQuota } from '../lib/quota';
 import { count } from '../lib/metrics';
-import { fromB64url, hashSecret, hex, newId, newOwnerSecret, randomBytes, secretMatches } from '../lib/code';
+import { fromB64url, hashSecret, hex, newOwnerSecret, randomBytes, secretMatches } from '../lib/code';
 import { signUploadToken, verifyUploadToken, type UploadClaims } from '../lib/upload_token';
 import { downloadLimited, rateLimited } from '../lib/ratelimit';
+import { shareDO } from '../lib/share_do';
 import { shareState } from '../lib/share_state';
+import { allocateId, getShareRecord } from '../lib/share_store';
 import { jsonError } from '../lib/response';
 import { isBelowMin } from '../lib/version';
 import { minAppVersion } from './config';
@@ -162,8 +164,14 @@ async function authorizeAndCheckId(
   const tooBigFor = (t: TierName) => ctSize > ctLen(tiers[t].maxBytes);
   const badExpiryFor = (t: TierName) => !tiers[t].expiryDays.includes(expiryDays);
 
-  const [{ tier: tierName, unavailable: billingDown }, taken] = await Promise.all([
+  const doStub = typeof wantedId === 'string' ? shareDO(env, wantedId) : null;
+  const ownerHash = typeof ownerSecret === 'string' ? await hashSecret(ownerSecret) : undefined;
+
+  const [{ tier: tierName, unavailable: billingDown }, doCheck, kvTaken] = await Promise.all([
     resolveTier(req, env, (t) => !tooBigFor(t) && !badExpiryFor(t), ctx),
+    doStub
+      ? doStub.checkWantedId({ salt, manifest, ctSize, expiryDays, once, ownerHash }, allowIdempotentComplete)
+      : Promise.resolve(null),
     typeof wantedId === 'string' ? env.KV_METADATA.get<FileRecord>(wantedId, 'json') : Promise.resolve(null),
   ]);
 
@@ -180,6 +188,27 @@ async function authorizeAndCheckId(
   if (badExpiry) return { ok: false, res: jsonError(400, 'expiryDays not allowed for tier') };
 
   if (typeof wantedId === 'string') {
+    if (doCheck) {
+      if (!doCheck.ok) return { ok: false, res: jsonError(409, 'id taken') };
+      if (doCheck.action === 'replay' && typeof ownerSecret === 'string') {
+        return { ok: true, tierName, replay: { id: wantedId, ownerSecret, expiresAt: doCheck.expiresAt } };
+      }
+      if (doCheck.action === 'proceed' && (doCheck.existingToAbort || doCheck.alreadyCountedFree)) {
+        const refused = doCheck.alreadyCountedFree ? null : await overFreeQuota(req, env, tierName, billingDown, ctSize);
+        if (refused) return { ok: false, res: refused };
+        if (doCheck.existingToAbort) {
+          await env.R2_BUCKET.resumeMultipartUpload(
+            doCheck.existingToAbort.r2Key,
+            doCheck.existingToAbort.uploadId,
+          )
+            .abort()
+            .catch(() => {});
+        }
+        return { ok: true, tierName };
+      }
+    }
+
+    const taken = kvTaken;
     // Lost-reply replay of a single-shot upload that already committed: salt and manifest are
     // public once complete, so we also require the client's ownerSecret to match ownerHash.
     if (
@@ -246,7 +275,7 @@ export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext)
   } catch {
     return jsonError(400, 'invalid JSON');
   }
-  const validated = validateMeta(raw, env.SHARE_STATE !== undefined);
+  const validated = validateMeta(raw, env.SHARE_DO !== undefined || env.SHARE_STATE !== undefined);
   if (!validated.ok) return validated.res;
   const { wantedId, ctSize, expiryDays, salt, manifest, once } = validated.meta;
 
@@ -254,7 +283,7 @@ export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext)
   if (!auth.ok) return auth.res;
   const { tierName } = auth;
 
-  const id = typeof wantedId === 'string' ? wantedId : await newId(env.KV_METADATA);
+  const id = typeof wantedId === 'string' ? wantedId : await allocateId(env);
   const r2Key = `d${expiryDays}/${id}/${hex(randomBytes(8))}`;
   const partCount = partCountFor(ctSize);
   const ownerSecret = newOwnerSecret();
@@ -276,6 +305,26 @@ export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext)
     ...(once && { once }),
     createdAt: new Date().toISOString(),
   };
+  const doStub = shareDO(env, id);
+  if (doStub) {
+    const [stored, uploadToken] = await Promise.all([
+      doStub.putUploading(record),
+      signUploadToken(
+        { id, r2Key, uploadId, ctSize, partCount, exp: Math.floor(Date.now() / 1000) + UPLOAD_TTL_S },
+        env.UPLOAD_TOKEN_KEY,
+      ),
+    ]);
+    if (!stored.ok) {
+      await env.R2_BUCKET.resumeMultipartUpload(r2Key, uploadId).abort().catch(() => {});
+      return jsonError(409, 'id taken');
+    }
+    if (stored.existingToAbort) {
+      await env.R2_BUCKET.resumeMultipartUpload(stored.existingToAbort.r2Key, stored.existingToAbort.uploadId)
+        .abort()
+        .catch(() => {});
+    }
+    return Response.json({ id, ownerSecret, uploadToken, partSize: PART_SIZE, partCount });
+  }
   const [, uploadToken] = await Promise.all([
     env.KV_METADATA.put(id, JSON.stringify(record), { expirationTtl: UPLOAD_TTL_S }),
     signUploadToken(
@@ -302,7 +351,7 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
     return jsonError(400, 'invalid X-Odin-Meta');
   }
 
-  const validated = validateMeta(raw, env.SHARE_STATE !== undefined, PART_SIZE);
+  const validated = validateMeta(raw, env.SHARE_DO !== undefined || env.SHARE_STATE !== undefined, PART_SIZE);
   if (!validated.ok) return validated.res;
   const { wantedId, ctSize, expiryDays, salt, manifest, once } = validated.meta;
 
@@ -320,7 +369,7 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
   }
   const { tierName } = auth;
 
-  const id = typeof wantedId === 'string' ? wantedId : await newId(env.KV_METADATA);
+  const id = typeof wantedId === 'string' ? wantedId : await allocateId(env);
   const r2Key = `d${expiryDays}/${id}/${hex(randomBytes(8))}`;
   const ownerSecret = validated.meta.ownerSecret ?? newOwnerSecret();
 
@@ -354,8 +403,17 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
     createdAt: new Date().toISOString(),
     expiresAt: new Date(expiration * 1000).toISOString(),
   };
+  const doStub = shareDO(env, id);
   try {
-    await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
+    if (doStub) {
+      const stored = await doStub.putComplete(done);
+      if (!stored.ok) {
+        await env.R2_BUCKET.delete(r2Key).catch(() => {});
+        return jsonError(409, 'id taken');
+      }
+    } else {
+      await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
+    }
   } catch (err) {
     await env.R2_BUCKET.delete(r2Key).catch(() => {});
     throw err;
@@ -383,7 +441,8 @@ export async function handlePart(req: Request, env: Env, id: string, nStr: strin
     const part = await env.R2_BUCKET.resumeMultipartUpload(claims.r2Key, claims.uploadId).uploadPart(n, req.body);
     return Response.json({ n, etag: part.etag });
   } catch (err) {
-    const rec = await env.KV_METADATA.get<FileRecord>(id, 'json').catch(() => undefined);
+    const found = await getShareRecord(env, id).catch(() => undefined);
+    const rec = found === undefined ? undefined : found?.record ?? null;
     if (rec === null || (rec !== undefined && rec.uploadId !== claims.uploadId)) {
       return jsonError(404, 'not found');
     }
@@ -405,13 +464,15 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
   const tooLarge = bodyTooLarge(req);
   if (tooLarge) return tooLarge;
 
-  const [jsonRes, rec] = await Promise.all([
+  const [jsonRes, found] = await Promise.all([
     req.json().then(
       (value) => ({ ok: true as const, value }),
       () => ({ ok: false as const }),
     ),
-    env.KV_METADATA.get<FileRecord>(id, 'json'),
+    getShareRecord(env, id),
   ]);
+  const rec = found?.record ?? null;
+  const source = found?.source ?? 'kv';
 
   let parts: R2UploadedPart[];
   try {
@@ -445,7 +506,8 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
     const raced = await r2Head(env.R2_BUCKET, rec.r2Key);
     obj = raced.ok ? raced.obj : null;
     if (!obj) {
-      const latest = await env.KV_METADATA.get<FileRecord>(id, 'json').catch(() => undefined);
+      const latestFound = await getShareRecord(env, id).catch(() => undefined);
+      const latest = latestFound === undefined ? undefined : latestFound?.record ?? null;
       if (latest === null || (latest !== undefined && latest.uploadId !== claims.uploadId)) {
         return jsonError(404, 'not found');
       }
@@ -461,20 +523,37 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
   }
   if (obj.size !== rec.ctSize) {
     await env.R2_BUCKET.delete(rec.r2Key);
-    await env.KV_METADATA.delete(id);
+    if (source === 'do') await shareDO(env, id)?.deleteRecord();
+    else await env.KV_METADATA.delete(id);
     return jsonError(422, `stored ${obj.size} bytes, expected ${rec.ctSize}`);
   }
 
-  // A DELETE that ran during mp.complete removed the object (it deletes R2 before KV). Check before
-  // writing KV to avoid a rapid put+delete (1-write/sec/key limit) and edge cache poisoning.
+  const expiration = Math.floor(Date.now() / 1000) + rec.expiryDays * 86400;
+  const expiresAt = new Date(expiration * 1000).toISOString();
+
+  if (source === 'do') {
+    // Strongly consistent linearizable transition inside ShareDO: if DELETE raced during
+    // mp.complete, ShareDO is already empty and markComplete returns not_found.
+    const committed = await shareDO(env, id)!.markComplete(claims.uploadId, expiresAt);
+    if (!committed.ok) {
+      await env.R2_BUCKET.delete(rec.r2Key).catch(() => {});
+      return jsonError(404, 'not found');
+    }
+    if (committed.transitioned) {
+      count(req, env, 'upload', { size: rec.ctSize, tier: rec.tier, expiryDays: rec.expiryDays });
+    }
+    return Response.json({ id, expiresAt: committed.record.expiresAt });
+  }
+
+  // Legacy KV path: a DELETE that ran during mp.complete removed the object (it deletes R2 before KV).
+  // Check before writing KV to avoid a rapid put+delete (1-write/sec/key limit) and edge cache poisoning.
   if (completedNow) {
     const check = await r2Head(env.R2_BUCKET, rec.r2Key);
     if (!check.ok) return unavailable('could not complete upload, try again');
     if (!check.obj) return jsonError(404, 'not found');
   }
 
-  const expiration = Math.floor(Date.now() / 1000) + rec.expiryDays * 86400;
-  const done: FileRecord = { ...rec, status: 'complete', expiresAt: new Date(expiration * 1000).toISOString() };
+  const done: FileRecord = { ...rec, status: 'complete', expiresAt };
   await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
   // Catch the narrower race where DELETE lands during KV_METADATA.put.
   const check = await r2Head(env.R2_BUCKET, rec.r2Key);
@@ -491,6 +570,17 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
 export async function handleStatus(req: Request, env: Env, id: string): Promise<Response> {
   const limited = await downloadLimited(env, req);
   if (limited) return limited;
+  const doStub = shareDO(env, id);
+  if (doStub) {
+    const doStatus = await doStub.status();
+    if (doStatus) {
+      if (!(await secretMatches(bearer(req), doStatus.record.ownerHash))) return jsonError(403, 'invalid owner secret');
+      return Response.json(
+        { opened: doStatus.opened, downloaded: doStatus.downloaded },
+        { headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
+  }
   const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
   if (!rec) return jsonError(404, 'not found');
   if (!(await secretMatches(bearer(req), rec.ownerHash))) return jsonError(403, 'invalid owner secret');
@@ -501,8 +591,9 @@ export async function handleStatus(req: Request, env: Env, id: string): Promise<
 export async function handleDelete(req: Request, env: Env, id: string): Promise<Response> {
   const limited = await rateLimited(env.RL_READ, req);
   if (limited) return limited;
-  const rec = await env.KV_METADATA.get<FileRecord>(id, 'json');
-  if (!rec) return jsonError(404, 'not found');
+  const found = await getShareRecord(env, id);
+  if (!found) return jsonError(404, 'not found');
+  const { record: rec, source } = found;
   if (!(await secretMatches(bearer(req), rec.ownerHash))) return jsonError(403, 'invalid owner secret');
 
   if (rec.status === 'uploading') {
@@ -513,9 +604,13 @@ export async function handleDelete(req: Request, env: Env, id: string): Promise<
   } else {
     await env.R2_BUCKET.delete(rec.r2Key);
   }
-  await Promise.all([
-    env.KV_METADATA.delete(id),
-    shareState(env, rec)?.forget().catch((e) => console.error('share state', e)),
-  ]);
+  if (source === 'do') {
+    await shareDO(env, id)!.deleteRecord();
+  } else {
+    await Promise.all([
+      env.KV_METADATA.delete(id),
+      shareState(env, rec)?.forget().catch((e) => console.error('share state', e)),
+    ]);
+  }
   return new Response(null, { status: 204 });
 }
