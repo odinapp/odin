@@ -824,15 +824,18 @@ function showCard() {
   list.replaceChildren();
   list.hidden = false;
   const files = (m.zipped || extentMulti) && Array.isArray(m.files) ? m.files : [];
+  const selective = extentMulti && share.info.once !== true;
+  list.classList.toggle('scrollable', selective && files.length > SHOWN_FILES);
+  const visibleFiles = selective ? files : files.slice(0, SHOWN_FILES);
   let shown = 0;
-  for (const f of files.slice(0, SHOWN_FILES)) {
+  for (const f of visibleFiles) {
     if (!f || typeof f !== 'object') continue;
     const li = document.createElement('li');
     const path = document.createElement('span');
     const size = document.createElement('span');
     path.textContent = sanitizeDisplayText(f.path);
     size.textContent = formatBytes(f.size);
-    if (extentMulti && share.info.once !== true) {
+    if (selective) {
       const actions = document.createElement('span');
       actions.className = 'file-actions';
       const saveBtn = document.createElement('button');

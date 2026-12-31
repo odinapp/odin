@@ -144,8 +144,10 @@ export class ShareDO extends DurableObject<Env> {
   }
 
   private async save(state: ShareDOState, alarmAtMs: number): Promise<void> {
+    const sweep = await this.ctx.storage.get<PresignSweep>('presignSweep');
+    const effectiveAlarm = sweep && sweep.keys.length > 0 ? Math.min(alarmAtMs, sweep.until) : alarmAtMs;
     await this.ctx.storage.put('share', state);
-    await this.ctx.storage.setAlarm(alarmAtMs);
+    await this.ctx.storage.setAlarm(effectiveAlarm);
   }
 
   private async deleteR2TargetStrict(target: R2CleanupTarget): Promise<void> {
@@ -206,26 +208,42 @@ export class ShareDO extends DurableObject<Env> {
 
   /**
    * Automatically cleans up R2 ciphertext and DO state when an upload times out
-   * or a link expires. Verifies generation (`r2Key`) after async R2 I/O so an
+   * or a link expires, and sweeps any deleted v4 presigned PUT keys once their
+   * URLs expire. Always re-checks current DO state after async R2 I/O so an
    * alarm can never erase a replacement upload, and reschedules on R2 failure.
    */
   async alarm(): Promise<void> {
-    const state = await this.load();
-    if (!state) {
-      const now = Date.now();
-      const sweep = await this.ctx.storage.get<PresignSweep>('presignSweep');
-      if (sweep && sweep.keys.length > 0 && now >= sweep.until) {
-        try {
-          for (let i = 0; i < sweep.keys.length; i += 1000) {
-            await this.env.R2_BUCKET.delete(sweep.keys.slice(i, i + 1000));
-          }
+    // 1. Run any pending presignSweep first (even if a replacement share now occupies
+    //    this id), so late R2 writes from a deleted share are never postponed to 24h.
+    const sweep = await this.ctx.storage.get<PresignSweep>('presignSweep');
+    let ranSweep = false;
+    if (sweep && sweep.keys.length > 0) {
+      const sweptSet = new Set(sweep.keys);
+      try {
+        for (let i = 0; i < sweep.keys.length; i += 1000) {
+          await this.env.R2_BUCKET.delete(sweep.keys.slice(i, i + 1000));
+        }
+      } catch (e) {
+        console.error('share do presign sweep failed, rescheduling', e);
+        await this.ctx.storage.setAlarm(Date.now() + RETRY_CLEANUP_MS);
+        return;
+      }
+      const latestSweep = await this.ctx.storage.get<PresignSweep>('presignSweep');
+      if (latestSweep) {
+        const remainingKeys = latestSweep.keys.filter((k) => !sweptSet.has(k));
+        if (remainingKeys.length === 0) {
           await this.ctx.storage.delete('presignSweep');
-        } catch (e) {
-          console.error('share do presign sweep failed, rescheduling', e);
-          await this.ctx.storage.setAlarm(Date.now() + RETRY_CLEANUP_MS);
-          return;
+        } else {
+          await this.ctx.storage.put('presignSweep', { keys: remainingKeys, until: latestSweep.until } satisfies PresignSweep);
         }
       }
+      ranSweep = true;
+    }
+
+    // 2. Re-read live share state AFTER any async presign sweep so a replacement
+    //    share that arrived during R2 deletion is never erased.
+    const state = await this.load();
+    if (!state) {
       const [closedUntil, remainingSweep] = await Promise.all([
         this.ctx.storage.get<number>('legacyClosedUntil'),
         this.ctx.storage.get<PresignSweep>('presignSweep'),
@@ -234,12 +252,28 @@ export class ShareDO extends DurableObject<Env> {
       if (closedUntil && Date.now() < closedUntil) nextDeadlines.push(closedUntil);
       if (remainingSweep && remainingSweep.keys.length > 0) nextDeadlines.push(remainingSweep.until);
       if (nextDeadlines.length === 0) {
-        await this.ctx.storage.deleteAll();
+        // Guard against a replacement arriving during storage reads: deleteAll only if still empty.
+        if (!(await this.load())) {
+          await this.ctx.storage.deleteAll();
+        }
       } else {
         await this.ctx.storage.setAlarm(Math.min(...nextDeadlines));
       }
       return;
     }
+
+    // If this alarm woke early specifically to execute presignSweep while a live
+    // replacement share is still active and non-expired, preserve it and restore its alarm.
+    if (ranSweep && !isExpired(state, Date.now())) {
+      const stateAlarm =
+        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      const remainingSweep = await this.ctx.storage.get<PresignSweep>('presignSweep');
+      const nextAlarm =
+        remainingSweep && remainingSweep.keys.length > 0 ? Math.min(stateAlarm, remainingSweep.until) : stateAlarm;
+      await this.ctx.storage.setAlarm(nextAlarm);
+      return;
+    }
+
     const expectedR2Key = state.record.r2Key;
     const target = cleanupTargetOf(state);
     try {
@@ -616,7 +650,7 @@ export class ShareDO extends DurableObject<Env> {
       ? {
           ...state.record,
           status: 'complete',
-          expiresAt: new Date(now + state.record.expiryDays * 86_400_000).toISOString(),
+          expiresAt: state.record.expiresAt ?? new Date(now + state.record.expiryDays * 86_400_000).toISOString(),
         }
       : state.record;
     const alarmAt =

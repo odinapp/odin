@@ -458,16 +458,30 @@ Future<List<String>> decryptExtentDirectToDir(
   final usedLowerPaths = <String>{};
   final rootAbs = p.normalize(p.absolute(outputDir));
 
+  bool claimTarget(String candidate) {
+    final rel = p.relative(candidate, from: rootAbs).toLowerCase();
+    if (usedLowerPaths.contains(rel)) return false;
+    // Also probe the actual filesystem (without following symlinks) so OS-level
+    // Unicode normalization (e.g. macOS APFS/HFS+ NFC vs NFD) or locale case
+    // folding cannot silently overwrite an already-extracted file. Symlinks are
+    // intentionally NOT treated as collisions here so ensureNoSymlinks rejects them.
+    final type = FileSystemEntity.typeSync(candidate, followLinks: false);
+    if (type == FileSystemEntityType.file ||
+        type == FileSystemEntityType.directory) {
+      return false;
+    }
+    usedLowerPaths.add(rel);
+    return true;
+  }
+
   String deduplicateTarget(String candidate) {
-    var rel = p.relative(candidate, from: rootAbs);
-    if (usedLowerPaths.add(rel.toLowerCase())) return candidate;
+    if (claimTarget(candidate)) return candidate;
     final dir = p.dirname(candidate);
     final stem = p.basenameWithoutExtension(candidate);
     final ext = p.extension(candidate);
     for (var n = 2; ; n++) {
       final alt = p.join(dir, '$stem ($n)$ext');
-      rel = p.relative(alt, from: rootAbs);
-      if (usedLowerPaths.add(rel.toLowerCase())) return alt;
+      if (claimTarget(alt)) return alt;
     }
   }
 

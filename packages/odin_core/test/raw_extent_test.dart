@@ -387,4 +387,30 @@ void main() {
       );
     },
   );
+
+  test(
+    'decryptExtentDirectToDir preserves both NFC and NFD colliding filenames without data loss',
+    () async {
+      final tmp = await Directory.systemTemp.createTemp('odin_nfc_nfd_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final a = Uint8List.fromList(utf8.encode('nfc-payload'));
+      final b = Uint8List.fromList(utf8.encode('nfd-payload'));
+      final entries = [
+        FileEntry(path: 'caf\u00e9.txt', size: a.length, offset: 0),
+        FileEntry(path: 'cafe\u0301.txt', size: b.length, offset: a.length),
+      ];
+      final combined = Uint8List(a.length + b.length)
+        ..setRange(0, a.length, a)
+        ..setRange(a.length, a.length + b.length, b);
+      await decryptExtentDirectToDir(
+        Stream.value(combined),
+        entries,
+        tmp.path,
+      );
+      final written = tmp.listSync().whereType<File>().toList();
+      expect(written.length, 2);
+      final payloads = [for (final f in written) utf8.decode(await f.readAsBytes())]..sort();
+      expect(payloads, ['nfc-payload', 'nfd-payload']);
+    },
+  );
 }

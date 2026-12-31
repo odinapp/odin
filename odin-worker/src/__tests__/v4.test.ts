@@ -321,4 +321,77 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
       }),
     ).toThrow();
   });
+
+  it('preserves init expiresAt on completion and sweeps deleted presigned keys without erasing a replacement share', async () => {
+    const id = 'X15TE2ZAVB6C677S';
+    const stub = shareDO(env, id)!;
+    const t0 = Date.now();
+    const initialExpiresAt = new Date(t0 + 86_400_000).toISOString();
+    const oldPartKey = v4PartKey(`d1/${id}/oldgen`, 0);
+    // Init with a presigned PUT window expiring 1ms ago (so sweep is due) -> delete -> put replacement.
+    await stub.initV4(
+      {
+        v: 4,
+        layout: 'extent',
+        partSize: V4_PART_SIZE,
+        status: 'uploading',
+        r2Key: `d1/${id}/oldgen`,
+        uploadId: 'up-old',
+        ctSize: 128,
+        partCount: 1,
+        salt: SALT,
+        manifest: MANIFEST,
+        ownerHash: 'h1',
+        tier: 'free',
+        expiryDays: 1,
+        createdAt: new Date(t0).toISOString(),
+        expiresAt: initialExpiresAt,
+      },
+      [oldPartKey],
+      t0,
+      t0 + 2_000,
+    );
+    await stub.markDeleting(`d1/${id}/oldgen`);
+    await stub.deleteRecord(`d1/${id}/oldgen`);
+
+    // Simulate a late presigned PUT writing to oldPartKey after deletion, plus a live replacement share on the same id.
+    await env.R2_BUCKET.put(oldPartKey, bytes(128));
+    const newPartKey = v4PartKey(`d1/${id}/newgen`, 0);
+    await env.R2_BUCKET.put(newPartKey, bytes(128));
+    const newExpiresAt = new Date(t0 + 2 * 86_400_000).toISOString();
+    const rep = await stub.initV4(
+      {
+        v: 4,
+        layout: 'extent',
+        partSize: V4_PART_SIZE,
+        status: 'uploading',
+        r2Key: `d1/${id}/newgen`,
+        uploadId: 'up-new',
+        ctSize: 128,
+        partCount: 1,
+        salt: SALT,
+        manifest: MANIFEST,
+        ownerHash: 'h2',
+        tier: 'free',
+        expiryDays: 2,
+        createdAt: new Date(t0).toISOString(),
+        expiresAt: newExpiresAt,
+      },
+      [newPartKey],
+      t0,
+    );
+    expect(rep.ok).toBe(true);
+
+    // Completing part 0 ten minutes later must NOT drift expiresAt past newExpiresAt.
+    const ack = await stub.markV4PartReady('up-new', 0, t0 + 600_000);
+    expect(ack.ok).toBe(true);
+    const liveRec = await stub.getRecord(t0 + 600_000);
+    expect(liveRec?.expiresAt).toBe(newExpiresAt);
+
+    // Triggering the alarm when presignSweep is due must preserve the live replacement share!
+    await runDurableObjectAlarm(stub);
+    const afterAlarm = await stub.getRecord(t0 + 600_000);
+    expect(afterAlarm?.r2Key).toBe(`d1/${id}/newgen`);
+    expect(await env.R2_BUCKET.head(newPartKey)).not.toBeNull();
+  });
 });

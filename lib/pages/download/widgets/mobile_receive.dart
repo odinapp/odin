@@ -551,64 +551,61 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
         if (names.isNotEmpty && info.supportsSelectiveDownload) ...[
           Panel(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (var i = 0; i < info.files.take(5).length; i++) ...[
-                  if (i > 0) const Divider(height: 1, color: Color(0x26FFFFFF)),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _basename(info.files[i].path),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Look.text(
-                                  13.5,
-                                  color: Colors.white,
-                                  weight: FontWeight.w600,
-                                ),
+            child: ConstrainedBox(
+              constraints: info.files.length > 5
+                  ? const BoxConstraints(maxHeight: 280)
+                  : const BoxConstraints(),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < info.files.length; i++) ...[
+                      if (i > 0)
+                        const Divider(height: 1, color: Color(0x26FFFFFF)),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _basename(info.files[i].path),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Look.text(
+                                      13.5,
+                                      color: Colors.white,
+                                      weight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  Text(
+                                    formatBytes(
+                                      info.files[i].size,
+                                      info.files[i].size < 1024 ? 0 : 1,
+                                    ),
+                                    style: Look.text(12, color: Look.dim),
+                                  ),
+                                ],
                               ),
-                              Text(
-                                formatBytes(
-                                  info.files[i].size,
-                                  info.files[i].size < 1024 ? 0 : 1,
-                                ),
-                                style: Look.text(12, color: Look.dim),
+                            ),
+                            const SizedBox(width: 8),
+                            Semantics(
+                              label: 'Save ${_basename(info.files[i].path)}',
+                              button: true,
+                              child: PillButton(
+                                'Save',
+                                onPressed: () => n.downloadSingleFile(i),
                               ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 8),
-                        Semantics(
-                          label: 'Save ${_basename(info.files[i].path)}',
-                          button: true,
-                          child: PillButton(
-                            'Save',
-                            onPressed: () => n.downloadSingleFile(i),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-                if (more > 0) ...[
-                  const Divider(height: 1, color: Color(0x26FFFFFF)),
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6, bottom: 2),
-                    child: Body(
-                      'and $more more',
-                      size: 12.5,
-                      align: TextAlign.start,
-                    ),
-                  ),
-                ],
-              ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
           ),
           const SizedBox(height: 14),

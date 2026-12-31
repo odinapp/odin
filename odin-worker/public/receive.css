@@ -142,6 +142,11 @@ input:focus-visible { outline-offset: 0; }
   list-style: none;
   font-size: 0.9rem;
 }
+#files.scrollable {
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
 #files:empty { display: none; }
 #files li {
   display: flex;

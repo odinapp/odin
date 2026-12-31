@@ -189,7 +189,9 @@ class _ReadyCard extends StatelessWidget {
     final line = '$size · $count · ${expiryText(info.expiresAt)}';
     final names = info.fileCount == 1
         ? const <String>[]
-        : info.files.map((f) => f.path).take(5).toList();
+        : (info.supportsSelectiveDownload
+              ? info.files.map((f) => f.path).toList()
+              : info.files.map((f) => f.path).take(5).toList());
     final attribution = senderAttribution(info);
     final downloading =
         Provider.of<OdinNotifier>(context).apiStatus == ApiStatus.loading;
@@ -286,50 +288,108 @@ class _ReadyCard extends StatelessWidget {
                       ),
                     ),
                   ],
-                  for (var i = 0; i < names.length; i++)
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '• ${names[i]}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: color.textStyle(
-                              color: color.secondaryOnBackground,
-                              fontSize: 13.toAutoScaledFont,
-                            ),
-                          ),
+                  if (info.supportsSelectiveDownload && names.length > 5)
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 240),
+                      child: SingleChildScrollView(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (var i = 0; i < names.length; i++)
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '• ${names[i]}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: color.textStyle(
+                                        color: color.secondaryOnBackground,
+                                        fontSize: 13.toAutoScaledFont,
+                                      ),
+                                    ),
+                                  ),
+                                  Semantics(
+                                    label: 'Save ${names[i]}',
+                                    button: true,
+                                    child: TextButton(
+                                      onPressed: downloading
+                                          ? null
+                                          : () => Provider.of<OdinNotifier>(
+                                              context,
+                                              listen: false,
+                                            ).downloadSingleFile(i),
+                                      style: TextButton.styleFrom(
+                                        minimumSize: const Size(44, 32),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                        ),
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      child: Text(
+                                        'Save',
+                                        style: color.textStyle(
+                                          color: color.primaryText,
+                                          fontSize: 12.toAutoScaledFont,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                          ],
                         ),
-                        if (info.supportsSelectiveDownload)
-                          Semantics(
-                            label: 'Save ${names[i]}',
-                            button: true,
-                            child: TextButton(
-                              onPressed: downloading
-                                  ? null
-                                  : () => Provider.of<OdinNotifier>(
-                                      context,
-                                      listen: false,
-                                    ).downloadSingleFile(i),
-                              style: TextButton.styleFrom(
-                                minimumSize: const Size(44, 32),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                ),
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              child: Text(
-                                'Save',
-                                style: color.textStyle(
-                                  color: color.primaryText,
-                                  fontSize: 12.toAutoScaledFont,
-                                  fontWeight: FontWeight.w600,
-                                ),
+                      ),
+                    )
+                  else
+                    for (var i = 0; i < names.length; i++)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '• ${names[i]}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: color.textStyle(
+                                color: color.secondaryOnBackground,
+                                fontSize: 13.toAutoScaledFont,
                               ),
                             ),
                           ),
-                      ],
-                    ),
+                          if (info.supportsSelectiveDownload)
+                            Semantics(
+                              label: 'Save ${names[i]}',
+                              button: true,
+                              child: TextButton(
+                                onPressed: downloading
+                                    ? null
+                                    : () => Provider.of<OdinNotifier>(
+                                        context,
+                                        listen: false,
+                                      ).downloadSingleFile(i),
+                                style: TextButton.styleFrom(
+                                  minimumSize: const Size(44, 32),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: Text(
+                                  'Save',
+                                  style: color.textStyle(
+                                    color: color.primaryText,
+                                    fontSize: 12.toAutoScaledFont,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
                   if (info.fileCount > names.length && names.isNotEmpty)
                     Text(
                       '+${info.fileCount - names.length} more',
