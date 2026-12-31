@@ -1,0 +1,162 @@
+import { describe, it, expect } from 'vitest';
+import { SELF } from 'cloudflare:test';
+import vectors from '../../../packages/odin_core/test/vectors/v4_split_key.json';
+import { b64url, fromB64url, hex } from '../lib/code';
+import { compressPoint, decompressPoint, hashToPoint, MAX_OPRF_ATTEMPTS, oprfBlind, oprfEvaluate, oprfFinalize } from '../lib/oprf';
+import { HOME_CSP, PAGE_CSP, STATIC_FILES } from '../handlers/web';
+import { deriveKeys, deriveOprfKeys, isV4SplitSecret, isWordsSecret, newSplitLinkSecret, openManifest, parseShareCode, sealManifest } from '../../public/odin-v3.js';
+import { oprfBlind as browserBlind, oprfFinalize as browserFinalize } from '../../public/oprf.js';
+
+const BASE = 'https://odin.test';
+const SALT = b64url(new Uint8Array(16).fill(4));
+const MANIFEST = b64url(new Uint8Array(64).fill(9));
+let ipSeq = 0;
+const freshIp = () => `10.99.${Math.floor(++ipSeq / 250)}.${ipSeq % 250}`;
+
+const fromHex = (s: string) => Uint8Array.from(s.match(/../g)!.map((b) => parseInt(b, 16)));
+
+describe('v4 split-key 128-bit links, P-256 OPRF, and tightened CSP', () => {
+  it('matches cross-language split-key link parsing & HKDF derivation vectors with 0 Argon2id calls', async () => {
+    const v = vectors.splitKey;
+    const parsed = parseShareCode(v.link);
+    expect(parsed).toEqual({ id: v.id, secret: v.secret });
+    expect(isV4SplitSecret(v.secret)).toBe(true);
+    expect(isWordsSecret(v.secret)).toBe(false);
+
+    // Random split secrets never collide with isWordsSecret even when containing '-'.
+    for (let i = 0; i < 64; i++) {
+      const s = newSplitLinkSecret();
+      expect(isV4SplitSecret(s)).toBe(true);
+      expect(isWordsSecret(s)).toBe(false);
+    }
+
+    // Seal & open manifest using split-key link keys, and verify against raw vector key.
+    const salt = fromHex(v.saltHex);
+    const keys = await deriveKeys(v.secret, salt);
+    const sample = { name: 'doc.pdf', size: 12, zipped: false, fileCount: 1, files: [{ path: 'doc.pdf', size: 12 }] };
+    const sealed = await sealManifest(keys, sample);
+    expect(await openManifest(keys, sealed)).toEqual(sample);
+
+    // Verify exact manifest key matches the pinned cross-language vector by decrypting with raw AES key.
+    const pinnedKey = await crypto.subtle.importKey('raw', fromHex(v.manifestKeyHex), 'AES-GCM', false, ['decrypt']);
+    const nonce = new Uint8Array(12);
+    nonce[11] = 1;
+    const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, pinnedKey, sealed));
+    expect(JSON.parse(new TextDecoder().decode(pt))).toEqual(sample);
+  });
+
+  it('matches cross-language P-256 OPRF vectors in both server TS and browser JS', async () => {
+    const v = vectors.oprf;
+    const r = BigInt(`0x${v.blindScalarHex}`);
+    const k = BigInt(`0x${v.serverScalarHex}`);
+    expect(hex(compressPoint(await hashToPoint(v.words)))).toBe(v.hashToPointHex);
+
+    const { blinded } = await oprfBlind(v.words, r);
+    expect(hex(blinded)).toBe(v.blindedHex);
+    const evaluated = oprfEvaluate(blinded, k);
+    expect(hex(evaluated)).toBe(v.evaluatedHex);
+    const out = await oprfFinalize(v.words, r, evaluated);
+    expect(hex(out)).toBe(v.outputHex);
+
+    // Browser oprf.js produces bit-for-bit identical blind & finalize output.
+    const b = await browserBlind(v.words, r);
+    expect(hex(b.blinded)).toBe(v.blindedHex);
+    const bOut = await browserFinalize(v.words, r, evaluated);
+    expect(hex(bOut)).toBe(v.outputHex);
+
+    // Key derivation from OPRF output matches pinned vector.
+    const oprfKeys = await deriveOprfKeys(out, fromHex(v.saltHex));
+    const sealed = await sealManifest(oprfKeys, { ok: true });
+    const pinnedKey = await crypto.subtle.importKey('raw', fromHex(v.manifestKeyHex), 'AES-GCM', false, ['decrypt']);
+    const nonce = new Uint8Array(12);
+    nonce[11] = 1;
+    const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, pinnedKey, sealed));
+    expect(JSON.parse(new TextDecoder().decode(pt))).toEqual({ ok: true });
+
+    // Invalid curve points are strictly rejected.
+    const badPoint = new Uint8Array(33);
+    badPoint[0] = 0x02; // x=0 -> rhs = B, not a QR mod P (or test prefix 0x04)
+    badPoint[0] = 0x04;
+    expect(() => decompressPoint(badPoint)).toThrow();
+    const outOfRange = new Uint8Array(33).fill(0xff);
+    outOfRange[0] = 0x02;
+    expect(() => decompressPoint(outOfRange)).toThrow();
+  });
+
+  it('enforces strict 10-attempt cap on POST /api/v4/shares/:id/oprf and shreds key after exhaustion or delete', async () => {
+    const initBody = JSON.stringify({
+      ctSize: 128,
+      expiryDays: 1,
+      salt: SALT,
+      manifest: MANIFEST,
+      oprf: true,
+    });
+    const initRes = await SELF.fetch(`${BASE}/api/v4/shares`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(initBody.length) },
+      body: initBody,
+    });
+    expect(initRes.status).toBe(200);
+    const { id, ownerSecret, oprf } = (await initRes.json()) as { id: string; ownerSecret: string; oprf: boolean };
+    expect(oprf).toBe(true);
+
+    // Malformed / off-curve point rejected with 400 (does not burn attempts).
+    const invalidPt = new Uint8Array(33).fill(0xff);
+    invalidPt[0] = 0x02;
+    const badBody = JSON.stringify({ blinded: b64url(invalidPt) });
+    const badRes = await SELF.fetch(`${BASE}/api/v4/shares/${id}/oprf`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(badBody.length) },
+      body: badBody,
+    });
+    expect(badRes.status).toBe(400);
+
+    // Two distinct random blinds of the same words produce the EXACT SAME unblinded OPRF output!
+    const b1 = await oprfBlind('tiger-taco-squad-bunch-latch');
+    const b2 = await oprfBlind('tiger-taco-squad-bunch-latch');
+    const evalOne = async (blinded: Uint8Array) => {
+      const body = JSON.stringify({ blinded: b64url(blinded) });
+      return SELF.fetch(`${BASE}/api/v4/shares/${id}/oprf`, {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(body.length) },
+        body,
+      });
+    };
+    const r1 = await evalOne(b1.blinded);
+    const r2 = await evalOne(b2.blinded);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const j1 = (await r1.json()) as { evaluated: string; remaining: number };
+    const j2 = (await r2.json()) as { evaluated: string; remaining: number };
+    expect(j1.remaining).toBe(MAX_OPRF_ATTEMPTS - 1);
+    expect(j2.remaining).toBe(MAX_OPRF_ATTEMPTS - 2);
+    const out1 = await oprfFinalize('tiger-taco-squad-bunch-latch', b1.blindScalar, fromB64url(j1.evaluated));
+    const out2 = await oprfFinalize('tiger-taco-squad-bunch-latch', b2.blindScalar, fromB64url(j2.evaluated));
+    expect(hex(out1)).toBe(hex(out2));
+
+    // Burn remaining 8 attempts -> 10th succeeds with remaining: 0, 11th returns 429 oprf_locked!
+    for (let i = 2; i < MAX_OPRF_ATTEMPTS; i++) {
+      const res = await evalOne(b1.blinded);
+      expect(res.status).toBe(200);
+    }
+    const locked = await evalOne(b1.blinded);
+    expect(locked.status).toBe(429);
+
+    // Owner DELETE succeeds cleanly.
+    const del = await SELF.fetch(`${BASE}/api/v3/uploads/${id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${ownerSecret}`, 'CF-Connecting-IP': freshIp() },
+    });
+    expect(del.status).toBe(204);
+  });
+
+  it('tightens default PAGE_CSP and HOME_CSP (zero unsafe directives) and serves /oprf.js', async () => {
+    expect(PAGE_CSP).not.toContain('unsafe');
+    expect(HOME_CSP).not.toContain('unsafe');
+    expect(STATIC_FILES.has('/oprf.js')).toBe(true);
+    const oprfRes = await SELF.fetch(`${BASE}/oprf.js`);
+    expect(oprfRes.status).toBe(200);
+    const homeHtml = await (await SELF.fetch(`${BASE}/`)).text();
+    expect(homeHtml).not.toContain('/argon2.js');
+  });
+});

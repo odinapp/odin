@@ -1,5 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env, FileRecord } from '../types';
+import { b64url, fromB64url } from './code';
+import { hexToScalar, MAX_OPRF_ATTEMPTS, oprfEvaluate, randomScalar, scalarToHex } from './oprf';
 import { addSpan, CLAIM_IDLE_MS, NO_TOKEN_GRACE_MS, type ClaimResult } from './share_state';
 import { UPLOAD_TTL_S } from './v3';
 import { V4_PART_SIZE, v4PartLength } from './v4';
@@ -33,6 +35,10 @@ export interface ShareDOState {
   uploadedParts?: number[];
   /** Epoch ms until which direct presigned R2 PUT URLs issued at init remain valid. */
   presignedPutUntil?: number;
+  /** Ephemeral per-share P-256 OPRF scalar (64-char hex), shredded on expiry, delete, or attempt exhaustion. */
+  oprfKey?: string;
+  /** Number of OPRF evaluations performed for this share (capped at MAX_OPRF_ATTEMPTS). */
+  oprfAttempts?: number;
   /** Marked true while R2 cleanup is in progress; hides record immediately and lets alarm retry on R2 outage. */
   deleting?: boolean;
 }
@@ -68,6 +74,10 @@ export type ClaimV4PartResult =
 export type MarkV4PartResult =
   | { ok: true; status: 'uploading' | 'complete'; uploadedCount: number; completedNow: boolean; tier: FileRecord['tier']; expiryDays: number }
   | { ok: false; reason: 'not_found' };
+
+export type OprfEvalResult =
+  | { ok: true; evaluated: string; remaining: number }
+  | { ok: false; reason: 'not_found' | 'locked' | 'invalid_point' };
 
 export type ClaimDOResult =
   | { ok: true; record: FileRecord }
@@ -659,12 +669,15 @@ export class ShareDO extends DurableObject<Env> {
    * Atomically initializes a v4 cut-through share (storage-only between load and save).
    * Rejects if ANY active non-expired record already occupies this id (v4 serves
    * salt/manifest while uploading, so salt+manifest cannot be used as retry proof).
+   * When `enableOprf` is true, creates a per-share ephemeral P-256 OPRF scalar
+   * stored only inside this DO.
    */
   async initV4(
     record: FileRecord,
     r2PartKeys: string[],
     now = Date.now(),
     presignedPutUntil?: number,
+    enableOprf = false,
   ): Promise<ReserveResult> {
     return this.serialize(async () => {
       const existing = await this.load();
@@ -687,11 +700,51 @@ export class ShareDO extends DurableObject<Env> {
           r2PartKeys,
           uploadedParts: [],
           ...(presignedPutUntil !== undefined ? { presignedPutUntil } : {}),
+          ...(enableOprf ? { oprfKey: scalarToHex(randomScalar()), oprfAttempts: 0 } : {}),
         },
         uploadExpiresAt,
       );
       return { ok: true, cleanupTargets, alreadyCountedFree: false };
     });
+  }
+
+  /**
+   * Evaluates one blinded P-256 OPRF request for a spoken-code share.
+   * Atomically enforces MAX_OPRF_ATTEMPTS (10) and shreds `oprfKey` once exhausted.
+   */
+  async evaluateOprf(blindedB64: string, now = Date.now()): Promise<OprfEvalResult> {
+    const state = await this.load();
+    if (!state || state.record.v !== 4 || isExpired(state, now)) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (!state.oprfKey) {
+      return { ok: false, reason: state.oprfAttempts !== undefined ? 'locked' : 'not_found' };
+    }
+    const attempts = state.oprfAttempts ?? 0;
+    if (attempts >= MAX_OPRF_ATTEMPTS) {
+      const alarmAt =
+        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      const { oprfKey: _shred, ...rest } = state;
+      await this.save(rest, alarmAt);
+      return { ok: false, reason: 'locked' };
+    }
+    let evaluated: Uint8Array;
+    try {
+      const blinded = fromB64url(blindedB64);
+      evaluated = oprfEvaluate(blinded, hexToScalar(state.oprfKey));
+    } catch {
+      return { ok: false, reason: 'invalid_point' };
+    }
+    const nextAttempts = attempts + 1;
+    const alarmAt =
+      state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+    if (nextAttempts >= MAX_OPRF_ATTEMPTS) {
+      const { oprfKey: _shred, ...rest } = state;
+      await this.save({ ...rest, oprfAttempts: nextAttempts }, alarmAt);
+    } else {
+      await this.save({ ...state, oprfAttempts: nextAttempts }, alarmAt);
+    }
+    return { ok: true, evaluated: b64url(evaluated), remaining: MAX_OPRF_ATTEMPTS - nextAttempts };
   }
 
   /**
@@ -845,7 +898,8 @@ export class ShareDO extends DurableObject<Env> {
       }
       const now = Date.now();
       await this.recordPresignSweep(state, now);
-      await this.save({ ...state, deleting: true }, now + RETRY_CLEANUP_MS);
+      const { oprfKey: _shred, ...rest } = state;
+      await this.save({ ...rest, deleting: true }, now + RETRY_CLEANUP_MS);
       this.closeAllSockets(1001, 'deleted');
       return state.r2PartKeys ? { ...state.record, r2PartKeys: state.r2PartKeys } : state.record;
     });

@@ -147,6 +147,7 @@ abstract interface class OdinV4Repository {
     List<String> inputPaths, {
     int expiryDays = 1,
     bool once = false,
+    bool splitKey = true,
     String? from,
     String? note,
     String? customerId,
@@ -3145,6 +3146,8 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
               ? body['v4PartSize'] as int
               : null,
           cutThrough: body['cutThrough'] == true,
+          splitKey: body['splitKey'] == true,
+          oprf: body['oprf'] == true,
         ),
       );
     } on Object catch (e) {
@@ -3595,6 +3598,7 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
     List<String> inputPaths, {
     int expiryDays = 1,
     bool once = false,
+    bool splitKey = true,
     String? from,
     String? note,
     String? customerId,
@@ -3604,13 +3608,20 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
   }) async {
     try {
       final layout = await RawExtentLayout.prepare(inputPaths);
-      final words = ShareCode.newWords();
-      final wordsId = await ShareCode.wordsIdFor(words);
       final rng = Random.secure();
+      final String secret;
+      final String? wantedId;
+      if (splitKey) {
+        secret = ShareCode.randomV4Link().secret;
+        wantedId = null;
+      } else {
+        secret = ShareCode.newWords();
+        wantedId = await ShareCode.wordsIdFor(secret);
+      }
       final salt = Uint8List.fromList(
         List.generate(16, (_) => rng.nextInt(256)),
       );
-      final keys = await V3Keys.derive(words, salt);
+      final keys = await V3Keys.derive(secret, salt);
 
       final manifestObj = <String, Object?>{
         'v': 4,
@@ -3637,7 +3648,7 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
         path: OdinEndPoint.v4Shares,
         headers: {'X-Odin-Customer': ?customerId},
         jsonBody: {
-          'id': wordsId,
+          'id': ?wantedId,
           'ctSize': layout.ctSize,
           'expiryDays': expiryDays,
           'salt': base64Url.encode(salt).replaceAll('=', ''),
@@ -3661,7 +3672,7 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
           ? (initBody['presignedPutUrls'] as List).cast<String>()
           : null;
 
-      final shareCode = ShareCode(id, words);
+      final shareCode = ShareCode(id, secret);
       // Cut-through: share link is valid and openable immediately before part 0 finishes!
       onLinkReady?.call(shareCode);
 

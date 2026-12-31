@@ -203,8 +203,8 @@ describe('GET /d/:id', () => {
     expectBaselineHeaders(res, PAGE_CSP);
     expect(PAGE_CSP).toContain('img-src data:');
     expect(PAGE_CSP).not.toContain("img-src 'self'");
-    // Only Argon2's WebAssembly may compile; no unsafe-eval or unsafe-inline.
-    expect(PAGE_CSP.replace("'wasm-unsafe-eval'", '')).not.toContain('unsafe');
+    // Zero unsafe directives on the main document: legacy Argon2 WASM runs strictly inside /argon2-worker.js.
+    expect(PAGE_CSP).not.toContain('unsafe');
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
     expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
     expect(res.headers.get('Cache-Control')).toBe('no-store, no-transform');
@@ -255,11 +255,11 @@ describe('GET /d/:id', () => {
     }
   });
 
-  it('serves /d/ for words codes, whose secret is all in the fragment', async () => {
+  it('serves /d/ without eager argon2.js or wasm-unsafe-eval on the main document', async () => {
     const res = await SELF.fetch(`${BASE}/d/`);
     expect(res.status).toBe(200);
-    expect(res.headers.get('Content-Security-Policy')).toContain("'wasm-unsafe-eval'");
-    expect(await res.text()).toContain('/argon2.js');
+    expect(res.headers.get('Content-Security-Policy')).not.toContain("'wasm-unsafe-eval'");
+    expect(await res.text()).not.toContain('/argon2.js');
   });
 
   it('serves the code form page for /d', async () => {

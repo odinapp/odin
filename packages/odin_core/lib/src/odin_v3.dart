@@ -48,17 +48,47 @@ final class V3Keys {
       throw ArgumentError.value(salt.length, 'salt', 'must be 16 bytes');
     }
     final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
-    // Words codes go through Argon2id first; v3 secrets are already 100 bits.
+    final isSplit = ShareCode.isSplitLinkSecret(secret);
+    // v4 split links carry 128 raw random bits directly (0 ms KDF).
+    // Legacy words codes go through Argon2id; legacy v3 secrets are 100 bits.
     final ikm = SecretKey(
-      ShareCode.isWordsSecret(secret)
+      isSplit
+          ? base64Url.decode(base64Url.normalize(secret))
+          : ShareCode.isWordsSecret(secret)
           ? await wordsRoot(secret)
           : ascii.encode(secret),
     );
+    final prefix = isSplit ? 'odin/v4' : 'odin/v3';
     Future<SecretKeyData> key(String info) =>
         hkdf.deriveKey(secretKey: ikm, nonce: salt, info: ascii.encode(info));
     return V3Keys._(
-      await key('odin/v3/manifest'),
-      await key('odin/v3/payload'),
+      await key('$prefix/manifest'),
+      await key('$prefix/payload'),
+    );
+  }
+
+  /// Derives AES-256-GCM keys from a 32-byte P-256 OPRF output (0 MiB RAM).
+  static Future<V3Keys> deriveFromOprf(
+    List<int> oprfOutput,
+    List<int> salt,
+  ) async {
+    if (salt.length != 16) {
+      throw ArgumentError.value(salt.length, 'salt', 'must be 16 bytes');
+    }
+    if (oprfOutput.length != 32) {
+      throw ArgumentError.value(
+        oprfOutput.length,
+        'oprfOutput',
+        'must be 32 bytes',
+      );
+    }
+    final hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+    final ikm = SecretKey(oprfOutput);
+    Future<SecretKeyData> key(String info) =>
+        hkdf.deriveKey(secretKey: ikm, nonce: salt, info: ascii.encode(info));
+    return V3Keys._(
+      await key('odin/v4/oprf/manifest'),
+      await key('odin/v4/oprf/payload'),
     );
   }
 }

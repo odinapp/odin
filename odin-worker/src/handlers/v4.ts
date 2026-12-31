@@ -74,7 +74,7 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return jsonError(400, 'invalid JSON');
   }
-  const { id: wantedId, ctSize, expiryDays, salt, manifest, once, layout } = raw as Record<string, unknown>;
+  const { id: wantedId, ctSize, expiryDays, salt, manifest, once, layout, oprf } = raw as Record<string, unknown>;
   if (wantedId !== undefined && (typeof wantedId !== 'string' || !WORDS_ID.test(wantedId))) {
     return jsonError(400, 'invalid id');
   }
@@ -89,6 +89,7 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
     return jsonError(400, 'invalid manifest');
   }
   if (once !== undefined && typeof once !== 'boolean') return jsonError(400, 'invalid once');
+  if (oprf !== undefined && typeof oprf !== 'boolean') return jsonError(400, 'invalid oprf');
   if (layout !== undefined && layout !== 'extent' && layout !== 'zip') {
     return jsonError(400, 'invalid layout');
   }
@@ -172,7 +173,7 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
 
   const doStub = shareDO(env, id)!;
   const [stored, uploadToken] = await Promise.all([
-    doStub.initV4(record, partKeys, initNow, presignedPutUntil),
+    doStub.initV4(record, partKeys, initNow, presignedPutUntil, oprf === true),
     signUploadToken(
       { id, r2Key: r2Prefix, uploadId, ctSize, partCount, exp: Math.floor(initNow / 1000) + UPLOAD_TTL_S },
       env.UPLOAD_TOKEN_KEY,
@@ -220,8 +221,49 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
     partSize,
     partCount,
     expiresAt,
+    ...(oprf === true ? { oprf: true } : {}),
     ...(presignedPutUrls ? { presignedPutUrls } : {}),
   });
+}
+
+/**
+ * `POST /api/v4/shares/:id/oprf`
+ * Evaluates a blinded P-256 OPRF point using this share's ephemeral key (max 10
+ * attempts total before ShareDO shreds the key permanently).
+ */
+export async function handleV4Oprf(req: Request, env: Env, id: string): Promise<Response> {
+  if (!env.SHARE_DO) return jsonError(404, 'not found');
+  const limited = await rateLimited(env.RL_READ, req);
+  if (limited) return limited;
+
+  const cl = req.headers.get('Content-Length');
+  if (cl === null) return jsonError(411, 'Content-Length required');
+  if (!/^\d+$/.test(cl) || Number(cl) > 256) return jsonError(413, 'request body too large');
+
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    return jsonError(400, 'invalid JSON');
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return jsonError(400, 'invalid JSON');
+  }
+  const { blinded } = raw as Record<string, unknown>;
+  if (typeof blinded !== 'string' || blinded.length !== 44 || !B64URL.test(blinded)) {
+    return jsonError(400, 'invalid blinded point');
+  }
+
+  const res = await shareDO(env, id)!.evaluateOprf(blinded, Date.now());
+  if (!res.ok) {
+    if (res.reason === 'invalid_point') return jsonError(400, 'invalid blinded point');
+    if (res.reason === 'locked') return jsonError(429, 'oprf_locked');
+    return jsonError(404, 'not found');
+  }
+  return Response.json(
+    { evaluated: res.evaluated, remaining: res.remaining },
+    { headers: { 'Cache-Control': 'no-store' } },
+  );
 }
 
 /** `PUT /api/v4/shares/:id/parts/:p` — Worker-proxied part upload (0-based `p`) into independent R2 object. */

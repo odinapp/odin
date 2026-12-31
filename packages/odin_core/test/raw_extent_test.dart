@@ -155,7 +155,7 @@ void main() {
           final body =
               jsonDecode(await utf8.decoder.bind(req).join())
                   as Map<String, dynamic>;
-          final id = body['id'] as String;
+          final id = (body['id'] as String?) ?? 'V4TEST01';
           storedShares[id] = {
             'v': 4,
             'status': 'uploading',

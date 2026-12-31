@@ -134,7 +134,33 @@ function canonicalWords(input) {
   return tokens.map(word).join('-');
 }
 
-export const isWordsSecret = (secret) => secret.includes('-');
+const SPLIT_LINK_SECRET = /^[A-Za-z0-9_-]{21}[AQgw]$/;
+
+export const isWordsSecret = (secret) => {
+  const parts = secret.split('-');
+  return parts.length === WORD_COUNT && parts.every((w) => /^[a-z]+$/.test(w));
+};
+
+export const isV4SplitSecret = (secret) =>
+  typeof secret === 'string' && SPLIT_LINK_SECRET.test(secret) && !isWordsSecret(secret);
+
+/** Generates a 128-bit random URL-safe base64 link secret (22 chars, 0 ms KDF). */
+export function newSplitLinkSecret() {
+  const bytes = new Uint8Array(16);
+  for (;;) {
+    crypto.getRandomValues(bytes);
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    const s = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (isV4SplitSecret(s)) return s;
+  }
+}
+
+function decodeSplitSecret(secret) {
+  const padded = secret.replace(/-/g, '+').replace(/_/g, '/') + '==';
+  const bin = atob(padded);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
 
 /**
  * Accepts a share link or a typed code, without the slow key step. Returns
@@ -150,7 +176,11 @@ export function parseShareCode(input) {
     // A link pasted from a chat often has more text after it.
     const fragment = rest.slice(hash + 1).split(/\s/)[0];
     if (id === '') return { id: null, secret: canonicalWords(fragment) };
-    return fromSymbols(normalize(id), normalize(fragment));
+    const normId = normalize(id);
+    if (normId.length === 8 && isV4SplitSecret(fragment)) {
+      return { id: normId, secret: fragment };
+    }
+    return fromSymbols(normId, normalize(fragment));
   }
   // v3 codes almost always have a digit; words only have the numbers of a list.
   if (codeWordsIn(input) || !hasCodeDigits(input)) {
@@ -319,8 +349,14 @@ export async function wordsId(words) {
 /** HKDF-SHA256 -> non-extractable AES-256-GCM keys {manifest, payload}. */
 export async function deriveKeys(secret, salt) {
   if (salt.length !== 16) throw new RangeError('salt must be 16 bytes');
-  const raw = isWordsSecret(secret) ? await wordsRoot(secret) : new TextEncoder().encode(secret);
+  const split = isV4SplitSecret(secret);
+  const raw = split
+    ? decodeSplitSecret(secret)
+    : isWordsSecret(secret)
+      ? await wordsRoot(secret)
+      : new TextEncoder().encode(secret);
   const ikm = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveKey']);
+  const prefix = split ? 'odin/v4' : 'odin/v3';
   const derive = (info) =>
     crypto.subtle.deriveKey(
       { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode(info) },
@@ -329,7 +365,23 @@ export async function deriveKeys(secret, salt) {
       false,
       ['encrypt', 'decrypt'],
     );
-  return { manifest: await derive('odin/v3/manifest'), payload: await derive('odin/v3/payload') };
+  return { manifest: await derive(`${prefix}/manifest`), payload: await derive(`${prefix}/payload`) };
+}
+
+/** Derives AES-256-GCM keys from a 32-byte P-256 OPRF output (0 MiB RAM, ~2 ms). */
+export async function deriveOprfKeys(oprfOutput, salt) {
+  if (salt.length !== 16) throw new RangeError('salt must be 16 bytes');
+  if (oprfOutput.byteLength !== 32) throw new RangeError('oprfOutput must be 32 bytes');
+  const ikm = await crypto.subtle.importKey('raw', oprfOutput, 'HKDF', false, ['deriveKey']);
+  const derive = (info) =>
+    crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode(info) },
+      ikm,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+  return { manifest: await derive('odin/v4/oprf/manifest'), payload: await derive('odin/v4/oprf/payload') };
 }
 
 // ---- Chunks --------------------------------------------------------------

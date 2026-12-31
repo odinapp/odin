@@ -14,6 +14,8 @@ const _alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 final _id = RegExp('^[$_alphabet]{8}\$');
 final _wordsId = RegExp('^[$_alphabet]{16}\$');
 final _secret = RegExp('^[$_alphabet]{20}\$');
+final _splitLinkSecret = RegExp(r'^[A-Za-z0-9_-]{21}[AQgw]$');
+final _lowerAlpha = RegExp(r'^[a-z]+$');
 
 /// Words in a share code: 5 from 1296 is 51.7 bits, stretched by Argon2id.
 const shareWordCount = 5;
@@ -29,6 +31,8 @@ final class ShareCode {
   ShareCode(this.id, this.secret) {
     final ok = isWordsSecret(secret)
         ? _wordsId.hasMatch(id) && _isCanonicalWords(secret)
+        : isSplitLinkSecret(secret)
+        ? _id.hasMatch(id)
         : _id.hasMatch(id) && _secret.hasMatch(secret);
     if (!ok) throw const FormatException('That code is not valid.');
   }
@@ -37,8 +41,16 @@ final class ShareCode {
   final String secret;
 
   bool get isWords => isWordsSecret(secret);
+  bool get isSplitLink => isSplitLinkSecret(secret);
 
-  static bool isWordsSecret(String secret) => secret.contains('-');
+  static bool isWordsSecret(String secret) {
+    final parts = secret.split('-');
+    return parts.length == shareWordCount &&
+        parts.every((w) => _lowerAlpha.hasMatch(w));
+  }
+
+  static bool isSplitLinkSecret(String secret) =>
+      _splitLinkSecret.hasMatch(secret) && !isWordsSecret(secret);
 
   static String newWords() {
     final random = Random.secure();
@@ -46,6 +58,20 @@ final class ShareCode {
       shareWordCount,
       (_) => shareWords[random.nextInt(shareWords.length)],
     ).join('-');
+  }
+
+  /// A v4 split-key link: 8-symbol server id + 128-bit random `#fragment` key
+  /// (22 base64url chars). Zero KDF latency and zero Argon2id RAM.
+  factory ShareCode.randomV4Link() {
+    final random = Random.secure();
+    final id = List.generate(8, (_) => _alphabet[random.nextInt(32)]).join();
+    while (true) {
+      final raw = Uint8List.fromList(
+        List.generate(16, (_) => random.nextInt(256)),
+      );
+      final secret = base64Url.encode(raw).replaceAll('=', '');
+      if (isSplitLinkSecret(secret)) return ShareCode(id, secret);
+    }
   }
 
   /// A v3 code nobody has to type: 100 random bits, no slow key step.
@@ -71,7 +97,11 @@ final class ShareCode {
       // A link pasted from a chat often has more text after it.
       final fragment = rest.substring(hash + 1).split(RegExp(r'\s')).first;
       if (id.isEmpty) return (id: null, secret: _words(fragment));
-      final v3 = _fromSymbols(_normalize(id), _normalize(fragment));
+      final normId = _normalize(id);
+      if (normId.length == 8 && isSplitLinkSecret(fragment)) {
+        return (id: normId, secret: fragment);
+      }
+      final v3 = _fromSymbols(normId, _normalize(fragment));
       return (id: v3.id, secret: v3.secret);
     }
     // v3 codes almost always have a digit (all-letter odds: 1 in 35,000);
@@ -157,9 +187,10 @@ final class ShareCode {
     return out;
   }
 
-  /// Text to read out or type: words with spaces, or the v3 groups.
+  /// Text to read out or type: words with spaces, split-key link path, or v3 groups.
   String get typed {
     if (isWords) return secret.replaceAll('-', ' ');
+    if (isSplitLink) return '/d/$id#$secret';
     final groups = [for (var i = 0; i < 20; i += 4) secret.substring(i, i + 4)];
     return '$id-${groups.join('-')}';
   }

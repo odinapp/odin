@@ -113,6 +113,8 @@ final class RemoteConfig {
     this.v4 = false,
     this.v4PartSize,
     this.cutThrough = false,
+    this.splitKey = false,
+    this.oprf = false,
   });
 
   /// Semver like `2.0.1`. Null: no minimum.
@@ -132,6 +134,12 @@ final class RemoteConfig {
 
   /// The server supports live cut-through opening/downloading while uploading.
   final bool cutThrough;
+
+  /// The server supports 128-bit `#fragment` split-key links (0 ms KDF).
+  final bool splitKey;
+
+  /// The server supports per-share rate-limited P-256 OPRF for spoken codes.
+  final bool oprf;
 }
 
 enum ReportReason { illegal, csam, malware, copyright, harassment, other }
