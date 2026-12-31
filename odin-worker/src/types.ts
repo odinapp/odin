@@ -32,6 +32,11 @@ export interface Env {
   REPORT_WEBHOOK_URL?: string;
   /** Optional secret enabling authenticated admin takedown (`GET`/`DELETE /api/v3/admin/takedown/:id`). */
   ADMIN_TAKEDOWN_KEY?: string;
+  /** Optional R2 S3 API credentials enabling zero-proxy presigned PUT/GET URLs for v4 shares. */
+  R2_ACCOUNT_ID?: string;
+  R2_BUCKET_NAME?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
   /** RevenueCat V2 secret key (customer information read). Unset: every upload is free. */
   REVENUECAT_SECRET_KEY?: string;
   REVENUECAT_PROJECT_ID?: string;
@@ -41,6 +46,12 @@ export interface Env {
 }
 
 export interface FileRecord {
+  /** Protocol version (absent or 3 = legacy single-object ZIP; 4 = independent 32 MiB parts + raw extent). */
+  v?: 3 | 4;
+  /** Payload layout for v4 shares (`extent` = raw concatenated files with manifest offsets, no ZIP). */
+  layout?: 'zip' | 'extent';
+  /** Per-part ciphertext size in bytes for v4 shares (default 32 MiB). */
+  partSize?: number;
   status: 'uploading' | 'complete';
   r2Key: string;
   uploadId: string;

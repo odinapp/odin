@@ -4,6 +4,7 @@ import { handleAdminTakedown } from './handlers/admin';
 import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUpload, handleStatus } from './handlers/uploads';
 import { handleReport } from './handlers/reports';
 import { handleInfo, handlePayload, handleReceived } from './handlers/files';
+import { handleV4Events, handleV4Info, handleV4Init, handleV4PartAck, handleV4PartGet, handleV4PartPut } from './handlers/v4';
 import { handleAppleAppSiteAssociation, handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
 import { count } from './lib/metrics';
 import { jsonError } from './lib/response';
@@ -56,6 +57,20 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   }
   if ((m = /^\/api\/v3\/admin\/takedown\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$/.exec(path)) && (method === 'GET' || method === 'DELETE')) {
     return handleAdminTakedown(req, env, m[1]);
+  }
+  if (path === '/api/v4/shares' && method === 'POST') return handleV4Init(req, env, ctx);
+  if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$/.exec(path)) && method === 'GET') {
+    return handleV4Info(req, env, m[1]);
+  }
+  if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/parts\/(\d+)$/.exec(path))) {
+    if (method === 'PUT') return handleV4PartPut(req, env, m[1], m[2]);
+    if (method === 'GET' || method === 'HEAD') return handleV4PartGet(req, env, ctx, m[1], m[2]);
+  }
+  if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/parts\/(\d+)\/ack$/.exec(path)) && method === 'POST') {
+    return handleV4PartAck(req, env, m[1], m[2]);
+  }
+  if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/events$/.exec(path)) && method === 'GET') {
+    return handleV4Events(req, env, m[1]);
   }
   const page = method === 'GET' || method === 'HEAD';
   if (path === '/' && page) {

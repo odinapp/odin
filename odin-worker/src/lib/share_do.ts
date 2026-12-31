@@ -2,6 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import type { Env, FileRecord } from '../types';
 import { addSpan, CLAIM_IDLE_MS, NO_TOKEN_GRACE_MS, type ClaimResult } from './share_state';
 import { UPLOAD_TTL_S } from './v3';
+import { V4_PART_SIZE, v4PartLength } from './v4';
 
 const HOUR_MS = 3_600_000;
 const RETRY_CLEANUP_MS = 5 * 60_000;
@@ -28,6 +29,8 @@ export interface ShareDOState {
   claim?: Claim;
   /** Extra R2 keys (e.g. v4 independent part objects) to delete on expiry or manual delete. */
   r2PartKeys?: string[];
+  /** Sorted 0-based part indices already uploaded and verified for v4 cut-through shares. */
+  uploadedParts?: number[];
   /** Marked true while R2 cleanup is in progress; hides record immediately and lets alarm retry on R2 outage. */
   deleting?: boolean;
 }
@@ -42,10 +45,22 @@ export type SingleCheckResult =
   | { ok: false; reason: 'taken' };
 
 export type OpenDOResult =
-  | { ok: true; record: FileRecord }
+  | { ok: true; record: FileRecord; uploadedParts?: number[] }
   | { ok: false; reason: 'not_found' }
   | { ok: false; reason: 'used' }
   | { ok: false; reason: 'in_use'; waitMs: number };
+
+export type ClaimV4PartResult =
+  | { ok: true; record: FileRecord }
+  | { ok: false; reason: 'not_found' }
+  | { ok: false; reason: 'part_pending' }
+  | { ok: false; reason: 'used' }
+  | { ok: false; reason: 'in_use'; waitMs: number }
+  | { ok: false; reason: 'unsatisfiable'; partLen: number };
+
+export type MarkV4PartResult =
+  | { ok: true; status: 'uploading' | 'complete'; uploadedCount: number; completedNow: boolean; tier: FileRecord['tier']; expiryDays: number }
+  | { ok: false; reason: 'not_found' };
 
 export type ClaimDOResult =
   | { ok: true; record: FileRecord }
@@ -87,7 +102,9 @@ function r2ErrorCode(err: unknown): number | null {
 function cleanupTargetOf(state: ShareDOState): R2CleanupTarget {
   return {
     r2Key: state.record.r2Key,
-    ...(state.record.status === 'uploading' && state.record.uploadId ? { uploadId: state.record.uploadId } : {}),
+    ...(state.record.v !== 4 && state.record.status === 'uploading' && state.record.uploadId
+      ? { uploadId: state.record.uploadId }
+      : {}),
     ...(state.r2PartKeys && state.r2PartKeys.length > 0 ? { r2PartKeys: state.r2PartKeys } : {}),
   };
 }
@@ -388,20 +405,236 @@ export class ShareDO extends DurableObject<Env> {
     return { ok: true, record: done, transitioned: true };
   }
 
+  private broadcastV4(msg: Record<string, unknown>): void {
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+    const payload = JSON.stringify(msg);
+    for (const ws of sockets) {
+      try {
+        ws.send(payload);
+      } catch {
+        // Ignore dead sockets; runtime cleans up on webSocketClose/webSocketError.
+      }
+    }
+  }
+
+  private closeAllSockets(code = 1000, reason = 'closed'): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(code, reason);
+      } catch {
+        // Ignore already-closed sockets.
+      }
+    }
+  }
+
+  /** Hibernating WebSocket endpoint (`GET /api/v4/shares/:id/events`) for live cut-through part readiness. */
+  async fetch(req: Request): Promise<Response> {
+    if (req.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      return new Response('Upgrade Required', { status: 426 });
+    }
+    const now = Date.now();
+    const state = await this.load();
+    if (!state || state.record.v !== 4 || isExpired(state, now)) {
+      return new Response('Not Found', { status: 404 });
+    }
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server);
+    try {
+      server.send(
+        JSON.stringify({
+          type: 'snapshot',
+          status: state.record.status,
+          partCount: state.record.partCount,
+          uploadedParts: state.uploadedParts ?? [],
+        }),
+      );
+    } catch {
+      // Ignore immediate close.
+    }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  webSocketMessage(): void {
+    // Server-push only; ignore client messages without echoing or storing anything.
+  }
+
+  webSocketClose(ws: WebSocket): void {
+    try {
+      ws.close();
+    } catch {}
+  }
+
+  webSocketError(ws: WebSocket): void {
+    try {
+      ws.close();
+    } catch {}
+  }
+
+  /**
+   * Atomically initializes a v4 cut-through share (storage-only between load and save).
+   * Rejects if an active non-expired record already occupies this id unless it is a
+   * same-client uploading retry.
+   */
+  async initV4(record: FileRecord, r2PartKeys: string[], now = Date.now()): Promise<ReserveResult> {
+    const existing = await this.load();
+    const cleanupTargets: R2CleanupTarget[] = [];
+    let alreadyCountedFree = false;
+    if (existing && !isExpired(existing, now)) {
+      const sameClient =
+        existing.record.status === 'uploading' &&
+        existing.record.salt === record.salt &&
+        existing.record.manifest === record.manifest;
+      if (!sameClient) {
+        return { ok: false, reason: 'taken' };
+      }
+      alreadyCountedFree = existing.record.tier === 'free' && record.ctSize <= existing.record.ctSize;
+      cleanupTargets.push(cleanupTargetOf(existing));
+    } else if (existing) {
+      cleanupTargets.push(cleanupTargetOf(existing));
+    }
+
+    const uploadExpiresAt = now + UPLOAD_TTL_S * 1000;
+    await this.save(
+      {
+        record,
+        uploadExpiresAt,
+        opened: false,
+        downloaded: false,
+        r2PartKeys,
+        uploadedParts: [],
+      },
+      uploadExpiresAt,
+    );
+    return { ok: true, cleanupTargets, alreadyCountedFree };
+  }
+
+  /**
+   * Atomically marks a verified v4 part object ready, transitions the share to
+   * `complete` when all parts arrive, and broadcasts readiness to Hibernating WebSockets.
+   */
+  async markV4PartReady(uploadId: string, partIndex: number, now = Date.now()): Promise<MarkV4PartResult> {
+    const state = await this.load();
+    if (!state || state.record.v !== 4 || isExpired(state, now) || state.record.uploadId !== uploadId) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (partIndex < 0 || partIndex >= state.record.partCount) {
+      return { ok: false, reason: 'not_found' };
+    }
+    const set = new Set<number>(state.uploadedParts ?? []);
+    set.add(partIndex);
+    const uploadedParts = [...set].sort((a, b) => a - b);
+    const allUploaded = uploadedParts.length >= state.record.partCount;
+    const completedNow = allUploaded && state.record.status !== 'complete';
+    const nextRecord: FileRecord = completedNow
+      ? {
+          ...state.record,
+          status: 'complete',
+          expiresAt: new Date(now + state.record.expiryDays * 86_400_000).toISOString(),
+        }
+      : state.record;
+    const alarmAt =
+      nextRecord.status === 'complete' ? Date.parse(nextRecord.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+    await this.save({ ...state, record: nextRecord, uploadedParts }, alarmAt);
+    this.broadcastV4({
+      type: 'part_ready',
+      part: partIndex,
+      status: nextRecord.status,
+      uploadedCount: uploadedParts.length,
+      partCount: nextRecord.partCount,
+    });
+    return {
+      ok: true,
+      status: nextRecord.status,
+      uploadedCount: uploadedParts.length,
+      completedNow,
+      tier: nextRecord.tier,
+      expiryDays: nextRecord.expiryDays,
+    };
+  }
+
+  /** Opens a v4 share even while `status === 'uploading'` (cut-through). */
+  async openV4(token: string, now = Date.now()): Promise<OpenDOResult> {
+    const state = await this.load();
+    if (!state || state.record.v !== 4 || isExpired(state, now)) {
+      return { ok: false, reason: 'not_found' };
+    }
+    const { claim } = state;
+    if (state.record.once) {
+      if (usedUp(claim, token, now)) return { ok: false, reason: 'used' };
+      if (claim?.phase === 'held' && claim.token !== token) {
+        const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
+        if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+      }
+    }
+    if (!state.opened) {
+      const alarmAt =
+        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      await this.save({ ...state, opened: true }, alarmAt);
+    }
+    return { ok: true, record: state.record, uploadedParts: state.uploadedParts ?? [] };
+  }
+
+  /**
+   * Claims one verified v4 part for streaming (validating part readiness and
+   * `Range` BEFORE mutating any one-download claim).
+   */
+  async claimV4Part(
+    token: string,
+    partIndex: number,
+    rangeHeader: string | null = null,
+    now = Date.now(),
+  ): Promise<ClaimV4PartResult> {
+    const state = await this.load();
+    if (!state || state.record.v !== 4 || isExpired(state, now)) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (partIndex < 0 || partIndex >= state.record.partCount) {
+      return { ok: false, reason: 'not_found' };
+    }
+    const uploaded = state.uploadedParts ?? [];
+    if (!uploaded.includes(partIndex)) {
+      return { ok: false, reason: 'part_pending' };
+    }
+    const partSize = state.record.partSize ?? V4_PART_SIZE;
+    const partLen = v4PartLength(state.record.ctSize, state.record.partCount, partIndex, partSize);
+    if (isRangeUnsatisfiable(rangeHeader, partLen)) {
+      return { ok: false, reason: 'unsatisfiable', partLen };
+    }
+    if (!state.record.once) {
+      return { ok: true, record: state.record };
+    }
+    const { claim } = state;
+    if (claim?.phase === 'closed' || usedUp(claim, token, now)) return { ok: false, reason: 'used' };
+    if (claim?.phase === 'done') return { ok: true, record: state.record };
+    const mine = claim?.token === token;
+    if (claim && !mine) {
+      const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
+      if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+    }
+    const served = claim && mine ? claim.served : [];
+    const alarmAt =
+      state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+    await this.save({ ...state, claim: { phase: 'held', token, lastSeen: now, served } }, alarmAt);
+    return { ok: true, record: state.record };
+  }
+
   /**
    * Atomically transitions the share to `deleting` (if generation matches
    * `expectedR2Key`) so readers immediately see 404 while keeping a retry alarm
-   * in case R2 deletion fails transiently. Caller invokes `finalizeDelete()`
+   * in case R2 deletion fails transiently. Caller invokes `deleteRecord()`
    * after R2 cleanup succeeds.
    */
-  async markDeleting(expectedR2Key?: string): Promise<FileRecord | null> {
+  async markDeleting(expectedR2Key?: string): Promise<(FileRecord & { r2PartKeys?: string[] }) | null> {
     const state = await this.load();
     if (!state || state.deleting) return null;
     if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
       return null;
     }
     await this.save({ ...state, deleting: true }, Date.now() + RETRY_CLEANUP_MS);
-    return state.record;
+    this.closeAllSockets(1001, 'deleted');
+    return state.r2PartKeys ? { ...state.record, r2PartKeys: state.r2PartKeys } : state.record;
   }
 
   /**
@@ -428,7 +661,11 @@ export class ShareDO extends DurableObject<Env> {
   /** Someone opened `GET /api/v3/files/:id`. Checks expiry, one-download claim, and marks `opened`. */
   async open(token: string, now = Date.now()): Promise<OpenDOResult> {
     const state = await this.load();
-    if (!state || state.record.status !== 'complete' || isExpired(state, now)) {
+    if (!state || isExpired(state, now)) {
+      return { ok: false, reason: 'not_found' };
+    }
+    // v4 supports live cut-through opening while status === 'uploading'; v3 requires status === 'complete'.
+    if (state.record.v !== 4 && state.record.status !== 'complete') {
       return { ok: false, reason: 'not_found' };
     }
     const { claim } = state;
@@ -440,10 +677,13 @@ export class ShareDO extends DurableObject<Env> {
       }
     }
     if (!state.opened) {
-      const expiresAtMs = Date.parse(state.record.expiresAt!);
-      await this.save({ ...state, opened: true }, expiresAtMs + HOUR_MS);
+      const alarmAt =
+        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      await this.save({ ...state, opened: true }, alarmAt);
     }
-    return { ok: true, record: state.record };
+    return state.record.v === 4
+      ? { ok: true, record: state.record, uploadedParts: state.uploadedParts ?? [] }
+      : { ok: true, record: state.record };
   }
 
   /**
@@ -486,7 +726,10 @@ export class ShareDO extends DurableObject<Env> {
    */
   async served(token: string, expectedR2Key: string, [from, to]: Span, now = Date.now()): Promise<boolean> {
     const state = await this.load();
-    if (!state || state.deleting || state.record.status !== 'complete' || state.record.r2Key !== expectedR2Key || isExpired(state, now)) {
+    if (!state || state.deleting || state.record.r2Key !== expectedR2Key || isExpired(state, now)) {
+      return false;
+    }
+    if (state.record.v !== 4 && state.record.status !== 'complete') {
       return false;
     }
     const { claim } = state;
@@ -494,7 +737,8 @@ export class ShareDO extends DurableObject<Env> {
     if (claim.phase === 'done') return true;
     const served = to > from ? addSpan(claim.served, [from, to]) : claim.served;
     const all = served.length === 1 && served[0][0] === 0 && served[0][1] >= state.record.ctSize;
-    const expiresAtMs = Date.parse(state.record.expiresAt!);
+    const alarmAt =
+      state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
     await this.save(
       all
         ? {
@@ -503,21 +747,25 @@ export class ShareDO extends DurableObject<Env> {
             claim: token === '' ? { phase: 'done', token, at: now } : { phase: 'done', token },
           }
         : { ...state, claim: { ...claim, lastSeen: now, served } },
-      expiresAtMs + HOUR_MS,
+      alarmAt,
     );
     return true;
   }
 
-  /** Marks a share as received. On `once` links, closes the claim and returns `deleteR2Key` for immediate deletion. */
-  async received(token: string, now = Date.now()): Promise<{ ok: boolean; deleteR2Key?: string }> {
+  /** Marks a share as received. On `once` links, closes the claim and returns `deleteR2Key` / `deletePartKeys` for immediate deletion. */
+  async received(token: string, now = Date.now()): Promise<{ ok: boolean; deleteR2Key?: string; deletePartKeys?: string[] }> {
     const state = await this.load();
-    if (!state || state.record.status !== 'complete' || isExpired(state, now)) {
+    if (!state || isExpired(state, now)) {
       return { ok: false };
     }
-    const expiresAtMs = Date.parse(state.record.expiresAt!);
+    if (state.record.v !== 4 && state.record.status !== 'complete') {
+      return { ok: false };
+    }
+    const alarmAt =
+      state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
     if (!state.record.once) {
       if (!state.downloaded) {
-        await this.save({ ...state, downloaded: true }, expiresAtMs + HOUR_MS);
+        await this.save({ ...state, downloaded: true }, alarmAt);
       }
       return { ok: true };
     }
@@ -527,9 +775,13 @@ export class ShareDO extends DurableObject<Env> {
     }
     await this.save(
       { ...state, downloaded: true, claim: { phase: 'closed' } },
-      expiresAtMs + HOUR_MS,
+      alarmAt,
     );
-    return { ok: true, deleteR2Key: state.record.r2Key };
+    return {
+      ok: true,
+      deleteR2Key: state.record.r2Key,
+      ...(state.r2PartKeys && state.r2PartKeys.length > 0 ? { deletePartKeys: state.r2PartKeys } : {}),
+    };
   }
 }
 

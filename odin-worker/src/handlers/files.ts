@@ -50,6 +50,24 @@ export async function handleInfo(req: Request, env: Env, ctx: ExecutionContext, 
     }
     if (opened.ok) {
       const rec = opened.record;
+      if (rec.v === 4) {
+        return Response.json(
+          {
+            v: 4,
+            status: rec.status,
+            layout: rec.layout ?? 'extent',
+            salt: rec.salt,
+            manifest: rec.manifest,
+            ctSize: rec.ctSize,
+            partSize: rec.partSize,
+            partCount: rec.partCount,
+            uploadedParts: opened.uploadedParts ?? [],
+            expiresAt: rec.expiresAt,
+            ...(rec.once && { once: true }),
+          },
+          { headers: { 'Cache-Control': 'no-store' } },
+        );
+      }
       return Response.json(
         {
           v: 3,
@@ -126,8 +144,19 @@ export async function handleReceived(req: Request, env: Env, ctx: ExecutionConte
     try {
       const done = await doStub.received(token, Date.now());
       if (done.ok) {
-        if (done.deleteR2Key) {
-          ctx.waitUntil(env.R2_BUCKET.delete(done.deleteR2Key).catch((e) => console.error('one-download delete', e)));
+        if (done.deleteR2Key || (done.deletePartKeys && done.deletePartKeys.length > 0)) {
+          ctx.waitUntil(
+            (async () => {
+              if (done.deleteR2Key) {
+                await env.R2_BUCKET.delete(done.deleteR2Key);
+              }
+              if (done.deletePartKeys && done.deletePartKeys.length > 0) {
+                for (let i = 0; i < done.deletePartKeys.length; i += 1000) {
+                  await env.R2_BUCKET.delete(done.deletePartKeys.slice(i, i + 1000));
+                }
+              }
+            })().catch((e) => console.error('one-download delete', e)),
+          );
         }
         return new Response(null, { status: 204 });
       }

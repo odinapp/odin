@@ -51,7 +51,7 @@ export async function handleAdminTakedown(req: Request, env: Env, id: string): P
     const removing = await shareDO(env, id)!.markDeleting(rec.r2Key);
     if (!removing) return jsonError(404, 'not found');
     try {
-      if (removing.status === 'uploading' && removing.uploadId) {
+      if (removing.v !== 4 && removing.status === 'uploading' && removing.uploadId) {
         try {
           await env.R2_BUCKET.resumeMultipartUpload(removing.r2Key, removing.uploadId).abort();
         } catch (err) {
@@ -59,6 +59,11 @@ export async function handleAdminTakedown(req: Request, env: Env, id: string): P
         }
       }
       await env.R2_BUCKET.delete(removing.r2Key);
+      if (removing.r2PartKeys && removing.r2PartKeys.length > 0) {
+        for (let i = 0; i < removing.r2PartKeys.length; i += 1000) {
+          await env.R2_BUCKET.delete(removing.r2PartKeys.slice(i, i + 1000));
+        }
+      }
     } catch (err) {
       console.error('admin takedown r2 delete failed, alarm will retry', err);
       const res = jsonError(503, 'takedown cleanup failed, try again');
