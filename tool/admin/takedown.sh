@@ -39,9 +39,11 @@ id="$(node -e '
 
 # When ODIN_ADMIN_TAKEDOWN_KEY is set, use the Worker admin endpoint (handles both ShareDO and legacy KV records).
 if [ -n "${ODIN_ADMIN_TAKEDOWN_KEY:-}" ]; then
-  default_url="https://odin.prismwalls.com"
-  if [ "$scope" = "--local" ]; then default_url="http://127.0.0.1:8787"; fi
-  api_url="${ODIN_API_URL:-$default_url}"
+  if [ "$scope" = "--local" ]; then
+    api_url="http://127.0.0.1:8787"
+  else
+    api_url="${ODIN_API_URL:-https://odin.prismwalls.com}"
+  fi
   api_url="${api_url%/}"
   method="GET"
   if [ "$confirm" -eq 1 ]; then method="DELETE"; fi

@@ -174,7 +174,7 @@ async function authorizeAndCheckId(
   meta: ValidatedMeta,
   ctx?: ExecutionContext,
   allowIdempotentComplete = false,
-): Promise<{ ok: true; tierName: TierName; replay?: SingleReplay } | { ok: false; res: Response }> {
+): Promise<{ ok: true; tierName: TierName; replay?: SingleReplay; replacedLegacyKv?: boolean } | { ok: false; res: Response }> {
   const { wantedId, ctSize, expiryDays, salt, manifest, ownerSecret, once } = meta;
   const tiers = tiersFor(env);
   const tooBigFor = (t: TierName) => ctSize > ctLen(tiers[t].maxBytes);
@@ -254,10 +254,9 @@ async function authorizeAndCheckId(
     if (taken && taken.uploadId) {
       await env.R2_BUCKET.resumeMultipartUpload(taken.r2Key, taken.uploadId).abort().catch(() => {});
     }
-    // Remove superseded legacy KV uploading record so a racing legacy complete cannot publish alongside ShareDO.
-    if (doStub && taken && sameClient) {
-      await env.KV_METADATA.delete(wantedId).catch(() => {});
-    }
+    // Defer deleting the superseded legacy KV uploading record until after ShareDO commits,
+    // so a racing legacy complete linearizes strictly on ShareDO.putLegacyComplete().
+    return { ok: true, tierName, replacedLegacyKv: Boolean(doStub && taken && sameClient) };
   } else {
     const refused = await overFreeQuota(req, env, tierName, billingDown, ctSize);
     if (refused) return { ok: false, res: refused };
@@ -337,6 +336,9 @@ export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext)
     if (!stored.ok) {
       await env.R2_BUCKET.resumeMultipartUpload(r2Key, uploadId).abort().catch(() => {});
       return jsonError(409, 'id taken');
+    }
+    if (auth.replacedLegacyKv) {
+      await env.KV_METADATA.delete(id).catch(() => {});
     }
     if (stored.cleanupTargets.length > 0) {
       await cleanR2Targets(env.R2_BUCKET, stored.cleanupTargets);
@@ -428,6 +430,9 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
       if (!stored.ok) {
         await env.R2_BUCKET.delete(r2Key).catch(() => {});
         return jsonError(409, 'id taken');
+      }
+      if (auth.replacedLegacyKv) {
+        await env.KV_METADATA.delete(id).catch(() => {});
       }
       if (stored.cleanupTargets.length > 0) {
         await cleanR2Targets(env.R2_BUCKET, stored.cleanupTargets);
@@ -575,19 +580,7 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
     return Response.json({ id, expiresAt: committed.record.expiresAt });
   }
 
-  // Legacy KV path: if a same-client replacement already committed in ShareDO,
-  // refuse to publish a dual legacy KV record alongside it.
-  const doCheck = shareDO(env, id);
-  if (doCheck) {
-    const activeDo = await doCheck.getRecord();
-    if (activeDo && activeDo.uploadId !== claims.uploadId) {
-      await env.R2_BUCKET.delete(rec.r2Key).catch(() => {});
-      return jsonError(404, 'not found');
-    }
-  }
-
   // Legacy KV path: a DELETE that ran during mp.complete removed the object (it deletes R2 before KV).
-  // Check before writing KV to avoid a rapid put+delete (1-write/sec/key limit) and edge cache poisoning.
   if (completedNow) {
     const check = await r2Head(env.R2_BUCKET, rec.r2Key);
     if (!check.ok) return unavailable('could not complete upload, try again');
@@ -595,18 +588,29 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
   }
 
   const done: FileRecord = { ...rec, status: 'complete', expiresAt };
-  await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
-  // Catch a racing same-client replacement that committed in ShareDO during KV_METADATA.put.
+  const doCheck = shareDO(env, id);
   if (doCheck) {
-    const activeDoAfter = await doCheck.getRecord();
-    if (activeDoAfter && activeDoAfter.uploadId !== claims.uploadId) {
-      await Promise.all([
-        env.KV_METADATA.delete(id).catch(() => {}),
-        env.R2_BUCKET.delete(rec.r2Key).catch(() => {}),
-      ]);
+    // Promote legacy KV completion directly into ShareDO so racing replacements and
+    // legacy completions linearize on one actor and never leave dual KV+DO records.
+    const promoted = await doCheck.putLegacyComplete(done);
+    if (!promoted.ok) {
+      await env.R2_BUCKET.delete(rec.r2Key).catch(() => {});
       return jsonError(404, 'not found');
     }
+    await env.KV_METADATA.delete(id).catch(() => {});
+    const check = await r2Head(env.R2_BUCKET, rec.r2Key);
+    if (!check.ok) return unavailable('could not complete upload, try again');
+    if (!check.obj) {
+      await doCheck.deleteRecord(done.r2Key).catch(() => {});
+      return jsonError(404, 'not found');
+    }
+    if (promoted.transitioned) {
+      count(req, env, 'upload', { size: rec.ctSize, tier: rec.tier, expiryDays: rec.expiryDays });
+    }
+    return Response.json({ id, expiresAt: promoted.record.expiresAt });
   }
+
+  await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
   // Catch the narrower race where DELETE lands during KV_METADATA.put.
   const check = await r2Head(env.R2_BUCKET, rec.r2Key);
   if (!check.ok) return unavailable('could not complete upload, try again');

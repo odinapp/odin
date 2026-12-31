@@ -461,4 +461,125 @@ describe('ShareDO unified actor', () => {
     expect(await env.R2_BUCKET.head(r2Key2)).toBeNull();
     expect(await getShareRecord(env, id2)).toBeNull();
   });
+
+  it('rejects served() while a share is marked deleting and linearizes legacy complete vs replacement', async () => {
+    // 1. served() during deleting must return false without resetting the 5-minute retry alarm.
+    const meta = { ctSize: 120, expiryDays: 1, salt: SALT, manifest: MANIFEST, once: true };
+    const up = await SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': '120',
+        'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(meta))),
+      },
+      body: bytes(120),
+    });
+    const { id } = (await up.json()) as { id: string };
+    const rec = (await getShareRecord(env, id))!.record;
+    const stub = shareDO(env, id)!;
+    expect((await stub.claim('tok-del-race-12345', null, Date.now())).ok).toBe(true);
+    expect(await stub.markDeleting(rec.r2Key)).not.toBeNull();
+    expect(await stub.served('tok-del-race-12345', rec.r2Key, [0, 120], Date.now())).toBe(false);
+
+    // 2. Pending periodic report must not release tail bytes before the RPC resolves.
+    const { reportServed } = await import('../handlers/files');
+    const ctx = createExecutionContext();
+    let resolvePending!: () => void;
+    let calls = 0;
+    const src = new ReadableStream<Uint8Array>({
+      async start(c) {
+        c.enqueue(bytes(50));
+        await new Promise((r) => setTimeout(r, 25));
+        c.enqueue(bytes(50));
+        c.close();
+      },
+    });
+    const out = reportServed(
+      src,
+      ctx,
+      100,
+      async () => {
+        calls++;
+        if (calls === 1) {
+          await new Promise<void>((r) => {
+            resolvePending = r;
+            setTimeout(r, 40);
+          });
+          throw new Error('pending rpc rejected');
+        }
+        throw new Error('retry rejected');
+      },
+      10,
+    );
+    const reader = out.getReader();
+    let delivered = 0;
+    let errored = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        delivered += value.byteLength;
+      }
+    } catch {
+      errored = true;
+    }
+    if (resolvePending) resolvePending();
+    await waitOnExecutionContext(ctx);
+    expect(errored).toBe(true);
+    expect(delivered).toBeLessThan(100);
+
+    // 3. Legacy KV completion promotes into ShareDO so racing replacement + deletion never resurrects legacy.
+    const raceId = 'X15TE2ZAVB6C699L';
+    const legacyKey = `d1/${raceId}/1111111111111111`;
+    const mp = await env.R2_BUCKET.createMultipartUpload(legacyKey);
+    const p1 = await mp.uploadPart(1, bytes(100));
+    const legacyRec: FileRecord = {
+      status: 'uploading',
+      r2Key: legacyKey,
+      uploadId: mp.uploadId,
+      ctSize: 100,
+      partCount: 1,
+      salt: SALT,
+      manifest: MANIFEST,
+      ownerHash: 'legacy-hash',
+      tier: 'free',
+      expiryDays: 1,
+      createdAt: new Date().toISOString(),
+    };
+    await env.KV_METADATA.put(raceId, JSON.stringify(legacyRec));
+    const { signUploadToken } = await import('../lib/upload_token');
+    const legacyTok = await signUploadToken(
+      { id: raceId, r2Key: legacyKey, uploadId: mp.uploadId, ctSize: 100, partCount: 1, exp: Math.floor(Date.now() / 1000) + 3600 },
+      env.UPLOAD_TOKEN_KEY,
+    );
+    const compBody = JSON.stringify({ parts: [{ n: 1, etag: p1.etag }] });
+    const replaceMeta = { id: raceId, ctSize: 100, expiryDays: 1, salt: SALT, manifest: MANIFEST };
+    const [resLegacy, resReplace] = await Promise.all([
+      handleComplete(
+        new Request(`${BASE}/api/v3/uploads/${raceId}/complete`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${legacyTok}`, 'Content-Length': String(compBody.length), 'CF-Connecting-IP': freshIp() },
+          body: compBody,
+        }),
+        env,
+        raceId,
+      ),
+      handleSingleUpload(
+        new Request(`${BASE}/api/v3/uploads/single`, {
+          method: 'POST',
+          headers: {
+            'CF-Connecting-IP': freshIp(),
+            'Content-Length': '100',
+            'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(replaceMeta))),
+          },
+          body: bytes(100, 7),
+        }),
+        env,
+      ),
+    ]);
+    // Strictly one wins (200); never both! And KV has no completed duplicate.
+    expect([resLegacy.status, resReplace.status].filter((s) => s === 200)).toHaveLength(1);
+    const kvAfter = await env.KV_METADATA.get<FileRecord>(raceId, 'json');
+    expect(kvAfter?.status).not.toBe('complete');
+  });
 });

@@ -294,6 +294,35 @@ export class ShareDO extends DurableObject<Env> {
   }
 
   /**
+   * Atomically promotes a completing legacy KV multipart upload into ShareDO so
+   * racing same-client replacements and legacy completions strictly linearize
+   * on a single actor and never leave dual KV+DO records.
+   */
+  async putLegacyComplete(
+    done: FileRecord,
+    now = Date.now(),
+  ): Promise<{ ok: true; record: FileRecord; transitioned: boolean } | { ok: false; reason: 'superseded' }> {
+    const existing = await this.load();
+    if (existing && !isExpired(existing, now)) {
+      if (existing.record.uploadId === done.uploadId && existing.record.status === 'complete') {
+        return { ok: true, record: existing.record, transitioned: false };
+      }
+      return { ok: false, reason: 'superseded' };
+    }
+    const expiresAtMs = Date.parse(done.expiresAt ?? '');
+    await this.save(
+      {
+        record: done,
+        uploadExpiresAt: expiresAtMs,
+        opened: false,
+        downloaded: false,
+      },
+      expiresAtMs + HOUR_MS,
+    );
+    return { ok: true, record: done, transitioned: true };
+  }
+
+  /**
    * Atomically transitions an uploading record to `complete`.
    * Returns `not_found` if DELETE removed or replaced the share while R2 was finalizing.
    */
@@ -417,7 +446,9 @@ export class ShareDO extends DurableObject<Env> {
    */
   async served(token: string, expectedR2Key: string, [from, to]: Span, now = Date.now()): Promise<boolean> {
     const state = await this.load();
-    if (!state || state.record.status !== 'complete' || state.record.r2Key !== expectedR2Key) return false;
+    if (!state || state.deleting || state.record.status !== 'complete' || state.record.r2Key !== expectedR2Key || isExpired(state, now)) {
+      return false;
+    }
     const { claim } = state;
     if (!claim || claim.phase === 'closed' || claim.token !== token) return false;
     if (claim.phase === 'done') return true;

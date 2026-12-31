@@ -168,35 +168,56 @@ export function reportServed(
   reportMs = REPORT_MS,
 ): ReadableStream {
   let sent = 0;
-  let reported = 0;
+  let confirmed = 0;
+  let inFlight: { bytes: number; promise: Promise<boolean> } | null = null;
   let lost = false;
   let consecutiveErrors = 0;
   let lastCheckAt = Date.now();
   const stop = new AbortController();
 
-  async function sendReport(bytes: number, abortOnLoss: boolean): Promise<boolean> {
-    const before = reported;
-    reported = Math.max(reported, bytes);
+  async function runReport(bytes: number, abortOnLoss: boolean): Promise<boolean> {
     lastCheckAt = Date.now();
     try {
       const ok = await report(bytes);
       consecutiveErrors = 0;
-      if (!ok) {
+      if (ok) {
+        confirmed = Math.max(confirmed, bytes);
+      } else {
         lost = true;
         if (abortOnLoss) stop.abort();
       }
       return ok;
     } catch (e) {
       console.error('share state', e);
-      reported = before; // Say it again: bytes nobody counted would leave a used link open.
-      // Tolerate one transient RPC glitch, then fail closed so a DO outage cannot stream
-      // an entire one-download payload without advancing the claim.
+      // Tolerate one transient RPC glitch mid-stream, then fail closed so a DO outage
+      // cannot stream an entire one-download payload without advancing the claim.
       if (++consecutiveErrors >= 2) {
         lost = true;
         if (abortOnLoss) stop.abort();
-        return false;
       }
-      return true;
+      return false;
+    }
+  }
+
+  function sendReport(bytes: number, abortOnLoss: boolean, force = false): Promise<boolean> {
+    if (lost) return Promise.resolve(false);
+    if (!force && bytes <= confirmed) return Promise.resolve(true);
+    const entry = { bytes, promise: null as unknown as Promise<boolean> };
+    entry.promise = runReport(bytes, abortOnLoss).finally(() => {
+      if (inFlight === entry) inFlight = null;
+    });
+    inFlight = entry;
+    return entry.promise;
+  }
+
+  function hasCoveringInFlight(targetBytes: number): boolean {
+    return inFlight !== null && inFlight.bytes >= targetBytes;
+  }
+
+  async function awaitMatchingInFlight(targetBytes: number): Promise<void> {
+    const current = inFlight;
+    if (current && current.bytes >= targetBytes) {
+      await current.promise.catch(() => {});
     }
   }
 
@@ -205,8 +226,9 @@ export function reportServed(
     async transform(chunk, controller) {
       if (lost) throw new Error('claim lost');
       // If the stream stalled long enough for someone else to take over, confirm we still own the claim first.
-      if (Date.now() - lastCheckAt >= reportMs && !(await sendReport(sent, false))) {
-        throw new Error('claim lost');
+      if (Date.now() - lastCheckAt >= reportMs) {
+        await sendReport(sent, false, true);
+        if (lost) throw new Error('claim lost');
       }
       const nextSent = Math.min(length, sent + chunk.byteLength);
       sent = nextSent;
@@ -226,22 +248,14 @@ export function reportServed(
       }
     },
     async flush(controller) {
-      // Hold back the final chunk (which carries the final GCM auth tag) until ShareDO
-      // durably records `sent`, so a DO outage can never deliver a full one-download payload
-      // while leaving the claim open.
+      // Wait for any in-flight report covering `sent` and require confirmed >= sent before releasing
+      // the final chunk, so an in-flight or failing RPC can never deliver the full payload.
+      await awaitMatchingInFlight(sent);
       if (lost) throw new Error('claim lost');
-      if (sent > reported) {
-        let confirmed = false;
-        for (let tries = 0; tries < 2 && !lost; tries++) {
-          if (await sendReport(sent, false)) {
-            if (reported >= sent) {
-              confirmed = true;
-              break;
-            }
-          }
-        }
-        if (!confirmed || lost) throw new Error('claim lost');
+      for (let tries = 0; tries < 2 && !lost && confirmed < sent; tries++) {
+        await sendReport(sent, false);
       }
+      if (lost || confirmed < sent) throw new Error('claim lost');
       if (pendingTail !== null) {
         controller.enqueue(pendingTail);
         pendingTail = null;
@@ -266,11 +280,12 @@ export function reportServed(
         ]);
         if (timer !== null) clearTimeout(timer);
         // A stalled stream reports nothing, so its claim goes quiet and someone else can take over.
-        if (lost || sent <= reported) continue;
+        if (lost || sent <= confirmed || hasCoveringInFlight(sent)) continue;
         await sendReport(sent, true);
       }
-      // Final bytes may arrive while a periodic report is in flight.
-      for (let tries = 0; tries < 3 && !lost && sent > reported; tries++) await sendReport(sent, false);
+      // Final bytes may arrive while a periodic report is in flight (e.g. aborted partial transfer).
+      await awaitMatchingInFlight(sent);
+      for (let tries = 0; tries < 3 && !lost && confirmed < sent; tries++) await sendReport(sent, false);
     })(),
   );
   return out.readable;
