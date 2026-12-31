@@ -129,20 +129,32 @@ final class IoHttpTransport implements OdinHttpTransport {
         req.contentLength = encoded.length;
         req.add(encoded);
       }
+      var responseConsumed = false;
+      void detachResponse(HttpClientResponse r) {
+        if (responseConsumed) return;
+        responseConsumed = true;
+        // Immediately cancel subscription instead of draining an unbounded/stalled response body.
+        unawaited(
+          r
+              .listen((_) {}, onError: (_) {}, cancelOnError: true)
+              .cancel()
+              .catchError((_) {}),
+        );
+      }
+
       final closeFuture = req.close();
       unawaited(
         closeFuture.then((lateResp) {
-          if (abandoned) {
-            unawaited(lateResp.drain<void>().catchError((_) {}));
-          }
+          if (abandoned) detachResponse(lateResp);
         }, onError: (_) {}),
       );
       final resp = await closeFuture.timeout(budget);
       if (abandoned || (cancelToken?.isCancelled ?? false)) {
-        unawaited(resp.drain<void>().catchError((_) {}));
+        detachResponse(resp);
         throw cancelToken!.cancelError!;
       }
 
+      responseConsumed = true;
       final completer = Completer<Uint8List>();
       bodyCompleter = completer;
       final builder = BytesBuilder(copy: false);

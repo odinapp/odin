@@ -42,6 +42,7 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
   }
 
   private struct PersistedState: Codable {
+    var activeTaskIds: Set<String> = []
     var stagedFiles: [String: String] = [:] // taskId -> fileName inside stagingDir
     var pendingCompletions: [String: CompletionRecord] = [:] // taskId -> terminal outcome
   }
@@ -142,9 +143,9 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
     state = decoded
   }
 
-  private func saveStateLocked() {
-    guard let data = try? JSONEncoder().encode(state) else { return }
-    try? data.write(to: stateFileUrl, options: .atomic)
+  private func saveStateLocked() throws {
+    let data = try JSONEncoder().encode(state)
+    try data.write(to: stateFileUrl, options: .atomic)
   }
 
   private static func isValidTaskId(_ taskId: String) -> Bool {
@@ -208,17 +209,39 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
       for (k, v) in headers {
         req.setValue(v, forHTTPHeaderField: k)
       }
-      let task = session.uploadTask(with: req, fromFile: resolvedUrl)
-      task.taskDescription = taskId
       lock.lock()
-      state.pendingCompletions.removeValue(forKey: taskId)
+      let isDuplicate = state.activeTaskIds.contains(taskId)
+        || state.stagedFiles[taskId] != nil
+        || state.pendingCompletions[taskId] != nil
+      if isDuplicate {
+        lock.unlock()
+        return result(FlutterError(
+          code: "duplicate_task",
+          message: "taskId already exists (active or unacknowledged completion)",
+          details: nil
+        ))
+      }
+      let prevState = state
+      state.activeTaskIds.insert(taskId)
       if deleteAfter {
         // Store relative path inside stagingDir so cleanup survives process restarts.
         let root = stagingDir.path.hasSuffix("/") ? stagingDir.path : stagingDir.path + "/"
         state.stagedFiles[taskId] = String(resolvedUrl.path.dropFirst(root.count))
       }
-      saveStateLocked()
+      do {
+        try saveStateLocked()
+      } catch {
+        state = prevState
+        lock.unlock()
+        return result(FlutterError(
+          code: "persistence_error",
+          message: "failed to persist background transfer state: \(error.localizedDescription)",
+          details: nil
+        ))
+      }
       lock.unlock()
+      let task = session.uploadTask(with: req, fromFile: resolvedUrl)
+      task.taskDescription = taskId
       task.resume()
       result(true)
 
@@ -233,10 +256,23 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
         return result(false)
       }
       lock.lock()
-      let existed = state.pendingCompletions.removeValue(forKey: taskId) != nil
-      if existed { saveStateLocked() }
+      guard let prevRecord = state.pendingCompletions.removeValue(forKey: taskId) else {
+        lock.unlock()
+        return result(false)
+      }
+      do {
+        try saveStateLocked()
+      } catch {
+        state.pendingCompletions[taskId] = prevRecord
+        lock.unlock()
+        return result(FlutterError(
+          code: "persistence_error",
+          message: "failed to persist completion acknowledgement: \(error.localizedDescription)",
+          details: nil
+        ))
+      }
       lock.unlock()
-      result(existed)
+      result(true)
 
     case "cancel":
       guard let taskId = args?["taskId"] as? String, Self.isValidTaskId(taskId) else {
@@ -306,7 +342,23 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
 
     lock.lock()
     let bodyData = responseBodies.removeValue(forKey: task.taskIdentifier) ?? Data()
-    let relStaged = state.stagedFiles.removeValue(forKey: taskId)
+    let relStaged = state.stagedFiles[taskId]
+    lock.unlock()
+
+    // Delete the staged file BEFORE clearing persisted ownership so a crash
+    // mid-completion cannot permanently leak the file on disk.
+    var stagedCleaned = true
+    if let relStaged {
+      let candidate = stagingDir.appendingPathComponent(relStaged).resolvingSymlinksInPath()
+      if isInsideStagingDir(candidate) && isRegularFile(candidate) {
+        do {
+          try FileManager.default.removeItem(at: candidate)
+        } catch {
+          stagedCleaned = !FileManager.default.fileExists(atPath: candidate.path)
+        }
+      }
+    }
+
     let body = String(data: bodyData, encoding: .utf8) ?? ""
     let record = CompletionRecord(
       taskId: taskId,
@@ -314,17 +366,15 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
       body: body,
       error: error?.localizedDescription
     )
+    lock.lock()
+    state.activeTaskIds.remove(taskId)
+    if stagedCleaned {
+      state.stagedFiles.removeValue(forKey: taskId)
+    }
     state.pendingCompletions[taskId] = record
-    saveStateLocked()
+    try? saveStateLocked()
     let ch = channel
     lock.unlock()
-
-    if let relStaged {
-      let candidate = stagingDir.appendingPathComponent(relStaged).resolvingSymlinksInPath()
-      if isInsideStagingDir(candidate) && isRegularFile(candidate) {
-        try? FileManager.default.removeItem(at: candidate)
-      }
-    }
 
     if let ch {
       DispatchQueue.main.async {
