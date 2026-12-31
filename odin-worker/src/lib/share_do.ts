@@ -139,6 +139,18 @@ function isRangeUnsatisfiable(header: string | null, size: number): boolean {
  * is ever persisted.
  */
 export class ShareDO extends DurableObject<Env> {
+  /** Single-actor promise mutex ensuring strict serializability across multi-op storage transactions. */
+  private lock: Promise<void> = Promise.resolve();
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.lock.then(fn, fn);
+    this.lock = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
   private async load(): Promise<ShareDOState | null> {
     return (await this.ctx.storage.get<ShareDOState>('share')) ?? null;
   }
@@ -251,73 +263,81 @@ export class ShareDO extends DurableObject<Env> {
         await this.ctx.storage.setAlarm(Date.now() + RETRY_CLEANUP_MS);
         return;
       }
-      const latestSweeps = (await this.ctx.storage.get<PresignSweep[]>('presignSweeps')) ?? [];
-      const remaining: PresignSweep[] = [];
-      for (const s of latestSweeps) {
-        const keep = now >= s.until ? s.keys.filter((k) => !sweptSet.has(k)) : s.keys;
-        if (keep.length > 0) remaining.push({ keys: keep, until: s.until });
-      }
-      if (remaining.length === 0) {
-        await this.ctx.storage.delete('presignSweeps');
-      } else {
-        await this.ctx.storage.put('presignSweeps', remaining);
-      }
+      await this.serialize(async () => {
+        const latestSweeps = (await this.ctx.storage.get<PresignSweep[]>('presignSweeps')) ?? [];
+        const remaining: PresignSweep[] = [];
+        for (const s of latestSweeps) {
+          const keep = now >= s.until ? s.keys.filter((k) => !sweptSet.has(k)) : s.keys;
+          if (keep.length > 0) remaining.push({ keys: keep, until: s.until });
+        }
+        if (remaining.length === 0) {
+          await this.ctx.storage.delete('presignSweeps');
+        } else {
+          await this.ctx.storage.put('presignSweeps', remaining);
+        }
+      });
       ranSweep = true;
     }
 
     // 2. Re-read live share state AFTER any async presign sweep so a replacement
     //    share that arrived during R2 deletion is never erased.
-    const state = await this.load();
-    if (!state) {
-      const [closedUntil, sweepUntil] = await Promise.all([
-        this.ctx.storage.get<number>('legacyClosedUntil'),
-        this.earliestPresignSweepUntil(),
-      ]);
-      const nextDeadlines: number[] = [];
-      if (closedUntil && Date.now() < closedUntil) nextDeadlines.push(closedUntil);
-      if (sweepUntil !== null) nextDeadlines.push(sweepUntil);
-      if (nextDeadlines.length === 0) {
-        // Guard against a replacement arriving during storage reads: deleteAll only if still empty.
-        if (!(await this.load())) {
-          await this.ctx.storage.deleteAll();
+    const nextAction = await this.serialize(
+      async (): Promise<{ kind: 'done' } | { kind: 'delete'; expectedR2Key: string; target: R2CleanupTarget }> => {
+        const state = await this.load();
+        if (!state) {
+          const [closedUntil, sweepUntil] = await Promise.all([
+            this.ctx.storage.get<number>('legacyClosedUntil'),
+            this.earliestPresignSweepUntil(),
+          ]);
+          const nextDeadlines: number[] = [];
+          if (closedUntil && Date.now() < closedUntil) nextDeadlines.push(closedUntil);
+          if (sweepUntil !== null) nextDeadlines.push(sweepUntil);
+          if (nextDeadlines.length === 0) {
+            await this.ctx.storage.deleteAll();
+          } else {
+            await this.ctx.storage.setAlarm(Math.min(...nextDeadlines));
+          }
+          return { kind: 'done' };
         }
-      } else {
-        await this.ctx.storage.setAlarm(Math.min(...nextDeadlines));
-      }
-      return;
-    }
 
-    // If this alarm woke early specifically to execute a due presignSweep while a
-    // live replacement share is still active and non-expired, preserve it and restore its alarm.
-    if (ranSweep && !isExpired(state, Date.now())) {
-      const stateAlarm =
-        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-      const sweepUntil = await this.earliestPresignSweepUntil();
-      const nextAlarm = sweepUntil !== null ? Math.min(stateAlarm, sweepUntil) : stateAlarm;
-      await this.ctx.storage.setAlarm(nextAlarm);
-      return;
-    }
+        // If this alarm woke early specifically to execute a due presignSweep while a
+        // live replacement share is still active and non-expired, preserve it and restore its alarm.
+        if (ranSweep && !isExpired(state, Date.now())) {
+          const stateAlarm =
+            state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+          const sweepUntil = await this.earliestPresignSweepUntil();
+          const nextAlarm = sweepUntil !== null ? Math.min(stateAlarm, sweepUntil) : stateAlarm;
+          await this.ctx.storage.setAlarm(nextAlarm);
+          return { kind: 'done' };
+        }
+        return { kind: 'delete', expectedR2Key: state.record.r2Key, target: cleanupTargetOf(state) };
+      },
+    );
+    if (nextAction.kind === 'done') return;
 
-    const expectedR2Key = state.record.r2Key;
-    const target = cleanupTargetOf(state);
+    const { expectedR2Key, target } = nextAction;
     try {
       await this.deleteR2TargetStrict(target);
     } catch (e) {
       console.error('share do alarm cleanup failed, rescheduling', e);
-      const current = await this.load();
-      if (current && current.record.r2Key === expectedR2Key) {
-        const sweepUntil = await this.earliestPresignSweepUntil();
-        const retryAt = Date.now() + RETRY_CLEANUP_MS;
-        await this.ctx.storage.setAlarm(sweepUntil !== null ? Math.min(retryAt, sweepUntil) : retryAt);
-      }
+      await this.serialize(async () => {
+        const current = await this.load();
+        if (current && current.record.r2Key === expectedR2Key) {
+          const sweepUntil = await this.earliestPresignSweepUntil();
+          const retryAt = Date.now() + RETRY_CLEANUP_MS;
+          await this.ctx.storage.setAlarm(sweepUntil !== null ? Math.min(retryAt, sweepUntil) : retryAt);
+        }
+      });
       return;
     }
     // Re-check generation before wiping DO state: a replacement upload may have
     // arrived while R2 deletion was in flight.
-    const latest = await this.load();
-    if (latest && latest.record.r2Key === expectedR2Key) {
-      await this.clearSharePreserveTombstone(Date.now(), latest);
-    }
+    await this.serialize(async () => {
+      const latest = await this.load();
+      if (latest && latest.record.r2Key === expectedR2Key) {
+        await this.clearSharePreserveTombstone(Date.now(), latest);
+      }
+    });
   }
 
   /** Returns the active record (uploading or complete), or null if absent/expired. */
@@ -379,37 +399,39 @@ export class ShareDO extends DurableObject<Env> {
    * for the caller to clean up after commit.
    */
   async putUploading(record: FileRecord, now = Date.now(), closeLegacy = false): Promise<ReserveResult> {
-    const existing = await this.load();
-    const cleanupTargets: R2CleanupTarget[] = [];
-    let alreadyCountedFree = false;
-    if (existing && !isExpired(existing, now)) {
-      const sameClient =
-        existing.record.v !== 4 &&
-        existing.record.status === 'uploading' &&
-        existing.record.salt === record.salt &&
-        existing.record.manifest === record.manifest;
-      if (!sameClient) {
-        return { ok: false, reason: 'taken' };
+    return this.serialize(async () => {
+      const existing = await this.load();
+      const cleanupTargets: R2CleanupTarget[] = [];
+      let alreadyCountedFree = false;
+      if (existing && !isExpired(existing, now)) {
+        const sameClient =
+          existing.record.v !== 4 &&
+          existing.record.status === 'uploading' &&
+          existing.record.salt === record.salt &&
+          existing.record.manifest === record.manifest;
+        if (!sameClient) {
+          return { ok: false, reason: 'taken' };
+        }
+        alreadyCountedFree = existing.record.tier === 'free' && record.ctSize <= existing.record.ctSize;
+        cleanupTargets.push(cleanupTargetOf(existing));
+      } else if (existing) {
+        await this.recordPresignSweep(existing, now);
+        cleanupTargets.push(cleanupTargetOf(existing));
       }
-      alreadyCountedFree = existing.record.tier === 'free' && record.ctSize <= existing.record.ctSize;
-      cleanupTargets.push(cleanupTargetOf(existing));
-    } else if (existing) {
-      await this.recordPresignSweep(existing, now);
-      cleanupTargets.push(cleanupTargetOf(existing));
-    }
 
-    const uploadExpiresAt = now + UPLOAD_TTL_S * 1000;
-    if (closeLegacy) await this.closeLegacyWindow(now);
-    await this.save(
-      {
-        record,
+      const uploadExpiresAt = now + UPLOAD_TTL_S * 1000;
+      if (closeLegacy) await this.closeLegacyWindow(now);
+      await this.save(
+        {
+          record,
+          uploadExpiresAt,
+          opened: false,
+          downloaded: false,
+        },
         uploadExpiresAt,
-        opened: false,
-        downloaded: false,
-      },
-      uploadExpiresAt,
-    );
-    return { ok: true, cleanupTargets, alreadyCountedFree };
+      );
+      return { ok: true, cleanupTargets, alreadyCountedFree };
+    });
   }
 
   /**
@@ -421,35 +443,37 @@ export class ShareDO extends DurableObject<Env> {
     now = Date.now(),
     closeLegacy = false,
   ): Promise<{ ok: true; cleanupTargets: R2CleanupTarget[] } | { ok: false; reason: 'taken' }> {
-    const existing = await this.load();
-    const cleanupTargets: R2CleanupTarget[] = [];
-    if (existing && !isExpired(existing, now)) {
-      const sameClient =
-        existing.record.v !== 4 &&
-        existing.record.status === 'uploading' &&
-        existing.record.salt === record.salt &&
-        existing.record.manifest === record.manifest;
-      if (!sameClient) {
-        return { ok: false, reason: 'taken' };
+    return this.serialize(async () => {
+      const existing = await this.load();
+      const cleanupTargets: R2CleanupTarget[] = [];
+      if (existing && !isExpired(existing, now)) {
+        const sameClient =
+          existing.record.v !== 4 &&
+          existing.record.status === 'uploading' &&
+          existing.record.salt === record.salt &&
+          existing.record.manifest === record.manifest;
+        if (!sameClient) {
+          return { ok: false, reason: 'taken' };
+        }
+        cleanupTargets.push(cleanupTargetOf(existing));
+      } else if (existing) {
+        await this.recordPresignSweep(existing, now);
+        cleanupTargets.push(cleanupTargetOf(existing));
       }
-      cleanupTargets.push(cleanupTargetOf(existing));
-    } else if (existing) {
-      await this.recordPresignSweep(existing, now);
-      cleanupTargets.push(cleanupTargetOf(existing));
-    }
 
-    const expiresAtMs = Date.parse(record.expiresAt ?? '');
-    if (closeLegacy) await this.closeLegacyWindow(now);
-    await this.save(
-      {
-        record,
-        uploadExpiresAt: expiresAtMs,
-        opened: false,
-        downloaded: false,
-      },
-      expiresAtMs + HOUR_MS,
-    );
-    return { ok: true, cleanupTargets };
+      const expiresAtMs = Date.parse(record.expiresAt ?? '');
+      if (closeLegacy) await this.closeLegacyWindow(now);
+      await this.save(
+        {
+          record,
+          uploadExpiresAt: expiresAtMs,
+          opened: false,
+          downloaded: false,
+        },
+        expiresAtMs + HOUR_MS,
+      );
+      return { ok: true, cleanupTargets };
+    });
   }
 
   /**
@@ -612,30 +636,32 @@ export class ShareDO extends DurableObject<Env> {
     now = Date.now(),
     presignedPutUntil?: number,
   ): Promise<ReserveResult> {
-    const existing = await this.load();
-    const cleanupTargets: R2CleanupTarget[] = [];
-    if (existing && !isExpired(existing, now)) {
-      return { ok: false, reason: 'taken' };
-    }
-    if (existing) {
-      await this.recordPresignSweep(existing, now);
-      cleanupTargets.push(cleanupTargetOf(existing));
-    }
+    return this.serialize(async () => {
+      const existing = await this.load();
+      const cleanupTargets: R2CleanupTarget[] = [];
+      if (existing && !isExpired(existing, now)) {
+        return { ok: false, reason: 'taken' };
+      }
+      if (existing) {
+        await this.recordPresignSweep(existing, now);
+        cleanupTargets.push(cleanupTargetOf(existing));
+      }
 
-    const uploadExpiresAt = now + UPLOAD_TTL_S * 1000;
-    await this.save(
-      {
-        record,
+      const uploadExpiresAt = now + UPLOAD_TTL_S * 1000;
+      await this.save(
+        {
+          record,
+          uploadExpiresAt,
+          opened: false,
+          downloaded: false,
+          r2PartKeys,
+          uploadedParts: [],
+          ...(presignedPutUntil !== undefined ? { presignedPutUntil } : {}),
+        },
         uploadExpiresAt,
-        opened: false,
-        downloaded: false,
-        r2PartKeys,
-        uploadedParts: [],
-        ...(presignedPutUntil !== undefined ? { presignedPutUntil } : {}),
-      },
-      uploadExpiresAt,
-    );
-    return { ok: true, cleanupTargets, alreadyCountedFree: false };
+      );
+      return { ok: true, cleanupTargets, alreadyCountedFree: false };
+    });
   }
 
   /**
@@ -775,16 +801,18 @@ export class ShareDO extends DurableObject<Env> {
    * after R2 cleanup succeeds.
    */
   async markDeleting(expectedR2Key?: string): Promise<(FileRecord & { r2PartKeys?: string[] }) | null> {
-    const state = await this.load();
-    if (!state || state.deleting) return null;
-    if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
-      return null;
-    }
-    const now = Date.now();
-    await this.recordPresignSweep(state, now);
-    await this.save({ ...state, deleting: true }, now + RETRY_CLEANUP_MS);
-    this.closeAllSockets(1001, 'deleted');
-    return state.r2PartKeys ? { ...state.record, r2PartKeys: state.r2PartKeys } : state.record;
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || state.deleting) return null;
+      if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
+        return null;
+      }
+      const now = Date.now();
+      await this.recordPresignSweep(state, now);
+      await this.save({ ...state, deleting: true }, now + RETRY_CLEANUP_MS);
+      this.closeAllSockets(1001, 'deleted');
+      return state.r2PartKeys ? { ...state.record, r2PartKeys: state.r2PartKeys } : state.record;
+    });
   }
 
   /**
@@ -792,13 +820,15 @@ export class ShareDO extends DurableObject<Env> {
    * `expectedR2Key` (preventing a stale DELETE from wiping a replacement upload).
    */
   async deleteRecord(expectedR2Key?: string): Promise<FileRecord | null> {
-    const state = await this.load();
-    if (!state) return null;
-    if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
-      return null;
-    }
-    await this.clearSharePreserveTombstone(Date.now(), state);
-    return state.record;
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state) return null;
+      if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
+        return null;
+      }
+      await this.clearSharePreserveTombstone(Date.now(), state);
+      return state.record;
+    });
   }
 
   /** Sender status check: returns only two booleans (`opened`, `downloaded`) after ownerHash verification. */
@@ -875,64 +905,68 @@ export class ShareDO extends DurableObject<Env> {
    * delayed report from a deleted upload can never affect a replacement share.
    */
   async served(token: string, expectedR2Key: string, [from, to]: Span, now = Date.now()): Promise<boolean> {
-    const state = await this.load();
-    if (!state || state.deleting || state.record.r2Key !== expectedR2Key || isExpired(state, now)) {
-      return false;
-    }
-    if (state.record.v !== 4 && state.record.status !== 'complete') {
-      return false;
-    }
-    const { claim } = state;
-    if (!claim || claim.phase === 'closed' || claim.token !== token) return false;
-    if (claim.phase === 'done') return true;
-    const served = to > from ? addSpan(claim.served, [from, to]) : claim.served;
-    const all = served.length === 1 && served[0][0] === 0 && served[0][1] >= state.record.ctSize;
-    const alarmAt =
-      state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-    await this.save(
-      all
-        ? {
-            ...state,
-            downloaded: true,
-            claim: token === '' ? { phase: 'done', token, at: now } : { phase: 'done', token },
-          }
-        : { ...state, claim: { ...claim, lastSeen: now, served } },
-      alarmAt,
-    );
-    return true;
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || state.deleting || state.record.r2Key !== expectedR2Key || isExpired(state, now)) {
+        return false;
+      }
+      if (state.record.v !== 4 && state.record.status !== 'complete') {
+        return false;
+      }
+      const { claim } = state;
+      if (!claim || claim.phase === 'closed' || claim.token !== token) return false;
+      if (claim.phase === 'done') return true;
+      const served = to > from ? addSpan(claim.served, [from, to]) : claim.served;
+      const all = served.length === 1 && served[0][0] === 0 && served[0][1] >= state.record.ctSize;
+      const alarmAt =
+        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      await this.save(
+        all
+          ? {
+              ...state,
+              downloaded: true,
+              claim: token === '' ? { phase: 'done', token, at: now } : { phase: 'done', token },
+            }
+          : { ...state, claim: { ...claim, lastSeen: now, served } },
+        alarmAt,
+      );
+      return true;
+    });
   }
 
   /** Marks a share as received. On `once` links, closes the claim and returns `deleteR2Key` / `deletePartKeys` for immediate deletion. */
   async received(token: string, now = Date.now()): Promise<{ ok: boolean; deleteR2Key?: string; deletePartKeys?: string[] }> {
-    const state = await this.load();
-    if (!state || isExpired(state, now)) {
-      return { ok: false };
-    }
-    if (state.record.v !== 4 && state.record.status !== 'complete') {
-      return { ok: false };
-    }
-    const alarmAt =
-      state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-    if (!state.record.once) {
-      if (!state.downloaded) {
-        await this.save({ ...state, downloaded: true }, alarmAt);
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || isExpired(state, now)) {
+        return { ok: false };
       }
-      return { ok: true };
-    }
-    const { claim } = state;
-    if (token === '' || !claim || claim.phase === 'closed' || claim.token !== token) {
-      return { ok: true };
-    }
-    await this.save(
-      { ...state, downloaded: true, claim: { phase: 'closed' } },
-      alarmAt,
-    );
-    this.closeAllSockets(1000, 'closed');
-    return {
-      ok: true,
-      deleteR2Key: state.record.r2Key,
-      ...(state.r2PartKeys && state.r2PartKeys.length > 0 ? { deletePartKeys: state.r2PartKeys } : {}),
-    };
+      if (state.record.v !== 4 && state.record.status !== 'complete') {
+        return { ok: false };
+      }
+      const alarmAt =
+        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      if (!state.record.once) {
+        if (!state.downloaded) {
+          await this.save({ ...state, downloaded: true }, alarmAt);
+        }
+        return { ok: true };
+      }
+      const { claim } = state;
+      if (token === '' || !claim || claim.phase === 'closed' || claim.token !== token) {
+        return { ok: true };
+      }
+      await this.save(
+        { ...state, downloaded: true, claim: { phase: 'closed' } },
+        alarmAt,
+      );
+      this.closeAllSockets(1000, 'closed');
+      return {
+        ok: true,
+        deleteR2Key: state.record.r2Key,
+        ...(state.r2PartKeys && state.r2PartKeys.length > 0 ? { deletePartKeys: state.r2PartKeys } : {}),
+      };
+    });
   }
 }
 
