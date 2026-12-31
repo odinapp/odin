@@ -30,6 +30,8 @@ export interface Env {
   MIN_APP_VERSION?: string;
   /** Discord or Slack incoming-webhook URL, pinged with id, reason and country on each abuse report. */
   REPORT_WEBHOOK_URL?: string;
+  /** Optional secret enabling authenticated admin takedown (`GET`/`DELETE /api/v3/admin/takedown/:id`). */
+  ADMIN_TAKEDOWN_KEY?: string;
   /** RevenueCat V2 secret key (customer information read). Unset: every upload is free. */
   REVENUECAT_SECRET_KEY?: string;
   REVENUECAT_PROJECT_ID?: string;

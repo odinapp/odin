@@ -23,19 +23,49 @@ id="$(node -e '
   const raw = process.argv[1].trim();
   let id = "";
   if (raw.includes("/d/")) {
-    const m = /^(?:https?:\/\/[^/\s]+)?\/d\/([0-9A-Za-z]{8})(?:[/?#].*)?$/.exec(raw);
+    const m = /^(?:https?:\/\/[^/\s]+)?\/d\/([0-9A-Za-z]{8}(?:[0-9A-Za-z]{8})?)(?:[/?#].*)?$/.exec(raw);
     if (m) id = m[1].toUpperCase();
   } else if (/^[0-9A-Za-z\s-]+$/.test(raw)) {
     const clean = raw.replace(/[\s-]+/g, "");
-    if (clean.length === 8 || clean.length === 28) id = clean.slice(0, 8).toUpperCase();
+    if (clean.length === 8 || clean.length === 16 || clean.length === 28) id = clean.slice(0, clean.length === 16 ? 16 : 8).toUpperCase();
   }
-  if (!/^[0-9A-Z]{8}$/.test(id)) {
-    process.stderr.write("could not read a valid 8-symbol id from input\n");
+  if (!/^[0-9A-Z]{8}([0-9A-Z]{8})?$/.test(id)) {
+    process.stderr.write("could not read a valid 8- or 16-symbol id from input\n");
     process.exit(2);
   }
   console.log(id);
 ' -- "$target")"
-[[ "$id" =~ ^[0-9A-Z]{8}$ ]] || { echo "could not read a valid 8-symbol id from input" >&2; exit 2; }
+[[ "$id" =~ ^[0-9A-Z]{8}([0-9A-Z]{8})?$ ]] || { echo "could not read a valid 8- or 16-symbol id from input" >&2; exit 2; }
+
+# When ODIN_ADMIN_TAKEDOWN_KEY is set, use the Worker admin endpoint (handles both ShareDO and legacy KV records).
+if [ -n "${ODIN_ADMIN_TAKEDOWN_KEY:-}" ]; then
+  default_url="https://odin.prismwalls.com"
+  if [ "$scope" = "--local" ]; then default_url="http://127.0.0.1:8787"; fi
+  api_url="${ODIN_API_URL:-$default_url}"
+  api_url="${api_url%/}"
+  method="GET"
+  if [ "$confirm" -eq 1 ]; then method="DELETE"; fi
+  http_code="$(curl -sS -o /tmp/odin-takedown-resp.$$ -w '%{http_code}' -X "$method" \
+    -H "Authorization: Bearer $ODIN_ADMIN_TAKEDOWN_KEY" \
+    "$api_url/api/v3/admin/takedown/$id")"
+  body="$(cat /tmp/odin-takedown-resp.$$)"
+  rm -f /tmp/odin-takedown-resp.$$
+  if [ "$http_code" = "404" ]; then
+    echo "no record for $id (already expired or taken down). Nothing to delete."
+    exit 0
+  fi
+  if [ "$http_code" != "200" ]; then
+    echo "admin takedown failed (HTTP $http_code): $body" >&2
+    exit 1
+  fi
+  if [ "$confirm" -ne 1 ]; then
+    echo "dry run ($api_url): $body"
+    echo "add --confirm to delete."
+  else
+    echo "taken down: $id ($body)"
+  fi
+  exit 0
+fi
 
 cd "$(dirname "$0")/../../odin-worker"
 [ -f wrangler.toml ] || { echo "odin-worker/wrangler.toml is missing (copy wrangler.toml.example)" >&2; exit 2; }

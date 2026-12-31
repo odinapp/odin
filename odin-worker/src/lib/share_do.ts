@@ -28,6 +28,8 @@ export interface ShareDOState {
   claim?: Claim;
   /** Extra R2 keys (e.g. v4 independent part objects) to delete on expiry or manual delete. */
   r2PartKeys?: string[];
+  /** Marked true while R2 cleanup is in progress; hides record immediately and lets alarm retry on R2 outage. */
+  deleting?: boolean;
 }
 
 export type ReserveResult =
@@ -65,10 +67,21 @@ function hashEquals(a: string, b: string): boolean {
 }
 
 function isExpired(s: ShareDOState, now: number): boolean {
+  if (s.deleting) return true;
   if (s.record.status === 'complete') {
     return !(Date.parse(s.record.expiresAt ?? '') > now);
   }
   return now >= s.uploadExpiresAt;
+}
+
+function r2ErrorCode(err: unknown): number | null {
+  if (typeof err === 'object' && err !== null) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'number' && Number.isInteger(code)) return code;
+  }
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const m = /\((\d+)\)\s*$/.exec(msg);
+  return m ? Number(m[1]) : null;
 }
 
 function cleanupTargetOf(state: ShareDOState): R2CleanupTarget {
@@ -113,7 +126,13 @@ export class ShareDO extends DurableObject<Env> {
 
   private async deleteR2TargetStrict(target: R2CleanupTarget): Promise<void> {
     if (target.uploadId) {
-      await this.env.R2_BUCKET.resumeMultipartUpload(target.r2Key, target.uploadId).abort().catch(() => {});
+      try {
+        await this.env.R2_BUCKET.resumeMultipartUpload(target.r2Key, target.uploadId).abort();
+      } catch (err) {
+        // 10024 (NoSuchUpload) means the multipart upload is already aborted/completed;
+        // rethrow transient R2 errors so the alarm retries instead of leaking parts.
+        if (r2ErrorCode(err) !== 10024) throw err;
+      }
     }
     if (target.r2Key) {
       await this.env.R2_BUCKET.delete(target.r2Key);
@@ -297,6 +316,22 @@ export class ShareDO extends DurableObject<Env> {
     const expiresAtMs = Date.parse(expiresAt);
     await this.save({ ...state, record: done }, expiresAtMs + HOUR_MS);
     return { ok: true, record: done, transitioned: true };
+  }
+
+  /**
+   * Atomically transitions the share to `deleting` (if generation matches
+   * `expectedR2Key`) so readers immediately see 404 while keeping a retry alarm
+   * in case R2 deletion fails transiently. Caller invokes `finalizeDelete()`
+   * after R2 cleanup succeeds.
+   */
+  async markDeleting(expectedR2Key?: string): Promise<FileRecord | null> {
+    const state = await this.load();
+    if (!state || state.deleting) return null;
+    if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
+      return null;
+    }
+    await this.save({ ...state, deleting: true }, Date.now() + RETRY_CLEANUP_MS);
+    return state.record;
   }
 
   /**

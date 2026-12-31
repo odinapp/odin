@@ -596,6 +596,17 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
 
   const done: FileRecord = { ...rec, status: 'complete', expiresAt };
   await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
+  // Catch a racing same-client replacement that committed in ShareDO during KV_METADATA.put.
+  if (doCheck) {
+    const activeDoAfter = await doCheck.getRecord();
+    if (activeDoAfter && activeDoAfter.uploadId !== claims.uploadId) {
+      await Promise.all([
+        env.KV_METADATA.delete(id).catch(() => {}),
+        env.R2_BUCKET.delete(rec.r2Key).catch(() => {}),
+      ]);
+      return jsonError(404, 'not found');
+    }
+  }
   // Catch the narrower race where DELETE lands during KV_METADATA.put.
   const check = await r2Head(env.R2_BUCKET, rec.r2Key);
   if (!check.ok) return unavailable('could not complete upload, try again');
@@ -638,18 +649,24 @@ export async function handleDelete(req: Request, env: Env, id: string): Promise<
   if (!(await secretMatches(bearer(req), rec.ownerHash))) return jsonError(403, 'invalid owner secret');
 
   if (source === 'do') {
-    // Delete ShareDO state first with generation check (`rec.r2Key`) so a racing
-    // replacement upload can never be erased, then clean up our R2 bytes.
-    const removed = await shareDO(env, id)!.deleteRecord(rec.r2Key);
-    if (!removed) return jsonError(404, 'not found');
-    if (removed.status === 'uploading') {
-      await Promise.all([
-        env.R2_BUCKET.resumeMultipartUpload(removed.r2Key, removed.uploadId).abort().catch(() => {}),
-        env.R2_BUCKET.delete(removed.r2Key),
-      ]);
-    } else {
-      await env.R2_BUCKET.delete(removed.r2Key);
+    // Atomically mark `deleting` with generation CAS (`rec.r2Key`) so readers
+    // immediately get 404 while preserving an alarm to retry if R2 cleanup fails.
+    const removing = await shareDO(env, id)!.markDeleting(rec.r2Key);
+    if (!removing) return jsonError(404, 'not found');
+    try {
+      if (removing.status === 'uploading' && removing.uploadId) {
+        try {
+          await env.R2_BUCKET.resumeMultipartUpload(removing.r2Key, removing.uploadId).abort();
+        } catch (err) {
+          if (r2ErrorCode(err) !== 10024) throw err;
+        }
+      }
+      await env.R2_BUCKET.delete(removing.r2Key);
+    } catch (err) {
+      console.error('r2 delete failed, alarm will retry', err);
+      return unavailable('delete failed, try again');
     }
+    await shareDO(env, id)!.deleteRecord(removing.r2Key);
   } else {
     if (rec.status === 'uploading') {
       await Promise.all([

@@ -344,4 +344,121 @@ describe('ShareDO unified actor', () => {
     const [r1, r2] = await Promise.all([stub.putUploading(baseRec(1)), stub.putUploading(baseRec(2))]);
     expect([r1.ok, r2.ok].filter(Boolean)).toHaveLength(1);
   });
+
+  it('holds back the final chunk when ShareDO progress reporting fails closed', async () => {
+    const { reportServed } = await import('../handlers/files');
+    const ctx = createExecutionContext();
+    const src = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(bytes(60));
+        c.enqueue(bytes(40));
+        c.close();
+      },
+    });
+    const out = reportServed(
+      src,
+      ctx,
+      100,
+      async () => {
+        throw new Error('DO unreachable');
+      },
+      10,
+    );
+    const reader = out.getReader();
+    const chunks: Uint8Array[] = [];
+    let failed = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+    } catch {
+      failed = true;
+    }
+    await waitOnExecutionContext(ctx);
+    const totalDelivered = chunks.reduce((n, c) => n + c.byteLength, 0);
+    expect(failed).toBe(true);
+    expect(totalDelivered).toBeLessThan(100);
+  });
+
+  it('preserves retry state when R2 delete fails transiently during DELETE, and supports admin takedown', async () => {
+    const meta = { ctSize: 256, expiryDays: 1, salt: SALT, manifest: MANIFEST };
+    const up = await SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': '256',
+        'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(meta))),
+      },
+      body: bytes(256),
+    });
+    const { id, ownerSecret } = (await up.json()) as { id: string; ownerSecret: string };
+    const r2Key = (await getShareRecord(env, id))!.record.r2Key;
+
+    // 1. Failing R2 delete marks share deleting (immediately 404 to readers) and keeps alarm to clean up R2.
+    const failingR2 = {
+      delete: async () => {
+        throw new Error('r2 transient');
+      },
+    } as unknown as R2Bucket;
+    const delFail = await handleDelete(
+      new Request(`${BASE}/api/v3/uploads/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerSecret}`, 'CF-Connecting-IP': freshIp() },
+      }),
+      { ...env, R2_BUCKET: failingR2 },
+      id,
+    );
+    expect(delFail.status).toBe(503);
+    expect((await SELF.fetch(`${BASE}/api/v3/files/${id}`, { headers: { 'CF-Connecting-IP': freshIp() } })).status).toBe(404);
+    expect(await env.R2_BUCKET.head(r2Key)).not.toBeNull();
+    // Alarm completes cleanup once R2 recovers.
+    expect(await runDurableObjectAlarm(shareDO(env, id)!)).toBe(true);
+    expect(await env.R2_BUCKET.head(r2Key)).toBeNull();
+
+    // 2. Authenticated admin takedown works for ShareDO records (disabled without key).
+    const up2 = await SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': '256',
+        'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(meta))),
+      },
+      body: bytes(256),
+    });
+    const { id: id2 } = (await up2.json()) as { id: string };
+    const r2Key2 = (await getShareRecord(env, id2))!.record.r2Key;
+    const adminEnv = { ...env, ADMIN_TAKEDOWN_KEY: 'super-secret-admin-key' };
+    expect(
+      (await worker.fetch(new Request(`${BASE}/api/v3/admin/takedown/${id2}`), env, createExecutionContext())).status,
+    ).toBe(404);
+    expect(
+      (
+        await worker.fetch(
+          new Request(`${BASE}/api/v3/admin/takedown/${id2}`, { headers: { Authorization: 'Bearer wrong' } }),
+          adminEnv,
+          createExecutionContext(),
+        )
+      ).status,
+    ).toBe(403);
+    const dry = await worker.fetch(
+      new Request(`${BASE}/api/v3/admin/takedown/${id2}`, { headers: { Authorization: 'Bearer super-secret-admin-key' } }),
+      adminEnv,
+      createExecutionContext(),
+    );
+    expect(dry.status).toBe(200);
+    expect(((await dry.json()) as { source: string }).source).toBe('do');
+    const delAdmin = await worker.fetch(
+      new Request(`${BASE}/api/v3/admin/takedown/${id2}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer super-secret-admin-key' },
+      }),
+      adminEnv,
+      createExecutionContext(),
+    );
+    expect(delAdmin.status).toBe(200);
+    expect(await env.R2_BUCKET.head(r2Key2)).toBeNull();
+    expect(await getShareRecord(env, id2)).toBeNull();
+  });
 });

@@ -200,6 +200,7 @@ export function reportServed(
     }
   }
 
+  let pendingTail: Uint8Array | null = null;
   const counter = new TransformStream<Uint8Array, Uint8Array>({
     async transform(chunk, controller) {
       if (lost) throw new Error('claim lost');
@@ -207,8 +208,44 @@ export function reportServed(
       if (Date.now() - lastCheckAt >= reportMs && !(await sendReport(sent, false))) {
         throw new Error('claim lost');
       }
-      sent = Math.min(length, sent + chunk.byteLength);
-      controller.enqueue(chunk);
+      const nextSent = Math.min(length, sent + chunk.byteLength);
+      sent = nextSent;
+      if (nextSent >= length) {
+        // Hold back the final chunk (which carries the final GCM auth tag) until flush() confirms
+        // ShareDO durably recorded `sent`, while streaming all earlier chunks immediately.
+        pendingTail = pendingTail
+          ? (() => {
+              const merged = new Uint8Array(pendingTail.byteLength + chunk.byteLength);
+              merged.set(pendingTail, 0);
+              merged.set(chunk, pendingTail.byteLength);
+              return merged;
+            })()
+          : chunk;
+      } else {
+        controller.enqueue(chunk);
+      }
+    },
+    async flush(controller) {
+      // Hold back the final chunk (which carries the final GCM auth tag) until ShareDO
+      // durably records `sent`, so a DO outage can never deliver a full one-download payload
+      // while leaving the claim open.
+      if (lost) throw new Error('claim lost');
+      if (sent > reported) {
+        let confirmed = false;
+        for (let tries = 0; tries < 2 && !lost; tries++) {
+          if (await sendReport(sent, false)) {
+            if (reported >= sent) {
+              confirmed = true;
+              break;
+            }
+          }
+        }
+        if (!confirmed || lost) throw new Error('claim lost');
+      }
+      if (pendingTail !== null) {
+        controller.enqueue(pendingTail);
+        pendingTail = null;
+      }
     },
   });
   const out = new FixedLengthStream(length);
