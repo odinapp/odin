@@ -165,15 +165,17 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
       let liveIds = Set(tasks.compactMap(\.taskDescription))
       var orphanedFiles: [String] = []
       self.lock.lock()
-      let stale = self.state.activeTaskIds.subtracting(liveIds)
+      let stale = self.state.activeTaskIds.union(self.state.stagedFiles.keys).subtracting(liveIds)
       if !stale.isEmpty {
-        self.state.activeTaskIds.subtract(stale)
+        if !self.state.activeTaskIds.intersection(stale).isEmpty {
+          self.state.activeTaskIds.subtract(stale)
+          self.stateDirty = true
+        }
         for id in stale {
           if let rel = self.state.stagedFiles[id] {
             orphanedFiles.append(rel)
           }
         }
-        self.stateDirty = true
       }
       self.lock.unlock()
 
@@ -198,6 +200,7 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
         for id in stale {
           if let rel = self.state.stagedFiles[id], cleaned.contains(rel) {
             self.state.stagedFiles.removeValue(forKey: id)
+            self.stateDirty = true
           }
         }
         self.lock.unlock()
