@@ -7,19 +7,29 @@ void main() {
 
   const channel = MethodChannel('com.odin.odin/bg_transfer_test');
   final calls = <MethodCall>[];
+  final persistedCompletions = <Map<String, Object?>>[];
 
   setUp(() {
     calls.clear();
+    persistedCompletions.clear();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
           calls.add(call);
           switch (call.method) {
+            case 'stagingDirectory':
+              return '/var/mobile/Caches/com.hash.odin.bg-transfer/staged';
             case 'enqueueUpload':
               return true;
             case 'cancel':
               return true;
             case 'activeTasks':
               return <Object?>['task-1', 'task-2'];
+            case 'drainCompleted':
+              return List<Object?>.from(persistedCompletions);
+            case 'acknowledgeCompletion':
+              final id = (call.arguments as Map)['taskId'];
+              persistedCompletions.removeWhere((m) => m['taskId'] == id);
+              return true;
             default:
               return null;
           }
@@ -32,7 +42,7 @@ void main() {
   });
 
   test(
-    'enqueues, lists, cancels, and streams progress/completion events',
+    'enqueues, lists, cancels, buffers pre-listener completions, and drains persisted results',
     () async {
       final svc = BackgroundTransferService(
         channel: channel,
@@ -40,15 +50,25 @@ void main() {
       );
       addTearDown(svc.dispose);
 
-      final progressEvents = <BackgroundTransferProgress>[];
-      final completionEvents = <BackgroundTransferCompletion>[];
-      svc.progress.listen(progressEvents.add);
-      svc.completions.listen(completionEvents.add);
+      expect(
+        await svc.stagingDirectory(),
+        '/var/mobile/Caches/com.hash.odin.bg-transfer/staged',
+      );
+
+      // Rejects invalid/non-opaque taskId carrying filename/path characters.
+      await expectLater(
+        svc.enqueueUpload(
+          taskId: '../secret/file.pdf',
+          url: Uri.parse('https://odin.test/api/v3/uploads/ABC12345/parts/1'),
+          filePath: '/var/mobile/Caches/com.hash.odin.bg-transfer/staged/p1',
+        ),
+        throwsArgumentError,
+      );
 
       final ok = await svc.enqueueUpload(
         taskId: 'job1:part1',
         url: Uri.parse('https://odin.test/api/v3/uploads/ABC12345/parts/1'),
-        filePath: '/tmp/part1.enc',
+        filePath: '/var/mobile/Caches/com.hash.odin.bg-transfer/staged/p1.enc',
         headers: const {'Authorization': 'Bearer tok'},
       );
       expect(ok, isTrue);
@@ -58,20 +78,8 @@ void main() {
       expect(await svc.activeTasks(), ['task-1', 'task-2']);
       expect(await svc.cancel('job1:part1'), isTrue);
 
-      // Simulate native -> Dart progress and completion callbacks.
+      // Completion arriving BEFORE any Dart listener subscribes must be buffered, not dropped!
       const codec = StandardMethodCodec();
-      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .handlePlatformMessage(
-            channel.name,
-            codec.encodeMethodCall(
-              const MethodCall('progress', {
-                'taskId': 'job1:part1',
-                'sent': 4096,
-                'total': 8192,
-              }),
-            ),
-            (_) {},
-          );
       await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .handlePlatformMessage(
             channel.name,
@@ -85,13 +93,24 @@ void main() {
             (_) {},
           );
 
+      final completionEvents = <BackgroundTransferCompletion>[];
+      svc.completions.listen(completionEvents.add);
       await Future<void>.delayed(Duration.zero);
-      expect(progressEvents, hasLength(1));
-      expect(progressEvents.single.sent, 4096);
-      expect(progressEvents.single.total, 8192);
       expect(completionEvents, hasLength(1));
       expect(completionEvents.single.isSuccess, isTrue);
-      expect(completionEvents.single.statusCode, 200);
+      expect(completionEvents.single.body, '{"n":1,"etag":"e1"}');
+
+      // Persisted completions surviving app relaunch are returned by drainCompleted().
+      persistedCompletions.add({
+        'taskId': 'job2:part3',
+        'statusCode': 200,
+        'body': '{"n":3,"etag":"e3"}',
+      });
+      final drained = await svc.drainCompleted();
+      expect(drained, hasLength(1));
+      expect(drained.single.taskId, 'job2:part3');
+      expect(await svc.acknowledgeCompletion('job2:part3'), isTrue);
+      expect(persistedCompletions, isEmpty);
     },
   );
 
@@ -102,6 +121,7 @@ void main() {
     );
     addTearDown(svc.dispose);
 
+    expect(await svc.stagingDirectory(), isNull);
     expect(
       await svc.enqueueUpload(
         taskId: 'x',
@@ -110,6 +130,8 @@ void main() {
       ),
       isFalse,
     );
+    expect(await svc.drainCompleted(), isEmpty);
+    expect(await svc.acknowledgeCompletion('x'), isFalse);
     expect(await svc.cancel('x'), isFalse);
     expect(await svc.activeTasks(), isEmpty);
     expect(calls, isEmpty);

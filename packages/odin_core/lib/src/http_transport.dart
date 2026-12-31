@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 
@@ -44,15 +45,22 @@ final class IoHttpTransport implements OdinHttpTransport {
     required HttpClient Function() clientProvider,
     required String appVersion,
     required Duration defaultTimeout,
+    this.maxResponseBytes = defaultMaxResponseBytes,
   }) : _baseUri = baseUri,
        _clientProvider = clientProvider,
        _appVersion = appVersion,
        _defaultTimeout = defaultTimeout;
 
+  /// Hard upper bound on decompressed control-plane JSON response bytes.
+  /// Accommodates 64 KiB base64-encoded manifests (~88 KiB JSON) plus presigned
+  /// URLs while preventing memory exhaustion or gzip-bomb OOMs.
+  static const int defaultMaxResponseBytes = 256 * 1024;
+
   final Uri _baseUri;
   final HttpClient Function() _clientProvider;
   final String _appVersion;
   final Duration _defaultTimeout;
+  final int maxResponseBytes;
 
   @override
   Future<OdinHttpResponse> send({
@@ -69,18 +77,45 @@ final class IoHttpTransport implements OdinHttpTransport {
     final uri = _baseUri.resolve(path);
     final budget = timeout ?? _defaultTimeout;
     HttpClientRequest? req;
-    var aborted = false;
+    StreamSubscription<List<int>>? activeSub;
+    Completer<Uint8List>? bodyCompleter;
+    var abandoned = false;
 
-    void onCancel() {
-      aborted = true;
-      req?.abort();
+    void abortInFlight() {
+      abandoned = true;
+      try {
+        req?.abort();
+      } catch (_) {}
+      final sub = activeSub;
+      if (sub != null) {
+        activeSub = null;
+        unawaited(sub.cancel().catchError((_) {}));
+      }
+      final completer = bodyCompleter;
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(
+          cancelToken?.cancelError ?? const HttpException('Request aborted'),
+        );
+      }
     }
 
-    unawaited(cancelToken?.whenCancel.then((_) => onCancel()));
+    unawaited(cancelToken?.whenCancel.then((_) => abortInFlight()));
 
     try {
-      req = await _clientProvider().openUrl(method, uri).timeout(budget);
-      if (aborted || (cancelToken?.isCancelled ?? false)) {
+      // Attach late-cleanup listener so a timed-out or cancelled openUrl()
+      // never leaks an unclosed HttpClientRequest in the shared pool.
+      final openFuture = _clientProvider().openUrl(method, uri);
+      unawaited(
+        openFuture.then((lateReq) {
+          if (abandoned) {
+            try {
+              lateReq.abort();
+            } catch (_) {}
+          }
+        }, onError: (_) {}),
+      );
+      req = await openFuture.timeout(budget);
+      if (abandoned || (cancelToken?.isCancelled ?? false)) {
         req.abort();
         throw cancelToken!.cancelError!;
       }
@@ -94,12 +129,82 @@ final class IoHttpTransport implements OdinHttpTransport {
         req.contentLength = encoded.length;
         req.add(encoded);
       }
-      final resp = await req.close().timeout(budget);
-      if (aborted || (cancelToken?.isCancelled ?? false)) {
+      final closeFuture = req.close();
+      unawaited(
+        closeFuture.then((lateResp) {
+          if (abandoned) {
+            unawaited(lateResp.drain<void>().catchError((_) {}));
+          }
+        }, onError: (_) {}),
+      );
+      final resp = await closeFuture.timeout(budget);
+      if (abandoned || (cancelToken?.isCancelled ?? false)) {
         unawaited(resp.drain<void>().catchError((_) {}));
         throw cancelToken!.cancelError!;
       }
-      final rawBytes = await _collectBytes(resp, budget);
+
+      final completer = Completer<Uint8List>();
+      bodyCompleter = completer;
+      final builder = BytesBuilder(copy: false);
+      var total = 0;
+      late final StreamSubscription<List<int>> sub;
+      sub = resp.listen(
+        (chunk) {
+          if (abandoned || (cancelToken?.isCancelled ?? false)) {
+            unawaited(sub.cancel().catchError((_) {}));
+            if (!completer.isCompleted) {
+              completer.completeError(
+                cancelToken?.cancelError ??
+                    const HttpException('Request cancelled'),
+              );
+            }
+            return;
+          }
+          total += chunk.length;
+          if (total > maxResponseBytes) {
+            abandoned = true;
+            unawaited(sub.cancel().catchError((_) {}));
+            if (!completer.isCompleted) {
+              completer.completeError(
+                HttpException(
+                  'Response body exceeded $maxResponseBytes byte limit',
+                  uri: uri,
+                ),
+              );
+            }
+            return;
+          }
+          builder.add(chunk);
+        },
+        onDone: () {
+          activeSub = null;
+          if (!completer.isCompleted) {
+            completer.complete(builder.takeBytes());
+          }
+        },
+        onError: (Object e, StackTrace st) {
+          activeSub = null;
+          if (!completer.isCompleted) completer.completeError(e, st);
+        },
+        cancelOnError: true,
+      );
+      activeSub = sub;
+
+      final Uint8List rawBytes;
+      try {
+        rawBytes = await completer.future.timeout(budget);
+      } on TimeoutException {
+        abandoned = true;
+        activeSub = null;
+        await sub.cancel().catchError((_) {});
+        rethrow;
+      } finally {
+        bodyCompleter = null;
+      }
+
+      if (abandoned || (cancelToken?.isCancelled ?? false)) {
+        throw cancelToken!.cancelError!;
+      }
       final body = utf8.decode(rawBytes, allowMalformed: true);
       final respHeaders = <String, String>{};
       resp.headers.forEach((name, values) {
@@ -113,36 +218,13 @@ final class IoHttpTransport implements OdinHttpTransport {
         headers: respHeaders,
       );
     } on TimeoutException {
-      req?.abort();
+      abortInFlight();
       rethrow;
     } on Object {
-      if (aborted || (cancelToken?.isCancelled ?? false)) {
+      if (cancelToken?.isCancelled ?? false) {
+        abortInFlight();
         throw cancelToken!.cancelError!;
       }
-      rethrow;
-    }
-  }
-
-  static Future<List<int>> _collectBytes(
-    HttpClientResponse resp,
-    Duration budget,
-  ) async {
-    final chunks = <int>[];
-    final completer = Completer<List<int>>();
-    final sub = resp.listen(
-      chunks.addAll,
-      onDone: () {
-        if (!completer.isCompleted) completer.complete(chunks);
-      },
-      onError: (Object e, StackTrace st) {
-        if (!completer.isCompleted) completer.completeError(e, st);
-      },
-      cancelOnError: true,
-    );
-    try {
-      return await completer.future.timeout(budget);
-    } on TimeoutException {
-      await sub.cancel();
       rethrow;
     }
   }

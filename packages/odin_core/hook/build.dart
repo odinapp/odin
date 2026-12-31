@@ -13,14 +13,22 @@ Future<({bool ok, String? swiftLibDir})> _buildAppleCryptoKitArchive(
   if (targetOS != OS.macOS && targetOS != OS.iOS) {
     return (ok: false, swiftLibDir: null);
   }
-  if (!Platform.isMacOS) return (ok: false, swiftLibDir: null);
+  if (!Platform.isMacOS) {
+    throw StateError(
+      'odin_core hook: Apple target ($targetOS) requires macOS Xcode toolchain for CryptoKit',
+    );
+  }
 
   final arch = switch (input.config.code.targetArchitecture) {
     Architecture.arm64 => 'arm64',
     Architecture.x64 => 'x86_64',
     _ => null,
   };
-  if (arch == null) return (ok: false, swiftLibDir: null);
+  if (arch == null) {
+    throw StateError(
+      'odin_core hook: unsupported Apple architecture ${input.config.code.targetArchitecture}',
+    );
+  }
 
   String sdk;
   String triple;
@@ -38,7 +46,11 @@ Future<({bool ok, String? swiftLibDir})> _buildAppleCryptoKitArchive(
   }
 
   final sdkRes = await Process.run('xcrun', ['--sdk', sdk, '--show-sdk-path']);
-  if (sdkRes.exitCode != 0) return (ok: false, swiftLibDir: null);
+  if (sdkRes.exitCode != 0) {
+    throw StateError(
+      'odin_core hook: xcrun --sdk $sdk --show-sdk-path failed (${sdkRes.exitCode}): ${sdkRes.stderr}',
+    );
+  }
   final sdkPath = (sdkRes.stdout as String).trim();
 
   final swiftcPathRes = await Process.run('xcrun', ['--find', 'swiftc']);
@@ -72,10 +84,9 @@ Future<({bool ok, String? swiftLibDir})> _buildAppleCryptoKitArchive(
     archivePath,
   ]);
   if (res.exitCode != 0) {
-    stderr.writeln(
+    throw StateError(
       'odin_core hook: swiftc CryptoKit build failed (${res.exitCode}): ${res.stderr}',
     );
-    return (ok: false, swiftLibDir: null);
   }
   return (ok: true, swiftLibDir: swiftLibDir);
 }

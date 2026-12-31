@@ -4,18 +4,74 @@ import UIKit
 
 /// Native iOS `NSURLSessionConfiguration.background` transfer host (`com.odin.odin/bg_transfer`).
 ///
-/// Hands off staged encrypted part files to `nsurlsessiond`, allowing uploads to
-/// continue reliably after iOS suspends or terminates the app across all iOS
-/// versions (15+), rather than pausing after ~30 seconds when Dart's in-process
-/// `dart:io HttpClient` is suspended.
+/// Singleton initialized independently of Flutter so background relaunches
+/// (`application(_:handleEventsForBackgroundURLSession:completionHandler:)`)
+/// never drop Apple's completion handler or lose finish events before the
+/// Flutter engine attaches.
 ///
-/// Privacy invariant: URLs, headers, and task identifiers never contain share
-/// secrets, filenames, or plaintext—only ciphertext part upload URLs and
-/// short-lived signed upload tokens.
+/// Durability & ownership invariants:
+/// - Owned staged part files live strictly under `<Caches>/com.hash.odin.bg-transfer/staged/`.
+///   `deleteFileAfter: true` rejects any path outside that directory or any non-regular file.
+/// - Staged-file ownership and terminal completions (including ETags/status codes)
+///   are persisted atomically to `state.json` so neither crashes nor app suspension
+///   before Dart attaches can leak files or lose completion results.
+/// - `taskId` is validated to an opaque ASCII token (`^[A-Za-z0-9:_-]{1,64}$`),
+///   enforcing the privacy invariant that filenames or share secrets never enter
+///   persistent `URLSessionTask.taskDescription` storage.
 final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSessionDataDelegate {
   static let sessionIdentifier = "com.hash.odin.bg-transfer"
+  static let shared = BackgroundTransferHost()
 
-  private let channel: FlutterMethodChannel
+  private struct CompletionRecord: Codable {
+    let taskId: String
+    let statusCode: Int
+    let body: String
+    let error: String?
+
+    func toArguments() -> [String: Any] {
+      var dict: [String: Any] = [
+        "taskId": taskId,
+        "statusCode": statusCode,
+        "body": body,
+      ]
+      if let error {
+        dict["error"] = error
+      }
+      return dict
+    }
+  }
+
+  private struct PersistedState: Codable {
+    var stagedFiles: [String: String] = [:] // taskId -> fileName inside stagingDir
+    var pendingCompletions: [String: CompletionRecord] = [:] // taskId -> terminal outcome
+  }
+
+  private let lock = NSLock()
+  private var channel: FlutterMethodChannel?
+  private var responseBodies: [Int: Data] = [:]
+  private var state: PersistedState = PersistedState()
+  private var backgroundCompletionHandlers: [() -> Void] = []
+  private var backgroundEventsFinished = false
+
+  private lazy var baseDir: URL = {
+    let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+      ?? FileManager.default.temporaryDirectory
+    var dir = caches.appendingPathComponent(Self.sessionIdentifier, isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    var vals = URLResourceValues()
+    vals.isExcludedFromBackup = true
+    try? dir.setResourceValues(vals)
+    return dir
+  }()
+
+  private lazy var stagingDir: URL = {
+    let dir = baseDir.appendingPathComponent("staged", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir.resolvingSymlinksInPath()
+  }()
+
+  private lazy var stateFileUrl: URL = baseDir.appendingPathComponent("state.json", isDirectory: false)
+
   private lazy var session: URLSession = {
     let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
     config.isDiscretionary = false
@@ -26,66 +82,164 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
     return URLSession(configuration: config, delegate: self, delegateQueue: nil)
   }()
 
-  private let lock = NSLock()
-  private var responseBodies: [Int: Data] = [:]
-  private var stagedFiles: [Int: URL] = [:]
-  private var backgroundCompletionHandler: (() -> Void)?
+  private override init() {
+    super.init()
+    loadStateLocked()
+  }
 
-  init(messenger: FlutterBinaryMessenger) {
-    channel = FlutterMethodChannel(
+  /// Attaches the Flutter method channel once the Flutter engine is ready and
+  /// ensures the background URLSession is instantiated.
+  func attach(messenger: FlutterBinaryMessenger) {
+    let methodChannel = FlutterMethodChannel(
       name: "com.odin.odin/bg_transfer",
       binaryMessenger: messenger
     )
-    super.init()
-    // Touch lazy session at launch so iOS re-attaches any tasks completed while terminated.
-    _ = session
-    channel.setMethodCallHandler { [weak self] call, result in
+    methodChannel.setMethodCallHandler { [weak self] call, result in
       guard let self else { return result(nil) }
       self.handle(call, result: result)
+    }
+    lock.lock()
+    channel = methodChannel
+    let pending = Array(state.pendingCompletions.values)
+    lock.unlock()
+
+    // Touch lazy session at launch so iOS re-attaches any tasks completed while terminated.
+    _ = session
+
+    if !pending.isEmpty {
+      DispatchQueue.main.async {
+        for record in pending {
+          methodChannel.invokeMethod("completed", arguments: record.toArguments())
+        }
+      }
     }
   }
 
   /// Called by `AppDelegate.application(_:handleEventsForBackgroundURLSession:completionHandler:)`.
+  /// Works safely even when iOS launches the app in the background before Flutter initializes.
   func attachBackgroundCompletionHandler(_ handler: @escaping () -> Void) {
+    var callImmediately = false
     lock.lock()
-    backgroundCompletionHandler = handler
+    if backgroundEventsFinished {
+      backgroundEventsFinished = false
+      callImmediately = true
+    } else {
+      backgroundCompletionHandlers.append(handler)
+    }
     lock.unlock()
     _ = session
+    if callImmediately {
+      DispatchQueue.main.async { handler() }
+    }
+  }
+
+  // MARK: - Persistence & Validation
+
+  private func loadStateLocked() {
+    guard let data = try? Data(contentsOf: stateFileUrl),
+          let decoded = try? JSONDecoder().decode(PersistedState.self, from: data)
+    else { return }
+    state = decoded
+  }
+
+  private func saveStateLocked() {
+    guard let data = try? JSONEncoder().encode(state) else { return }
+    try? data.write(to: stateFileUrl, options: .atomic)
+  }
+
+  private static func isValidTaskId(_ taskId: String) -> Bool {
+    guard !taskId.isEmpty, taskId.count <= 64 else { return false }
+    for scalar in taskId.unicodeScalars {
+      let v = scalar.value
+      let ok = (v >= 0x30 && v <= 0x39) // 0-9
+        || (v >= 0x41 && v <= 0x5A) // A-Z
+        || (v >= 0x61 && v <= 0x7A) // a-z
+        || v == 0x3A || v == 0x5F || v == 0x2D // : _ -
+      if !ok { return false }
+    }
+    return true
+  }
+
+  private func isRegularFile(_ url: URL) -> Bool {
+    let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+    return vals?.isRegularFile == true && vals?.isSymbolicLink != true
+  }
+
+  private func isInsideStagingDir(_ resolvedUrl: URL) -> Bool {
+    let root = stagingDir.path.hasSuffix("/") ? stagingDir.path : stagingDir.path + "/"
+    return resolvedUrl.path.hasPrefix(root)
   }
 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = call.arguments as? [String: Any]
     switch call.method {
+    case "stagingDirectory":
+      result(stagingDir.path)
+
     case "enqueueUpload":
       guard
-        let taskId = args?["taskId"] as? String, !taskId.isEmpty,
+        let taskId = args?["taskId"] as? String, Self.isValidTaskId(taskId),
         let urlString = args?["url"] as? String, let url = URL(string: urlString),
-        let filePath = args?["filePath"] as? String,
-        FileManager.default.fileExists(atPath: filePath)
+        let scheme = url.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
+        let filePath = args?["filePath"] as? String, !filePath.isEmpty
       else {
-        return result(FlutterError(code: "invalid_args", message: "missing upload arguments", details: nil))
+        return result(FlutterError(code: "invalid_args", message: "invalid upload arguments", details: nil))
       }
-      let method = (args?["method"] as? String) ?? "PUT"
-      let headers = (args?["headers"] as? [String: String]) ?? [:]
+      let method = ((args?["method"] as? String) ?? "PUT").uppercased()
+      guard method == "PUT" || method == "POST" else {
+        return result(FlutterError(code: "invalid_args", message: "unsupported method", details: nil))
+      }
+      let rawUrl = URL(fileURLWithPath: filePath)
+      let resolvedUrl = rawUrl.resolvingSymlinksInPath()
+      guard FileManager.default.fileExists(atPath: resolvedUrl.path), isRegularFile(resolvedUrl) else {
+        return result(FlutterError(code: "invalid_file", message: "upload file must be an existing regular file", details: nil))
+      }
       let deleteAfter = (args?["deleteFileAfter"] as? Bool) ?? true
+      if deleteAfter && !isInsideStagingDir(resolvedUrl) {
+        return result(FlutterError(
+          code: "unowned_path",
+          message: "deleteFileAfter is only allowed for files inside stagingDirectory",
+          details: nil
+        ))
+      }
+      let headers = (args?["headers"] as? [String: String]) ?? [:]
       var req = URLRequest(url: url)
       req.httpMethod = method
       for (k, v) in headers {
         req.setValue(v, forHTTPHeaderField: k)
       }
-      let fileUrl = URL(fileURLWithPath: filePath)
-      let task = session.uploadTask(with: req, fromFile: fileUrl)
+      let task = session.uploadTask(with: req, fromFile: resolvedUrl)
       task.taskDescription = taskId
+      lock.lock()
+      state.pendingCompletions.removeValue(forKey: taskId)
       if deleteAfter {
-        lock.lock()
-        stagedFiles[task.taskIdentifier] = fileUrl
-        lock.unlock()
+        // Store relative path inside stagingDir so cleanup survives process restarts.
+        let root = stagingDir.path.hasSuffix("/") ? stagingDir.path : stagingDir.path + "/"
+        state.stagedFiles[taskId] = String(resolvedUrl.path.dropFirst(root.count))
       }
+      saveStateLocked()
+      lock.unlock()
       task.resume()
       result(true)
 
+    case "drainCompleted":
+      lock.lock()
+      let pending = state.pendingCompletions.values.map { $0.toArguments() }
+      lock.unlock()
+      result(pending)
+
+    case "acknowledgeCompletion":
+      guard let taskId = args?["taskId"] as? String, Self.isValidTaskId(taskId) else {
+        return result(false)
+      }
+      lock.lock()
+      let existed = state.pendingCompletions.removeValue(forKey: taskId) != nil
+      if existed { saveStateLocked() }
+      lock.unlock()
+      result(existed)
+
     case "cancel":
-      guard let taskId = args?["taskId"] as? String, !taskId.isEmpty else {
+      guard let taskId = args?["taskId"] as? String, Self.isValidTaskId(taskId) else {
         return result(false)
       }
       session.getAllTasks { tasks in
@@ -118,8 +272,12 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
     totalBytesExpectedToSend: Int64
   ) {
     guard let taskId = task.taskDescription else { return }
-    DispatchQueue.main.async { [weak self] in
-      self?.channel.invokeMethod(
+    lock.lock()
+    let ch = channel
+    lock.unlock()
+    guard let ch else { return }
+    DispatchQueue.main.async {
+      ch.invokeMethod(
         "progress",
         arguments: [
           "taskId": taskId,
@@ -143,37 +301,50 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    lock.lock()
-    let bodyData = responseBodies.removeValue(forKey: task.taskIdentifier) ?? Data()
-    let staged = stagedFiles.removeValue(forKey: task.taskIdentifier)
-    lock.unlock()
-
-    if let staged {
-      try? FileManager.default.removeItem(at: staged)
-    }
     guard let taskId = task.taskDescription else { return }
     let statusCode = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+
+    lock.lock()
+    let bodyData = responseBodies.removeValue(forKey: task.taskIdentifier) ?? Data()
+    let relStaged = state.stagedFiles.removeValue(forKey: taskId)
     let body = String(data: bodyData, encoding: .utf8) ?? ""
-    var payload: [String: Any] = [
-      "taskId": taskId,
-      "statusCode": statusCode,
-      "body": body,
-    ]
-    if let error {
-      payload["error"] = error.localizedDescription
+    let record = CompletionRecord(
+      taskId: taskId,
+      statusCode: statusCode,
+      body: body,
+      error: error?.localizedDescription
+    )
+    state.pendingCompletions[taskId] = record
+    saveStateLocked()
+    let ch = channel
+    lock.unlock()
+
+    if let relStaged {
+      let candidate = stagingDir.appendingPathComponent(relStaged).resolvingSymlinksInPath()
+      if isInsideStagingDir(candidate) && isRegularFile(candidate) {
+        try? FileManager.default.removeItem(at: candidate)
+      }
     }
-    DispatchQueue.main.async { [weak self] in
-      self?.channel.invokeMethod("completed", arguments: payload)
+
+    if let ch {
+      DispatchQueue.main.async {
+        ch.invokeMethod("completed", arguments: record.toArguments())
+      }
     }
   }
 
   func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
     lock.lock()
-    let handler = backgroundCompletionHandler
-    backgroundCompletionHandler = nil
+    let handlers = backgroundCompletionHandlers
+    backgroundCompletionHandlers.removeAll()
+    if handlers.isEmpty {
+      backgroundEventsFinished = true
+    }
     lock.unlock()
-    if let handler {
-      DispatchQueue.main.async { handler() }
+    if !handlers.isEmpty {
+      DispatchQueue.main.async {
+        for handler in handlers { handler() }
+      }
     }
   }
 }

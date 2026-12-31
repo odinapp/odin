@@ -9,7 +9,6 @@ import UserNotifications
   private var picker: PickerHost?
   private var shareIntake: ShareIntakeHost?
   private var uploadActivity: UploadActivityHost?
-  private var backgroundTransfer: BackgroundTransferHost?
   private var nearby: NearbyHost?
 
   override func application(
@@ -25,7 +24,7 @@ import UserNotifications
     picker = PickerHost(messenger: messenger)
     shareIntake = ShareIntakeHost(messenger: messenger)
     uploadActivity = UploadActivityHost(messenger: messenger)
-    backgroundTransfer = BackgroundTransferHost(messenger: messenger)
+    BackgroundTransferHost.shared.attach(messenger: messenger)
     nearby = NearbyHost(messenger: messenger)
     FlutterMethodChannel(name: "com.odin.odin/app_icon", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleAppIcon)
@@ -43,7 +42,7 @@ import UserNotifications
     completionHandler: @escaping () -> Void
   ) {
     if identifier == BackgroundTransferHost.sessionIdentifier {
-      backgroundTransfer?.attachBackgroundCompletionHandler(completionHandler)
+      BackgroundTransferHost.shared.attachBackgroundCompletionHandler(completionHandler)
     } else {
       completionHandler()
     }
