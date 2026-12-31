@@ -252,7 +252,11 @@ export class ShareDO extends DurableObject<Env> {
     ) {
       return { ok: true, action: 'replay', expiresAt: taken.expiresAt };
     }
-    const sameClient = taken.status === 'uploading' && taken.salt === meta.salt && taken.manifest === meta.manifest;
+    const sameClient =
+      taken.v !== 4 &&
+      taken.status === 'uploading' &&
+      taken.salt === meta.salt &&
+      taken.manifest === meta.manifest;
     if (!sameClient) {
       return { ok: false, reason: 'taken' };
     }
@@ -276,6 +280,7 @@ export class ShareDO extends DurableObject<Env> {
     let alreadyCountedFree = false;
     if (existing && !isExpired(existing, now)) {
       const sameClient =
+        existing.record.v !== 4 &&
         existing.record.status === 'uploading' &&
         existing.record.salt === record.salt &&
         existing.record.manifest === record.manifest;
@@ -315,6 +320,7 @@ export class ShareDO extends DurableObject<Env> {
     const cleanupTargets: R2CleanupTarget[] = [];
     if (existing && !isExpired(existing, now)) {
       const sameClient =
+        existing.record.v !== 4 &&
         existing.record.status === 'uploading' &&
         existing.record.salt === record.salt &&
         existing.record.manifest === record.manifest;
@@ -438,6 +444,23 @@ export class ShareDO extends DurableObject<Env> {
     if (!state || state.record.v !== 4 || isExpired(state, now)) {
       return new Response('Not Found', { status: 404 });
     }
+    if (state.record.once) {
+      const rawTok = req.headers.get('X-Odin-Download') ?? '';
+      const token = /^[A-Za-z0-9_-]{16,64}$/.test(rawTok) ? rawTok : '';
+      const { claim } = state;
+      if (usedUp(claim, token, now)) {
+        return Response.json({ error: 'used' }, { status: 404 });
+      }
+      if (claim?.phase === 'held' && claim.token !== token) {
+        const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
+        if (waitMs > 0) {
+          return Response.json(
+            { error: 'in_use' },
+            { status: 429, headers: { 'Retry-After': String(Math.ceil(waitMs / 1000)) } },
+          );
+        }
+      }
+    }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
@@ -474,24 +497,16 @@ export class ShareDO extends DurableObject<Env> {
 
   /**
    * Atomically initializes a v4 cut-through share (storage-only between load and save).
-   * Rejects if an active non-expired record already occupies this id unless it is a
-   * same-client uploading retry.
+   * Rejects if ANY active non-expired record already occupies this id (v4 serves
+   * salt/manifest while uploading, so salt+manifest cannot be used as retry proof).
    */
   async initV4(record: FileRecord, r2PartKeys: string[], now = Date.now()): Promise<ReserveResult> {
     const existing = await this.load();
     const cleanupTargets: R2CleanupTarget[] = [];
-    let alreadyCountedFree = false;
     if (existing && !isExpired(existing, now)) {
-      const sameClient =
-        existing.record.status === 'uploading' &&
-        existing.record.salt === record.salt &&
-        existing.record.manifest === record.manifest;
-      if (!sameClient) {
-        return { ok: false, reason: 'taken' };
-      }
-      alreadyCountedFree = existing.record.tier === 'free' && record.ctSize <= existing.record.ctSize;
-      cleanupTargets.push(cleanupTargetOf(existing));
-    } else if (existing) {
+      return { ok: false, reason: 'taken' };
+    }
+    if (existing) {
       cleanupTargets.push(cleanupTargetOf(existing));
     }
 
@@ -507,7 +522,7 @@ export class ShareDO extends DurableObject<Env> {
       },
       uploadExpiresAt,
     );
-    return { ok: true, cleanupTargets, alreadyCountedFree };
+    return { ok: true, cleanupTargets, alreadyCountedFree: false };
   }
 
   /**
@@ -516,17 +531,37 @@ export class ShareDO extends DurableObject<Env> {
    */
   async markV4PartReady(uploadId: string, partIndex: number, now = Date.now()): Promise<MarkV4PartResult> {
     const state = await this.load();
-    if (!state || state.record.v !== 4 || isExpired(state, now) || state.record.uploadId !== uploadId) {
+    if (
+      !state ||
+      state.record.v !== 4 ||
+      isExpired(state, now) ||
+      state.record.uploadId !== uploadId ||
+      state.claim?.phase === 'closed'
+    ) {
       return { ok: false, reason: 'not_found' };
     }
     if (partIndex < 0 || partIndex >= state.record.partCount) {
       return { ok: false, reason: 'not_found' };
     }
-    const set = new Set<number>(state.uploadedParts ?? []);
+    const existingParts = state.uploadedParts ?? [];
+    if (existingParts.includes(partIndex)) {
+      return {
+        ok: true,
+        status: state.record.status,
+        uploadedCount: existingParts.length,
+        completedNow: false,
+        tier: state.record.tier,
+        expiryDays: state.record.expiryDays,
+      };
+    }
+    if (state.record.status === 'complete') {
+      return { ok: false, reason: 'not_found' };
+    }
+    const set = new Set<number>(existingParts);
     set.add(partIndex);
     const uploadedParts = [...set].sort((a, b) => a - b);
     const allUploaded = uploadedParts.length >= state.record.partCount;
-    const completedNow = allUploaded && state.record.status !== 'complete';
+    const completedNow = allUploaded;
     const nextRecord: FileRecord = completedNow
       ? {
           ...state.record,
@@ -777,6 +812,7 @@ export class ShareDO extends DurableObject<Env> {
       { ...state, downloaded: true, claim: { phase: 'closed' } },
       alarmAt,
     );
+    this.closeAllSockets(1000, 'closed');
     return {
       ok: true,
       deleteR2Key: state.record.r2Key,

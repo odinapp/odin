@@ -117,8 +117,11 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
   if (badExpiry) return jsonError(400, 'expiryDays not allowed for tier');
 
   if (typeof wantedId === 'string') {
-    const legacy = await env.KV_METADATA.get<FileRecord>(wantedId, 'json');
-    if (legacy) return jsonError(409, 'id taken');
+    const [legacy, activeDo] = await Promise.all([
+      env.KV_METADATA.get<FileRecord>(wantedId, 'json'),
+      shareDO(env, wantedId)!.getRecord(),
+    ]);
+    if (legacy || activeDo) return jsonError(409, 'id taken');
   }
 
   if (tierName === 'free') {
@@ -415,6 +418,8 @@ export async function handleV4PartGet(
 /** `GET /api/v4/shares/:id/events` — Hibernating WebSocket for live cut-through part readiness notifications. */
 export async function handleV4Events(req: Request, env: Env, id: string): Promise<Response> {
   if (!env.SHARE_DO) return jsonError(404, 'not found');
+  const limited = await rateLimited(env.RL_READ, req);
+  if (limited) return limited;
   if (req.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
     return jsonError(426, 'websocket upgrade required');
   }

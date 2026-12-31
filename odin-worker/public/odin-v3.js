@@ -755,8 +755,8 @@ async function fetchV4PartSlice(id, partIndex, { byteStart, byteEnd, token, sign
       return new Uint8Array(await res.arrayBuffer());
     }
     const code = await errorCode(res);
-    if (res.status === 404 && code === 'part_pending' && attempt < 30) {
-      await wait(500, signal);
+    if (res.status === 404 && code === 'part_pending' && attempt < 90) {
+      await wait(1000, signal);
       continue;
     }
     throw Object.assign(new Error('http'), { status: res.status, ...(code && { code }) });
@@ -828,6 +828,51 @@ export async function fetchExtentFile(id, keys, info, manifest, file, { token, s
   return out;
 }
 
+/** Streams decrypted v4 plaintext chunks directly into a WritableStream (O(1) RAM). */
+export async function streamV4PlainToWriter(id, keys, info, manifest, writable, { token, signal, onProgress } = {}) {
+  const partSize = info.partSize || V4_PART_SIZE;
+  const partCount = info.partCount || Math.max(1, Math.ceil(info.ctSize / partSize));
+  const chunksPerPart = Math.floor(partSize / CHUNK_CT);
+  const totalChunks = chunkCount(manifest.size);
+  const writer = writable.getWriter();
+  let written = 0;
+  try {
+    for (let p = 0; p < partCount; p++) {
+      const ctPart = await fetchV4PartSlice(id, p, { token, signal });
+      const startChunk = p * chunksPerPart;
+      const endChunk = Math.min(startChunk + chunksPerPart, totalChunks);
+      const decStream = new ReadableStream({
+        start(c) {
+          c.enqueue(ctPart);
+          c.close();
+        },
+      }).pipeThrough(
+        decryptStream(keys, {
+          ctSize: info.ctSize,
+          plainSize: manifest.size,
+          startChunk,
+          endChunk,
+        }),
+      );
+      const reader = decStream.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await writer.write(value);
+        written += value.byteLength;
+        onProgress?.(written);
+      }
+    }
+    if (written !== manifest.size) throw new Error('The file is truncated or damaged.');
+    await writer.close();
+  } catch (e) {
+    await writer.abort(e).catch(() => {});
+    throw e;
+  } finally {
+    writer.releaseLock();
+  }
+}
+
 /** Fetches and decrypts all parts of a v4 share into a contiguous Uint8Array. */
 export async function fetchV4AllBytes(id, keys, info, manifest, { token, signal, onProgress } = {}) {
   const partSize = info.partSize || V4_PART_SIZE;
@@ -881,19 +926,70 @@ function crc32(bytes) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+const ZIP_UNSAFE_CHARS = /[<>:"|?*\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
+const ZIP_WIN_RESERVED = /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)/i;
+
+function sanitizeZipEntryPath(rawPath, usedLower) {
+  const normalized = String(rawPath ?? 'file').replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
+  const segs = [];
+  for (const part of normalized.split('/')) {
+    if (!part || part === '.' || part === '..') continue;
+    let s = part.replace(ZIP_UNSAFE_CHARS, '_').trim().replace(/\.+$/, '').trim();
+    if (!s || s === '.' || s === '..') s = 'file';
+    if (ZIP_WIN_RESERVED.test(s)) s = `_${s}`;
+    segs.push(s);
+  }
+  let clean = segs.length > 0 ? segs.join('/') : 'file';
+  if (usedLower.has(clean.toLowerCase())) {
+    const slash = clean.lastIndexOf('/');
+    const dir = slash >= 0 ? clean.slice(0, slash + 1) : '';
+    const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+    const dot = base.lastIndexOf('.');
+    const stem = dot > 0 ? base.slice(0, dot) : base;
+    const ext = dot > 0 ? base.slice(dot) : '';
+    for (let n = 2; ; n++) {
+      const alt = `${dir}${stem} (${n})${ext}`;
+      if (!usedLower.has(alt.toLowerCase())) {
+        clean = alt;
+        break;
+      }
+    }
+  }
+  usedLower.add(clean.toLowerCase());
+  return clean;
+}
+
 /**
  * Wraps decrypted v4 raw-extent files into a standard STORE `.zip` Blob on the
  * client side when the user chooses "Save all" in a browser.
+ * Enforces strict Zip-Slip sanitization, offset/size bounds, and 32-bit ZIP limits.
  */
 export function buildStoreZipBlob(files, plainBytes) {
+  if (!Array.isArray(files) || files.length > 0xffff) {
+    throw new Error('Too many files for browser zip archive.');
+  }
   const te = new TextEncoder();
   const parts = [];
   const cdEntries = [];
+  const usedLower = new Set();
   let offset = 0;
   for (const f of files) {
-    const cleanName = String(f.path ?? 'file').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (
+      !Number.isSafeInteger(f?.offset) ||
+      !Number.isSafeInteger(f?.size) ||
+      f.offset < 0 ||
+      f.size < 0 ||
+      f.offset + f.size > plainBytes.byteLength
+    ) {
+      throw new Error('The manifest is invalid.');
+    }
+    const cleanName = sanitizeZipEntryPath(f.path, usedLower);
     const nameBytes = te.encode(cleanName);
+    if (nameBytes.byteLength > 0xffff) throw new Error('Filename too long for zip archive.');
     const data = plainBytes.subarray(f.offset, f.offset + f.size);
+    if (offset > 0xffffffff || f.size > 0xffffffff) {
+      throw new Error('Archive exceeds 4 GB browser zip limit.');
+    }
     const crc = crc32(data);
     const lh = new Uint8Array(30 + nameBytes.byteLength);
     const lv = new DataView(lh.buffer);
@@ -923,12 +1019,16 @@ export function buildStoreZipBlob(files, plainBytes) {
     cd.set(nameBytes, 46);
     cdEntries.push(cd);
     offset += lh.byteLength + data.byteLength;
+    if (offset > 0xffffffff) throw new Error('Archive exceeds 4 GB browser zip limit.');
   }
   const cdOffset = offset;
   let cdSize = 0;
   for (const cd of cdEntries) {
     parts.push(cd);
     cdSize += cd.byteLength;
+  }
+  if (cdSize > 0xffffffff || cdOffset > 0xffffffff) {
+    throw new Error('Archive exceeds 4 GB browser zip limit.');
   }
   const eocd = new Uint8Array(22);
   const ev = new DataView(eocd.buffer);

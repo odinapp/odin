@@ -230,5 +230,57 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
     expect(buf[3]).toBe(0x04);
     expect(new TextDecoder().decode(buf)).toContain('hello-a');
     expect(new TextDecoder().decode(buf)).toContain('world-b!');
+
+    // buildStoreZipBlob neutralizes Zip-Slip traversal paths (`../` and drive prefixes).
+    const evilZip = buildStoreZipBlob([{ path: '../../C:/evil.sh', offset: 0, size: a.length }], combined);
+    const evilText = new TextDecoder().decode(new Uint8Array(await evilZip.arrayBuffer()));
+    expect(evilText).not.toContain('../');
+    expect(evilText).not.toContain('C:');
+    expect(evilText).toContain('evil.sh');
+  });
+
+  it('prevents unauthenticated v4 cut-through hijacking via (salt, manifest) and upgrades WebSocket /events cleanly', async () => {
+    const id = 'X15TE2ZAVB6C677R';
+    const initBody = JSON.stringify({ id, ctSize: 256, expiryDays: 1, salt: SALT, manifest: MANIFEST, layout: 'extent' });
+    const res1 = await SELF.fetch(`${BASE}/api/v4/shares`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(initBody.length) },
+      body: initBody,
+    });
+    expect(res1.status).toBe(200);
+
+    // Public caller reads salt & manifest while uploading, then tries to hijack via v4 init OR v3 init -> MUST be 409!
+    const hijackV4 = await SELF.fetch(`${BASE}/api/v4/shares`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(initBody.length) },
+      body: initBody,
+    });
+    expect(hijackV4.status).toBe(409);
+    const hijackV3 = await SELF.fetch(`${BASE}/api/v3/uploads`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(initBody.length) },
+      body: initBody,
+    });
+    expect(hijackV3.status).toBe(409);
+
+    // WebSocket upgrade on /events returns 101 without crashing in withSecurityHeaders and delivers snapshot.
+    const wsRes = await SELF.fetch(`${BASE}/api/v4/shares/${id}/events`, {
+      headers: { Upgrade: 'websocket', 'CF-Connecting-IP': freshIp() },
+    });
+    expect(wsRes.status).toBe(101);
+    const ws = wsRes.webSocket!;
+    ws.accept();
+    const firstMsg = await new Promise<string>((resolve) => {
+      ws.addEventListener('message', (ev) => resolve(String(ev.data)), { once: true });
+    });
+    expect(JSON.parse(firstMsg)).toEqual({ type: 'snapshot', status: 'uploading', partCount: 1, uploadedParts: [] });
+    ws.close();
+
+    // HEAD on /parts/0 is rejected (404) so it cannot mutate once claims.
+    const headRes = await SELF.fetch(`${BASE}/api/v4/shares/${id}/parts/0`, {
+      method: 'HEAD',
+      headers: { 'CF-Connecting-IP': freshIp() },
+    });
+    expect(headRes.status).toBe(404);
   });
 });

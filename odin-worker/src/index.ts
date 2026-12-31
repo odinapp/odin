@@ -16,6 +16,8 @@ export { ShareState } from './lib/share_state';
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";
 
 async function withSecurityHeaders(res: Response, method: string): Promise<Response> {
+  // Never re-wrap a 101 Switching Protocols WebSocket upgrade response.
+  if (res.status === 101 || res.webSocket) return res;
   const headers = new Headers(res.headers);
   if (!headers.has('X-Content-Type-Options')) headers.set('X-Content-Type-Options', 'nosniff');
   if (!headers.has('Referrer-Policy')) headers.set('Referrer-Policy', 'no-referrer');
@@ -64,7 +66,7 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   }
   if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/parts\/(\d+)$/.exec(path))) {
     if (method === 'PUT') return handleV4PartPut(req, env, m[1], m[2]);
-    if (method === 'GET' || method === 'HEAD') return handleV4PartGet(req, env, ctx, m[1], m[2]);
+    if (method === 'GET') return handleV4PartGet(req, env, ctx, m[1], m[2]);
   }
   if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/parts\/(\d+)\/ack$/.exec(path)) && method === 'POST') {
     return handleV4PartAck(req, env, m[1], m[2]);

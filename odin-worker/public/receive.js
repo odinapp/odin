@@ -1,9 +1,11 @@
 // Odin receive page. Plain ES module, no build step. The secret is read from location.hash and only ever
 // used here. It stays in the address bar, so that copying, bookmarking or "open in browser" keeps the link whole.
 import {
+  CHUNK_CT,
   CHUNK_PT,
   PARALLEL_MIN_BYTES,
   PARALLEL_STREAMS,
+  V4_PART_SIZE,
   buildStoreZipBlob,
   codeWordsIn,
   ctLen,
@@ -18,6 +20,7 @@ import {
   parseShareCode,
   planRanges,
   rangeMatches,
+  streamV4PlainToWriter,
   wordsId,
   wordsRoot,
 } from './odin-v3.js';
@@ -149,6 +152,16 @@ export function validateFileMeta(info, manifest) {
   }
   if (info.ctSize !== expectedCt) {
     throw new Error('Ciphertext size does not match the manifest.');
+  }
+  if (info.v === 4) {
+    const pSize = info.partSize ?? V4_PART_SIZE;
+    if (!Number.isSafeInteger(pSize) || pSize <= 0 || pSize % CHUNK_CT !== 0) {
+      throw new Error('The file metadata is invalid.');
+    }
+    const expectedParts = Math.max(1, Math.ceil(info.ctSize / pSize));
+    if (info.partCount !== undefined && info.partCount !== expectedParts) {
+      throw new Error('The file metadata is invalid.');
+    }
   }
 }
 
@@ -628,6 +641,7 @@ async function saveCaps(picker) {
 async function open(code, raw) {
   ctrl?.abort();
   releaseSaved();
+  selectiveCtrl?.abort();
   share = null;
   shareLink = null;
   const form = $('code-form');
@@ -647,14 +661,27 @@ async function open(code, raw) {
       code = { id: await wordsId(code.secret), secret: code.secret };
     }
     const info = await getJson(`/api/v3/files/${code.id}`, downloadToken(code.id));
-    if (!info || typeof info !== 'object' || info.v !== 3) {
+    if (!info || typeof info !== 'object' || (info.v !== 3 && info.v !== 4)) {
       throw userError(t('This file could not be opened. Ask the sender to send it again.'));
     }
     const keys = await deriveKeys(code.secret, fromB64url(info.salt));
     const manifest = await openManifest(keys, fromB64url(info.manifest));
     validateFileMeta(info, manifest);
+    const v4ExtentMulti =
+      info.v === 4 &&
+      info.layout === 'extent' &&
+      Array.isArray(manifest.files) &&
+      manifest.files.length > 1 &&
+      manifest.files.every((f) => Number.isSafeInteger(f?.offset));
     let path = savePath(manifest.size, await saveCaps(hasPicker() && !savesPhotos(manifest)), info.ctSize);
-    if (hasPicker() && (path === 'too-big' || path === 'no-space')) path = 'picker';
+    if (v4ExtentMulti) {
+      // Multi-file v4 "Save all" builds an in-memory browser STORE zip; cap at blobMax while
+      // individual files can still be fetched selectively via their Save buttons.
+      const blobMax = PLATFORM === 'ios' ? BLOB_MAX_IOS : BLOB_MAX;
+      path = manifest.size <= blobMax ? (hasPicker() ? 'picker' : 'blob') : 'too-big';
+    } else if (hasPicker() && (path === 'too-big' || path === 'no-space')) {
+      path = 'picker';
+    }
     const token = info.once === true ? downloadToken(code.id, true) : null;
     share = { id: code.id, info, keys, manifest, path, token };
     const where = `${isWordsSecret(code.secret) ? '/d/' : `/d/${code.id}`}#${code.secret}`;
@@ -705,22 +732,42 @@ function isV4Extent(s) {
   );
 }
 
+let selectiveCtrl = null;
+
 async function saveSingleExtentFile(file, btn) {
   if (!share || btn.disabled) return;
+  const maxBlob = PLATFORM === 'ios' ? BLOB_MAX_IOS : BLOB_MAX;
+  if (file.size > maxBlob) {
+    setStatus(
+      t("This browser can't save a file this big. Copy the link and open it in Chrome or Edge."),
+      { error: true },
+    );
+    return;
+  }
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = t('Opening…');
+  selectiveCtrl?.abort();
+  const sCtrl = new AbortController();
+  selectiveCtrl = sCtrl;
+  const targetShare = share;
   try {
-    const bytes = await fetchExtentFile(share.id, share.keys, share.info, share.manifest, file, {
-      token: share.token,
+    const bytes = await fetchExtentFile(targetShare.id, targetShare.keys, targetShare.info, targetShare.manifest, file, {
+      token: targetShare.token,
+      signal: sCtrl.signal,
     });
+    if (sCtrl.signal.aborted || share !== targetShare) return;
     const name = safeName(file.path);
     const blob = new Blob([bytes], { type: mediaType(name) || 'application/octet-stream' });
+    releaseSaved();
     offerFile(blob, name);
     setStatus(t('Saved {name}.', { name }));
   } catch (e) {
-    setStatus(`${t('Download failed.')} ${downloadError(e)}`, { error: true });
+    if (!sCtrl.signal.aborted) {
+      setStatus(`${t('Download failed.')} ${downloadError(e)}`, { error: true });
+    }
   } finally {
+    if (selectiveCtrl === sCtrl) selectiveCtrl = null;
     btn.textContent = orig;
     btn.disabled = false;
   }
@@ -1305,7 +1352,8 @@ async function download() {
   if (path === 'too-big' || path === 'no-space') return;
   $('download').disabled = true;
   $('card').setAttribute('aria-busy', 'true');
-  const name = saveName(manifest);
+  const extentMulti = isV4Extent(share);
+  const name = extentMulti ? safeName(manifest.name, true) : saveName(manifest);
 
   let writable = null;
   let handle = null;
@@ -1352,25 +1400,35 @@ async function download() {
     addEventListener('beforeunload', warnOnLeave);
     try {
       let file;
-      const extentMulti = isV4Extent(share);
-      const downloadName = extentMulti ? safeName(manifest.name, true) : name;
+      const downloadName = name;
       if (info.v === 4) {
-        const plainBytes = await fetchV4AllBytes(share.id, share.keys, info, manifest, {
-          token: share.token,
-          signal,
-          onProgress,
-        });
-        file = extentMulti
-          ? buildStoreZipBlob(manifest.files, plainBytes)
-          : new Blob([plainBytes], { type: mediaType(name) || 'application/octet-stream' });
-        if (writable) {
-          await writable.write(file);
-          await writable.close();
+        if (!extentMulti && writable) {
+          // Single-file v4 with File System Access picker streams directly to disk (O(1) RAM).
+          await streamV4PlainToWriter(share.id, share.keys, info, manifest, writable, {
+            token: share.token,
+            signal,
+            onProgress,
+          });
           setStatus(t('Saved {name}.', { name: downloadName }));
         } else {
-          offerFile(file, downloadName);
+          const plainBytes = await fetchV4AllBytes(share.id, share.keys, info, manifest, {
+            token: share.token,
+            signal,
+            onProgress,
+          });
+          file = extentMulti
+            ? buildStoreZipBlob(manifest.files, plainBytes)
+            : new Blob([plainBytes], { type: mediaType(downloadName) || 'application/octet-stream' });
+          if (writable) {
+            await writable.write(file);
+            await writable.close();
+            setStatus(t('Saved {name}.', { name: downloadName }));
+          } else {
+            offerFile(file, downloadName);
+          }
         }
         markReceived(share, Boolean(writable));
+        $('download').hidden = Boolean(share.info.once && writable);
         $('download').textContent = t('Download again');
         $('invite').hidden = false;
         $('get-app').hidden = true;

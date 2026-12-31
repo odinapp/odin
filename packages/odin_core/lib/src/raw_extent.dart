@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -290,7 +291,8 @@ SingleFileExtentPlan planSingleFileRanges(
   final fileOffset = file.offset;
   if (fileOffset == null ||
       fileOffset < 0 ||
-      fileOffset + file.size > totalPlainSize) {
+      file.size < 0 ||
+      fileOffset > totalPlainSize - file.size) {
     throw const FormatException('Invalid file extent offset in manifest.');
   }
   final totalChunks = max(1, (totalPlainSize + chunkPt - 1) ~/ chunkPt);
@@ -357,10 +359,26 @@ SingleFileExtentPlan planSingleFileRanges(
 }
 
 final _windowsReserved = RegExp(
-  r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\.|$)',
+  r'^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$)(?:\s*\.|$)',
   caseSensitive: false,
 );
-final _unsafeSegChars = RegExp(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]');
+final _unsafeSegChars = RegExp(
+  r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]',
+);
+
+String _tailUtf8(String s, int maxBytes) {
+  if (utf8.encode(s).length <= maxBytes) return s;
+  final runes = s.runes.toList();
+  var bytes = 0;
+  var i = runes.length;
+  while (i > 0) {
+    final len = utf8.encode(String.fromCharCode(runes[i - 1])).length;
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    i--;
+  }
+  return String.fromCharCodes(runes.sublist(i));
+}
 
 String _sanitizeSegment(String raw) {
   var s = raw.replaceAll(_unsafeSegChars, '_').trim();
@@ -371,6 +389,10 @@ String _sanitizeSegment(String raw) {
     throw const FormatException('Unsafe path segment in extent manifest.');
   }
   if (_windowsReserved.hasMatch(s)) s = '_$s';
+  s = _tailUtf8(s, 200).trim();
+  if (s.isEmpty || s == '.' || s == '..') {
+    throw const FormatException('Unsafe path segment in extent manifest.');
+  }
   return s;
 }
 
@@ -429,12 +451,55 @@ Future<List<String>> decryptExtentDirectToDir(
   var fileIdx = 0;
   var remainingInFile = 0;
   IOSink? sink;
+  final usedLowerPaths = <String>{};
+  final rootAbs = p.normalize(p.absolute(outputDir));
+
+  String deduplicateTarget(String candidate) {
+    var rel = p.relative(candidate, from: rootAbs);
+    if (usedLowerPaths.add(rel.toLowerCase())) return candidate;
+    final dir = p.dirname(candidate);
+    final stem = p.basenameWithoutExtension(candidate);
+    final ext = p.extension(candidate);
+    for (var n = 2; ; n++) {
+      final alt = p.join(dir, '$stem ($n)$ext');
+      rel = p.relative(alt, from: rootAbs);
+      if (usedLowerPaths.add(rel.toLowerCase())) return alt;
+    }
+  }
+
+  Future<void> ensureNoSymlinks(String filePath) async {
+    var cur = p.dirname(filePath);
+    final ancestors = <String>[];
+    while (p.isWithin(rootAbs, cur)) {
+      ancestors.add(cur);
+      cur = p.dirname(cur);
+    }
+    for (final dir in ancestors.reversed) {
+      final type = FileSystemEntity.typeSync(dir, followLinks: false);
+      if (type == FileSystemEntityType.link) {
+        throw const FormatException(
+          'Symlink directory encountered during extent extraction.',
+        );
+      }
+      if (type == FileSystemEntityType.notFound) {
+        await Directory(dir).create();
+      }
+    }
+    if (FileSystemEntity.typeSync(filePath, followLinks: false) ==
+        FileSystemEntityType.link) {
+      throw const FormatException(
+        'Symlink file encountered during extent extraction.',
+      );
+    }
+  }
 
   Future<void> openNext() async {
     while (fileIdx < files.length) {
       final entry = files[fileIdx];
-      final target = safeExtentChildPath(outputDir, entry.path);
-      await File(target).parent.create(recursive: true);
+      final target = deduplicateTarget(
+        safeExtentChildPath(outputDir, entry.path),
+      );
+      await ensureNoSymlinks(target);
       written.add(target);
       if (entry.size == 0) {
         await File(target).writeAsBytes(const <int>[], flush: true);
@@ -486,16 +551,19 @@ Future<void> decryptSingleExtentFile(
   Stream<Uint8List> plainChunks,
   int skipHead,
   int fileSize,
-  File outFile,
-) async {
+  File outFile, {
+  void Function(int written, int total)? onProgress,
+}) async {
   await outFile.parent.create(recursive: true);
   if (fileSize == 0) {
     await outFile.writeAsBytes(const <int>[], flush: true);
+    onProgress?.call(0, 0);
     return;
   }
   final sink = outFile.openWrite();
   var toSkip = skipHead;
   var remaining = fileSize;
+  var written = 0;
   try {
     await for (final chunk in plainChunks) {
       if (remaining <= 0) continue;
@@ -512,6 +580,8 @@ Future<void> decryptSingleExtentFile(
       if (take > 0) {
         sink.add(Uint8List.sublistView(chunk, pos, pos + take));
         remaining -= take;
+        written += take;
+        onProgress?.call(written, fileSize);
       }
     }
     if (remaining != 0) {
@@ -521,6 +591,10 @@ Future<void> decryptSingleExtentFile(
     await sink.close();
   } on Object {
     await sink.close();
+    if (FileSystemEntity.typeSync(outFile.path, followLinks: false) ==
+        FileSystemEntityType.file) {
+      await outFile.delete().catchError((_) => outFile);
+    }
     rethrow;
   }
 }

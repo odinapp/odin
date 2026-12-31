@@ -585,9 +585,13 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
                           ),
                         ),
                         const SizedBox(width: 8),
-                        PillButton(
-                          'Save',
-                          onPressed: () => n.downloadSingleFile(i),
+                        Semantics(
+                          label: 'Save ${_basename(info.files[i].path)}',
+                          button: true,
+                          child: PillButton(
+                            'Save',
+                            onPressed: () => n.downloadSingleFile(i),
+                          ),
                         ),
                       ],
                     ),
@@ -683,7 +687,7 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
       onBack: () => _back(n),
       trailing: PillButton('Report', onPressed: () => showReportSheet(context)),
       actions: [
-        BigButton(label, onPressed: n.download),
+        BigButton(label, onPressed: n.retryDownload),
         BigButton(
           'Use a different link',
           kind: ButtonKind.quiet,

@@ -26,6 +26,10 @@ export interface PresignR2Params {
   now?: Date;
 }
 
+function awsUriEncode(str: string): string {
+  return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 /**
  * Zero-dependency WebCrypto AWS S3 / Cloudflare R2 SigV4 presigned URL signer.
  */
@@ -45,22 +49,23 @@ export async function presignR2Url({
   const dateStamp = amzDate.slice(0, 8);
   const scope = `${dateStamp}/auto/s3/aws4_request`;
   const signedHeaders = contentLength !== undefined ? 'content-length;host' : 'host';
-  const query = new URLSearchParams([
+  const queryPairs: [string, string][] = [
     ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
     ['X-Amz-Credential', `${accessKeyId}/${scope}`],
     ['X-Amz-Date', amzDate],
     ['X-Amz-Expires', String(expiresIn)],
     ['X-Amz-SignedHeaders', signedHeaders],
-  ]);
-  query.sort();
+  ];
+  queryPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const canonicalQuery = queryPairs.map(([k, v]) => `${awsUriEncode(k)}=${awsUriEncode(v)}`).join('&');
 
-  const canonicalPath = `/${encodeURIComponent(bucket)}/${key.split('/').map(encodeURIComponent).join('/')}`;
+  const canonicalPath = `/${awsUriEncode(bucket)}/${key.split('/').map(awsUriEncode).join('/')}`;
   const canonicalHeaders =
     contentLength !== undefined ? `content-length:${contentLength}\nhost:${host}\n` : `host:${host}\n`;
   const canonicalReq = [
     method,
     canonicalPath,
-    query.toString(),
+    canonicalQuery,
     canonicalHeaders,
     signedHeaders,
     'UNSIGNED-PAYLOAD',
@@ -72,6 +77,5 @@ export async function presignR2Url({
   const kService = await hmacSha256(kRegion, 's3');
   const kSigning = await hmacSha256(kService, 'aws4_request');
   const signature = hex(await hmacSha256(kSigning, stringToSign));
-  query.set('X-Amz-Signature', signature);
-  return `https://${host}${canonicalPath}?${query.toString()}`;
+  return `https://${host}${canonicalPath}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }

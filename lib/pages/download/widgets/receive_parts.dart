@@ -191,14 +191,16 @@ class _ReadyCard extends StatelessWidget {
         ? const <String>[]
         : info.files.map((f) => f.path).take(5).toList();
     final attribution = senderAttribution(info);
+    final downloading =
+        Provider.of<OdinNotifier>(context).apiStatus == ApiStatus.loading;
     return Semantics(
       container: true,
-      label: info.note == null
+      label: info.note == null && !info.supportsSelectiveDownload
           ? 'Ready to download. '
                 '${info.from != null ? 'From ${info.from}. ' : ''}'
                 '$title. $line'
           : null,
-      excludeSemantics: info.note == null,
+      excludeSemantics: info.note == null && !info.supportsSelectiveDownload,
       child: Container(
         width: double.infinity,
         padding: EdgeInsets.all(16.toAutoScaledFont),
@@ -299,24 +301,30 @@ class _ReadyCard extends StatelessWidget {
                           ),
                         ),
                         if (info.supportsSelectiveDownload)
-                          TextButton(
-                            onPressed: () => Provider.of<OdinNotifier>(
-                              context,
-                              listen: false,
-                            ).downloadSingleFile(i),
-                            style: TextButton.styleFrom(
-                              minimumSize: const Size(44, 32),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
+                          Semantics(
+                            label: 'Save ${names[i]}',
+                            button: true,
+                            child: TextButton(
+                              onPressed: downloading
+                                  ? null
+                                  : () => Provider.of<OdinNotifier>(
+                                      context,
+                                      listen: false,
+                                    ).downloadSingleFile(i),
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(44, 32),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               ),
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            ),
-                            child: Text(
-                              'Save',
-                              style: color.textStyle(
-                                color: color.primaryText,
-                                fontSize: 12.toAutoScaledFont,
-                                fontWeight: FontWeight.w600,
+                              child: Text(
+                                'Save',
+                                style: color.textStyle(
+                                  color: color.primaryText,
+                                  fontSize: 12.toAutoScaledFont,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ),

@@ -1728,6 +1728,20 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
       );
       ctSize = body['ctSize'] as int;
       expiresAt = DateTime.parse(body['expiresAt'] as String);
+      if (version == 4) {
+        if (v4PartSizeResp == null ||
+            v4PartSizeResp <= 0 ||
+            v4PartSizeResp % chunkCt != 0 ||
+            v4PartCountResp !=
+                v4PartCountFor(ctSize, partSize: v4PartSizeResp)) {
+          return const Failure(
+            OdinFailure(
+              OdinFailureReason.corrupted,
+              message: 'Malformed v4 part geometry in metadata.',
+            ),
+          );
+        }
+      }
     } on Object {
       return const Failure(
         OdinFailure(
@@ -3138,6 +3152,33 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
     }
   }
 
+  static bool _pathOccupied(String path) =>
+      FileSystemEntity.typeSync(path, followLinks: false) !=
+      FileSystemEntityType.notFound;
+
+  Future<void> _sleepCancellable(
+    Duration delay,
+    CancelToken? cancelToken,
+  ) async {
+    if (cancelToken == null) {
+      await _sleep(delay);
+      return;
+    }
+    if (cancelToken.isCancelled) throw cancelToken.cancelError!;
+    final done = Completer<void>();
+    unawaited(
+      cancelToken.whenCancel.then((e) {
+        if (!done.isCompleted) done.completeError(e);
+      }),
+    );
+    unawaited(
+      _sleep(delay).then((_) {
+        if (!done.isCompleted) done.complete();
+      }),
+    );
+    await done.future;
+  }
+
   Future<Uint8List> _fetchV4PartBytes(
     String id,
     int partIndex, {
@@ -3149,41 +3190,88 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
     final uri = Uri.parse(
       _config.baseUrl,
     ).resolve(OdinEndPoint.v4Part(id, partIndex));
-    var attempts = 0;
+    var pendingAttempts = 0;
+    var transientAttempts = 0;
     while (true) {
       if (cancelToken?.isCancelled ?? false) throw cancelToken!.cancelError!;
-      final req = await _client().getUrl(uri).timeout(_stallTimeout);
-      req.headers.set('X-App-Version', _config.appVersion);
-      if (token != null) req.headers.set('X-Odin-Download', token);
-      if (rangeStart != null && rangeEnd != null) {
-        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-$rangeEnd');
+      HttpClientRequest? activeReq;
+      var aborted = false;
+      void onCancel() {
+        aborted = true;
+        try {
+          activeReq?.abort();
+        } catch (_) {}
       }
-      final resp = await req.close().timeout(_stallTimeout);
-      final builder = BytesBuilder(copy: false);
-      await for (final chunk in resp.timeout(_stallTimeout)) {
-        if (cancelToken?.isCancelled ?? false) {
+
+      unawaited(cancelToken?.whenCancel.then((_) => onCancel()));
+      try {
+        final req = await _client().getUrl(uri).timeout(_stallTimeout);
+        activeReq = req;
+        if (aborted || (cancelToken?.isCancelled ?? false)) {
+          req.abort();
           throw cancelToken!.cancelError!;
         }
-        builder.add(chunk);
+        req.headers.set('X-App-Version', _config.appVersion);
+        if (token != null) req.headers.set('X-Odin-Download', token);
+        if (rangeStart != null && rangeEnd != null) {
+          req.headers.set(
+            HttpHeaders.rangeHeader,
+            'bytes=$rangeStart-$rangeEnd',
+          );
+        }
+        final resp = await req.close().timeout(_stallTimeout);
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in resp.timeout(_stallTimeout)) {
+          if (aborted || (cancelToken?.isCancelled ?? false)) {
+            throw cancelToken!.cancelError!;
+          }
+          builder.add(chunk);
+        }
+        final bytes = builder.takeBytes();
+        if (resp.statusCode == 200 || resp.statusCode == 206) {
+          return bytes;
+        }
+        final bodyText = utf8.decode(bytes, allowMalformed: true);
+        if (resp.statusCode == 404 &&
+            bodyText.contains('part_pending') &&
+            ++pendingAttempts <= 90) {
+          await _sleepCancellable(const Duration(seconds: 1), cancelToken);
+          continue;
+        }
+        if (resp.statusCode >= 500 && ++transientAttempts <= 3) {
+          await _sleepCancellable(
+            Duration(milliseconds: 500 * transientAttempts),
+            cancelToken,
+          );
+          continue;
+        }
+        throw _V4HttpException(
+          _statusFailure(
+            resp.statusCode,
+            body: bodyText,
+            retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
+          ),
+        );
+      } on _V4HttpException {
+        rethrow;
+      } on Object catch (e) {
+        if (aborted || (cancelToken?.isCancelled ?? false)) {
+          throw cancelToken!.cancelError!;
+        }
+        if (++transientAttempts <= 3 &&
+            (e is SocketException ||
+                e is HttpException ||
+                e is TimeoutException)) {
+          await _sleepCancellable(
+            Duration(milliseconds: 500 * transientAttempts),
+            cancelToken,
+          );
+          continue;
+        }
+        rethrow;
+      } finally {
+        activeReq = null;
       }
-      final bytes = builder.takeBytes();
-      if (resp.statusCode == 200 || resp.statusCode == 206) {
-        return bytes;
-      }
-      final bodyText = utf8.decode(bytes, allowMalformed: true);
-      if (resp.statusCode == 404 &&
-          bodyText.contains('part_pending') &&
-          ++attempts <= 30) {
-        await _sleep(const Duration(milliseconds: 500));
-        continue;
-      }
-      throw _V4HttpException(
-        _statusFailure(
-          resp.statusCode,
-          body: bodyText,
-          retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
-        ),
-      );
     }
   }
 
@@ -3201,10 +3289,21 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
       final pSize = info.partSize ?? v4PartSize;
       final pCount =
           info.partCount ?? v4PartCountFor(info.ctSize, partSize: pSize);
+      if (pSize <= 0 ||
+          pSize % chunkCt != 0 ||
+          pCount != v4PartCountFor(info.ctSize, partSize: pSize)) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'Invalid v4 part geometry.',
+          ),
+        );
+      }
       final chunksPerPart = pSize ~/ chunkCt;
       final totalChunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
       final token = info.once ? await _downloadToken(code.id) : null;
       var doneBytes = 0;
+      var sawFinalChunk = false;
 
       Stream<Uint8List> decryptedChunks() async* {
         for (var pIdx = 0; pIdx < pCount; pIdx++) {
@@ -3241,14 +3340,18 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
               isLast,
               pool: _pool(),
             );
+            if (isLast) sawFinalChunk = true;
             doneBytes += plain.length;
             onProgress?.call(min(doneBytes, info.size), info.size);
             yield plain;
           }
+          if (pos != ctPart.length) {
+            throw const V3AuthException('v4 trailing ciphertext bytes');
+          }
         }
       }
 
-      if (info.isExtent && info.files.length > 1 && autoExtract) {
+      if (info.isExtent && info.files.length > 1) {
         final baseName = safeFileName(
           info.name,
         ).replaceAll(RegExp(r'\.zip$', caseSensitive: false), '');
@@ -3256,15 +3359,33 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
           saveDir,
           baseName.isEmpty ? 'Odin files' : baseName,
         );
-        if (await Directory(outDir).exists() || await File(outDir).exists()) {
+        if (_pathOccupied(outDir)) {
           var n = 2;
-          while (await Directory('$outDir ($n)').exists() ||
-              await File('$outDir ($n)').exists()) {
+          while (_pathOccupied('$outDir ($n)')) {
             n++;
           }
           outDir = '$outDir ($n)';
         }
-        await decryptExtentDirectToDir(decryptedChunks(), info.files, outDir);
+        // Stage into a hidden temp directory and atomically rename ONLY after
+        // every chunk (including GCM isLast) authenticates.
+        final stageDir = p.join(
+          saveDir,
+          '.odin-stage-${code.id}-${DateTime.now().microsecondsSinceEpoch}',
+        );
+        try {
+          await decryptExtentDirectToDir(
+            decryptedChunks(),
+            info.files,
+            stageDir,
+          );
+          if (!sawFinalChunk || doneBytes != info.size) {
+            throw const V3AuthException('v4 extent stream truncated');
+          }
+          await Directory(stageDir).rename(outDir);
+        } on Object {
+          await _deleteQuietly(stageDir);
+          rethrow;
+        }
         return Success(
           DownloadResult(path: outDir, extracted: true, info: info),
         );
@@ -3274,28 +3395,35 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
         info.files.length == 1 ? p.basename(info.files.single.path) : info.name,
       );
       var outPath = p.join(saveDir, singleName);
-      if (await File(outPath).exists()) {
+      if (_pathOccupied(outPath)) {
         final stem = p.basenameWithoutExtension(singleName);
         final ext = p.extension(singleName);
         var n = 2;
-        while (await File(p.join(saveDir, '$stem ($n)$ext')).exists()) {
+        while (_pathOccupied(p.join(saveDir, '$stem ($n)$ext'))) {
           n++;
         }
         outPath = p.join(saveDir, '$stem ($n)$ext');
       }
-      final outFile = File(outPath);
-      final sink = outFile.openWrite();
+      final tmpFile = File(
+        p.join(
+          saveDir,
+          '.odin-part-${code.id}-${DateTime.now().microsecondsSinceEpoch}',
+        ),
+      );
+      final sink = tmpFile.openWrite();
       try {
         await for (final chunk in decryptedChunks()) {
           sink.add(chunk);
         }
         await sink.flush();
         await sink.close();
+        if (!sawFinalChunk || doneBytes != info.size) {
+          throw const V3AuthException('v4 single-file stream truncated');
+        }
+        await tmpFile.rename(outPath);
       } on Object {
         await sink.close();
-        if (await outFile.exists()) {
-          await outFile.delete().catchError((_) => outFile);
-        }
+        await _deleteQuietly(tmpFile.path);
         rethrow;
       }
       return Success(
@@ -3358,18 +3486,17 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
       await Directory(saveDir).create(recursive: true);
       final fileName = safeFileName(p.basename(target.path));
       var outPath = p.join(saveDir, fileName);
-      if (await File(outPath).exists()) {
+      if (_pathOccupied(outPath)) {
         final stem = p.basenameWithoutExtension(fileName);
         final ext = p.extension(fileName);
         var n = 2;
-        while (await File(p.join(saveDir, '$stem ($n)$ext')).exists()) {
+        while (_pathOccupied(p.join(saveDir, '$stem ($n)$ext'))) {
           n++;
         }
         outPath = p.join(saveDir, '$stem ($n)$ext');
       }
 
       final token = info.once ? await _downloadToken(code.id) : null;
-      var done = 0;
 
       Stream<Uint8List> decryptedSliceChunks() async* {
         for (final pr in plan.partRanges) {
@@ -3398,30 +3525,47 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
               pos + ctChunkLen,
             );
             pos += ctChunkLen;
-            final plain = await openChunk(
-              keys,
-              chunkBytes,
-              c,
-              isLast,
-              pool: _pool(),
-            );
-            done = min(target.size, done + plain.length);
-            onProgress?.call(done, target.size);
-            yield plain;
+            yield await openChunk(keys, chunkBytes, c, isLast, pool: _pool());
           }
         }
       }
 
-      final outFile = File(outPath);
-      await decryptSingleExtentFile(
-        decryptedSliceChunks(),
-        plan.skipHead,
-        target.size,
-        outFile,
+      final tmpFile = File(
+        p.join(
+          saveDir,
+          '.odin-single-${code.id}-${DateTime.now().microsecondsSinceEpoch}',
+        ),
       );
+      try {
+        await decryptSingleExtentFile(
+          decryptedSliceChunks(),
+          plan.skipHead,
+          target.size,
+          tmpFile,
+          onProgress: onProgress,
+        );
+        await tmpFile.rename(outPath);
+      } on Object {
+        await _deleteQuietly(tmpFile.path);
+        rethrow;
+      }
       onProgress?.call(target.size, target.size);
+      final singleInfo = FileInfo(
+        name: fileName,
+        size: target.size,
+        zipped: false,
+        fileCount: 1,
+        files: [FileEntry(path: target.path, size: target.size)],
+        ctSize: ctLen(target.size),
+        expiresAt: info.expiresAt,
+        from: info.from,
+        note: info.note,
+        once: info.once,
+        version: info.version,
+        layout: info.layout,
+      );
       return Success(
-        DownloadResult(path: outPath, extracted: false, info: info),
+        DownloadResult(path: outPath, extracted: false, info: singleInfo),
       );
     } on _V4HttpException catch (e) {
       return Failure(e.failure);
@@ -3471,6 +3615,14 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
         if (from != null && from.trim().isNotEmpty) 'from': from.trim(),
         if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
       };
+      if (utf8.encode(jsonEncode(manifestObj)).length > manifestCtMax - 16) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.tooManyFiles,
+            message: 'Too many files for a single v4 extent manifest.',
+          ),
+        );
+      }
       final sealedManifest = await sealManifest(keys, manifestObj);
       final initResp = await _transport.send(
         method: 'POST',

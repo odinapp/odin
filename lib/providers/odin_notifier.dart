@@ -2050,6 +2050,7 @@ class OdinNotifier with ChangeNotifier {
   Future<void> download() async {
     final code = _code;
     if (code == null) return;
+    _lastSingleFileIndex = null;
     final nearby = _nearby;
     core.OdinRepository? nearbyRepo;
     var info = fileInfo;
@@ -2186,6 +2187,13 @@ class OdinNotifier with ChangeNotifier {
     apiStatus = ApiStatus.init;
   }
 
+  int? _lastSingleFileIndex;
+
+  /// Retries the most recent download (full share or selective single file).
+  Future<void> retryDownload() => _lastSingleFileIndex != null
+      ? downloadSingleFile(_lastSingleFileIndex!)
+      : download();
+
   /// Downloads a single file ([fileIndex]) from a multi-file v4 raw-extent share
   /// using O(fileSize) selective chunk fetching.
   Future<void> downloadSingleFile(int fileIndex) async {
@@ -2193,6 +2201,7 @@ class OdinNotifier with ChangeNotifier {
     final info = fileInfo;
     if (code == null || info == null || !info.supportsSelectiveDownload) return;
     if (fileIndex < 0 || fileIndex >= info.files.length) return;
+    _lastSingleFileIndex = fileIndex;
     if (_activeOp == _ForegroundOp.upload) {
       leaveUpload();
     } else {
@@ -2214,9 +2223,10 @@ class OdinNotifier with ChangeNotifier {
     publishFailed = false;
     apiStatus = ApiStatus.loading;
     final target = info.files[fileIndex];
+    final targetName = p.basename(target.path);
     final transfer = transfers.begin(
       upload: false,
-      name: target.path,
+      name: targetName,
       onCancel: () {
         if (_cancelToken == cancel) cancelCurrentRequest();
       },
@@ -2241,16 +2251,37 @@ class OdinNotifier with ChangeNotifier {
       } else {
         final saveDir = await getSaveDirectory();
         if (cancel != _cancelToken || cancel.isCancelled) return;
-        result = await (repo as core.OdinV4Repository).downloadSingleFile(
-          code,
-          fileIndex,
-          saveDir,
-          onProgress: (done, total) {
-            transfers.progress(transfer, done, total);
-            if (cancel == _cancelToken) _setProgress(done, total);
-          },
-          cancelToken: cancel,
-        );
+        final free = await _freeSpace(saveDir);
+        if (cancel != _cancelToken || cancel.isCancelled) return;
+        if (free != null && free < target.size) {
+          downloadSpaceNeeded = target.size;
+          result = core.Failure(
+            core.OdinFailure(
+              _diskFullReason,
+              message: 'Not enough free space.',
+            ),
+          );
+        } else {
+          result = await (repo as core.OdinV4Repository).downloadSingleFile(
+            code,
+            fileIndex,
+            saveDir,
+            onProgress: (done, total) {
+              transfers.progress(transfer, done, total);
+              if (cancel == _cancelToken) _setProgress(done, total);
+            },
+            cancelToken: cancel,
+          );
+          if (result case core.Failure(:final value) when _isDiskFull(value)) {
+            downloadSpaceNeeded = target.size;
+            result = core.Failure(
+              core.OdinFailure(
+                _diskFullReason,
+                message: 'Not enough free space.',
+              ),
+            );
+          }
+        }
       }
       if (result case core.Success(:final value) when cancel == _cancelToken) {
         result = core.Success(await _publish(value));
@@ -2274,12 +2305,16 @@ class OdinNotifier with ChangeNotifier {
       if (_activeDownload == currentDone.future) {
         _activeDownload = null;
       }
+      if (cancel == _cancelToken && apiStatus == ApiStatus.loading && !saved) {
+        apiStatus = ApiStatus.init;
+      }
       if (!currentDone.isCompleted) currentDone.complete();
     }
 
     if (cancel != _cancelToken) return;
     switch (result) {
       case core.Success(:final value):
+        _lastSingleFileIndex = null;
         downloadResult = value;
       case core.Failure(:final value):
         downloadFailure = value;
