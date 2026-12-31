@@ -136,9 +136,13 @@ bool get isNativeCryptoAvailable {
 
 /// Bitmask of hardware crypto features active on this CPU:
 /// bit 0 = HW AES-GCM (ARMv8 Crypto / x86 AES-NI+PCLMUL),
-/// bit 1 = HW CRC-32 (ARMv8 CRC32).
+/// bit 1 = HW CRC-32 (ARMv8 CRC32),
+/// bit 2 = Apple CryptoKit FIPS AES-256-GCM.
 int get nativeCryptoCpuFeatures =>
     isNativeCryptoAvailable ? _cachedCpuFeatures : 0;
+
+/// Whether AES-256-GCM is backed by Apple's FIPS-validated CryptoKit framework.
+bool get nativeCryptoUsesAppleCryptoKit => (nativeCryptoCpuFeatures & 0x4) != 0;
 
 void _checkKeyAndNonce(Uint8List key32, Uint8List nonce12) {
   if (key32.length != 32) {

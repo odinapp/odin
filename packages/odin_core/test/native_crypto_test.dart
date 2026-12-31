@@ -40,6 +40,14 @@ void main() {
   test('native crypto is available on Dart VM', () {
     expect(isNativeCryptoAvailable, isTrue);
     expect(nativeCryptoCpuFeatures, greaterThanOrEqualTo(0));
+    if (Platform.isMacOS || Platform.isIOS) {
+      expect(
+        nativeCryptoUsesAppleCryptoKit,
+        isTrue,
+        reason:
+            'Apple targets must use audited Apple CryptoKit for AES-256-GCM',
+      );
+    }
   });
 
   group('AES-256-GCM hardware vs portable parity', () {

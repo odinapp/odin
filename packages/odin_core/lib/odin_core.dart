@@ -4,6 +4,7 @@ export 'src/app_version.dart';
 export 'src/crypto_pool.dart';
 export 'src/end_points.dart';
 export 'src/environment.dart';
+export 'src/http_transport.dart';
 export 'src/models/file_info.dart';
 export 'src/models/pending_upload.dart';
 export 'src/models/upload_job.dart';
