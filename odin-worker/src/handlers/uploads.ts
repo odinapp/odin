@@ -6,7 +6,7 @@ import { count } from '../lib/metrics';
 import { fromB64url, hashSecret, hex, newOwnerSecret, randomBytes, secretMatches } from '../lib/code';
 import { signUploadToken, verifyUploadToken, type UploadClaims } from '../lib/upload_token';
 import { downloadLimited, rateLimited } from '../lib/ratelimit';
-import { shareDO } from '../lib/share_do';
+import { shareDO, type R2CleanupTarget } from '../lib/share_do';
 import { shareState } from '../lib/share_state';
 import { allocateId, getShareRecord } from '../lib/share_store';
 import { jsonError } from '../lib/response';
@@ -65,6 +65,22 @@ async function r2Head(bucket: R2Bucket, key: string): Promise<{ ok: true; obj: R
     return { ok: true, obj: await bucket.head(key) };
   } catch {
     return { ok: false };
+  }
+}
+
+async function cleanR2Targets(bucket: R2Bucket, targets: R2CleanupTarget[]): Promise<void> {
+  for (const t of targets) {
+    if (t.uploadId) {
+      await bucket.resumeMultipartUpload(t.r2Key, t.uploadId).abort().catch(() => {});
+    }
+    if (t.r2Key) {
+      await bucket.delete(t.r2Key).catch(() => {});
+    }
+    if (t.r2PartKeys && t.r2PartKeys.length > 0) {
+      for (let i = 0; i < t.r2PartKeys.length; i += 1000) {
+        await bucket.delete(t.r2PartKeys.slice(i, i + 1000)).catch(() => {});
+      }
+    }
   }
 }
 
@@ -238,6 +254,10 @@ async function authorizeAndCheckId(
     if (taken && taken.uploadId) {
       await env.R2_BUCKET.resumeMultipartUpload(taken.r2Key, taken.uploadId).abort().catch(() => {});
     }
+    // Remove superseded legacy KV uploading record so a racing legacy complete cannot publish alongside ShareDO.
+    if (doStub && taken && sameClient) {
+      await env.KV_METADATA.delete(wantedId).catch(() => {});
+    }
   } else {
     const refused = await overFreeQuota(req, env, tierName, billingDown, ctSize);
     if (refused) return { ok: false, res: refused };
@@ -318,10 +338,8 @@ export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext)
       await env.R2_BUCKET.resumeMultipartUpload(r2Key, uploadId).abort().catch(() => {});
       return jsonError(409, 'id taken');
     }
-    if (stored.existingToAbort) {
-      await env.R2_BUCKET.resumeMultipartUpload(stored.existingToAbort.r2Key, stored.existingToAbort.uploadId)
-        .abort()
-        .catch(() => {});
+    if (stored.cleanupTargets.length > 0) {
+      await cleanR2Targets(env.R2_BUCKET, stored.cleanupTargets);
     }
     return Response.json({ id, ownerSecret, uploadToken, partSize: PART_SIZE, partCount });
   }
@@ -411,11 +429,23 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
         await env.R2_BUCKET.delete(r2Key).catch(() => {});
         return jsonError(409, 'id taken');
       }
+      if (stored.cleanupTargets.length > 0) {
+        await cleanR2Targets(env.R2_BUCKET, stored.cleanupTargets);
+      }
     } else {
       await env.KV_METADATA.put(id, JSON.stringify(done), { expiration });
     }
   } catch (err) {
-    await env.R2_BUCKET.delete(r2Key).catch(() => {});
+    // Only delete R2 when we can confirm the metadata write did NOT commit;
+    // an ambiguous RPC failure after ShareDO committed must never destroy live bytes.
+    if (doStub) {
+      const committed = await doStub.getRecord().catch(() => undefined);
+      if (committed !== undefined && committed?.r2Key !== r2Key) {
+        await env.R2_BUCKET.delete(r2Key).catch(() => {});
+      }
+    } else {
+      await env.R2_BUCKET.delete(r2Key).catch(() => {});
+    }
     throw err;
   }
   count(req, env, 'upload', { size: ctSize, tier: tierName, expiryDays });
@@ -523,7 +553,7 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
   }
   if (obj.size !== rec.ctSize) {
     await env.R2_BUCKET.delete(rec.r2Key);
-    if (source === 'do') await shareDO(env, id)?.deleteRecord();
+    if (source === 'do') await shareDO(env, id)?.deleteRecord(rec.r2Key);
     else await env.KV_METADATA.delete(id);
     return jsonError(422, `stored ${obj.size} bytes, expected ${rec.ctSize}`);
   }
@@ -543,6 +573,17 @@ export async function handleComplete(req: Request, env: Env, id: string): Promis
       count(req, env, 'upload', { size: rec.ctSize, tier: rec.tier, expiryDays: rec.expiryDays });
     }
     return Response.json({ id, expiresAt: committed.record.expiresAt });
+  }
+
+  // Legacy KV path: if a same-client replacement already committed in ShareDO,
+  // refuse to publish a dual legacy KV record alongside it.
+  const doCheck = shareDO(env, id);
+  if (doCheck) {
+    const activeDo = await doCheck.getRecord();
+    if (activeDo && activeDo.uploadId !== claims.uploadId) {
+      await env.R2_BUCKET.delete(rec.r2Key).catch(() => {});
+      return jsonError(404, 'not found');
+    }
   }
 
   // Legacy KV path: a DELETE that ran during mp.complete removed the object (it deletes R2 before KV).
@@ -596,17 +637,28 @@ export async function handleDelete(req: Request, env: Env, id: string): Promise<
   const { record: rec, source } = found;
   if (!(await secretMatches(bearer(req), rec.ownerHash))) return jsonError(403, 'invalid owner secret');
 
-  if (rec.status === 'uploading') {
-    await Promise.all([
-      env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).abort().catch(() => {}),
-      env.R2_BUCKET.delete(rec.r2Key),
-    ]);
-  } else {
-    await env.R2_BUCKET.delete(rec.r2Key);
-  }
   if (source === 'do') {
-    await shareDO(env, id)!.deleteRecord();
+    // Delete ShareDO state first with generation check (`rec.r2Key`) so a racing
+    // replacement upload can never be erased, then clean up our R2 bytes.
+    const removed = await shareDO(env, id)!.deleteRecord(rec.r2Key);
+    if (!removed) return jsonError(404, 'not found');
+    if (removed.status === 'uploading') {
+      await Promise.all([
+        env.R2_BUCKET.resumeMultipartUpload(removed.r2Key, removed.uploadId).abort().catch(() => {}),
+        env.R2_BUCKET.delete(removed.r2Key),
+      ]);
+    } else {
+      await env.R2_BUCKET.delete(removed.r2Key);
+    }
   } else {
+    if (rec.status === 'uploading') {
+      await Promise.all([
+        env.R2_BUCKET.resumeMultipartUpload(rec.r2Key, rec.uploadId).abort().catch(() => {}),
+        env.R2_BUCKET.delete(rec.r2Key),
+      ]);
+    } else {
+      await env.R2_BUCKET.delete(rec.r2Key);
+    }
     await Promise.all([
       env.KV_METADATA.delete(id),
       shareState(env, rec)?.forget().catch((e) => console.error('share state', e)),

@@ -4,6 +4,7 @@ import { addSpan, CLAIM_IDLE_MS, NO_TOKEN_GRACE_MS, type ClaimResult } from './s
 import { UPLOAD_TTL_S } from './v3';
 
 const HOUR_MS = 3_600_000;
+const RETRY_CLEANUP_MS = 5 * 60_000;
 
 type Span = [from: number, to: number];
 
@@ -11,6 +12,12 @@ type Claim =
   | { phase: 'held'; token: string; lastSeen: number; served: Span[] }
   | { phase: 'done'; token: string; at?: number }
   | { phase: 'closed' };
+
+export interface R2CleanupTarget {
+  r2Key: string;
+  uploadId?: string;
+  r2PartKeys?: string[];
+}
 
 export interface ShareDOState {
   record: FileRecord;
@@ -21,11 +28,10 @@ export interface ShareDOState {
   claim?: Claim;
   /** Extra R2 keys (e.g. v4 independent part objects) to delete on expiry or manual delete. */
   r2PartKeys?: string[];
-  r2Deleted?: boolean;
 }
 
 export type ReserveResult =
-  | { ok: true; existingToAbort?: { r2Key: string; uploadId: string }; alreadyCountedFree: boolean }
+  | { ok: true; cleanupTargets: R2CleanupTarget[]; alreadyCountedFree: boolean }
   | { ok: false; reason: 'taken' };
 
 export type SingleCheckResult =
@@ -43,7 +49,8 @@ export type ClaimDOResult =
   | { ok: true; record: FileRecord }
   | { ok: false; reason: 'not_found' }
   | { ok: false; reason: 'used' }
-  | { ok: false; reason: 'in_use'; waitMs: number };
+  | { ok: false; reason: 'in_use'; waitMs: number }
+  | { ok: false; reason: 'unsatisfiable'; ctSize: number };
 
 function usedUp(claim: Claim | undefined, token: string, now: number): boolean {
   if (claim?.phase === 'closed') return true;
@@ -64,13 +71,31 @@ function isExpired(s: ShareDOState, now: number): boolean {
   return now >= s.uploadExpiresAt;
 }
 
+function cleanupTargetOf(state: ShareDOState): R2CleanupTarget {
+  return {
+    r2Key: state.record.r2Key,
+    ...(state.record.status === 'uploading' && state.record.uploadId ? { uploadId: state.record.uploadId } : {}),
+    ...(state.r2PartKeys && state.r2PartKeys.length > 0 ? { r2PartKeys: state.r2PartKeys } : {}),
+  };
+}
+
+function isRangeUnsatisfiable(header: string | null, size: number): boolean {
+  const m = header && /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!m || (m[1] === '' && m[2] === '')) return false;
+  if (m[1] === '') return Number(m[2]) === 0;
+  const start = Number(m[1]);
+  if (m[2] !== '' && Number(m[2]) < start) return false;
+  return start >= size;
+}
+
 /**
  * Strongly consistent single-actor Durable Object per share id.
  *
- * Replaces the split between eventually-consistent KV (`FileRecord`) and
- * `ShareState` DO, eliminating 60s KV propagation gaps, wantedId TOCTOU races,
- * complete-vs-delete KV races, and out-of-band lifecycle leaks (via exact
- * alarm-driven R2 cleanup).
+ * Concurrency invariant: NEVER await external I/O (such as R2) between `load()`
+ * and `save()`. Storage-only methods keep the Durable Object input gate closed
+ * across the entire read-modify-write so concurrent callers strictly linearize.
+ * Every destructive operation (`deleteRecord`, `alarm`, `served`, `markComplete`)
+ * checks the record generation (`r2Key` / `uploadId`) before mutating state.
  *
  * Privacy invariant: never stores an IP address, reader timestamp, count, or
  * customer id. On normal links, `claim` stays undefined so no downloader token
@@ -86,32 +111,46 @@ export class ShareDO extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(alarmAtMs);
   }
 
-  private async deleteR2Objects(state: ShareDOState): Promise<void> {
-    if (state.r2Deleted) return;
-    const { record } = state;
-    const tasks: Promise<unknown>[] = [];
-    if (record.status === 'uploading' && record.uploadId) {
-      tasks.push(this.env.R2_BUCKET.resumeMultipartUpload(record.r2Key, record.uploadId).abort().catch(() => {}));
+  private async deleteR2TargetStrict(target: R2CleanupTarget): Promise<void> {
+    if (target.uploadId) {
+      await this.env.R2_BUCKET.resumeMultipartUpload(target.r2Key, target.uploadId).abort().catch(() => {});
     }
-    if (record.r2Key) {
-      tasks.push(this.env.R2_BUCKET.delete(record.r2Key).catch(() => {}));
+    if (target.r2Key) {
+      await this.env.R2_BUCKET.delete(target.r2Key);
     }
-    if (state.r2PartKeys && state.r2PartKeys.length > 0) {
-      // R2 delete accepts up to 1,000 keys per batch.
-      for (let i = 0; i < state.r2PartKeys.length; i += 1000) {
-        tasks.push(this.env.R2_BUCKET.delete(state.r2PartKeys.slice(i, i + 1000)).catch(() => {}));
+    if (target.r2PartKeys && target.r2PartKeys.length > 0) {
+      for (let i = 0; i < target.r2PartKeys.length; i += 1000) {
+        await this.env.R2_BUCKET.delete(target.r2PartKeys.slice(i, i + 1000));
       }
     }
-    await Promise.all(tasks);
   }
 
-  /** Automatically cleans up R2 ciphertext and DO state when an upload times out or a link expires. */
+  /**
+   * Automatically cleans up R2 ciphertext and DO state when an upload times out
+   * or a link expires. Verifies generation (`r2Key`) after async R2 I/O so an
+   * alarm can never erase a replacement upload, and reschedules on R2 failure.
+   */
   async alarm(): Promise<void> {
     const state = await this.load();
-    if (state) {
-      await this.deleteR2Objects(state);
+    if (!state) return;
+    const expectedR2Key = state.record.r2Key;
+    const target = cleanupTargetOf(state);
+    try {
+      await this.deleteR2TargetStrict(target);
+    } catch (e) {
+      console.error('share do alarm cleanup failed, rescheduling', e);
+      const current = await this.load();
+      if (current && current.record.r2Key === expectedR2Key) {
+        await this.ctx.storage.setAlarm(Date.now() + RETRY_CLEANUP_MS);
+      }
+      return;
     }
-    await this.ctx.storage.deleteAll();
+    // Re-check generation before wiping DO state: a replacement upload may have
+    // arrived while R2 deletion was in flight.
+    const latest = await this.load();
+    if (latest && latest.record.r2Key === expectedR2Key) {
+      await this.ctx.storage.deleteAll();
+    }
   }
 
   /** Returns the active record (uploading or complete), or null if absent/expired. */
@@ -164,12 +203,13 @@ export class ShareDO extends DurableObject<Env> {
   }
 
   /**
-   * Atomically stores a new uploading record. Rejects with `taken` if another
-   * client claimed this id in the meantime.
+   * Atomically stores a new uploading record (storage-only between load and save
+   * so concurrent reservations strictly linearize). Returns any stale R2 targets
+   * for the caller to clean up after commit.
    */
   async putUploading(record: FileRecord, now = Date.now()): Promise<ReserveResult> {
     const existing = await this.load();
-    let existingToAbort: { r2Key: string; uploadId: string } | undefined;
+    const cleanupTargets: R2CleanupTarget[] = [];
     let alreadyCountedFree = false;
     if (existing && !isExpired(existing, now)) {
       const sameClient =
@@ -180,12 +220,9 @@ export class ShareDO extends DurableObject<Env> {
         return { ok: false, reason: 'taken' };
       }
       alreadyCountedFree = existing.record.tier === 'free' && record.ctSize <= existing.record.ctSize;
-      if (existing.record.uploadId) {
-        existingToAbort = { r2Key: existing.record.r2Key, uploadId: existing.record.uploadId };
-      }
+      cleanupTargets.push(cleanupTargetOf(existing));
     } else if (existing) {
-      // Stale expired record: clean up old R2 bytes before reusing the slot.
-      await this.deleteR2Objects(existing);
+      cleanupTargets.push(cleanupTargetOf(existing));
     }
 
     const uploadExpiresAt = now + UPLOAD_TTL_S * 1000;
@@ -198,12 +235,19 @@ export class ShareDO extends DurableObject<Env> {
       },
       uploadExpiresAt,
     );
-    return { ok: true, existingToAbort, alreadyCountedFree };
+    return { ok: true, cleanupTargets, alreadyCountedFree };
   }
 
-  /** Atomically stores a completed single-shot upload record. */
-  async putComplete(record: FileRecord, now = Date.now()): Promise<{ ok: true } | { ok: false; reason: 'taken' }> {
+  /**
+   * Atomically stores a completed single-shot upload record (storage-only between
+   * load and save). Returns any replaced/expired R2 targets to clean up outside.
+   */
+  async putComplete(
+    record: FileRecord,
+    now = Date.now(),
+  ): Promise<{ ok: true; cleanupTargets: R2CleanupTarget[] } | { ok: false; reason: 'taken' }> {
     const existing = await this.load();
+    const cleanupTargets: R2CleanupTarget[] = [];
     if (existing && !isExpired(existing, now)) {
       const sameClient =
         existing.record.status === 'uploading' &&
@@ -212,13 +256,9 @@ export class ShareDO extends DurableObject<Env> {
       if (!sameClient) {
         return { ok: false, reason: 'taken' };
       }
-      if (existing.record.uploadId) {
-        await this.env.R2_BUCKET.resumeMultipartUpload(existing.record.r2Key, existing.record.uploadId)
-          .abort()
-          .catch(() => {});
-      }
+      cleanupTargets.push(cleanupTargetOf(existing));
     } else if (existing) {
-      await this.deleteR2Objects(existing);
+      cleanupTargets.push(cleanupTargetOf(existing));
     }
 
     const expiresAtMs = Date.parse(record.expiresAt ?? '');
@@ -231,13 +271,12 @@ export class ShareDO extends DurableObject<Env> {
       },
       expiresAtMs + HOUR_MS,
     );
-    return { ok: true };
+    return { ok: true, cleanupTargets };
   }
 
   /**
    * Atomically transitions an uploading record to `complete`.
-   * Returns `deleted` if a DELETE removed the share while R2 was finalizing,
-   * or `already_complete` on idempotent retry.
+   * Returns `not_found` if DELETE removed or replaced the share while R2 was finalizing.
    */
   async markComplete(
     uploadId: string,
@@ -260,12 +299,19 @@ export class ShareDO extends DurableObject<Env> {
     return { ok: true, record: done, transitioned: true };
   }
 
-  /** Atomically removes the share record and returns the removed record for R2 cleanup. */
-  async deleteRecord(): Promise<FileRecord | null> {
+  /**
+   * Atomically removes the share record ONLY if its generation (`r2Key`) matches
+   * `expectedR2Key` (preventing a stale DELETE from wiping a replacement upload).
+   */
+  async deleteRecord(expectedR2Key?: string): Promise<FileRecord | null> {
     const state = await this.load();
+    if (!state) return null;
+    if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
+      return null;
+    }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
-    return state?.record ?? null;
+    return state.record;
   }
 
   /** Sender status check: returns only two booleans (`opened`, `downloaded`) after ownerHash verification. */
@@ -296,11 +342,18 @@ export class ShareDO extends DurableObject<Env> {
     return { ok: true, record: state.record };
   }
 
-  /** Claims the payload for `GET /api/v3/files/:id/payload`. For normal links returns record without storing token. */
-  async claim(token: string, now = Date.now()): Promise<ClaimDOResult> {
+  /**
+   * Claims the payload for `GET /api/v3/files/:id/payload`.
+   * Validates `rangeHeader` BEFORE mutating any one-download claim so invalid
+   * 416 ranges never acquire a 2-minute lock.
+   */
+  async claim(token: string, rangeHeader: string | null = null, now = Date.now()): Promise<ClaimDOResult> {
     const state = await this.load();
     if (!state || state.record.status !== 'complete' || isExpired(state, now)) {
       return { ok: false, reason: 'not_found' };
+    }
+    if (isRangeUnsatisfiable(rangeHeader, state.record.ctSize)) {
+      return { ok: false, reason: 'unsatisfiable', ctSize: state.record.ctSize };
     }
     if (!state.record.once) {
       return { ok: true, record: state.record };
@@ -322,15 +375,19 @@ export class ShareDO extends DurableObject<Env> {
     return { ok: true, record: state.record };
   }
 
-  /** Records bytes `[from, to)` served on a one-download link. Returns false once `token` lost ownership. */
-  async served(token: string, [from, to]: Span, size: number, now = Date.now()): Promise<boolean> {
+  /**
+   * Records bytes `[from, to)` served on a one-download link.
+   * Checks `expectedR2Key` and uses the authoritative stored `ctSize` so a
+   * delayed report from a deleted upload can never affect a replacement share.
+   */
+  async served(token: string, expectedR2Key: string, [from, to]: Span, now = Date.now()): Promise<boolean> {
     const state = await this.load();
-    if (!state || state.record.status !== 'complete') return false;
+    if (!state || state.record.status !== 'complete' || state.record.r2Key !== expectedR2Key) return false;
     const { claim } = state;
     if (!claim || claim.phase === 'closed' || claim.token !== token) return false;
     if (claim.phase === 'done') return true;
     const served = to > from ? addSpan(claim.served, [from, to]) : claim.served;
-    const all = served.length === 1 && served[0][0] === 0 && served[0][1] >= size;
+    const all = served.length === 1 && served[0][0] === 0 && served[0][1] >= state.record.ctSize;
     const expiresAtMs = Date.parse(state.record.expiresAt!);
     await this.save(
       all
@@ -345,7 +402,7 @@ export class ShareDO extends DurableObject<Env> {
     return true;
   }
 
-  /** Marks a share as received. On `once` links, closes the claim and returns `{ closed: true, r2Key }` for immediate deletion. */
+  /** Marks a share as received. On `once` links, closes the claim and returns `deleteR2Key` for immediate deletion. */
   async received(token: string, now = Date.now()): Promise<{ ok: boolean; deleteR2Key?: string }> {
     const state = await this.load();
     if (!state || state.record.status !== 'complete' || isExpired(state, now)) {
@@ -363,7 +420,7 @@ export class ShareDO extends DurableObject<Env> {
       return { ok: true };
     }
     await this.save(
-      { ...state, downloaded: true, r2Deleted: true, claim: { phase: 'closed' } },
+      { ...state, downloaded: true, claim: { phase: 'closed' } },
       expiresAtMs + HOUR_MS,
     );
     return { ok: true, deleteR2Key: state.record.r2Key };

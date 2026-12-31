@@ -133,6 +133,9 @@ export async function handleReceived(req: Request, env: Env, ctx: ExecutionConte
       }
     } catch (e) {
       console.error('share do', e);
+      // Fail closed on one-download confirmations (which carry X-Odin-Download) so the client retries
+      // closing the claim; degrade gracefully on normal links.
+      if (token !== '') return onceUnavailable();
       return new Response(null, { status: 204 });
     }
   }
@@ -167,6 +170,7 @@ export function reportServed(
   let sent = 0;
   let reported = 0;
   let lost = false;
+  let consecutiveErrors = 0;
   let lastCheckAt = Date.now();
   const stop = new AbortController();
 
@@ -176,6 +180,7 @@ export function reportServed(
     lastCheckAt = Date.now();
     try {
       const ok = await report(bytes);
+      consecutiveErrors = 0;
       if (!ok) {
         lost = true;
         if (abortOnLoss) stop.abort();
@@ -184,6 +189,13 @@ export function reportServed(
     } catch (e) {
       console.error('share state', e);
       reported = before; // Say it again: bytes nobody counted would leave a used link open.
+      // Tolerate one transient RPC glitch, then fail closed so a DO outage cannot stream
+      // an entire one-download payload without advancing the claim.
+      if (++consecutiveErrors >= 2) {
+        lost = true;
+        if (abortOnLoss) stop.abort();
+        return false;
+      }
       return true;
     }
   }
@@ -236,11 +248,12 @@ export async function handlePayload(req: Request, env: Env, ctx: ExecutionContex
   let activeDO: DurableObjectStub<ShareDO> | null = null;
   let legacyState: DurableObjectStub<ShareState> | null = null;
 
+  const rangeHeader = req.headers.get('Range');
   const doStub = shareDO(env, id);
   if (doStub) {
     let claimed;
     try {
-      claimed = await doStub.claim(token, Date.now());
+      claimed = await doStub.claim(token, rangeHeader, Date.now());
     } catch (e) {
       console.error('share do', e);
       return onceUnavailable();
@@ -248,6 +261,17 @@ export async function handlePayload(req: Request, env: Env, ctx: ExecutionContex
     if (claimed.ok) {
       rec = claimed.record;
       if (rec.once) activeDO = doStub;
+    } else if (claimed.reason === 'unsatisfiable') {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Range': `bytes */${claimed.ctSize}`,
+        },
+      });
     } else if (claimed.reason !== 'not_found') {
       return claimFailure(claimed);
     }
@@ -291,7 +315,7 @@ export async function handlePayload(req: Request, env: Env, ctx: ExecutionContex
   const length = range?.length ?? rec.ctSize;
   const body = activeDO
     ? reportServed(obj.body, ctx, length, (sent) =>
-        activeDO.served(token, [from, from + sent], rec.ctSize, Date.now()),
+        activeDO.served(token, rec!.r2Key, [from, from + sent], Date.now()),
       )
     : legacyState
       ? reportServed(obj.body, ctx, length, (sent) =>

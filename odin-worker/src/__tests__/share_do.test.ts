@@ -223,4 +223,125 @@ describe('ShareDO unified actor', () => {
     expect(await env.KV_METADATA.get(legacyId)).toBeNull();
     expect(await env.R2_BUCKET.head(r2Key)).toBeNull();
   });
+
+  it('rejects unsatisfiable Range (416) BEFORE acquiring a one-download claim', async () => {
+    const meta = { ctSize: 200, expiryDays: 1, salt: SALT, manifest: MANIFEST, once: true };
+    const up = await SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': '200',
+        'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(meta))),
+      },
+      body: bytes(200),
+    });
+    const { id } = (await up.json()) as { id: string };
+
+    // Client A sends an invalid Range: must get 416 and NOT hold a claim.
+    const badRange = await SELF.fetch(`${BASE}/api/v3/files/${id}/payload`, {
+      headers: { 'CF-Connecting-IP': freshIp(), 'X-Odin-Download': 'aaaa-aaaa-aaaa-aaaa', Range: 'bytes=500-600' },
+    });
+    expect(badRange.status).toBe(416);
+
+    // Client B can immediately download without getting 429 in_use.
+    const ok = await SELF.fetch(`${BASE}/api/v3/files/${id}/payload`, {
+      headers: { 'CF-Connecting-IP': freshIp(), 'X-Odin-Download': 'bbbb-bbbb-bbbb-bbbb' },
+    });
+    expect(ok.status).toBe(200);
+    expect(new Uint8Array(await ok.arrayBuffer())).toEqual(bytes(200));
+  });
+
+  it('ignores stale generation served() and deleteRecord() calls against a replacement share', async () => {
+    const id = 'X15TE2ZAVB6C688R';
+    const meta1 = { id, ctSize: 80, expiryDays: 1, salt: SALT, manifest: MANIFEST, once: true };
+    const up1 = await SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': '80',
+        'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(meta1))),
+      },
+      body: bytes(80, 1),
+    });
+    expect(up1.status).toBe(200);
+    const s1 = (await up1.json()) as { id: string; ownerSecret: string };
+    const rec1 = (await getShareRecord(env, id))!.record;
+
+    // Delete share 1 and create replacement share 2 on the same id with larger size.
+    expect(
+      (
+        await SELF.fetch(`${BASE}/api/v3/uploads/${id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${s1.ownerSecret}`, 'CF-Connecting-IP': freshIp() },
+        })
+      ).status,
+    ).toBe(204);
+
+    const meta2 = { id, ctSize: 180, expiryDays: 1, salt: b64url(new Uint8Array(16).fill(8)), manifest: MANIFEST, once: true };
+    const up2 = await SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': '180',
+        'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(meta2))),
+      },
+      body: bytes(180, 2),
+    });
+    expect(up2.status).toBe(200);
+    const rec2 = (await getShareRecord(env, id))!.record;
+    expect(rec2.r2Key).not.toBe(rec1.r2Key);
+
+    const stub = shareDO(env, id)!;
+    // Claim share 2, then send a stale served() referencing rec1.r2Key -> must return false & NOT mark share 2 downloaded.
+    const claimed = await stub.claim('tok-same-device-1234', null, Date.now());
+    expect(claimed.ok).toBe(true);
+    expect(await stub.served('tok-same-device-1234', rec1.r2Key, [0, 80], Date.now())).toBe(false);
+    expect((await stub.status())!.downloaded).toBe(false);
+
+    // Stale deleteRecord(rec1.r2Key) must NOT delete share 2.
+    expect(await stub.deleteRecord(rec1.r2Key)).toBeNull();
+    expect((await getShareRecord(env, id))!.record.r2Key).toBe(rec2.r2Key);
+  });
+
+  it('fails closed on /received with X-Odin-Download when ShareDO is unreachable', async () => {
+    const broken = {
+      idFromName: () => ({}),
+      get: () => ({
+        received: async () => {
+          throw new Error('DO down');
+        },
+      }),
+    } as unknown as Env['SHARE_DO'];
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${BASE}/api/v3/files/ABCDEFGH/received`, {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': freshIp(), 'X-Odin-Download': 'tok-once-retry-123456' },
+      }),
+      { ...env, SHARE_DO: broken },
+      ctx,
+    );
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Retry-After')).toBe('2');
+  });
+
+  it('linearizes concurrent putUploading calls on the same id (only one wins)', async () => {
+    const id = 'X15TE2ZAVB6C688C';
+    const stub = shareDO(env, id)!;
+    const baseRec = (saltByte: number): FileRecord => ({
+      status: 'uploading',
+      r2Key: `d1/${id}/000000000000000${saltByte}`,
+      uploadId: `up-${saltByte}`,
+      ctSize: 100,
+      partCount: 1,
+      salt: b64url(new Uint8Array(16).fill(saltByte)),
+      manifest: MANIFEST,
+      ownerHash: `hash-${saltByte}`,
+      tier: 'free',
+      expiryDays: 1,
+      createdAt: new Date().toISOString(),
+    });
+    const [r1, r2] = await Promise.all([stub.putUploading(baseRec(1)), stub.putUploading(baseRec(2))]);
+    expect([r1.ok, r2.ok].filter(Boolean)).toHaveLength(1);
+  });
 });
