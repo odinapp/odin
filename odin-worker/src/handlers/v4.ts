@@ -93,7 +93,11 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
   if (oprf !== undefined && typeof oprf !== 'boolean') return jsonError(400, 'invalid oprf');
   if (blinded !== undefined && oprf !== true) return jsonError(400, 'blinded requires oprf');
   let senderBlinded: string | undefined;
-  if (blinded !== undefined) {
+  let initialManifest = '';
+  if (oprf === true) {
+    if (manifest !== undefined) {
+      return jsonError(400, 'manifest must be committed after OPRF init');
+    }
     if (typeof blinded !== 'string' || blinded.length !== 44 || !B64URL.test(blinded)) {
       return jsonError(400, 'invalid blinded point');
     }
@@ -103,15 +107,16 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
       return jsonError(400, 'invalid blinded point');
     }
     senderBlinded = blinded;
-  }
-  let initialManifest = '';
-  if (manifest !== undefined) {
-    if (typeof manifest !== 'string' || manifest.length === 0 || manifest.length > MAX_MANIFEST_B64 || !B64URL.test(manifest)) {
+  } else {
+    if (
+      typeof manifest !== 'string' ||
+      manifest.length === 0 ||
+      manifest.length > MAX_MANIFEST_B64 ||
+      !B64URL.test(manifest)
+    ) {
       return jsonError(400, 'invalid manifest');
     }
     initialManifest = manifest;
-  } else if (!(oprf === true && senderBlinded !== undefined)) {
-    return jsonError(400, 'invalid manifest');
   }
   if (layout !== undefined && layout !== 'extent' && layout !== 'zip') {
     return jsonError(400, 'invalid layout');

@@ -621,7 +621,7 @@ export class ShareDO extends DurableObject<Env> {
     }
     const now = Date.now();
     const state = await this.load();
-    if (!state || state.record.v !== 4 || isExpired(state, now)) {
+    if (!state || state.record.v !== 4 || !state.record.manifest || isExpired(state, now)) {
       return new Response('Not Found', { status: 404 });
     }
     if (state.record.once) {
@@ -767,38 +767,46 @@ export class ShareDO extends DurableObject<Env> {
    * Atomically enforces MAX_OPRF_ATTEMPTS (10) and shreds `oprfKey` once exhausted.
    */
   async evaluateOprf(blindedB64: string, now = Date.now()): Promise<OprfEvalResult> {
-    const state = await this.load();
-    if (!state || state.record.v !== 4 || isExpired(state, now) || state.claim?.phase === 'closed') {
-      return { ok: false, reason: 'not_found' };
-    }
-    if (!state.oprfKey) {
-      return { ok: false, reason: state.oprfAttempts !== undefined ? 'locked' : 'not_found' };
-    }
-    const attempts = state.oprfAttempts ?? 0;
-    if (attempts >= MAX_OPRF_ATTEMPTS) {
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (
+        !state ||
+        state.record.v !== 4 ||
+        !state.record.manifest ||
+        isExpired(state, now) ||
+        state.claim?.phase === 'closed'
+      ) {
+        return { ok: false, reason: 'not_found' };
+      }
+      if (!state.oprfKey) {
+        return { ok: false, reason: state.oprfAttempts !== undefined ? 'locked' : 'not_found' };
+      }
+      const attempts = state.oprfAttempts ?? 0;
+      if (attempts >= MAX_OPRF_ATTEMPTS) {
+        const alarmAt =
+          state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+        const { oprfKey: _shred, ...rest } = state;
+        await this.save(rest, alarmAt);
+        return { ok: false, reason: 'locked' };
+      }
+      let evaluated: Uint8Array;
+      try {
+        const blinded = fromB64url(blindedB64);
+        evaluated = oprfEvaluate(blinded, hexToScalar(state.oprfKey));
+      } catch {
+        return { ok: false, reason: 'invalid_point' };
+      }
+      const nextAttempts = attempts + 1;
       const alarmAt =
         state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-      const { oprfKey: _shred, ...rest } = state;
-      await this.save(rest, alarmAt);
-      return { ok: false, reason: 'locked' };
-    }
-    let evaluated: Uint8Array;
-    try {
-      const blinded = fromB64url(blindedB64);
-      evaluated = oprfEvaluate(blinded, hexToScalar(state.oprfKey));
-    } catch {
-      return { ok: false, reason: 'invalid_point' };
-    }
-    const nextAttempts = attempts + 1;
-    const alarmAt =
-      state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-    if (nextAttempts >= MAX_OPRF_ATTEMPTS) {
-      const { oprfKey: _shred, ...rest } = state;
-      await this.save({ ...rest, oprfAttempts: nextAttempts }, alarmAt);
-    } else {
-      await this.save({ ...state, oprfAttempts: nextAttempts }, alarmAt);
-    }
-    return { ok: true, evaluated: b64url(evaluated), remaining: MAX_OPRF_ATTEMPTS - nextAttempts };
+      if (nextAttempts >= MAX_OPRF_ATTEMPTS) {
+        const { oprfKey: _shred, ...rest } = state;
+        await this.save({ ...rest, oprfAttempts: nextAttempts }, alarmAt);
+      } else {
+        await this.save({ ...state, oprfAttempts: nextAttempts }, alarmAt);
+      }
+      return { ok: true, evaluated: b64url(evaluated), remaining: MAX_OPRF_ATTEMPTS - nextAttempts };
+    });
   }
 
   /**
@@ -903,7 +911,7 @@ export class ShareDO extends DurableObject<Env> {
   ): Promise<ClaimV4PartResult> {
     return this.serialize(async () => {
       const state = await this.load();
-      if (!state || state.record.v !== 4 || isExpired(state, now)) {
+      if (!state || state.record.v !== 4 || !state.record.manifest || isExpired(state, now)) {
         return { ok: false, reason: 'not_found' };
       }
       if (partIndex < 0 || partIndex >= state.record.partCount) {
@@ -1060,7 +1068,9 @@ export class ShareDO extends DurableObject<Env> {
       if (!state || state.deleting || state.record.r2Key !== expectedR2Key || isExpired(state, now)) {
         return false;
       }
-      if (state.record.v !== 4 && state.record.status !== 'complete') {
+      if (state.record.v === 4) {
+        if (!state.record.manifest) return false;
+      } else if (state.record.status !== 'complete') {
         return false;
       }
       const { claim } = state;
@@ -1091,7 +1101,9 @@ export class ShareDO extends DurableObject<Env> {
       if (!state || isExpired(state, now)) {
         return { ok: false };
       }
-      if (state.record.v !== 4 && state.record.status !== 'complete') {
+      if (state.record.v === 4) {
+        if (!state.record.manifest) return { ok: false };
+      } else if (state.record.status !== 'complete') {
         return { ok: false };
       }
       const alarmAt =

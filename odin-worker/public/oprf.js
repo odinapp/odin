@@ -136,13 +136,20 @@ export async function hashToPoint(input) {
   throw new Error('hashToPoint failed');
 }
 
+function assertValidScalar(s) {
+  if (typeof s !== 'bigint' || s < 1n || s >= P256_N) {
+    throw new RangeError('OPRF scalar must satisfy 1 <= scalar < P256_N');
+  }
+}
+
 export async function oprfBlind(input, scalar) {
-  const r = scalar ?? randomScalar();
+  const r = scalar !== undefined ? (assertValidScalar(scalar), scalar) : randomScalar();
   const pt = await hashToPoint(input);
   return { blindScalar: r, blinded: compressPoint(scalarMul(pt, r)) };
 }
 
 export async function oprfFinalize(input, blindScalar, evaluatedBytes) {
+  assertValidScalar(blindScalar);
   const E = decompressPoint(evaluatedBytes);
   const rInv = modInv(blindScalar, P256_N);
   const U = scalarMul(E, rInv);

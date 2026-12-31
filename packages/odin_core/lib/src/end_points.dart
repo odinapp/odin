@@ -18,4 +18,6 @@ abstract final class OdinEndPoint {
       '../v4/shares/$id/parts/$partIndex';
   static String v4PartAck(String id, int partIndex) =>
       '../v4/shares/$id/parts/$partIndex/ack';
+  static String v4Manifest(String id) => '../v4/shares/$id/manifest';
+  static String v4Oprf(String id) => '../v4/shares/$id/oprf';
 }

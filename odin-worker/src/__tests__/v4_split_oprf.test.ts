@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { SELF } from 'cloudflare:test';
 import vectors from '../../../packages/odin_core/test/vectors/v4_split_key.json';
 import { b64url, fromB64url, hex } from '../lib/code';
-import { compressPoint, decompressPoint, hashToPoint, MAX_OPRF_ATTEMPTS, oprfBlind, oprfEvaluate, oprfFinalize } from '../lib/oprf';
+import { compressPoint, decompressPoint, hashToPoint, MAX_OPRF_ATTEMPTS, oprfBlind, oprfEvaluate, oprfFinalize, P256_N } from '../lib/oprf';
 import { HOME_CSP, PAGE_CSP, STATIC_FILES } from '../handlers/web';
 import { deriveKeys, deriveOprfKeys, isV4SplitSecret, isWordsSecret, newSplitLinkSecret, openManifest, parseShareCode, sealManifest } from '../../public/odin-v3.js';
 import { oprfBlind as browserBlind, oprfFinalize as browserFinalize } from '../../public/oprf.js';
@@ -22,6 +22,11 @@ describe('v4 split-key 128-bit links, P-256 OPRF, and tightened CSP', () => {
     expect(parsed).toEqual({ id: v.id, secret: v.secret });
     expect(isV4SplitSecret(v.secret)).toBe(true);
     expect(isWordsSecret(v.secret)).toBe(false);
+
+    // Malformed split fragments (invalid trailing bits or appended `==`) MUST throw, never fall through to v3.
+    const badTrailingBit = `${v.secret.slice(0, 21)}B`;
+    expect(() => parseShareCode(`https://odin.test/d/${v.id}#${badTrailingBit}`)).toThrow();
+    expect(() => parseShareCode(`${v.link}==`)).toThrow();
 
     // Random split secrets never collide with isWordsSecret even when containing '-'.
     for (let i = 0; i < 64; i++) {
@@ -93,15 +98,37 @@ describe('v4 split-key 128-bit links, P-256 OPRF, and tightened CSP', () => {
     offCurveOdd[0] = 0x03;
     offCurveOdd[32] = 1;
     expect(() => decompressPoint(offCurveOdd)).toThrow();
+
+    // Out-of-range explicit scalars (<= 0 or >= P256_N) must be rejected in both server TS and browser JS.
+    for (const badScalar of [0n, -1n, P256_N, P256_N + 1n]) {
+      await expect(oprfBlind(v.words, badScalar)).rejects.toThrow(RangeError);
+      await expect(browserBlind(v.words, badScalar)).rejects.toThrow(RangeError);
+      expect(() => oprfEvaluate(blinded, badScalar)).toThrow(RangeError);
+      await expect(oprfFinalize(v.words, badScalar, evaluated)).rejects.toThrow(RangeError);
+      await expect(browserFinalize(v.words, badScalar, evaluated)).rejects.toThrow(RangeError);
+    }
   });
 
-  it('enforces strict 10-attempt cap on POST /api/v4/shares/:id/oprf and shreds key after exhaustion or delete', async () => {
+  it('enforces strict two-stage OPRF init, uncommitted-share guards, and 10-attempt cap', async () => {
+    // Presealed manifest with oprf: true or missing blinded point must be rejected with 400.
+    const badPresealed = JSON.stringify({ ctSize: 128, expiryDays: 1, salt: SALT, manifest: MANIFEST, oprf: true });
+    expect(
+      (
+        await SELF.fetch(`${BASE}/api/v4/shares`, {
+          method: 'POST',
+          headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(badPresealed.length) },
+          body: badPresealed,
+        })
+      ).status,
+    ).toBe(400);
+
+    const initBlind = await oprfBlind('tiger-taco-squad-bunch-latch');
     const initBody = JSON.stringify({
       ctSize: 128,
       expiryDays: 1,
       salt: SALT,
-      manifest: MANIFEST,
       oprf: true,
+      blinded: b64url(initBlind.blinded),
     });
     const initRes = await SELF.fetch(`${BASE}/api/v4/shares`, {
       method: 'POST',
@@ -109,8 +136,55 @@ describe('v4 split-key 128-bit links, P-256 OPRF, and tightened CSP', () => {
       body: initBody,
     });
     expect(initRes.status).toBe(200);
-    const { id, ownerSecret, oprf } = (await initRes.json()) as { id: string; ownerSecret: string; oprf: boolean };
+    const { id, ownerSecret, uploadToken, oprf } = (await initRes.json()) as {
+      id: string;
+      ownerSecret: string;
+      uploadToken: string;
+      oprf: boolean;
+    };
     expect(oprf).toBe(true);
+
+    // Before manifest commit, OPRF eval, part claim, /received, and /events must ALL return 404 (cannot burn attempts or close).
+    const preEvalBody = JSON.stringify({ blinded: b64url(initBlind.blinded) });
+    expect(
+      (
+        await SELF.fetch(`${BASE}/api/v4/shares/${id}/oprf`, {
+          method: 'POST',
+          headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(preEvalBody.length) },
+          body: preEvalBody,
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await SELF.fetch(`${BASE}/api/v4/shares/${id}/parts/0`, {
+          headers: { 'CF-Connecting-IP': freshIp() },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await SELF.fetch(`${BASE}/api/v4/shares/${id}/events`, {
+          headers: { Upgrade: 'websocket', 'CF-Connecting-IP': freshIp() },
+        })
+      ).status,
+    ).toBe(404);
+
+    // Commit manifest so receiver OPRF evaluations become active.
+    const commitBody = JSON.stringify({ manifest: MANIFEST });
+    expect(
+      (
+        await SELF.fetch(`${BASE}/api/v4/shares/${id}/manifest`, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${uploadToken}`,
+            'CF-Connecting-IP': freshIp(),
+            'Content-Length': String(commitBody.length),
+          },
+          body: commitBody,
+        })
+      ).status,
+    ).toBe(204);
 
     // Malformed / off-curve point rejected with 400 (does not burn attempts).
     const invalidPt = new Uint8Array(33).fill(0xff);

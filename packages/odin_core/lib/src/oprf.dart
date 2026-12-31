@@ -176,18 +176,26 @@ P256Point oprfHashToPoint(String input) {
   throw StateError('oprfHashToPoint failed');
 }
 
+void _assertValidScalar(BigInt s) {
+  if (s < BigInt.one || s >= p256Order) {
+    throw RangeError('OPRF scalar must satisfy 1 <= scalar < p256Order');
+  }
+}
+
 /// Client step 1: blind [input] into 33-byte SEC1 compressed point `r * H(input)`.
 ({BigInt blindScalar, Uint8List blinded}) oprfBlind(
   String input, {
   BigInt? scalar,
 }) {
   final r = scalar ?? randomP256Scalar();
+  _assertValidScalar(r);
   final pt = oprfHashToPoint(input);
   return (blindScalar: r, blinded: compressP256Point(_scalarMul(pt, r)));
 }
 
 /// Server step 2 (also used in tests): validate [blindedBytes] and return `k * B`.
 Uint8List oprfEvaluate(Uint8List blindedBytes, BigInt serverScalar) {
+  _assertValidScalar(serverScalar);
   final bPt = decompressP256Point(blindedBytes);
   final ePt = _scalarMul(bPt, serverScalar);
   if (ePt.inf) throw StateError('degenerate OPRF evaluation');
@@ -200,6 +208,7 @@ Uint8List oprfFinalize(
   BigInt blindScalar,
   Uint8List evaluatedBytes,
 ) {
+  _assertValidScalar(blindScalar);
   final ePt = decompressP256Point(evaluatedBytes);
   final rInv = _modInv(blindScalar, p256Order);
   final uPt = _scalarMul(ePt, rInv);

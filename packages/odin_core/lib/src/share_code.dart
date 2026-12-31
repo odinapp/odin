@@ -101,6 +101,13 @@ final class ShareCode {
       if (normId.length == 8 && isSplitLinkSecret(fragment)) {
         return (id: normId, secret: fragment);
       }
+      // Reject malformed base64url split fragments (e.g. bad trailing bits, `=`, `_`,
+      // or hyphen-bearing 22-char strings) instead of normalizing them into a v3 secret.
+      if (!RegExp(
+        r'^(?:[0-9A-Za-z]{20}|[0-9A-Za-z]{4}(?:-[0-9A-Za-z]{4}){4})$',
+      ).hasMatch(fragment)) {
+        throw const FormatException('That link is not valid.');
+      }
       final v3 = _fromSymbols(normId, _normalize(fragment));
       return (id: v3.id, secret: v3.secret);
     }

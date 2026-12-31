@@ -176,12 +176,18 @@ export async function hashToPoint(input: string): Promise<P256Point> {
   throw new Error('hashToPoint failed');
 }
 
+function assertValidScalar(s: bigint): void {
+  if (typeof s !== 'bigint' || s < 1n || s >= P256_N) {
+    throw new RangeError('OPRF scalar must satisfy 1 <= scalar < P256_N');
+  }
+}
+
 /** Client step 1: blind input into 33-byte compressed SEC1 point B = r * H(input). */
 export async function oprfBlind(
   input: string,
   scalar?: bigint,
 ): Promise<{ blindScalar: bigint; blinded: Uint8Array }> {
-  const r = scalar ?? randomScalar();
+  const r = scalar !== undefined ? (assertValidScalar(scalar), scalar) : randomScalar();
   const pt = await hashToPoint(input);
   const blinded = compressPoint(scalarMul(pt, r));
   return { blindScalar: r, blinded };
@@ -189,6 +195,7 @@ export async function oprfBlind(
 
 /** Server step 2: validate B on P-256 and compute E = k * B. */
 export function oprfEvaluate(blindedBytes: Uint8Array, serverScalar: bigint): Uint8Array {
+  assertValidScalar(serverScalar);
   const Bpt = decompressPoint(blindedBytes);
   const E = scalarMul(Bpt, serverScalar);
   if (E.inf) throw new Error('degenerate OPRF evaluation');
@@ -201,6 +208,7 @@ export async function oprfFinalize(
   blindScalar: bigint,
   evaluatedBytes: Uint8Array,
 ): Promise<Uint8Array> {
+  assertValidScalar(blindScalar);
   const E = decompressPoint(evaluatedBytes);
   const rInv = modInv(blindScalar, P256_N);
   const U = scalarMul(E, rInv);
