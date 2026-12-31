@@ -387,57 +387,48 @@ describe('static files and baseline headers', () => {
     expect(js).toContain("importScripts('/argon2.js')");
   });
 
-  it('wordsRoot runs in /argon2-worker.js when Worker is available, and falls back to main thread on worker error', async () => {
+  it('wordsRoot runs in /argon2-worker.js and recovers cleanly on retry after a transient worker error', async () => {
     const g = globalThis as Record<string, unknown>;
     const realWorker = g.Worker;
-    const realHashwasm = g.hashwasm;
     const spawned: string[] = [];
     const expectedWorkerRoot = new Uint8Array(32).fill(42);
-    const expectedFallbackRoot = new Uint8Array(32).fill(99);
-    let fallbackCalls = 0;
+    let failFirst = false;
 
-    class GoodWorker {
+    class FlakyWorker {
       onmessage: ((ev: { data: unknown }) => void) | null = null;
       onerror: ((ev: unknown) => void) | null = null;
       constructor(url: string) {
         spawned.push(url);
       }
       postMessage(msg: { id: number; words: string }) {
+        if (failFirst) {
+          failFirst = false;
+          queueMicrotask(() => this.onerror?.({ preventDefault() {} }));
+          return;
+        }
         queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, root: expectedWorkerRoot } }));
-      }
-      terminate() {}
-    }
-
-    class BrokenWorker {
-      onmessage: ((ev: { data: unknown }) => void) | null = null;
-      onerror: ((ev: unknown) => void) | null = null;
-      constructor(url: string) {
-        spawned.push(url);
-      }
-      postMessage() {
-        queueMicrotask(() => this.onerror?.({ preventDefault() {} }));
       }
       terminate() {}
     }
 
     try {
       const { wordsRoot } = await import('../../public/odin-v3.js');
-      g.hashwasm = { argon2id: async () => (fallbackCalls++, expectedFallbackRoot) };
-      g.Worker = GoodWorker;
+      g.Worker = FlakyWorker;
       const r1 = await wordsRoot('worker-test-code-1');
       expect(r1).toEqual(expectedWorkerRoot);
       expect(spawned).toEqual(['/argon2-worker.js']);
-      expect(fallbackCalls).toBe(0);
 
-      g.Worker = BrokenWorker;
+      // Simulate a transient worker error: must reject cleanly without permanently latching broken.
+      failFirst = true;
+      await expect(wordsRoot('worker-test-code-2')).rejects.toThrow(/decrypter/i);
+
+      // Retrying the same words spawns a fresh /argon2-worker.js and succeeds.
       const r2 = await wordsRoot('worker-test-code-2');
-      expect(r2).toEqual(expectedFallbackRoot);
-      expect(fallbackCalls).toBe(1);
+      expect(r2).toEqual(expectedWorkerRoot);
+      expect(spawned).toEqual(['/argon2-worker.js', '/argon2-worker.js']);
     } finally {
       if (realWorker === undefined) delete g.Worker;
       else g.Worker = realWorker;
-      if (realHashwasm === undefined) delete g.hashwasm;
-      else g.hashwasm = realHashwasm;
     }
   });
 

@@ -73,14 +73,26 @@ describe('v4 split-key 128-bit links, P-256 OPRF, and tightened CSP', () => {
     const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, pinnedKey, sealed));
     expect(JSON.parse(new TextDecoder().decode(pt))).toEqual({ ok: true });
 
-    // Invalid curve points are strictly rejected.
-    const badPoint = new Uint8Array(33);
-    badPoint[0] = 0x02; // x=0 -> rhs = B, not a QR mod P (or test prefix 0x04)
-    badPoint[0] = 0x04;
-    expect(() => decompressPoint(badPoint)).toThrow();
+    // Invalid curve points (wrong length, infinity, uncompressed prefix, x >= P, and valid-prefix off-curve x=1) are strictly rejected.
+    expect(() => decompressPoint(new Uint8Array(32))).toThrow();
+    expect(() => decompressPoint(new Uint8Array(34))).toThrow();
+    const infinity = new Uint8Array(33); // prefix 0x00
+    expect(() => decompressPoint(infinity)).toThrow();
+    const badPrefix = new Uint8Array(33);
+    badPrefix[0] = 0x04;
+    expect(() => decompressPoint(badPrefix)).toThrow();
     const outOfRange = new Uint8Array(33).fill(0xff);
     outOfRange[0] = 0x02;
     expect(() => decompressPoint(outOfRange)).toThrow();
+    // x = 1 -> 1^3 - 3(1) + B = B - 2 is NOT a quadratic residue mod P (both 0x02 and 0x03 must fail).
+    const offCurveEven = new Uint8Array(33);
+    offCurveEven[0] = 0x02;
+    offCurveEven[32] = 1;
+    expect(() => decompressPoint(offCurveEven)).toThrow();
+    const offCurveOdd = new Uint8Array(33);
+    offCurveOdd[0] = 0x03;
+    offCurveOdd[32] = 1;
+    expect(() => decompressPoint(offCurveOdd)).toThrow();
   });
 
   it('enforces strict 10-attempt cap on POST /api/v4/shares/:id/oprf and shreds key after exhaustion or delete', async () => {
@@ -148,6 +160,131 @@ describe('v4 split-key 128-bit links, P-256 OPRF, and tightened CSP', () => {
       headers: { Authorization: `Bearer ${ownerSecret}`, 'CF-Connecting-IP': freshIp() },
     });
     expect(del.status).toBe(204);
+  });
+
+  it('supports end-to-end sender-to-receiver OPRF init -> manifest commit -> open -> eval, and shreds oprfKey on once close', async () => {
+    const words = 'tiger-taco-squad-bunch-latch';
+    const senderBlind = await oprfBlind(words);
+    const initBody = JSON.stringify({
+      ctSize: 128,
+      expiryDays: 1,
+      salt: SALT,
+      oprf: true,
+      once: true,
+      blinded: b64url(senderBlind.blinded),
+    });
+    const initRes = await SELF.fetch(`${BASE}/api/v4/shares`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(initBody.length) },
+      body: initBody,
+    });
+    expect(initRes.status).toBe(200);
+    const { id, uploadToken, oprf, oprfEvaluated } = (await initRes.json()) as {
+      id: string;
+      uploadToken: string;
+      oprf: boolean;
+      oprfEvaluated: string;
+    };
+    expect(oprf).toBe(true);
+    expect(typeof oprfEvaluated).toBe('string');
+
+    // Before manifest is committed, readers must not see an empty manifest.
+    expect((await SELF.fetch(`${BASE}/api/v3/files/${id}`, { headers: { 'CF-Connecting-IP': freshIp() } })).status).toBe(404);
+    expect((await SELF.fetch(`${BASE}/api/v4/shares/${id}`, { headers: { 'CF-Connecting-IP': freshIp() } })).status).toBe(404);
+
+    // Sender finalizes OPRF output, derives keys, seals manifest, and commits it once.
+    const senderOut = await oprfFinalize(words, senderBlind.blindScalar, fromB64url(oprfEvaluated));
+    const senderKeys = await deriveOprfKeys(senderOut, fromB64url(SALT));
+    const manifestObj = { name: 'secret.txt', size: 12, zipped: false, fileCount: 1, files: [{ path: 'secret.txt', size: 12 }] };
+    const sealedManifest = b64url(await sealManifest(senderKeys, manifestObj));
+    const putBody = JSON.stringify({ manifest: sealedManifest });
+    const putRes = await SELF.fetch(`${BASE}/api/v4/shares/${id}/manifest`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${uploadToken}`,
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': String(putBody.length),
+      },
+      body: putBody,
+    });
+    expect(putRes.status).toBe(204);
+
+    // Second manifest commit must be rejected as immutable (409).
+    const putAgain = await SELF.fetch(`${BASE}/api/v4/shares/${id}/manifest`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${uploadToken}`,
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': String(putBody.length),
+      },
+      body: putBody,
+    });
+    expect(putAgain.status).toBe(409);
+
+    // Upload part 0 so the share completes and can be claimed & closed.
+    const partRes = await SELF.fetch(`${BASE}/api/v4/shares/${id}/parts/0`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${uploadToken}`,
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': '128',
+      },
+      body: new Uint8Array(128).fill(7),
+    });
+    expect(partRes.status).toBe(200);
+
+    // Both unified /api/v3/files/:id and /api/v4/shares/:id advertise oprf: true.
+    const dlToken = 'tok_oprf_receiver_123456';
+    const v3InfoRes = await SELF.fetch(`${BASE}/api/v3/files/${id}`, {
+      headers: { 'CF-Connecting-IP': freshIp(), 'X-Odin-Download': dlToken },
+    });
+    expect(v3InfoRes.status).toBe(200);
+    const v3Info = (await v3InfoRes.json()) as { v: number; oprf?: boolean; salt: string; manifest: string };
+    expect(v3Info.v).toBe(4);
+    expect(v3Info.oprf).toBe(true);
+
+    const v4InfoRes = await SELF.fetch(`${BASE}/api/v4/shares/${id}`, {
+      headers: { 'CF-Connecting-IP': freshIp(), 'X-Odin-Download': dlToken },
+    });
+    expect(v4InfoRes.status).toBe(200);
+    const v4Info = (await v4InfoRes.json()) as { oprf?: boolean };
+    expect(v4Info.oprf).toBe(true);
+
+    // Receiver blinds words, evaluates OPRF (sender init did NOT consume a receiver attempt!), and decrypts manifest.
+    const recvBlind = await browserBlind(words);
+    const evalBody = JSON.stringify({ blinded: b64url(recvBlind.blinded) });
+    const evalRes = await SELF.fetch(`${BASE}/api/v4/shares/${id}/oprf`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(evalBody.length) },
+      body: evalBody,
+    });
+    expect(evalRes.status).toBe(200);
+    const evalJson = (await evalRes.json()) as { evaluated: string; remaining: number };
+    expect(evalJson.remaining).toBe(MAX_OPRF_ATTEMPTS - 1);
+    const recvOut = await browserFinalize(words, recvBlind.blindScalar, fromB64url(evalJson.evaluated));
+    const recvKeys = await deriveOprfKeys(recvOut, fromB64url(v3Info.salt));
+    expect(await openManifest(recvKeys, fromB64url(v3Info.manifest))).toEqual(manifestObj);
+
+    // Claim part 0 and close the one-download share via /received -> oprfKey must be shredded & rejected with 404.
+    const getPart = await SELF.fetch(`${BASE}/api/v4/shares/${id}/parts/0`, {
+      headers: { 'CF-Connecting-IP': freshIp(), 'X-Odin-Download': dlToken },
+    });
+    expect(getPart.status).toBe(200);
+    await getPart.arrayBuffer();
+
+    const recvAck = await SELF.fetch(`${BASE}/api/v3/files/${id}/received`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'X-Odin-Download': dlToken },
+    });
+    expect(recvAck.status).toBe(204);
+
+    // Subsequent OPRF call on closed once-share MUST fail with 404 (not 200).
+    const afterClose = await SELF.fetch(`${BASE}/api/v4/shares/${id}/oprf`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(evalBody.length) },
+      body: evalBody,
+    });
+    expect(afterClose.status).toBe(404);
   });
 
   it('tightens default PAGE_CSP and HOME_CSP (zero unsafe directives) and serves /oprf.js', async () => {

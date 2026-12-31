@@ -48,6 +48,10 @@ interface PresignSweep {
   until: number;
 }
 
+export type InitV4Result =
+  | { ok: true; cleanupTargets: R2CleanupTarget[]; alreadyCountedFree: boolean; oprfEvaluated?: string }
+  | { ok: false; reason: 'taken' | 'invalid_point' };
+
 export type ReserveResult =
   | { ok: true; cleanupTargets: R2CleanupTarget[]; alreadyCountedFree: boolean }
   | { ok: false; reason: 'taken' };
@@ -345,6 +349,12 @@ export class ShareDO extends DurableObject<Env> {
           const nextAlarm = sweepUntil !== null ? Math.min(stateAlarm, sweepUntil) : stateAlarm;
           await this.ctx.storage.setAlarm(nextAlarm);
           return { kind: 'done' };
+        }
+        // Cryptographically shred ephemeral OPRF key before external R2 cleanup so
+        // an R2 outage during retry cannot keep the scalar alive in SQLite.
+        if (state.oprfKey !== undefined) {
+          const { oprfKey: _shred, ...rest } = state;
+          await this.ctx.storage.put('share', rest);
         }
         return { kind: 'delete', expectedR2Key: state.record.r2Key, target: cleanupTargetOf(state) };
       },
@@ -678,7 +688,8 @@ export class ShareDO extends DurableObject<Env> {
     now = Date.now(),
     presignedPutUntil?: number,
     enableOprf = false,
-  ): Promise<ReserveResult> {
+    senderBlindedB64?: string,
+  ): Promise<InitV4Result> {
     return this.serialize(async () => {
       const existing = await this.load();
       const cleanupTargets: R2CleanupTarget[] = [];
@@ -688,6 +699,20 @@ export class ShareDO extends DurableObject<Env> {
       if (existing) {
         await this.recordPresignSweep(existing, now);
         cleanupTargets.push(cleanupTargetOf(existing));
+      }
+
+      let oprfKey: string | undefined;
+      let oprfEvaluated: string | undefined;
+      if (enableOprf) {
+        const scalar = randomScalar();
+        if (senderBlindedB64 !== undefined) {
+          try {
+            oprfEvaluated = b64url(oprfEvaluate(fromB64url(senderBlindedB64), scalar));
+          } catch {
+            return { ok: false, reason: 'invalid_point' };
+          }
+        }
+        oprfKey = scalarToHex(scalar);
       }
 
       const uploadExpiresAt = now + UPLOAD_TTL_S * 1000;
@@ -700,11 +725,40 @@ export class ShareDO extends DurableObject<Env> {
           r2PartKeys,
           uploadedParts: [],
           ...(presignedPutUntil !== undefined ? { presignedPutUntil } : {}),
-          ...(enableOprf ? { oprfKey: scalarToHex(randomScalar()), oprfAttempts: 0 } : {}),
+          ...(oprfKey !== undefined ? { oprfKey, oprfAttempts: 0 } : {}),
         },
         uploadExpiresAt,
       );
-      return { ok: true, cleanupTargets, alreadyCountedFree: false };
+      return {
+        ok: true,
+        cleanupTargets,
+        alreadyCountedFree: false,
+        ...(oprfEvaluated !== undefined ? { oprfEvaluated } : {}),
+      };
+    });
+  }
+
+  /**
+   * Commits the sealed manifest once for a v4 OPRF share initialized with `blinded`.
+   * Rejects once a non-empty manifest is already stored so manifests remain immutable.
+   */
+  async setV4Manifest(
+    uploadId: string,
+    manifest: string,
+    now = Date.now(),
+  ): Promise<{ ok: true } | { ok: false; reason: 'not_found' | 'already_set' }> {
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || state.record.v !== 4 || isExpired(state, now) || state.record.uploadId !== uploadId) {
+        return { ok: false, reason: 'not_found' };
+      }
+      if (state.record.manifest !== '') {
+        return { ok: false, reason: 'already_set' };
+      }
+      const alarmAt =
+        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      await this.save({ ...state, record: { ...state.record, manifest } }, alarmAt);
+      return { ok: true };
     });
   }
 
@@ -714,7 +768,7 @@ export class ShareDO extends DurableObject<Env> {
    */
   async evaluateOprf(blindedB64: string, now = Date.now()): Promise<OprfEvalResult> {
     const state = await this.load();
-    if (!state || state.record.v !== 4 || isExpired(state, now)) {
+    if (!state || state.record.v !== 4 || isExpired(state, now) || state.claim?.phase === 'closed') {
       return { ok: false, reason: 'not_found' };
     }
     if (!state.oprfKey) {
@@ -817,7 +871,7 @@ export class ShareDO extends DurableObject<Env> {
   async openV4(token: string, now = Date.now()): Promise<OpenDOResult> {
     return this.serialize(async () => {
       const state = await this.load();
-      if (!state || state.record.v !== 4 || isExpired(state, now)) {
+      if (!state || state.record.v !== 4 || !state.record.manifest || isExpired(state, now)) {
         return { ok: false, reason: 'not_found' };
       }
       const { claim } = state;
@@ -935,8 +989,10 @@ export class ShareDO extends DurableObject<Env> {
       if (!state || isExpired(state, now)) {
         return { ok: false, reason: 'not_found' };
       }
-      // v4 supports live cut-through opening while status === 'uploading'; v3 requires status === 'complete'.
-      if (state.record.v !== 4 && state.record.status !== 'complete') {
+      // v4 supports live cut-through opening while status === 'uploading' once manifest is committed; v3 requires status === 'complete'.
+      if (state.record.v === 4) {
+        if (!state.record.manifest) return { ok: false, reason: 'not_found' };
+      } else if (state.record.status !== 'complete') {
         return { ok: false, reason: 'not_found' };
       }
       const { claim } = state;
@@ -1050,8 +1106,9 @@ export class ShareDO extends DurableObject<Env> {
       if (token === '' || !claim || claim.phase === 'closed' || claim.token !== token) {
         return { ok: true };
       }
+      const { oprfKey: _shred, ...rest } = state;
       await this.save(
-        { ...state, downloaded: true, claim: { phase: 'closed' } },
+        { ...rest, downloaded: true, claim: { phase: 'closed' } },
         alarmAt,
       );
       this.closeAllSockets(1000, 'closed');

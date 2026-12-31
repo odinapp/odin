@@ -217,39 +217,41 @@ class ShareDetails extends StatelessWidget {
               ],
             ],
           ),
-          const SizedBox(height: 28),
-          Text(
-            words ? 'Or read out these 5 words' : 'Or read out this code',
-            style: GoogleFonts.inter(
-              color: color.secondary,
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
+          if (!result.code.isSplitLink) ...[
+            const SizedBox(height: 28),
+            Text(
+              words ? 'Or read out these 5 words' : 'Or read out this code',
+              style: GoogleFonts.inter(
+                color: color.secondary,
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
-          if (words)
-            _WordTiles(
-              color: color,
-              typed: typed,
-              onCopy: () =>
-                  _copy(context, color, typed, 'Words', result.expiresAt),
-            )
-          else
-            _CodeBox(
-              color: color,
-              code: typed,
-              onCopy: () =>
-                  _copy(context, color, typed, 'Code', result.expiresAt),
+            const SizedBox(height: 8),
+            if (words)
+              _WordTiles(
+                color: color,
+                typed: typed,
+                onCopy: () =>
+                    _copy(context, color, typed, 'Words', result.expiresAt),
+              )
+            else
+              _CodeBox(
+                color: color,
+                code: typed,
+                onCopy: () =>
+                    _copy(context, color, typed, 'Code', result.expiresAt),
+              ),
+            const SizedBox(height: 8),
+            Text(
+              'They type them in the Odin app, or at ${linkBase.host}.',
+              style: GoogleFonts.inter(
+                color: color.secondaryOnBackground,
+                fontSize: 13,
+                height: 1.45,
+              ),
             ),
-          const SizedBox(height: 8),
-          Text(
-            'They type them in the Odin app, or at ${linkBase.host}.',
-            style: GoogleFonts.inter(
-              color: color.secondaryOnBackground,
-              fontSize: 13,
-              height: 1.45,
-            ),
-          ),
+          ],
           const SizedBox(height: 20),
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,

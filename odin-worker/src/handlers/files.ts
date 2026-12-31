@@ -64,6 +64,7 @@ export async function handleInfo(req: Request, env: Env, ctx: ExecutionContext, 
             uploadedParts: opened.uploadedParts ?? [],
             expiresAt: rec.expiresAt,
             ...(rec.once && { once: true }),
+            ...(rec.oprf && { oprf: true }),
           },
           { headers: { 'Cache-Control': 'no-store' } },
         );

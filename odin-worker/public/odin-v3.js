@@ -1,7 +1,7 @@
-// Odin v3 codec. Plain ES module, WebCrypto only, no build step.
+// Odin v3/v4 codec. Plain ES module, WebCrypto only, no build step.
 // Mirrors packages/odin_core/lib/src/odin_v3.dart and share_code.dart.
-// Words codes also need Argon2id: /argon2.js (hash-wasm 4.12.0, MIT) sets
-// globalThis.hashwasm; load it before using a words code.
+// Legacy 5-word codes derive Argon2id inside /argon2-worker.js (which loads
+// /argon2.js under its own worker CSP).
 
 import { WORDS } from './words.js';
 
@@ -221,24 +221,9 @@ const ARGON2_WORKER_IDLE_MS = 10_000;
 const roots = new Map();
 let argon2Worker = null;
 let argon2WorkerCtor = null;
-let argon2WorkerBroken = false;
 let argon2Seq = 0;
 let argon2IdleTimer = null;
 const argon2Pending = new Map();
-
-function argon2MainThread(words) {
-  const argon2id = globalThis.hashwasm?.argon2id;
-  if (!argon2id) return Promise.reject(new Error('This browser could not load the decrypter. Reload the page.'));
-  return argon2id({
-    password: words,
-    salt: ARGON2_SALT,
-    parallelism: 1,
-    iterations: 3,
-    memorySize: 64 * 1024,
-    hashLength: 32,
-    outputType: 'binary',
-  });
-}
 
 function scheduleArgon2Shutdown() {
   if (argon2IdleTimer !== null) clearTimeout(argon2IdleTimer);
@@ -253,10 +238,23 @@ function scheduleArgon2Shutdown() {
 }
 
 function computeWordsRoot(words) {
-  if (typeof Worker !== 'function') return argon2MainThread(words);
+  if (typeof Worker !== 'function') {
+    const argon2id = globalThis.hashwasm?.argon2id;
+    if (!argon2id) {
+      return Promise.reject(new Error('This browser could not load the decrypter. Reload the page.'));
+    }
+    return argon2id({
+      password: words,
+      salt: ARGON2_SALT,
+      parallelism: 1,
+      iterations: 3,
+      memorySize: 64 * 1024,
+      hashLength: 32,
+      outputType: 'binary',
+    });
+  }
   if (argon2WorkerCtor !== Worker) {
     argon2WorkerCtor = Worker;
-    argon2WorkerBroken = false;
     if (argon2IdleTimer !== null) {
       clearTimeout(argon2IdleTimer);
       argon2IdleTimer = null;
@@ -266,7 +264,6 @@ function computeWordsRoot(words) {
       argon2Worker = null;
     }
   }
-  if (argon2WorkerBroken) return argon2MainThread(words);
   if (!argon2Worker) {
     try {
       const w = new Worker('/argon2-worker.js');
@@ -280,19 +277,17 @@ function computeWordsRoot(words) {
       };
       w.onerror = (e) => {
         e?.preventDefault?.();
-        argon2WorkerBroken = true;
         if (argon2Worker === w) argon2Worker = null;
         w.terminate();
         const inflight = [...argon2Pending.values()];
         argon2Pending.clear();
         for (const entry of inflight) {
-          argon2MainThread(entry.words).then(entry.resolve, entry.reject);
+          entry.reject(new Error('This browser could not load the decrypter. Try again.'));
         }
       };
       argon2Worker = w;
     } catch {
-      argon2WorkerBroken = true;
-      return argon2MainThread(words);
+      return Promise.reject(new Error('This browser could not load the decrypter. Try again.'));
     }
   }
   if (argon2IdleTimer !== null) {

@@ -8,7 +8,10 @@
  * - Server never learns the 5 words (blinded by random r); client never learns k.
  * - Decompression strictly verifies x < p and y^2 === x^3 - 3x + b (mod p),
  *   preventing invalid-curve attacks.
- * - Constant-iteration 256-bit Montgomery-style ladder avoids scalar bit leakage.
+ * - Fixed-iteration 256-bit Montgomery ladder over JS BigInt (note: JS BigInt
+ *   and point-at-infinity short-circuits are not hardware constant-time; this is
+ *   paired with per-share ephemeral scalars capped at MAX_OPRF_ATTEMPTS over HTTP
+ *   and should not be reused for long-lived keys).
  */
 
 export const MAX_OPRF_ATTEMPTS = 10;
@@ -88,7 +91,7 @@ function pointDouble(p1: P256Point): P256Point {
   return { x: x3, y: y3 };
 }
 
-/** 256-bit Montgomery ladder scalar multiplication on P-256 (always performs both add & double per bit). */
+/** 256-bit Montgomery ladder scalar multiplication on P-256 (fixed 256 iterations; not hardware constant-time in JS BigInt). */
 export function scalarMul(point: P256Point, scalar: bigint): P256Point {
   const k = mod(scalar, P256_N);
   if (k === 0n || point.inf) return INF;

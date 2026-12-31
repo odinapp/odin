@@ -86,13 +86,24 @@ void main() {
       final o2 = oprfFinalize(words, b2.blindScalar, e2);
       expect(_toHex(o2), v['outputHex']);
 
-      // Invalid compressed points are strictly rejected.
+      // Invalid compressed points (wrong length, infinity, uncompressed prefix, x >= P, and valid-prefix off-curve x=1) are strictly rejected.
+      expect(() => decompressP256Point(Uint8List(32)), throwsFormatException);
+      expect(() => decompressP256Point(Uint8List(34)), throwsFormatException);
+      expect(() => decompressP256Point(Uint8List(33)), throwsFormatException);
       final badPrefix = Uint8List(33)..[0] = 0x04;
       expect(() => decompressP256Point(badPrefix), throwsFormatException);
       final outOfRange = Uint8List(33)
         ..fillRange(0, 33, 0xff)
         ..[0] = 0x02;
       expect(() => decompressP256Point(outOfRange), throwsFormatException);
+      final offCurveEven = Uint8List(33)
+        ..[0] = 0x02
+        ..[32] = 1;
+      expect(() => decompressP256Point(offCurveEven), throwsFormatException);
+      final offCurveOdd = Uint8List(33)
+        ..[0] = 0x03
+        ..[32] = 1;
+      expect(() => decompressP256Point(offCurveOdd), throwsFormatException);
     },
   );
 }
