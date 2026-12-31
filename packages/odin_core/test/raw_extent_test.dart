@@ -344,4 +344,47 @@ void main() {
       expect(p.basename(out2), '_NUL');
     },
   );
+
+  test(
+    'FileInfo.fromManifest rejects truncated or non-contiguous v4 extent file tables',
+    () {
+      expect(
+        () => FileInfo.fromManifest(
+          {
+            'name': 'docs',
+            'size': 20,
+            'zipped': false,
+            'fileCount': 2,
+            'files': [
+              {'path': 'a.txt', 'size': 10, 'offset': 0},
+            ],
+          },
+          ctSize: ctLen(20),
+          expiresAt: DateTime.now().add(const Duration(hours: 1)),
+          version: 4,
+          layout: 'extent',
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => FileInfo.fromManifest(
+          {
+            'name': 'docs',
+            'size': 20,
+            'zipped': false,
+            'fileCount': 2,
+            'files': [
+              {'path': 'a.txt', 'size': 10, 'offset': 0},
+              {'path': 'b.txt', 'size': 10, 'offset': 12},
+            ],
+          },
+          ctSize: ctLen(20),
+          expiresAt: DateTime.now().add(const Duration(hours: 1)),
+          version: 4,
+          layout: 'extent',
+        ),
+        throwsFormatException,
+      );
+    },
+  );
 }

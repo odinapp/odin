@@ -162,6 +162,32 @@ export function validateFileMeta(info, manifest) {
     if (info.partCount !== undefined && info.partCount !== expectedParts) {
       throw new Error('The file metadata is invalid.');
     }
+    if (info.layout === 'extent') {
+      if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+        throw new Error('The manifest is invalid.');
+      }
+      if (manifest.fileCount !== undefined && manifest.files.length !== manifest.fileCount) {
+        throw new Error('The manifest is incomplete.');
+      }
+      let expectedOffset = 0;
+      for (const f of manifest.files) {
+        if (
+          !f ||
+          typeof f !== 'object' ||
+          typeof f.path !== 'string' ||
+          !Number.isSafeInteger(f.size) ||
+          f.size < 0 ||
+          !Number.isSafeInteger(f.offset) ||
+          f.offset !== expectedOffset
+        ) {
+          throw new Error('The manifest is invalid.');
+        }
+        expectedOffset += f.size;
+      }
+      if (expectedOffset !== manifest.size) {
+        throw new Error('The manifest is invalid.');
+      }
+    }
   }
 }
 
@@ -806,7 +832,7 @@ function showCard() {
     const size = document.createElement('span');
     path.textContent = sanitizeDisplayText(f.path);
     size.textContent = formatBytes(f.size);
-    if (extentMulti) {
+    if (extentMulti && share.info.once !== true) {
       const actions = document.createElement('span');
       actions.className = 'file-actions';
       const saveBtn = document.createElement('button');

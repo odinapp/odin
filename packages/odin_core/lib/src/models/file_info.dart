@@ -92,6 +92,7 @@ final class FileInfo {
   bool get supportsSelectiveDownload =>
       isV4 &&
       isExtent &&
+      !once &&
       files.length > 1 &&
       files.every((f) => f.offset != null);
 
@@ -139,6 +140,27 @@ final class FileInfo {
         offset = rawOffset;
       }
       files.add(FileEntry(path: path, size: entrySize, offset: offset));
+    }
+    if (version == 4 && layout == 'extent') {
+      if (files.isEmpty || files.length != fileCount) {
+        throw const FormatException(
+          'Incomplete file table in v4 raw-extent manifest.',
+        );
+      }
+      var expectedOffset = 0;
+      for (final f in files) {
+        if (f.offset == null || f.offset != expectedOffset) {
+          throw const FormatException(
+            'Non-contiguous or missing offset in v4 raw-extent manifest.',
+          );
+        }
+        expectedOffset += f.size;
+      }
+      if (expectedOffset != size) {
+        throw const FormatException(
+          'File sizes do not match total size in v4 raw-extent manifest.',
+        );
+      }
     }
     return FileInfo(
       name: name,

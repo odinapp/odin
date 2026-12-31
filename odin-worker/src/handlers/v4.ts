@@ -166,11 +166,15 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
     expiresAt,
   };
 
+  const willPresignPut = hasR2S3Creds(env) && partCount <= 160;
+  const initNow = Date.now();
+  const presignedPutUntil = willPresignPut ? initNow + PRESIGN_EXPIRES_S * 1000 : undefined;
+
   const doStub = shareDO(env, id)!;
   const [stored, uploadToken] = await Promise.all([
-    doStub.initV4(record, partKeys),
+    doStub.initV4(record, partKeys, initNow, presignedPutUntil),
     signUploadToken(
-      { id, r2Key: r2Prefix, uploadId, ctSize, partCount, exp: Math.floor(Date.now() / 1000) + UPLOAD_TTL_S },
+      { id, r2Key: r2Prefix, uploadId, ctSize, partCount, exp: Math.floor(initNow / 1000) + UPLOAD_TTL_S },
       env.UPLOAD_TOKEN_KEY,
     ),
   ]);
@@ -190,7 +194,7 @@ export async function handleV4Init(req: Request, env: Env, ctx?: ExecutionContex
   }
 
   let presignedPutUrls: string[] | undefined;
-  if (hasR2S3Creds(env) && partCount <= 160) {
+  if (willPresignPut) {
     presignedPutUrls = await Promise.all(
       partKeys.map((key, idx) =>
         presignR2Url({
@@ -306,8 +310,10 @@ export async function handleV4Info(req: Request, env: Env, id: string): Promise<
   const uploadedParts = opened.uploadedParts ?? [];
   const partSize = rec.partSize ?? V4_PART_SIZE;
   let presignedGetUrls: Record<number, string> | undefined;
-  // Direct R2 presigned GET URLs for non-once shares (bypassing Worker on data plane).
-  if (!rec.once && hasR2S3Creds(env) && uploadedParts.length > 0 && uploadedParts.length <= 160) {
+  // Direct R2 presigned GET URLs for non-once shares (clamped strictly to share expiry).
+  const remainingSec = rec.expiresAt ? Math.floor((Date.parse(rec.expiresAt) - Date.now()) / 1000) : 0;
+  const getExpiresIn = Math.min(PRESIGN_EXPIRES_S, remainingSec);
+  if (!rec.once && hasR2S3Creds(env) && uploadedParts.length > 0 && uploadedParts.length <= 160 && getExpiresIn > 5) {
     const entries = await Promise.all(
       uploadedParts.map(async (p) => [
         p,
@@ -318,7 +324,7 @@ export async function handleV4Info(req: Request, env: Env, id: string): Promise<
           accessKeyId: env.R2_ACCESS_KEY_ID!.trim(),
           secretAccessKey: env.R2_SECRET_ACCESS_KEY!.trim(),
           method: 'GET',
-          expiresIn: PRESIGN_EXPIRES_S,
+          expiresIn: getExpiresIn,
         }),
       ]),
     );

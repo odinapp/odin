@@ -283,4 +283,42 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
     });
     expect(headRes.status).toBe(404);
   });
+
+  it('rejects truncated or non-contiguous v4 extent manifests in browser validateFileMeta', async () => {
+    const { validateFileMeta } = await import('../../public/receive.js');
+    const info = { v: 4, layout: 'extent', ctSize: 36, partSize: V4_PART_SIZE, partCount: 1 };
+    // Valid contiguous extent passes.
+    expect(() =>
+      validateFileMeta(info, {
+        name: 'docs',
+        size: 20,
+        fileCount: 2,
+        files: [
+          { path: 'a.txt', size: 10, offset: 0 },
+          { path: 'b.txt', size: 10, offset: 10 },
+        ],
+      }),
+    ).not.toThrow();
+    // Truncated file table (fileCount 2, only 1 entry) must throw.
+    expect(() =>
+      validateFileMeta(info, {
+        name: 'docs',
+        size: 20,
+        fileCount: 2,
+        files: [{ path: 'a.txt', size: 10, offset: 0 }],
+      }),
+    ).toThrow();
+    // Non-contiguous offset must throw.
+    expect(() =>
+      validateFileMeta(info, {
+        name: 'docs',
+        size: 20,
+        fileCount: 2,
+        files: [
+          { path: 'a.txt', size: 10, offset: 0 },
+          { path: 'b.txt', size: 10, offset: 12 },
+        ],
+      }),
+    ).toThrow();
+  });
 });

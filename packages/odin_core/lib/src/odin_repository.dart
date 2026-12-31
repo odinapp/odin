@@ -3469,6 +3469,14 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
           ),
         );
       }
+      if (info.once) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.invalidRequest,
+            message: 'One-download shares must be downloaded in full.',
+          ),
+        );
+      }
       if (fileIndex < 0 || fileIndex >= info.files.length) {
         return const Failure(
           OdinFailure(
@@ -3666,6 +3674,7 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
           pIdx,
           pool: _pool(),
         );
+        var uploadedDirect = false;
         if (presigned != null && pIdx < presigned.length) {
           final putReq = await _client()
               .putUrl(Uri.parse(presigned[pIdx]))
@@ -3674,7 +3683,19 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
           putReq.add(ctPart);
           final putResp = await putReq.close().timeout(_stallTimeout);
           await putResp.drain<void>().catchError((_) {});
-          if (putResp.statusCode < 200 || putResp.statusCode >= 300) {
+          if (putResp.statusCode >= 200 && putResp.statusCode < 300) {
+            final ackResp = await _transport.send(
+              method: 'POST',
+              path: OdinEndPoint.v4PartAck(id, pIdx),
+              headers: {HttpHeaders.authorizationHeader: 'Bearer $uploadToken'},
+              timeout: _stallTimeout,
+              cancelToken: cancelToken,
+            );
+            if (ackResp.statusCode != 200) {
+              return Failure(_transportFailure(ackResp));
+            }
+            uploadedDirect = true;
+          } else if (putResp.statusCode != 403) {
             return Failure(
               OdinFailure(
                 OdinFailureReason.unknown,
@@ -3684,17 +3705,10 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
               ),
             );
           }
-          final ackResp = await _transport.send(
-            method: 'POST',
-            path: OdinEndPoint.v4PartAck(id, pIdx),
-            headers: {HttpHeaders.authorizationHeader: 'Bearer $uploadToken'},
-            timeout: _stallTimeout,
-            cancelToken: cancelToken,
-          );
-          if (ackResp.statusCode != 200) {
-            return Failure(_transportFailure(ackResp));
-          }
-        } else {
+          // On HTTP 403 (e.g. 15-minute presigned PUT expired during a slow
+          // multi-GB upload), fall through to the 24-hour Worker-proxied PUT.
+        }
+        if (!uploadedDirect) {
           final putUri = Uri.parse(
             _config.baseUrl,
           ).resolve(OdinEndPoint.v4Part(id, pIdx));

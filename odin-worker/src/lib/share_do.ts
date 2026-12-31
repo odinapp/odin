@@ -31,8 +31,15 @@ export interface ShareDOState {
   r2PartKeys?: string[];
   /** Sorted 0-based part indices already uploaded and verified for v4 cut-through shares. */
   uploadedParts?: number[];
+  /** Epoch ms until which direct presigned R2 PUT URLs issued at init remain valid. */
+  presignedPutUntil?: number;
   /** Marked true while R2 cleanup is in progress; hides record immediately and lets alarm retry on R2 outage. */
   deleting?: boolean;
+}
+
+interface PresignSweep {
+  keys: string[];
+  until: number;
 }
 
 export type ReserveResult =
@@ -169,11 +176,28 @@ export class ShareDO extends DurableObject<Env> {
     }
   }
 
-  private async clearSharePreserveTombstone(now = Date.now()): Promise<void> {
-    const closedUntil = await this.ctx.storage.get<number>('legacyClosedUntil');
-    if (closedUntil && now < closedUntil) {
+  private async clearSharePreserveTombstone(now = Date.now(), deletedState?: ShareDOState): Promise<void> {
+    if (
+      deletedState?.presignedPutUntil &&
+      now < deletedState.presignedPutUntil &&
+      deletedState.r2PartKeys &&
+      deletedState.r2PartKeys.length > 0
+    ) {
+      const prevSweep = await this.ctx.storage.get<PresignSweep>('presignSweep');
+      const keys = Array.from(new Set([...(prevSweep?.keys ?? []), ...deletedState.r2PartKeys]));
+      const until = Math.max(prevSweep?.until ?? 0, deletedState.presignedPutUntil + 5_000);
+      await this.ctx.storage.put('presignSweep', { keys, until } satisfies PresignSweep);
+    }
+    const [closedUntil, sweep] = await Promise.all([
+      this.ctx.storage.get<number>('legacyClosedUntil'),
+      this.ctx.storage.get<PresignSweep>('presignSweep'),
+    ]);
+    const nextDeadlines: number[] = [];
+    if (closedUntil && now < closedUntil) nextDeadlines.push(closedUntil);
+    if (sweep && sweep.keys.length > 0) nextDeadlines.push(Math.max(now + 1_000, sweep.until));
+    if (nextDeadlines.length > 0) {
       await this.ctx.storage.delete('share');
-      await this.ctx.storage.setAlarm(closedUntil);
+      await this.ctx.storage.setAlarm(Math.min(...nextDeadlines));
     } else {
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
@@ -188,11 +212,31 @@ export class ShareDO extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const state = await this.load();
     if (!state) {
-      const closedUntil = await this.ctx.storage.get<number>('legacyClosedUntil');
-      if (!closedUntil || Date.now() >= closedUntil) {
+      const now = Date.now();
+      const sweep = await this.ctx.storage.get<PresignSweep>('presignSweep');
+      if (sweep && sweep.keys.length > 0 && now >= sweep.until) {
+        try {
+          for (let i = 0; i < sweep.keys.length; i += 1000) {
+            await this.env.R2_BUCKET.delete(sweep.keys.slice(i, i + 1000));
+          }
+          await this.ctx.storage.delete('presignSweep');
+        } catch (e) {
+          console.error('share do presign sweep failed, rescheduling', e);
+          await this.ctx.storage.setAlarm(Date.now() + RETRY_CLEANUP_MS);
+          return;
+        }
+      }
+      const [closedUntil, remainingSweep] = await Promise.all([
+        this.ctx.storage.get<number>('legacyClosedUntil'),
+        this.ctx.storage.get<PresignSweep>('presignSweep'),
+      ]);
+      const nextDeadlines: number[] = [];
+      if (closedUntil && Date.now() < closedUntil) nextDeadlines.push(closedUntil);
+      if (remainingSweep && remainingSweep.keys.length > 0) nextDeadlines.push(remainingSweep.until);
+      if (nextDeadlines.length === 0) {
         await this.ctx.storage.deleteAll();
       } else {
-        await this.ctx.storage.setAlarm(closedUntil);
+        await this.ctx.storage.setAlarm(Math.min(...nextDeadlines));
       }
       return;
     }
@@ -212,7 +256,7 @@ export class ShareDO extends DurableObject<Env> {
     // arrived while R2 deletion was in flight.
     const latest = await this.load();
     if (latest && latest.record.r2Key === expectedR2Key) {
-      await this.clearSharePreserveTombstone();
+      await this.clearSharePreserveTombstone(Date.now(), latest);
     }
   }
 
@@ -500,7 +544,12 @@ export class ShareDO extends DurableObject<Env> {
    * Rejects if ANY active non-expired record already occupies this id (v4 serves
    * salt/manifest while uploading, so salt+manifest cannot be used as retry proof).
    */
-  async initV4(record: FileRecord, r2PartKeys: string[], now = Date.now()): Promise<ReserveResult> {
+  async initV4(
+    record: FileRecord,
+    r2PartKeys: string[],
+    now = Date.now(),
+    presignedPutUntil?: number,
+  ): Promise<ReserveResult> {
     const existing = await this.load();
     const cleanupTargets: R2CleanupTarget[] = [];
     if (existing && !isExpired(existing, now)) {
@@ -519,6 +568,7 @@ export class ShareDO extends DurableObject<Env> {
         downloaded: false,
         r2PartKeys,
         uploadedParts: [],
+        ...(presignedPutUntil !== undefined ? { presignedPutUntil } : {}),
       },
       uploadExpiresAt,
     );
@@ -682,7 +732,7 @@ export class ShareDO extends DurableObject<Env> {
     if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
       return null;
     }
-    await this.clearSharePreserveTombstone();
+    await this.clearSharePreserveTombstone(Date.now(), state);
     return state.record;
   }
 
