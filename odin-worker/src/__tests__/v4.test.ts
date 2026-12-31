@@ -322,13 +322,13 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
     ).toThrow();
   });
 
-  it('preserves init expiresAt on completion and sweeps deleted presigned keys without erasing a replacement share', async () => {
+  it('preserves init expiresAt on completion, persists presignSweeps in markDeleting(), and never consumes sweeps before deadline', async () => {
     const id = 'X15TE2ZAVB6C677S';
     const stub = shareDO(env, id)!;
     const t0 = Date.now();
     const initialExpiresAt = new Date(t0 + 86_400_000).toISOString();
     const oldPartKey = v4PartKey(`d1/${id}/oldgen`, 0);
-    // Init with a presigned PUT window expiring 1ms ago (so sweep is due) -> delete -> put replacement.
+    // Init with a future presigned PUT window (900s), markDeleting WITHOUT calling deleteRecord yet.
     await stub.initV4(
       {
         v: 4,
@@ -349,12 +349,11 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
       },
       [oldPartKey],
       t0,
-      t0 + 2_000,
+      t0 + 900_000,
     );
     await stub.markDeleting(`d1/${id}/oldgen`);
-    await stub.deleteRecord(`d1/${id}/oldgen`);
 
-    // Simulate a late presigned PUT writing to oldPartKey after deletion, plus a live replacement share on the same id.
+    // A replacement arrives DURING deletion (before deleteRecord runs): old sweep MUST survive and NOT be consumed early!
     await env.R2_BUCKET.put(oldPartKey, bytes(128));
     const newPartKey = v4PartKey(`d1/${id}/newgen`, 0);
     await env.R2_BUCKET.put(newPartKey, bytes(128));
@@ -388,10 +387,11 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
     const liveRec = await stub.getRecord(t0 + 600_000);
     expect(liveRec?.expiresAt).toBe(newExpiresAt);
 
-    // Triggering the alarm when presignSweep is due must preserve the live replacement share!
+    // Marking Gen 2 deleting and firing its 5-min retry alarm BEFORE Gen 1's 900s deadline must NOT consume Gen 1's sweep!
+    await stub.markDeleting(`d1/${id}/newgen`);
     await runDurableObjectAlarm(stub);
-    const afterAlarm = await stub.getRecord(t0 + 600_000);
-    expect(afterAlarm?.r2Key).toBe(`d1/${id}/newgen`);
-    expect(await env.R2_BUCKET.head(newPartKey)).not.toBeNull();
+    expect(await env.R2_BUCKET.head(newPartKey)).toBeNull();
+    // Gen 1's late-written part is still untouched before its deadline, and its sweep alarm remains scheduled (so runDurableObjectAlarm still finds an alarm!).
+    expect(await env.R2_BUCKET.head(oldPartKey)).not.toBeNull();
   });
 });
