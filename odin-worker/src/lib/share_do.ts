@@ -485,35 +485,37 @@ export class ShareDO extends DurableObject<Env> {
     done: FileRecord,
     now = Date.now(),
   ): Promise<{ ok: true; record: FileRecord; transitioned: boolean } | { ok: false; reason: 'superseded' }> {
-    const existing = await this.load();
-    // Never overwrite a share currently undergoing R2 cleanup (would lose the 5-min retry alarm).
-    if (existing?.deleting) {
-      return { ok: false, reason: 'superseded' };
-    }
-    if (existing && !isExpired(existing, now)) {
-      if (existing.record.uploadId === done.uploadId && existing.record.status === 'complete') {
-        return { ok: true, record: existing.record, transitioned: false };
+    return this.serialize(async () => {
+      const existing = await this.load();
+      // Never overwrite a share currently undergoing R2 cleanup (would lose the 5-min retry alarm).
+      if (existing?.deleting) {
+        return { ok: false, reason: 'superseded' };
       }
-      return { ok: false, reason: 'superseded' };
-    }
-    // Reject delayed legacy completions if a ShareDO upload or delete already closed
-    // legacy promotion within the 24h legacy upload-token lifetime.
-    const closedUntil = await this.ctx.storage.get<number>('legacyClosedUntil');
-    if (closedUntil && now < closedUntil) {
-      return { ok: false, reason: 'superseded' };
-    }
-    const expiresAtMs = Date.parse(done.expiresAt ?? '');
-    await this.closeLegacyWindow(now);
-    await this.save(
-      {
-        record: done,
-        uploadExpiresAt: expiresAtMs,
-        opened: false,
-        downloaded: false,
-      },
-      expiresAtMs + HOUR_MS,
-    );
-    return { ok: true, record: done, transitioned: true };
+      if (existing && !isExpired(existing, now)) {
+        if (existing.record.uploadId === done.uploadId && existing.record.status === 'complete') {
+          return { ok: true, record: existing.record, transitioned: false };
+        }
+        return { ok: false, reason: 'superseded' };
+      }
+      // Reject delayed legacy completions if a ShareDO upload or delete already closed
+      // legacy promotion within the 24h legacy upload-token lifetime.
+      const closedUntil = await this.ctx.storage.get<number>('legacyClosedUntil');
+      if (closedUntil && now < closedUntil) {
+        return { ok: false, reason: 'superseded' };
+      }
+      const expiresAtMs = Date.parse(done.expiresAt ?? '');
+      await this.closeLegacyWindow(now);
+      await this.save(
+        {
+          record: done,
+          uploadExpiresAt: expiresAtMs,
+          opened: false,
+          downloaded: false,
+        },
+        expiresAtMs + HOUR_MS,
+      );
+      return { ok: true, record: done, transitioned: true };
+    });
   }
 
   /**
@@ -528,17 +530,19 @@ export class ShareDO extends DurableObject<Env> {
     | { ok: true; record: FileRecord; transitioned: boolean }
     | { ok: false; reason: 'not_found' }
   > {
-    const state = await this.load();
-    if (!state || isExpired(state, now) || state.record.uploadId !== uploadId) {
-      return { ok: false, reason: 'not_found' };
-    }
-    if (state.record.status === 'complete') {
-      return { ok: true, record: state.record, transitioned: false };
-    }
-    const done: FileRecord = { ...state.record, status: 'complete', expiresAt };
-    const expiresAtMs = Date.parse(expiresAt);
-    await this.save({ ...state, record: done }, expiresAtMs + HOUR_MS);
-    return { ok: true, record: done, transitioned: true };
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || isExpired(state, now) || state.record.uploadId !== uploadId) {
+        return { ok: false, reason: 'not_found' };
+      }
+      if (state.record.status === 'complete') {
+        return { ok: true, record: state.record, transitioned: false };
+      }
+      const done: FileRecord = { ...state.record, status: 'complete', expiresAt };
+      const expiresAtMs = Date.parse(expiresAt);
+      await this.save({ ...state, record: done }, expiresAtMs + HOUR_MS);
+      return { ok: true, record: done, transitioned: true };
+    });
   }
 
   private broadcastV4(msg: Record<string, unknown>): void {
@@ -669,85 +673,89 @@ export class ShareDO extends DurableObject<Env> {
    * `complete` when all parts arrive, and broadcasts readiness to Hibernating WebSockets.
    */
   async markV4PartReady(uploadId: string, partIndex: number, now = Date.now()): Promise<MarkV4PartResult> {
-    const state = await this.load();
-    if (
-      !state ||
-      state.record.v !== 4 ||
-      isExpired(state, now) ||
-      state.record.uploadId !== uploadId ||
-      state.claim?.phase === 'closed'
-    ) {
-      return { ok: false, reason: 'not_found' };
-    }
-    if (partIndex < 0 || partIndex >= state.record.partCount) {
-      return { ok: false, reason: 'not_found' };
-    }
-    const existingParts = state.uploadedParts ?? [];
-    if (existingParts.includes(partIndex)) {
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (
+        !state ||
+        state.record.v !== 4 ||
+        isExpired(state, now) ||
+        state.record.uploadId !== uploadId ||
+        state.claim?.phase === 'closed'
+      ) {
+        return { ok: false, reason: 'not_found' };
+      }
+      if (partIndex < 0 || partIndex >= state.record.partCount) {
+        return { ok: false, reason: 'not_found' };
+      }
+      const existingParts = state.uploadedParts ?? [];
+      if (existingParts.includes(partIndex)) {
+        return {
+          ok: true,
+          status: state.record.status,
+          uploadedCount: existingParts.length,
+          completedNow: false,
+          tier: state.record.tier,
+          expiryDays: state.record.expiryDays,
+        };
+      }
+      if (state.record.status === 'complete') {
+        return { ok: false, reason: 'not_found' };
+      }
+      const set = new Set<number>(existingParts);
+      set.add(partIndex);
+      const uploadedParts = [...set].sort((a, b) => a - b);
+      const allUploaded = uploadedParts.length >= state.record.partCount;
+      const completedNow = allUploaded;
+      const nextRecord: FileRecord = completedNow
+        ? {
+            ...state.record,
+            status: 'complete',
+            expiresAt: state.record.expiresAt ?? new Date(now + state.record.expiryDays * 86_400_000).toISOString(),
+          }
+        : state.record;
+      const alarmAt =
+        nextRecord.status === 'complete' ? Date.parse(nextRecord.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      await this.save({ ...state, record: nextRecord, uploadedParts }, alarmAt);
+      this.broadcastV4({
+        type: 'part_ready',
+        part: partIndex,
+        status: nextRecord.status,
+        uploadedCount: uploadedParts.length,
+        partCount: nextRecord.partCount,
+      });
       return {
         ok: true,
-        status: state.record.status,
-        uploadedCount: existingParts.length,
-        completedNow: false,
-        tier: state.record.tier,
-        expiryDays: state.record.expiryDays,
+        status: nextRecord.status,
+        uploadedCount: uploadedParts.length,
+        completedNow,
+        tier: nextRecord.tier,
+        expiryDays: nextRecord.expiryDays,
       };
-    }
-    if (state.record.status === 'complete') {
-      return { ok: false, reason: 'not_found' };
-    }
-    const set = new Set<number>(existingParts);
-    set.add(partIndex);
-    const uploadedParts = [...set].sort((a, b) => a - b);
-    const allUploaded = uploadedParts.length >= state.record.partCount;
-    const completedNow = allUploaded;
-    const nextRecord: FileRecord = completedNow
-      ? {
-          ...state.record,
-          status: 'complete',
-          expiresAt: state.record.expiresAt ?? new Date(now + state.record.expiryDays * 86_400_000).toISOString(),
-        }
-      : state.record;
-    const alarmAt =
-      nextRecord.status === 'complete' ? Date.parse(nextRecord.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-    await this.save({ ...state, record: nextRecord, uploadedParts }, alarmAt);
-    this.broadcastV4({
-      type: 'part_ready',
-      part: partIndex,
-      status: nextRecord.status,
-      uploadedCount: uploadedParts.length,
-      partCount: nextRecord.partCount,
     });
-    return {
-      ok: true,
-      status: nextRecord.status,
-      uploadedCount: uploadedParts.length,
-      completedNow,
-      tier: nextRecord.tier,
-      expiryDays: nextRecord.expiryDays,
-    };
   }
 
   /** Opens a v4 share even while `status === 'uploading'` (cut-through). */
   async openV4(token: string, now = Date.now()): Promise<OpenDOResult> {
-    const state = await this.load();
-    if (!state || state.record.v !== 4 || isExpired(state, now)) {
-      return { ok: false, reason: 'not_found' };
-    }
-    const { claim } = state;
-    if (state.record.once) {
-      if (usedUp(claim, token, now)) return { ok: false, reason: 'used' };
-      if (claim?.phase === 'held' && claim.token !== token) {
-        const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
-        if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || state.record.v !== 4 || isExpired(state, now)) {
+        return { ok: false, reason: 'not_found' };
       }
-    }
-    if (!state.opened) {
-      const alarmAt =
-        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-      await this.save({ ...state, opened: true }, alarmAt);
-    }
-    return { ok: true, record: state.record, uploadedParts: state.uploadedParts ?? [] };
+      const { claim } = state;
+      if (state.record.once) {
+        if (usedUp(claim, token, now)) return { ok: false, reason: 'used' };
+        if (claim?.phase === 'held' && claim.token !== token) {
+          const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
+          if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+        }
+      }
+      if (!state.opened) {
+        const alarmAt =
+          state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+        await this.save({ ...state, opened: true }, alarmAt);
+      }
+      return { ok: true, record: state.record, uploadedParts: state.uploadedParts ?? [] };
+    });
   }
 
   /**
@@ -760,38 +768,40 @@ export class ShareDO extends DurableObject<Env> {
     rangeHeader: string | null = null,
     now = Date.now(),
   ): Promise<ClaimV4PartResult> {
-    const state = await this.load();
-    if (!state || state.record.v !== 4 || isExpired(state, now)) {
-      return { ok: false, reason: 'not_found' };
-    }
-    if (partIndex < 0 || partIndex >= state.record.partCount) {
-      return { ok: false, reason: 'not_found' };
-    }
-    const uploaded = state.uploadedParts ?? [];
-    if (!uploaded.includes(partIndex)) {
-      return { ok: false, reason: 'part_pending' };
-    }
-    const partSize = state.record.partSize ?? V4_PART_SIZE;
-    const partLen = v4PartLength(state.record.ctSize, state.record.partCount, partIndex, partSize);
-    if (isRangeUnsatisfiable(rangeHeader, partLen)) {
-      return { ok: false, reason: 'unsatisfiable', partLen };
-    }
-    if (!state.record.once) {
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || state.record.v !== 4 || isExpired(state, now)) {
+        return { ok: false, reason: 'not_found' };
+      }
+      if (partIndex < 0 || partIndex >= state.record.partCount) {
+        return { ok: false, reason: 'not_found' };
+      }
+      const uploaded = state.uploadedParts ?? [];
+      if (!uploaded.includes(partIndex)) {
+        return { ok: false, reason: 'part_pending' };
+      }
+      const partSize = state.record.partSize ?? V4_PART_SIZE;
+      const partLen = v4PartLength(state.record.ctSize, state.record.partCount, partIndex, partSize);
+      if (isRangeUnsatisfiable(rangeHeader, partLen)) {
+        return { ok: false, reason: 'unsatisfiable', partLen };
+      }
+      if (!state.record.once) {
+        return { ok: true, record: state.record };
+      }
+      const { claim } = state;
+      if (claim?.phase === 'closed' || usedUp(claim, token, now)) return { ok: false, reason: 'used' };
+      if (claim?.phase === 'done') return { ok: true, record: state.record };
+      const mine = claim?.token === token;
+      if (claim && !mine) {
+        const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
+        if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+      }
+      const served = claim && mine ? claim.served : [];
+      const alarmAt =
+        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+      await this.save({ ...state, claim: { phase: 'held', token, lastSeen: now, served } }, alarmAt);
       return { ok: true, record: state.record };
-    }
-    const { claim } = state;
-    if (claim?.phase === 'closed' || usedUp(claim, token, now)) return { ok: false, reason: 'used' };
-    if (claim?.phase === 'done') return { ok: true, record: state.record };
-    const mine = claim?.token === token;
-    if (claim && !mine) {
-      const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
-      if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
-    }
-    const served = claim && mine ? claim.served : [];
-    const alarmAt =
-      state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-    await this.save({ ...state, claim: { phase: 'held', token, lastSeen: now, served } }, alarmAt);
-    return { ok: true, record: state.record };
+    });
   }
 
   /**
@@ -840,30 +850,32 @@ export class ShareDO extends DurableObject<Env> {
 
   /** Someone opened `GET /api/v3/files/:id`. Checks expiry, one-download claim, and marks `opened`. */
   async open(token: string, now = Date.now()): Promise<OpenDOResult> {
-    const state = await this.load();
-    if (!state || isExpired(state, now)) {
-      return { ok: false, reason: 'not_found' };
-    }
-    // v4 supports live cut-through opening while status === 'uploading'; v3 requires status === 'complete'.
-    if (state.record.v !== 4 && state.record.status !== 'complete') {
-      return { ok: false, reason: 'not_found' };
-    }
-    const { claim } = state;
-    if (state.record.once) {
-      if (usedUp(claim, token, now)) return { ok: false, reason: 'used' };
-      if (claim?.phase === 'held' && claim.token !== token) {
-        const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
-        if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || isExpired(state, now)) {
+        return { ok: false, reason: 'not_found' };
       }
-    }
-    if (!state.opened) {
-      const alarmAt =
-        state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
-      await this.save({ ...state, opened: true }, alarmAt);
-    }
-    return state.record.v === 4
-      ? { ok: true, record: state.record, uploadedParts: state.uploadedParts ?? [] }
-      : { ok: true, record: state.record };
+      // v4 supports live cut-through opening while status === 'uploading'; v3 requires status === 'complete'.
+      if (state.record.v !== 4 && state.record.status !== 'complete') {
+        return { ok: false, reason: 'not_found' };
+      }
+      const { claim } = state;
+      if (state.record.once) {
+        if (usedUp(claim, token, now)) return { ok: false, reason: 'used' };
+        if (claim?.phase === 'held' && claim.token !== token) {
+          const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
+          if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+        }
+      }
+      if (!state.opened) {
+        const alarmAt =
+          state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
+        await this.save({ ...state, opened: true }, alarmAt);
+      }
+      return state.record.v === 4
+        ? { ok: true, record: state.record, uploadedParts: state.uploadedParts ?? [] }
+        : { ok: true, record: state.record };
+    });
   }
 
   /**
@@ -872,31 +884,33 @@ export class ShareDO extends DurableObject<Env> {
    * 416 ranges never acquire a 2-minute lock.
    */
   async claim(token: string, rangeHeader: string | null = null, now = Date.now()): Promise<ClaimDOResult> {
-    const state = await this.load();
-    if (!state || state.record.status !== 'complete' || isExpired(state, now)) {
-      return { ok: false, reason: 'not_found' };
-    }
-    if (isRangeUnsatisfiable(rangeHeader, state.record.ctSize)) {
-      return { ok: false, reason: 'unsatisfiable', ctSize: state.record.ctSize };
-    }
-    if (!state.record.once) {
+    return this.serialize(async () => {
+      const state = await this.load();
+      if (!state || state.record.status !== 'complete' || isExpired(state, now)) {
+        return { ok: false, reason: 'not_found' };
+      }
+      if (isRangeUnsatisfiable(rangeHeader, state.record.ctSize)) {
+        return { ok: false, reason: 'unsatisfiable', ctSize: state.record.ctSize };
+      }
+      if (!state.record.once) {
+        return { ok: true, record: state.record };
+      }
+      const { claim } = state;
+      if (claim?.phase === 'closed' || usedUp(claim, token, now)) return { ok: false, reason: 'used' };
+      if (claim?.phase === 'done') return { ok: true, record: state.record };
+      const mine = claim?.token === token;
+      if (claim && !mine) {
+        const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
+        if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
+      }
+      const served = claim && mine ? claim.served : [];
+      const expiresAtMs = Date.parse(state.record.expiresAt!);
+      await this.save(
+        { ...state, claim: { phase: 'held', token, lastSeen: now, served } },
+        expiresAtMs + HOUR_MS,
+      );
       return { ok: true, record: state.record };
-    }
-    const { claim } = state;
-    if (claim?.phase === 'closed' || usedUp(claim, token, now)) return { ok: false, reason: 'used' };
-    if (claim?.phase === 'done') return { ok: true, record: state.record };
-    const mine = claim?.token === token;
-    if (claim && !mine) {
-      const waitMs = claim.lastSeen + CLAIM_IDLE_MS - now;
-      if (waitMs > 0) return { ok: false, reason: 'in_use', waitMs };
-    }
-    const served = claim && mine ? claim.served : [];
-    const expiresAtMs = Date.parse(state.record.expiresAt!);
-    await this.save(
-      { ...state, claim: { phase: 'held', token, lastSeen: now, served } },
-      expiresAtMs + HOUR_MS,
-    );
-    return { ok: true, record: state.record };
+    });
   }
 
   /**
