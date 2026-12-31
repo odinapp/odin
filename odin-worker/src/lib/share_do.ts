@@ -144,6 +144,25 @@ export class ShareDO extends DurableObject<Env> {
     }
   }
 
+  private async closeLegacyWindow(now: number): Promise<void> {
+    const until = now + UPLOAD_TTL_S * 1000;
+    const prev = await this.ctx.storage.get<number>('legacyClosedUntil');
+    if (!prev || until > prev) {
+      await this.ctx.storage.put('legacyClosedUntil', until);
+    }
+  }
+
+  private async clearSharePreserveTombstone(now = Date.now()): Promise<void> {
+    const closedUntil = await this.ctx.storage.get<number>('legacyClosedUntil');
+    if (closedUntil && now < closedUntil) {
+      await this.ctx.storage.delete('share');
+      await this.ctx.storage.setAlarm(closedUntil);
+    } else {
+      await this.ctx.storage.deleteAlarm();
+      await this.ctx.storage.deleteAll();
+    }
+  }
+
   /**
    * Automatically cleans up R2 ciphertext and DO state when an upload times out
    * or a link expires. Verifies generation (`r2Key`) after async R2 I/O so an
@@ -151,7 +170,15 @@ export class ShareDO extends DurableObject<Env> {
    */
   async alarm(): Promise<void> {
     const state = await this.load();
-    if (!state) return;
+    if (!state) {
+      const closedUntil = await this.ctx.storage.get<number>('legacyClosedUntil');
+      if (!closedUntil || Date.now() >= closedUntil) {
+        await this.ctx.storage.deleteAll();
+      } else {
+        await this.ctx.storage.setAlarm(closedUntil);
+      }
+      return;
+    }
     const expectedR2Key = state.record.r2Key;
     const target = cleanupTargetOf(state);
     try {
@@ -168,7 +195,7 @@ export class ShareDO extends DurableObject<Env> {
     // arrived while R2 deletion was in flight.
     const latest = await this.load();
     if (latest && latest.record.r2Key === expectedR2Key) {
-      await this.ctx.storage.deleteAll();
+      await this.clearSharePreserveTombstone();
     }
   }
 
@@ -226,7 +253,7 @@ export class ShareDO extends DurableObject<Env> {
    * so concurrent reservations strictly linearize). Returns any stale R2 targets
    * for the caller to clean up after commit.
    */
-  async putUploading(record: FileRecord, now = Date.now()): Promise<ReserveResult> {
+  async putUploading(record: FileRecord, now = Date.now(), closeLegacy = false): Promise<ReserveResult> {
     const existing = await this.load();
     const cleanupTargets: R2CleanupTarget[] = [];
     let alreadyCountedFree = false;
@@ -245,6 +272,7 @@ export class ShareDO extends DurableObject<Env> {
     }
 
     const uploadExpiresAt = now + UPLOAD_TTL_S * 1000;
+    if (closeLegacy) await this.closeLegacyWindow(now);
     await this.save(
       {
         record,
@@ -264,6 +292,7 @@ export class ShareDO extends DurableObject<Env> {
   async putComplete(
     record: FileRecord,
     now = Date.now(),
+    closeLegacy = false,
   ): Promise<{ ok: true; cleanupTargets: R2CleanupTarget[] } | { ok: false; reason: 'taken' }> {
     const existing = await this.load();
     const cleanupTargets: R2CleanupTarget[] = [];
@@ -281,6 +310,7 @@ export class ShareDO extends DurableObject<Env> {
     }
 
     const expiresAtMs = Date.parse(record.expiresAt ?? '');
+    if (closeLegacy) await this.closeLegacyWindow(now);
     await this.save(
       {
         record,
@@ -303,13 +333,24 @@ export class ShareDO extends DurableObject<Env> {
     now = Date.now(),
   ): Promise<{ ok: true; record: FileRecord; transitioned: boolean } | { ok: false; reason: 'superseded' }> {
     const existing = await this.load();
+    // Never overwrite a share currently undergoing R2 cleanup (would lose the 5-min retry alarm).
+    if (existing?.deleting) {
+      return { ok: false, reason: 'superseded' };
+    }
     if (existing && !isExpired(existing, now)) {
       if (existing.record.uploadId === done.uploadId && existing.record.status === 'complete') {
         return { ok: true, record: existing.record, transitioned: false };
       }
       return { ok: false, reason: 'superseded' };
     }
+    // Reject delayed legacy completions if a ShareDO upload or delete already closed
+    // legacy promotion within the 24h legacy upload-token lifetime.
+    const closedUntil = await this.ctx.storage.get<number>('legacyClosedUntil');
+    if (closedUntil && now < closedUntil) {
+      return { ok: false, reason: 'superseded' };
+    }
     const expiresAtMs = Date.parse(done.expiresAt ?? '');
+    await this.closeLegacyWindow(now);
     await this.save(
       {
         record: done,
@@ -373,8 +414,7 @@ export class ShareDO extends DurableObject<Env> {
     if (expectedR2Key !== undefined && state.record.r2Key !== expectedR2Key) {
       return null;
     }
-    await this.ctx.storage.deleteAlarm();
-    await this.ctx.storage.deleteAll();
+    await this.clearSharePreserveTombstone();
     return state.record;
   }
 

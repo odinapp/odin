@@ -528,11 +528,12 @@ describe('ShareDO unified actor', () => {
     expect(errored).toBe(true);
     expect(delivered).toBeLessThan(100);
 
-    // 3. Legacy KV completion promotes into ShareDO so racing replacement + deletion never resurrects legacy.
-    const raceId = 'X15TE2ZAVB6C699L';
+    // 3. Delayed legacy KV completion cannot resurrect after replacement 200 -> DELETE 204,
+    //    and putLegacyComplete cannot overwrite a share marked deleting.
+    const raceId = 'X15TE2ZAVB6C699R'; // Valid Crockford base32 (no I, L, O, U)
     const legacyKey = `d1/${raceId}/1111111111111111`;
     const mp = await env.R2_BUCKET.createMultipartUpload(legacyKey);
-    const p1 = await mp.uploadPart(1, bytes(100));
+    const p1 = await mp.uploadPart(1, bytes(100, 3));
     const legacyRec: FileRecord = {
       status: 'uploading',
       r2Key: legacyKey,
@@ -552,34 +553,50 @@ describe('ShareDO unified actor', () => {
       { id: raceId, r2Key: legacyKey, uploadId: mp.uploadId, ctSize: 100, partCount: 1, exp: Math.floor(Date.now() / 1000) + 3600 },
       env.UPLOAD_TOKEN_KEY,
     );
-    const compBody = JSON.stringify({ parts: [{ n: 1, etag: p1.etag }] });
+
+    // Same-client replacement succeeds (200), then owner deletes it (204).
     const replaceMeta = { id: raceId, ctSize: 100, expiryDays: 1, salt: SALT, manifest: MANIFEST };
-    const [resLegacy, resReplace] = await Promise.all([
-      handleComplete(
-        new Request(`${BASE}/api/v3/uploads/${raceId}/complete`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${legacyTok}`, 'Content-Length': String(compBody.length), 'CF-Connecting-IP': freshIp() },
-          body: compBody,
-        }),
-        env,
-        raceId,
-      ),
-      handleSingleUpload(
-        new Request(`${BASE}/api/v3/uploads/single`, {
-          method: 'POST',
-          headers: {
-            'CF-Connecting-IP': freshIp(),
-            'Content-Length': '100',
-            'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(replaceMeta))),
-          },
-          body: bytes(100, 7),
-        }),
-        env,
-      ),
-    ]);
-    // Strictly one wins (200); never both! And KV has no completed duplicate.
-    expect([resLegacy.status, resReplace.status].filter((s) => s === 200)).toHaveLength(1);
-    const kvAfter = await env.KV_METADATA.get<FileRecord>(raceId, 'json');
-    expect(kvAfter?.status).not.toBe('complete');
+    const resReplace = await handleSingleUpload(
+      new Request(`${BASE}/api/v3/uploads/single`, {
+        method: 'POST',
+        headers: {
+          'CF-Connecting-IP': freshIp(),
+          'Content-Length': '100',
+          'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(replaceMeta))),
+        },
+        body: bytes(100, 7),
+      }),
+      env,
+    );
+    expect(resReplace.status).toBe(200);
+    const { ownerSecret: repSecret } = (await resReplace.json()) as { ownerSecret: string };
+    const resDel = await handleDelete(
+      new Request(`${BASE}/api/v3/uploads/${raceId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${repSecret}`, 'CF-Connecting-IP': freshIp() },
+      }),
+      env,
+      raceId,
+    );
+    expect(resDel.status).toBe(204);
+
+    // Now delayed legacy complete arrives: must NOT resurrect!
+    const compBody = JSON.stringify({ parts: [{ n: 1, etag: p1.etag }] });
+    const resLegacy = await handleComplete(
+      new Request(`${BASE}/api/v3/uploads/${raceId}/complete`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${legacyTok}`, 'Content-Length': String(compBody.length), 'CF-Connecting-IP': freshIp() },
+        body: compBody,
+      }),
+      env,
+      raceId,
+    );
+    expect(resLegacy.status).toBe(404);
+    expect(await getShareRecord(env, raceId)).toBeNull();
+    expect(await env.R2_BUCKET.head(legacyKey)).toBeNull();
+
+    // 4. putLegacyComplete must refuse when existing share is marked deleting (preserving 5-min retry alarm).
+    const delDup = await stub.putLegacyComplete({ ...rec, status: 'complete', expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+    expect(delDup).toEqual({ ok: false, reason: 'superseded' });
   });
 });

@@ -327,7 +327,7 @@ export async function handleInit(req: Request, env: Env, ctx?: ExecutionContext)
   const doStub = shareDO(env, id);
   if (doStub) {
     const [stored, uploadToken] = await Promise.all([
-      doStub.putUploading(record),
+      doStub.putUploading(record, Date.now(), Boolean(auth.replacedLegacyKv)),
       signUploadToken(
         { id, r2Key, uploadId, ctSize, partCount, exp: Math.floor(Date.now() / 1000) + UPLOAD_TTL_S },
         env.UPLOAD_TOKEN_KEY,
@@ -426,7 +426,7 @@ export async function handleSingleUpload(req: Request, env: Env, ctx?: Execution
   const doStub = shareDO(env, id);
   try {
     if (doStub) {
-      const stored = await doStub.putComplete(done);
+      const stored = await doStub.putComplete(done, Date.now(), Boolean(auth.replacedLegacyKv));
       if (!stored.ok) {
         await env.R2_BUCKET.delete(r2Key).catch(() => {});
         return jsonError(409, 'id taken');
