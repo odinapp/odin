@@ -10,4 +10,12 @@ abstract final class OdinEndPoint {
   static String info(String id) => 'files/$id';
   static String payload(String id) => 'files/$id/payload';
   static String received(String id) => 'files/$id/received';
+
+  // Odin v4 independent-part & cut-through endpoints (sibling of /api/v3/).
+  static const String v4Shares = '../v4/shares';
+  static String v4Share(String id) => '../v4/shares/$id';
+  static String v4Part(String id, int partIndex) =>
+      '../v4/shares/$id/parts/$partIndex';
+  static String v4PartAck(String id, int partIndex) =>
+      '../v4/shares/$id/parts/$partIndex/ack';
 }

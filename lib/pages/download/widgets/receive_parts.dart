@@ -284,15 +284,43 @@ class _ReadyCard extends StatelessWidget {
                       ),
                     ),
                   ],
-                  for (final name in names)
-                    Text(
-                      '• $name',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: color.textStyle(
-                        color: color.secondaryOnBackground,
-                        fontSize: 13.toAutoScaledFont,
-                      ),
+                  for (var i = 0; i < names.length; i++)
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '• ${names[i]}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: color.textStyle(
+                              color: color.secondaryOnBackground,
+                              fontSize: 13.toAutoScaledFont,
+                            ),
+                          ),
+                        ),
+                        if (info.supportsSelectiveDownload)
+                          TextButton(
+                            onPressed: () => Provider.of<OdinNotifier>(
+                              context,
+                              listen: false,
+                            ).downloadSingleFile(i),
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(44, 32),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            child: Text(
+                              'Save',
+                              style: color.textStyle(
+                                color: color.primaryText,
+                                fontSize: 12.toAutoScaledFont,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   if (info.fileCount > names.length && names.isNotEmpty)
                     Text(

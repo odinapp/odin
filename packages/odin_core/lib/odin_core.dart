@@ -12,6 +12,7 @@ export 'src/native_crypto.dart';
 export 'src/nearby.dart';
 export 'src/odin_repository.dart' hide sourceProblem;
 export 'src/odin_v3.dart';
+export 'src/raw_extent.dart';
 export 'src/responses.dart';
 export 'src/result.dart';
 export 'src/share_code.dart';

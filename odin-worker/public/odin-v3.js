@@ -10,6 +10,8 @@ export const TAG_LEN = 16;
 export const CHUNK_CT = CHUNK_PT + TAG_LEN;
 export const PART_CHUNKS = 8;
 export const PART_SIZE = CHUNK_CT * PART_CHUNKS;
+export const V4_PART_CHUNKS = 32;
+export const V4_PART_SIZE = CHUNK_CT * V4_PART_CHUNKS;
 export const MANIFEST_CT_MAX = 65536;
 export const PARALLEL_STREAMS = 4;
 export const PARALLEL_MIN_BYTES = 2 * PART_SIZE;
@@ -703,4 +705,238 @@ export async function fetchPayload(id, ctSize, { range, token, signal, sleep = w
     { highWaterMark: 0 },
   );
   return { status: first.status, headers: first.headers, body };
+}
+
+/**
+ * Computes the minimal v4 part-local byte ranges overlapping one file in a
+ * raw-extent share (O(fileSize) selective download).
+ */
+export function planExtentFileRanges(file, plainSize, partSize = V4_PART_SIZE) {
+  if (!file || !Number.isSafeInteger(file.offset) || file.offset < 0 || !Number.isSafeInteger(file.size) || file.size < 0) {
+    throw new Error('The manifest is invalid.');
+  }
+  if (file.offset + file.size > plainSize) {
+    throw new Error('The manifest is invalid.');
+  }
+  const totalChunks = chunkCount(plainSize);
+  if (file.size === 0) {
+    return { totalChunks, startChunk: 0, endChunk: 0, skipHead: 0, partRanges: [] };
+  }
+  const startChunk = Math.floor(file.offset / CHUNK_PT);
+  const endChunk = Math.floor((file.offset + file.size - 1) / CHUNK_PT) + 1;
+  const skipHead = file.offset - startChunk * CHUNK_PT;
+  const ctTotal = ctLen(plainSize);
+  const chunksPerPart = Math.floor(partSize / CHUNK_CT);
+  if (chunksPerPart <= 0 || partSize % CHUNK_CT !== 0) {
+    throw new RangeError('partSize');
+  }
+  const partRanges = [];
+  for (let c = startChunk; c < endChunk; ) {
+    const partIndex = Math.floor(c / chunksPerPart);
+    const partStartChunk = partIndex * chunksPerPart;
+    const sliceEndChunk = Math.min(endChunk, partStartChunk + chunksPerPart);
+    const byteStart = (c - partStartChunk) * CHUNK_CT;
+    const byteEnd =
+      sliceEndChunk === totalChunks ? ctTotal - partIndex * partSize - 1 : (sliceEndChunk - partStartChunk) * CHUNK_CT - 1;
+    partRanges.push({ partIndex, byteStart, byteEnd, startChunk: c, endChunk: sliceEndChunk });
+    c = sliceEndChunk;
+  }
+  return { totalChunks, startChunk, endChunk, skipHead, partRanges };
+}
+
+async function fetchV4PartSlice(id, partIndex, { byteStart, byteEnd, token, signal } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw cancelled();
+    const headers = {};
+    if (byteStart !== undefined && byteEnd !== undefined) headers.Range = `bytes=${byteStart}-${byteEnd}`;
+    if (token) headers['X-Odin-Download'] = token;
+    const res = await fetch(`/api/v4/shares/${id}/parts/${partIndex}`, { cache: 'no-store', headers, signal });
+    if (res.status === 200 || res.status === 206) {
+      return new Uint8Array(await res.arrayBuffer());
+    }
+    const code = await errorCode(res);
+    if (res.status === 404 && code === 'part_pending' && attempt < 30) {
+      await wait(500, signal);
+      continue;
+    }
+    throw Object.assign(new Error('http'), { status: res.status, ...(code && { code }) });
+  }
+}
+
+/**
+ * Fetches and authenticates ONLY the ciphertext chunks overlapping `file` in a
+ * v4 raw-extent share, returning the exact file bytes as a Uint8Array.
+ */
+export async function fetchExtentFile(id, keys, info, manifest, file, { token, signal, onProgress } = {}) {
+  const partSize = info.partSize || V4_PART_SIZE;
+  const plan = planExtentFileRanges(file, manifest.size, partSize);
+  if (file.size === 0) {
+    onProgress?.(0);
+    return new Uint8Array(0);
+  }
+  const out = new Uint8Array(file.size);
+  let outPos = 0;
+  let toSkip = plan.skipHead;
+  let remaining = file.size;
+
+  for (const pr of plan.partRanges) {
+    const ctSlice = await fetchV4PartSlice(id, pr.partIndex, {
+      byteStart: pr.byteStart,
+      byteEnd: pr.byteEnd,
+      token,
+      signal,
+    });
+    const expectedLen = pr.byteEnd - pr.byteStart + 1;
+    if (ctSlice.byteLength !== expectedLen) throw new Error('The file is truncated or damaged.');
+    const decStream = new ReadableStream({
+      start(c) {
+        c.enqueue(ctSlice);
+        c.close();
+      },
+    }).pipeThrough(
+      decryptStream(keys, {
+        ctSize: info.ctSize,
+        plainSize: manifest.size,
+        startChunk: pr.startChunk,
+        endChunk: pr.endChunk,
+      }),
+    );
+    const reader = decStream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (remaining <= 0) continue;
+      let pos = 0;
+      if (toSkip > 0) {
+        if (toSkip >= value.byteLength) {
+          toSkip -= value.byteLength;
+          continue;
+        }
+        pos = toSkip;
+        toSkip = 0;
+      }
+      const take = Math.min(remaining, value.byteLength - pos);
+      if (take > 0) {
+        out.set(value.subarray(pos, pos + take), outPos);
+        outPos += take;
+        remaining -= take;
+        onProgress?.(outPos);
+      }
+    }
+  }
+  if (remaining !== 0) throw new Error('The file is truncated or damaged.');
+  return out;
+}
+
+/** Fetches and decrypts all parts of a v4 share into a contiguous Uint8Array. */
+export async function fetchV4AllBytes(id, keys, info, manifest, { token, signal, onProgress } = {}) {
+  const partSize = info.partSize || V4_PART_SIZE;
+  const partCount = info.partCount || Math.max(1, Math.ceil(info.ctSize / partSize));
+  const chunksPerPart = Math.floor(partSize / CHUNK_CT);
+  const totalChunks = chunkCount(manifest.size);
+  const out = new Uint8Array(manifest.size);
+  let outPos = 0;
+  for (let p = 0; p < partCount; p++) {
+    const ctPart = await fetchV4PartSlice(id, p, { token, signal });
+    const startChunk = p * chunksPerPart;
+    const endChunk = Math.min(startChunk + chunksPerPart, totalChunks);
+    const decStream = new ReadableStream({
+      start(c) {
+        c.enqueue(ctPart);
+        c.close();
+      },
+    }).pipeThrough(
+      decryptStream(keys, {
+        ctSize: info.ctSize,
+        plainSize: manifest.size,
+        startChunk,
+        endChunk,
+      }),
+    );
+    const reader = decStream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      out.set(value, outPos);
+      outPos += value.byteLength;
+      onProgress?.(outPos);
+    }
+  }
+  if (outPos !== manifest.size) throw new Error('The file is truncated or damaged.');
+  return out;
+}
+
+let crcTable = null;
+function crc32(bytes) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[i] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.byteLength; i++) crc = crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Wraps decrypted v4 raw-extent files into a standard STORE `.zip` Blob on the
+ * client side when the user chooses "Save all" in a browser.
+ */
+export function buildStoreZipBlob(files, plainBytes) {
+  const te = new TextEncoder();
+  const parts = [];
+  const cdEntries = [];
+  let offset = 0;
+  for (const f of files) {
+    const cleanName = String(f.path ?? 'file').replace(/\\/g, '/').replace(/^\/+/, '');
+    const nameBytes = te.encode(cleanName);
+    const data = plainBytes.subarray(f.offset, f.offset + f.size);
+    const crc = crc32(data);
+    const lh = new Uint8Array(30 + nameBytes.byteLength);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true); // UTF-8 flag
+    lv.setUint16(8, 0, true); // STORE
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, f.size, true);
+    lv.setUint32(22, f.size, true);
+    lv.setUint16(26, nameBytes.byteLength, true);
+    lh.set(nameBytes, 30);
+    parts.push(lh, data);
+
+    const cd = new Uint8Array(46 + nameBytes.byteLength);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, f.size, true);
+    cv.setUint32(24, f.size, true);
+    cv.setUint16(28, nameBytes.byteLength, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    cdEntries.push(cd);
+    offset += lh.byteLength + data.byteLength;
+  }
+  const cdOffset = offset;
+  let cdSize = 0;
+  for (const cd of cdEntries) {
+    parts.push(cd);
+    cdSize += cd.byteLength;
+  }
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdOffset, true);
+  parts.push(eocd);
+  return new Blob(parts, { type: 'application/zip' });
 }

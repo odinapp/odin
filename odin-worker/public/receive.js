@@ -4,12 +4,15 @@ import {
   CHUNK_PT,
   PARALLEL_MIN_BYTES,
   PARALLEL_STREAMS,
+  buildStoreZipBlob,
   codeWordsIn,
   ctLen,
   decryptStream,
   deriveKeys,
   errorCode,
+  fetchExtentFile,
   fetchPayload,
+  fetchV4AllBytes,
   isWordsSecret,
   openManifest,
   parseShareCode,
@@ -129,7 +132,7 @@ export function fromB64url(s) {
 }
 
 export function validateFileMeta(info, manifest) {
-  if (!info || typeof info !== 'object' || info.v !== 3) {
+  if (!info || typeof info !== 'object' || (info.v !== 3 && info.v !== 4)) {
     throw new Error('The file metadata is invalid.');
   }
   if (!manifest || typeof manifest !== 'object') {
@@ -692,19 +695,55 @@ function showSender(manifest) {
   else $('sender-disclaimer').textContent = '';
 }
 
+function isV4Extent(s) {
+  return Boolean(
+    s?.info?.v === 4 &&
+      s.info.layout === 'extent' &&
+      Array.isArray(s.manifest?.files) &&
+      s.manifest.files.length > 1 &&
+      s.manifest.files.every((f) => Number.isSafeInteger(f?.offset)),
+  );
+}
+
+async function saveSingleExtentFile(file, btn) {
+  if (!share || btn.disabled) return;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = t('Opening…');
+  try {
+    const bytes = await fetchExtentFile(share.id, share.keys, share.info, share.manifest, file, {
+      token: share.token,
+    });
+    const name = safeName(file.path);
+    const blob = new Blob([bytes], { type: mediaType(name) || 'application/octet-stream' });
+    offerFile(blob, name);
+    setStatus(t('Saved {name}.', { name }));
+  } catch (e) {
+    setStatus(`${t('Download failed.')} ${downloadError(e)}`, { error: true });
+  } finally {
+    btn.textContent = orig;
+    btn.disabled = false;
+  }
+}
+
 function showCard() {
   const m = share.manifest;
   const count = fileCount(m);
+  const extentMulti = isV4Extent(share);
   const apart = m.zipped && savesPhotos(m);
-  $('name').textContent = apart ? countText(m) : saveName(m);
+  $('name').textContent = apart ? countText(m) : extentMulti ? safeName(m.name, false) : saveName(m);
   showSender(m);
-  $('meta').textContent = [apart ? null : countText(m), formatBytes(m.size), m.zipped && !apart ? t('saved as a .zip') : null]
+  $('meta').textContent = [
+    apart ? null : countText(m),
+    formatBytes(m.size),
+    m.zipped && !apart && !extentMulti ? t('saved as a .zip') : null,
+  ]
     .filter(Boolean)
     .join(' · ');
   const list = $('files');
   list.replaceChildren();
   list.hidden = false;
-  const files = m.zipped && Array.isArray(m.files) ? m.files : [];
+  const files = (m.zipped || extentMulti) && Array.isArray(m.files) ? m.files : [];
   let shown = 0;
   for (const f of files.slice(0, SHOWN_FILES)) {
     if (!f || typeof f !== 'object') continue;
@@ -713,7 +752,19 @@ function showCard() {
     const size = document.createElement('span');
     path.textContent = sanitizeDisplayText(f.path);
     size.textContent = formatBytes(f.size);
-    li.append(path, size);
+    if (extentMulti) {
+      const actions = document.createElement('span');
+      actions.className = 'file-actions';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'file-save';
+      saveBtn.textContent = t('Save');
+      saveBtn.addEventListener('click', () => saveSingleExtentFile(f, saveBtn));
+      actions.append(size, saveBtn);
+      li.append(path, actions);
+    } else {
+      li.append(path, size);
+    }
     list.append(li);
     shown++;
   }
@@ -747,7 +798,7 @@ function showCard() {
   $('note').textContent = note ?? '';
   $('note').hidden = note === null;
   $('download').hidden = blocked;
-  $('download').textContent = t('Download');
+  $('download').textContent = extentMulti ? t('Save all') : t('Download');
 
   const links = appLinks(shareLink, PLATFORM, navigator.userAgent);
   $('open-app').hidden = links.open === null;
@@ -1301,36 +1352,60 @@ async function download() {
     addEventListener('beforeunload', warnOnLeave);
     try {
       let file;
-      if (writable) {
-        await pipeDecrypted(share, onProgress, signal, writable);
-        setStatus(t('Saved {name}.', { name }));
-        file = await handle.getFile().catch(() => null);
-      } else {
-        file = path === 'opfs' ? await saveToOpfs(share, onProgress, signal) : await saveToBlob(share, onProgress, signal);
-      }
-      let type = manifest.zipped ? undefined : mediaType(name);
-      // A single video that is saved as usual has nothing to preview.
-      if (type?.startsWith('video/') && !savesPhotos(manifest)) type = undefined;
-      const media = !file ? [] : manifest.zipped ? await zipMedia(file).catch(() => []) : type ? [new File([file], name, { type })] : [];
-      const apart = !writable && savesPhotos(manifest) && media.length === fileCount(manifest);
-      if (apart) {
-        if (manifest.zipped) {
-          activeUrl = URL.createObjectURL(file);
-          $('photos-zip').href = activeUrl;
-          $('photos-zip').download = name;
-          $('photos-zip').hidden = false;
+      const extentMulti = isV4Extent(share);
+      const downloadName = extentMulti ? safeName(manifest.name, true) : name;
+      if (info.v === 4) {
+        const plainBytes = await fetchV4AllBytes(share.id, share.keys, info, manifest, {
+          token: share.token,
+          signal,
+          onProgress,
+        });
+        file = extentMulti
+          ? buildStoreZipBlob(manifest.files, plainBytes)
+          : new Blob([plainBytes], { type: mediaType(name) || 'application/octet-stream' });
+        if (writable) {
+          await writable.write(file);
+          await writable.close();
+          setStatus(t('Saved {name}.', { name: downloadName }));
+        } else {
+          offerFile(file, downloadName);
         }
-        setStatus(t('Ready. Save them from the previews above.'));
-      } else if (!writable) {
-        offerFile(file, name);
+        markReceived(share, Boolean(writable));
+        $('download').textContent = t('Download again');
+        $('invite').hidden = false;
+        $('get-app').hidden = true;
+      } else {
+        if (writable) {
+          await pipeDecrypted(share, onProgress, signal, writable);
+          setStatus(t('Saved {name}.', { name }));
+          file = await handle.getFile().catch(() => null);
+        } else {
+          file = path === 'opfs' ? await saveToOpfs(share, onProgress, signal) : await saveToBlob(share, onProgress, signal);
+        }
+        let type = manifest.zipped ? undefined : mediaType(name);
+        // A single video that is saved as usual has nothing to preview.
+        if (type?.startsWith('video/') && !savesPhotos(manifest)) type = undefined;
+        const media = !file ? [] : manifest.zipped ? await zipMedia(file).catch(() => []) : type ? [new File([file], name, { type })] : [];
+        const apart = !writable && savesPhotos(manifest) && media.length === fileCount(manifest);
+        if (apart) {
+          if (manifest.zipped) {
+            activeUrl = URL.createObjectURL(file);
+            $('photos-zip').href = activeUrl;
+            $('photos-zip').download = name;
+            $('photos-zip').hidden = false;
+          }
+          setStatus(t('Ready. Save them from the previews above.'));
+        } else if (!writable) {
+          offerFile(file, name);
+        }
+        markReceived(share, Boolean(writable));
+        showPhotos(media);
+        $('files').hidden = apart; // The previews show the same files.
+        $('download').hidden = apart || Boolean(share.info.once && writable); // Saved to disk: a one-download link has closed.
+        $('download').textContent = t('Download again');
+        $('invite').hidden = false;
+        $('get-app').hidden = true; // The invite has the same link.
       }
-      markReceived(share, Boolean(writable));
-      showPhotos(media);
-      $('files').hidden = apart; // The previews show the same files.
-      $('download').hidden = apart || Boolean(share.info.once && writable); // Saved to disk: a one-download link has closed.
-      $('download').textContent = t('Download again');
-      $('invite').hidden = false;
-      $('get-app').hidden = true; // The invite has the same link.
     } catch (e) {
       if (writable) await writable.abort().catch(() => {});
       if (signal.aborted) setStatus(t('Download cancelled.'));

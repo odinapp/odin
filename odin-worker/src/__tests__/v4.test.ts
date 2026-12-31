@@ -192,4 +192,43 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
     expect(await env.R2_BUCKET.head(part0Key)).toBeNull();
     expect(await getShareRecord(env, u.id)).toBeNull();
   });
+
+  it('browser v4 helpers plan exact selective chunk ranges and build valid STORE zips', async () => {
+    const { CHUNK_CT, CHUNK_PT, planExtentFileRanges, buildStoreZipBlob } = await import('../../public/odin-v3.js');
+    const { validateFileMeta } = await import('../../public/receive.js');
+
+    // validateFileMeta accepts v4 shares as well as v3.
+    expect(() => validateFileMeta({ v: 4, ctSize: 100 + 16 }, { size: 100 })).not.toThrow();
+
+    // File starting in chunk 1 (offset 1.2 MiB, size 100 KiB) should ONLY fetch chunk 1.
+    const totalPlain = CHUNK_PT + 500_000;
+    const plan = planExtentFileRanges({ path: 'sub/doc.txt', offset: CHUNK_PT + 200_000, size: 100_000 }, totalPlain);
+    expect(plan.startChunk).toBe(1);
+    expect(plan.endChunk).toBe(2);
+    expect(plan.skipHead).toBe(200_000);
+    expect(plan.partRanges).toHaveLength(1);
+    expect(plan.partRanges[0].partIndex).toBe(0);
+    expect(plan.partRanges[0].byteStart).toBe(CHUNK_CT);
+
+    // buildStoreZipBlob produces a valid PK\x03\x04 / PK\x05\x06 zip containing both files.
+    const a = new TextEncoder().encode('hello-a');
+    const b = new TextEncoder().encode('world-b!');
+    const combined = new Uint8Array(a.length + b.length);
+    combined.set(a, 0);
+    combined.set(b, a.length);
+    const zipBlob = buildStoreZipBlob(
+      [
+        { path: 'a.txt', offset: 0, size: a.length },
+        { path: 'b.txt', offset: a.length, size: b.length },
+      ],
+      combined,
+    );
+    const buf = new Uint8Array(await zipBlob.arrayBuffer());
+    expect(buf[0]).toBe(0x50); // 'P'
+    expect(buf[1]).toBe(0x4b); // 'K'
+    expect(buf[2]).toBe(0x03);
+    expect(buf[3]).toBe(0x04);
+    expect(new TextDecoder().decode(buf)).toContain('hello-a');
+    expect(new TextDecoder().decode(buf)).toContain('world-b!');
+  });
 });
