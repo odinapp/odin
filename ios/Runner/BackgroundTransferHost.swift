@@ -51,6 +51,7 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
   private var channel: FlutterMethodChannel?
   private var responseBodies: [Int: Data] = [:]
   private var state: PersistedState = PersistedState()
+  private var stateDirty = false
   private var backgroundCompletionHandlers: [() -> Void] = []
   private var backgroundEventsFinished = false
 
@@ -104,8 +105,10 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
     let pending = Array(state.pendingCompletions.values)
     lock.unlock()
 
-    // Touch lazy session at launch so iOS re-attaches any tasks completed while terminated.
-    _ = session
+    // Touch lazy session at launch so iOS re-attaches any tasks completed while terminated,
+    // and reconcile persisted activeTaskIds against live URLSession tasks so a crash or
+    // persistence error during completion can never permanently wedge a taskId.
+    reconcileTasksWithSession()
 
     if !pending.isEmpty {
       DispatchQueue.main.async {
@@ -144,8 +147,73 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
   }
 
   private func saveStateLocked() throws {
+    try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
     let data = try JSONEncoder().encode(state)
     try data.write(to: stateFileUrl, options: .atomic)
+    stateDirty = false
+  }
+
+  /// Reconciles persisted `activeTaskIds` against live `URLSession` tasks so any
+  /// task whose completion write failed before app termination is pruned (and any
+  /// remaining staged file cleaned) instead of permanently blocking retries.
+  private func reconcileTasksWithSession(completion: (() -> Void)? = nil) {
+    session.getAllTasks { [weak self] tasks in
+      guard let self else {
+        completion?()
+        return
+      }
+      let liveIds = Set(tasks.compactMap(\.taskDescription))
+      var orphanedFiles: [String] = []
+      self.lock.lock()
+      let stale = self.state.activeTaskIds.subtracting(liveIds)
+      if !stale.isEmpty {
+        self.state.activeTaskIds.subtract(stale)
+        for id in stale {
+          if let rel = self.state.stagedFiles[id] {
+            orphanedFiles.append(rel)
+          }
+        }
+        self.stateDirty = true
+      }
+      self.lock.unlock()
+
+      if !orphanedFiles.isEmpty {
+        var cleaned: Set<String> = []
+        for rel in orphanedFiles {
+          let candidate = self.stagingDir.appendingPathComponent(rel).resolvingSymlinksInPath()
+          if self.isInsideStagingDir(candidate) && self.isRegularFile(candidate) {
+            do {
+              try FileManager.default.removeItem(at: candidate)
+              cleaned.insert(rel)
+            } catch {
+              if !FileManager.default.fileExists(atPath: candidate.path) {
+                cleaned.insert(rel)
+              }
+            }
+          } else {
+            cleaned.insert(rel)
+          }
+        }
+        self.lock.lock()
+        for id in stale {
+          if let rel = self.state.stagedFiles[id], cleaned.contains(rel) {
+            self.state.stagedFiles.removeValue(forKey: id)
+          }
+        }
+        self.lock.unlock()
+      }
+
+      self.lock.lock()
+      if self.stateDirty {
+        do {
+          try self.saveStateLocked()
+        } catch {
+          NSLog("BackgroundTransferHost: state reconciliation persist failed: %@", error.localizedDescription)
+        }
+      }
+      self.lock.unlock()
+      completion?()
+    }
   }
 
   private static func isValidTaskId(_ taskId: String) -> Bool {
@@ -247,6 +315,13 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
 
     case "drainCompleted":
       lock.lock()
+      if stateDirty {
+        do {
+          try saveStateLocked()
+        } catch {
+          NSLog("BackgroundTransferHost: deferred state save failed on drainCompleted: %@", error.localizedDescription)
+        }
+      }
       let pending = state.pendingCompletions.values.map { $0.toArguments() }
       lock.unlock()
       result(pending)
@@ -372,7 +447,19 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
       state.stagedFiles.removeValue(forKey: taskId)
     }
     state.pendingCompletions[taskId] = record
-    try? saveStateLocked()
+    do {
+      try saveStateLocked()
+    } catch {
+      // Retry once after ensuring baseDir exists; if persistence still fails, flag dirty
+      // for retry on drain/finish and log loudly (reconcileTasksWithSession also prevents
+      // stale activeTaskIds from ever permanently blocking retries across relaunch).
+      stateDirty = true
+      do {
+        try saveStateLocked()
+      } catch {
+        NSLog("BackgroundTransferHost: completion persist failed for %@: %@", taskId, error.localizedDescription)
+      }
+    }
     let ch = channel
     lock.unlock()
 
@@ -385,6 +472,13 @@ final class BackgroundTransferHost: NSObject, URLSessionTaskDelegate, URLSession
 
   func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
     lock.lock()
+    if stateDirty {
+      do {
+        try saveStateLocked()
+      } catch {
+        NSLog("BackgroundTransferHost: deferred state save failed on session finish: %@", error.localizedDescription)
+      }
+    }
     let handlers = backgroundCompletionHandlers
     backgroundCompletionHandlers.removeAll()
     if handlers.isEmpty {
