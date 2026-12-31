@@ -225,6 +225,7 @@ class _DownloadButton extends StatelessWidget {
     final loading = notifier.apiStatus == ApiStatus.loading;
     final failed = notifier.downloadFailure != null;
     final label = downloadButtonLabel(notifier.downloadFailure);
+    final action = failed ? notifier.retryDownload : notifier.download;
     final fg = !ready
         ? color.secondaryOnBackground
         : failed
@@ -237,10 +238,10 @@ class _DownloadButton extends StatelessWidget {
         button: true,
         label: loading ? 'Downloading' : label,
         enabled: ready && !loading,
-        onTap: ready && !loading ? notifier.download : null,
+        onTap: ready && !loading ? action : null,
         excludeSemantics: true,
         child: ElevatedButton(
-          onPressed: ready && !loading ? notifier.download : null,
+          onPressed: ready && !loading ? action : null,
           style: ElevatedButton.styleFrom(
             backgroundColor: failed
                 ? color.secondaryContainerOnBackground

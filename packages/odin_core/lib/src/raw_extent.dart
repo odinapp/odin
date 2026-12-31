@@ -390,9 +390,13 @@ String _sanitizeSegment(String raw) {
   }
   if (_windowsReserved.hasMatch(s)) s = '_$s';
   s = _tailUtf8(s, 200).trim();
+  while (s.endsWith('.')) {
+    s = s.substring(0, s.length - 1).trim();
+  }
   if (s.isEmpty || s == '.' || s == '..') {
     throw const FormatException('Unsafe path segment in extent manifest.');
   }
+  if (_windowsReserved.hasMatch(s)) s = '_$s';
   return s;
 }
 

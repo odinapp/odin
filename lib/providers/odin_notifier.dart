@@ -2417,6 +2417,7 @@ class OdinNotifier with ChangeNotifier {
     downloadResult = null;
     downloadFailure = null;
     downloadSpaceNeeded = null;
+    _lastSingleFileIndex = null;
   }
 
   // --- Pending uploads ---

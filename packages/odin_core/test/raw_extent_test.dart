@@ -331,4 +331,17 @@ void main() {
       expect(await File(p.join(full.path, 'b.bin')).readAsBytes(), bBytes);
     },
   );
+
+  test(
+    'safeExtentChildPath prefixes Windows reserved names revealed after 200-byte tail truncation',
+    () {
+      final paddedCon = 'a${' ' * 200}CON.txt';
+      final out1 = safeExtentChildPath('/tmp/odin-root', paddedCon);
+      expect(p.basename(out1), '_CON.txt');
+
+      final paddedNul = 'x${' ' * 200}NUL...';
+      final out2 = safeExtentChildPath('/tmp/odin-root', paddedNul);
+      expect(p.basename(out2), '_NUL');
+    },
+  );
 }

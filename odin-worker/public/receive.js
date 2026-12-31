@@ -674,11 +674,18 @@ async function open(code, raw) {
       manifest.files.length > 1 &&
       manifest.files.every((f) => Number.isSafeInteger(f?.offset));
     let path = savePath(manifest.size, await saveCaps(hasPicker() && !savesPhotos(manifest)), info.ctSize);
-    if (v4ExtentMulti) {
-      // Multi-file v4 "Save all" builds an in-memory browser STORE zip; cap at blobMax while
-      // individual files can still be fetched selectively via their Save buttons.
+    if (info.v === 4) {
+      // Multi-file v4 "Save all" builds an in-memory STORE zip; single-file v4 streams to disk
+      // via the File System Access picker when available and otherwise buffers in memory (no OPFS),
+      // so cap all non-picker and multi-file v4 downloads at blobMax to avoid tab OOMs.
       const blobMax = PLATFORM === 'ios' ? BLOB_MAX_IOS : BLOB_MAX;
-      path = manifest.size <= blobMax ? (hasPicker() ? 'picker' : 'blob') : 'too-big';
+      if (v4ExtentMulti) {
+        path = manifest.size <= blobMax ? (hasPicker() ? 'picker' : 'blob') : 'too-big';
+      } else if (hasPicker() && !savesPhotos(manifest)) {
+        path = 'picker';
+      } else if (path === 'opfs' || manifest.size > blobMax) {
+        path = manifest.size <= blobMax ? 'blob' : 'too-big';
+      }
     } else if (hasPicker() && (path === 'too-big' || path === 'no-space')) {
       path = 'picker';
     }
@@ -806,6 +813,7 @@ function showCard() {
       saveBtn.type = 'button';
       saveBtn.className = 'file-save';
       saveBtn.textContent = t('Save');
+      saveBtn.setAttribute('aria-label', `${t('Save')} ${sanitizeDisplayText(f.path)}`);
       saveBtn.addEventListener('click', () => saveSingleExtentFile(f, saveBtn));
       actions.append(size, saveBtn);
       li.append(path, actions);
