@@ -248,11 +248,13 @@ export class ShareDO extends DurableObject<Env> {
     const now = Date.now();
     // 1. Run ONLY presignSweeps whose deadline has actually passed (now >= s.until).
     //    Never consume future sweeps during an earlier replacement's 5-minute retry.
-    const sweeps = (await this.ctx.storage.get<PresignSweep[]>('presignSweeps')) ?? [];
-    const dueSweeps = sweeps.filter((s) => s.keys.length > 0 && now >= s.until);
+    const dueKeys = await this.serialize(async () => {
+      const sweeps = (await this.ctx.storage.get<PresignSweep[]>('presignSweeps')) ?? [];
+      const dueSweeps = sweeps.filter((s) => s.keys.length > 0 && now >= s.until);
+      return Array.from(new Set(dueSweeps.flatMap((s) => s.keys)));
+    });
     let ranSweep = false;
-    if (dueSweeps.length > 0) {
-      const dueKeys = Array.from(new Set(dueSweeps.flatMap((s) => s.keys)));
+    if (dueKeys.length > 0) {
       const sweptSet = new Set(dueKeys);
       try {
         for (let i = 0; i < dueKeys.length; i += 1000) {
@@ -260,7 +262,31 @@ export class ShareDO extends DurableObject<Env> {
         }
       } catch (e) {
         console.error('share do presign sweep failed, rescheduling', e);
-        await this.ctx.storage.setAlarm(Date.now() + RETRY_CLEANUP_MS);
+        await this.serialize(async () => {
+          const retryNow = Date.now();
+          const retryAt = retryNow + RETRY_CLEANUP_MS;
+          const [existingAlarm, current, closedUntil, sweeps] = await Promise.all([
+            this.ctx.storage.getAlarm(),
+            this.load(),
+            this.ctx.storage.get<number>('legacyClosedUntil'),
+            this.ctx.storage.get<PresignSweep[]>('presignSweeps'),
+          ]);
+          const deadlines: number[] = [retryAt];
+          if (existingAlarm !== null && existingAlarm > retryNow) deadlines.push(existingAlarm);
+          if (current) {
+            const stateAlarm = current.deleting
+              ? retryAt
+              : current.record.status === 'complete'
+                ? Date.parse(current.record.expiresAt!) + HOUR_MS
+                : current.uploadExpiresAt;
+            if (stateAlarm > retryNow) deadlines.push(stateAlarm);
+          }
+          if (closedUntil && closedUntil > retryNow) deadlines.push(closedUntil);
+          for (const s of sweeps ?? []) {
+            if (s.keys.length > 0 && s.until > retryNow) deadlines.push(s.until);
+          }
+          await this.ctx.storage.setAlarm(Math.min(...deadlines));
+        });
         return;
       }
       await this.serialize(async () => {
