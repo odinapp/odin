@@ -2050,6 +2050,7 @@ class OdinNotifier with ChangeNotifier {
   Future<void> download() async {
     final code = _code;
     if (code == null) return;
+    _lastSingleFileIndex = null;
     final nearby = _nearby;
     core.OdinRepository? nearbyRepo;
     var info = fileInfo;
@@ -2186,6 +2187,142 @@ class OdinNotifier with ChangeNotifier {
     apiStatus = ApiStatus.init;
   }
 
+  int? _lastSingleFileIndex;
+
+  /// Retries the most recent download (full share or selective single file).
+  Future<void> retryDownload() => _lastSingleFileIndex != null
+      ? downloadSingleFile(_lastSingleFileIndex!)
+      : download();
+
+  /// Downloads a single file ([fileIndex]) from a multi-file v4 raw-extent share
+  /// using O(fileSize) selective chunk fetching.
+  Future<void> downloadSingleFile(int fileIndex) async {
+    final code = _code;
+    final info = fileInfo;
+    if (code == null || info == null || !info.supportsSelectiveDownload) return;
+    if (fileIndex < 0 || fileIndex >= info.files.length) return;
+    _lastSingleFileIndex = fileIndex;
+    if (_activeOp == _ForegroundOp.upload) {
+      leaveUpload();
+    } else {
+      _cancelToken.cancel();
+    }
+    final cancel = _cancelToken = CancelToken();
+    final priorDownload = _activeDownload;
+    final currentDone = Completer<void>();
+    _activeDownload = currentDone.future;
+
+    _activeOp = _ForegroundOp.download;
+    _downloadingCode = code;
+    _resetRate();
+    _progress = 0;
+    _progressPercentage = 0;
+    downloadResult = null;
+    downloadFailure = null;
+    downloadSpaceNeeded = null;
+    publishFailed = false;
+    apiStatus = ApiStatus.loading;
+    final target = info.files[fileIndex];
+    final targetName = p.basename(target.path);
+    final transfer = transfers.begin(
+      upload: false,
+      name: targetName,
+      onCancel: () {
+        if (_cancelToken == cancel) cancelCurrentRequest();
+      },
+      onPause: cancel.cancel,
+    );
+    var saved = false;
+
+    core.Result<core.DownloadResult, core.OdinFailure> result;
+    try {
+      if (priorDownload != null) {
+        await priorDownload.catchError((_) {});
+      }
+      if (cancel != _cancelToken || cancel.isCancelled) return;
+      final repo = await _getRepository();
+      if (repo is! core.OdinV4Repository) {
+        result = const core.Failure(
+          core.OdinFailure(
+            core.OdinFailureReason.invalidRequest,
+            message: 'Selective download is not supported by this repository.',
+          ),
+        );
+      } else {
+        final saveDir = await getSaveDirectory();
+        if (cancel != _cancelToken || cancel.isCancelled) return;
+        final free = await _freeSpace(saveDir);
+        if (cancel != _cancelToken || cancel.isCancelled) return;
+        if (free != null && free < target.size) {
+          downloadSpaceNeeded = target.size;
+          result = core.Failure(
+            core.OdinFailure(
+              _diskFullReason,
+              message: 'Not enough free space.',
+            ),
+          );
+        } else {
+          result = await (repo as core.OdinV4Repository).downloadSingleFile(
+            code,
+            fileIndex,
+            saveDir,
+            onProgress: (done, total) {
+              transfers.progress(transfer, done, total);
+              if (cancel == _cancelToken) _setProgress(done, total);
+            },
+            cancelToken: cancel,
+          );
+          if (result case core.Failure(:final value) when _isDiskFull(value)) {
+            downloadSpaceNeeded = target.size;
+            result = core.Failure(
+              core.OdinFailure(
+                _diskFullReason,
+                message: 'Not enough free space.',
+              ),
+            );
+          }
+        }
+      }
+      if (result case core.Success(:final value) when cancel == _cancelToken) {
+        result = core.Success(await _publish(value));
+        saved = true;
+      }
+    } on Object catch (e) {
+      logger.d('[OdinNotifier]: selective download failed: $e');
+      if (cancel != _cancelToken) return;
+      result = core.Failure(
+        core.OdinFailure(core.OdinFailureReason.unknown, message: '$e'),
+      );
+    } finally {
+      transfers.end(
+        transfer,
+        outcome: saved ? TransferOutcome.done : TransferOutcome.paused,
+      );
+      if (cancel == _cancelToken && _activeOp == _ForegroundOp.download) {
+        _activeOp = _ForegroundOp.none;
+      }
+      if (_activeOp != _ForegroundOp.download) _downloadingCode = null;
+      if (_activeDownload == currentDone.future) {
+        _activeDownload = null;
+      }
+      if (cancel == _cancelToken && apiStatus == ApiStatus.loading && !saved) {
+        apiStatus = ApiStatus.init;
+      }
+      if (!currentDone.isCompleted) currentDone.complete();
+    }
+
+    if (cancel != _cancelToken) return;
+    switch (result) {
+      case core.Success(:final value):
+        _lastSingleFileIndex = null;
+        downloadResult = value;
+      case core.Failure(:final value):
+        downloadFailure = value;
+        logger.d('[OdinNotifier]: selective download failed: ${value.reason}');
+    }
+    apiStatus = ApiStatus.init;
+  }
+
   core.OdinRepository _nearbyRepository(Uri phone) {
     final config = core.OdinClientConfig(
       environment: core.OdinEnvironment(
@@ -2280,6 +2417,7 @@ class OdinNotifier with ChangeNotifier {
     downloadResult = null;
     downloadFailure = null;
     downloadSpaceNeeded = null;
+    _lastSingleFileIndex = null;
   }
 
   // --- Pending uploads ---

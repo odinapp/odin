@@ -110,6 +110,9 @@ final class RemoteConfig {
     this.minAppVersion,
     this.freeMaxBytes,
     this.oneDownload = false,
+    this.v4 = false,
+    this.v4PartSize,
+    this.cutThrough = false,
   });
 
   /// Semver like `2.0.1`. Null: no minimum.
@@ -120,6 +123,15 @@ final class RemoteConfig {
 
   /// The server can make links that close after one download.
   final bool oneDownload;
+
+  /// The server supports v4 independent 32 MiB parts and raw-extent shares.
+  final bool v4;
+
+  /// Per-part ciphertext size in bytes for v4 shares (default 32 MiB).
+  final int? v4PartSize;
+
+  /// The server supports live cut-through opening/downloading while uploading.
+  final bool cutThrough;
 }
 
 enum ReportReason { illegal, csam, malware, copyright, harassment, other }

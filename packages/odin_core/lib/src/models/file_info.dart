@@ -26,10 +26,13 @@ String? senderText(Object? raw, int max, {bool lines = false}) {
 /// One entry of a shared archive, as the sender's manifest lists it. The path
 /// is untrusted: display it, never join it onto a directory.
 final class FileEntry {
-  const FileEntry({required this.path, required this.size});
+  const FileEntry({required this.path, required this.size, this.offset});
 
   final String path;
   final int size;
+
+  /// Plaintext byte offset inside a v4 raw-extent share (null for legacy v3 zips).
+  final int? offset;
 }
 
 /// The decrypted manifest of a share, plus what the worker knows about it.
@@ -45,6 +48,12 @@ final class FileInfo {
     this.from,
     this.note,
     this.once = false,
+    this.version = 3,
+    this.layout = 'zip',
+    this.status = 'complete',
+    this.partSize,
+    this.partCount,
+    this.uploadedParts = const [],
   });
 
   /// The sender's file name. Untrusted; the download sanitizes it.
@@ -69,12 +78,36 @@ final class FileInfo {
   /// The link closes after one download.
   final bool once;
 
+  /// Protocol version: 3 (legacy single-object zip) or 4 (independent 32 MiB parts + raw extent).
+  final int version;
+  final String layout;
+  final String status;
+  final int? partSize;
+  final int? partCount;
+  final List<int> uploadedParts;
+
+  bool get isV4 => version == 4;
+  bool get isExtent => layout == 'extent';
+  bool get isLiveUploading => status == 'uploading';
+  bool get supportsSelectiveDownload =>
+      isV4 &&
+      isExtent &&
+      !once &&
+      files.length > 1 &&
+      files.every((f) => f.offset != null);
+
   /// Throws on a manifest that authenticated but has the wrong shape.
   factory FileInfo.fromManifest(
     Map<String, dynamic> m, {
     required int ctSize,
     required DateTime expiresAt,
     bool once = false,
+    int version = 3,
+    String layout = 'zip',
+    String status = 'complete',
+    int? partSize,
+    int? partCount,
+    List<int> uploadedParts = const [],
   }) {
     final name = m['name'] as String;
     final size = m['size'] as int;
@@ -91,12 +124,43 @@ final class FileInfo {
       final f = raw as Map;
       final path = f['path'] as String;
       final entrySize = f['size'] as int;
+      final rawOffset = f['offset'];
       if (entrySize < 0) {
         throw const FormatException(
           'Manifest file entry size must not be negative.',
         );
       }
-      files.add(FileEntry(path: path, size: entrySize));
+      int? offset;
+      if (rawOffset != null) {
+        if (rawOffset is! int || rawOffset < 0) {
+          throw const FormatException(
+            'Manifest file entry offset must be a non-negative integer.',
+          );
+        }
+        offset = rawOffset;
+      }
+      files.add(FileEntry(path: path, size: entrySize, offset: offset));
+    }
+    if (version == 4 && layout == 'extent') {
+      if (files.isEmpty || files.length != fileCount) {
+        throw const FormatException(
+          'Incomplete file table in v4 raw-extent manifest.',
+        );
+      }
+      var expectedOffset = 0;
+      for (final f in files) {
+        if (f.offset == null || f.offset != expectedOffset) {
+          throw const FormatException(
+            'Non-contiguous or missing offset in v4 raw-extent manifest.',
+          );
+        }
+        expectedOffset += f.size;
+      }
+      if (expectedOffset != size) {
+        throw const FormatException(
+          'File sizes do not match total size in v4 raw-extent manifest.',
+        );
+      }
     }
     return FileInfo(
       name: name,
@@ -109,6 +173,12 @@ final class FileInfo {
       from: senderText(m['from'], _maxShownName),
       note: senderText(m['note'], _maxShownNote, lines: true),
       once: once,
+      version: version,
+      layout: layout,
+      status: status,
+      partSize: partSize,
+      partCount: partCount,
+      uploadedParts: uploadedParts,
     );
   }
 }

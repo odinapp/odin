@@ -29,6 +29,10 @@ ANDROID_CERT_SHA256 = ""
 # FREE_DAILY_BYTES = "10737418240"
 # Optional Discord or Slack incoming-webhook URL, pinged with id, reason and country on each abuse report.
 # It is a secret in effect: prefer "npx wrangler secret put REPORT_WEBHOOK_URL" over putting it here.
+# Optional R2 S3 API credentials enabling direct client-to-R2 presigned URLs for v4 shares (zero Worker data proxy).
+# Prefer setting R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY with "npx wrangler secret put ...".
+# R2_ACCOUNT_ID = "<cloudflare-account-id>"
+# R2_BUCKET_NAME = "<your-r2-bucket-name>"
 # Paid tiers (RevenueCat). The key is a secret: "npx wrangler secret put REVENUECAT_SECRET_KEY" (a V2 secret
 # key with read-only customer information access). Without it every upload is free.
 REVENUECAT_PROJECT_ID = "893141e1"

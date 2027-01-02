@@ -102,7 +102,19 @@ describe('constants', () => {
 describe('GET /api/v3/config', () => {
   it('returns tiers, chunk, part, singleUploadMaxBytes and minAppVersion', async () => {
     const body = (await (await SELF.fetch(`${BASE}/api/v3/config`)).json()) as Record<string, any>;
-    expect(Object.keys(body).sort()).toEqual(['chunkSize', 'minAppVersion', 'oneDownload', 'partSize', 'singleUploadMaxBytes', 'tiers']);
+    expect(Object.keys(body).sort()).toEqual([
+      'chunkSize',
+      'cutThrough',
+      'minAppVersion',
+      'oneDownload',
+      'partSize',
+      'singleUploadMaxBytes',
+      'tiers',
+      'v4',
+      'v4PartSize',
+    ]);
+    expect(body.v4).toBe(true);
+    expect(body.cutThrough).toBe(true);
     expect(body.tiers.free).toEqual({ maxBytes: 1024 ** 3, expiryDays: [1] });
     expect(body.chunkSize).toBe(1048576);
     expect(body.partSize).toBe(PART_SIZE);

@@ -16,6 +16,7 @@ import 'http_transport.dart';
 import 'models/file_info.dart';
 import 'models/upload_job.dart';
 import 'odin_v3.dart';
+import 'raw_extent.dart';
 import 'responses.dart';
 import 'result.dart';
 import 'share_code.dart';
@@ -136,7 +137,36 @@ abstract class OdinRepository {
   void close();
 }
 
-class OdinRepositoryImpl implements OdinRepository {
+/// Optional Odin v4 capabilities (raw-extent zero-copy uploads, instant
+/// cut-through share links, and O(fileSize) selective single-file download).
+abstract interface class OdinV4Repository {
+  /// Prepares and uploads files as a v4 raw-extent share (zero temp ZIP,
+  /// zero CRC-32 pre-pass). Invokes [onLinkReady] as soon as metadata is
+  /// registered in `ShareDO`, before part 0 finishes uploading.
+  Future<Result<UploadResult, OdinFailure>> uploadV4Extent(
+    List<String> inputPaths, {
+    int expiryDays = 1,
+    bool once = false,
+    String? from,
+    String? note,
+    String? customerId,
+    void Function(ShareCode code)? onLinkReady,
+    OdinProgress? onProgress,
+    CancelToken? cancelToken,
+  });
+
+  /// Downloads and authenticates a single file (`fileIndex`) from a multi-file
+  /// v4 raw-extent share by fetching only the overlapping ciphertext chunk range.
+  Future<Result<DownloadResult, OdinFailure>> downloadSingleFile(
+    ShareCode code,
+    int fileIndex,
+    String saveDir, {
+    OdinProgress? onProgress,
+    CancelToken? cancelToken,
+  });
+}
+
+class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
   OdinRepositoryImpl({
     required OdinClientConfig config,
     Dio? dio,
@@ -1661,8 +1691,15 @@ class OdinRepositoryImpl implements OdinRepository {
     final List<int> sealedManifest;
     final int ctSize;
     final DateTime expiresAt;
+    final int version;
+    final String layout;
+    final String status;
+    final int? v4PartSizeResp;
+    final int? v4PartCountResp;
+    final List<int> uploadedParts;
     try {
-      if (body['v'] != 3) {
+      final rawVersion = body['v'];
+      if (rawVersion != 3 && rawVersion != 4) {
         return const Failure(
           OdinFailure(
             OdinFailureReason.corrupted,
@@ -1670,6 +1707,18 @@ class OdinRepositoryImpl implements OdinRepository {
           ),
         );
       }
+      version = rawVersion as int;
+      layout = body['layout'] is String ? body['layout'] as String : 'zip';
+      status = body['status'] is String ? body['status'] as String : 'complete';
+      v4PartSizeResp = body['partSize'] is int ? body['partSize'] as int : null;
+      v4PartCountResp = body['partCount'] is int
+          ? body['partCount'] as int
+          : null;
+      uploadedParts = [
+        if (body['uploadedParts'] is List)
+          for (final item in body['uploadedParts'] as List)
+            if (item is int) item,
+      ];
       final salt = base64Url.decode(
         base64Url.normalize(body['salt'] as String),
       );
@@ -1679,6 +1728,20 @@ class OdinRepositoryImpl implements OdinRepository {
       );
       ctSize = body['ctSize'] as int;
       expiresAt = DateTime.parse(body['expiresAt'] as String);
+      if (version == 4) {
+        if (v4PartSizeResp == null ||
+            v4PartSizeResp <= 0 ||
+            v4PartSizeResp % chunkCt != 0 ||
+            v4PartCountResp !=
+                v4PartCountFor(ctSize, partSize: v4PartSizeResp)) {
+          return const Failure(
+            OdinFailure(
+              OdinFailureReason.corrupted,
+              message: 'Malformed v4 part geometry in metadata.',
+            ),
+          );
+        }
+      }
     } on Object {
       return const Failure(
         OdinFailure(
@@ -1707,6 +1770,12 @@ class OdinRepositoryImpl implements OdinRepository {
         ctSize: ctSize,
         expiresAt: expiresAt,
         once: body['once'] == true,
+        version: version,
+        layout: layout,
+        status: status,
+        partSize: v4PartSizeResp,
+        partCount: v4PartCountResp,
+        uploadedParts: uploadedParts,
       );
     } on Object {
       return const Failure(
@@ -1727,10 +1796,12 @@ class OdinRepositoryImpl implements OdinRepository {
         ),
       );
     }
-    _openCache.remove(code);
-    _openCache[code] = (keys: keys, info: info, cachedAt: DateTime.now());
-    if (_openCache.length > _openCacheMaxEntries) {
-      _openCache.remove(_openCache.keys.first);
+    if (!info.isLiveUploading) {
+      _openCache.remove(code);
+      _openCache[code] = (keys: keys, info: info, cachedAt: DateTime.now());
+      if (_openCache.length > _openCacheMaxEntries) {
+        _openCache.remove(_openCache.keys.first);
+      }
     }
     return Success((keys, info));
   }
@@ -1941,6 +2012,18 @@ class OdinRepositoryImpl implements OdinRepository {
           (keys, info) = value;
         case Failure(:final value):
           return Failure(value);
+      }
+
+      if (info.isV4) {
+        return await _downloadV4(
+          code,
+          keys,
+          info,
+          saveDir,
+          onProgress: onProgress,
+          cancelToken: cancelToken,
+          autoExtract: autoExtract,
+        );
       }
 
       final saveRoot = p.normalize(p.absolute(saveDir));
@@ -3057,6 +3140,617 @@ class OdinRepositoryImpl implements OdinRepository {
           minAppVersion: min is String ? min : null,
           freeMaxBytes: free,
           oneDownload: body['oneDownload'] == true,
+          v4: body['v4'] == true,
+          v4PartSize: body['v4PartSize'] is int
+              ? body['v4PartSize'] as int
+              : null,
+          cutThrough: body['cutThrough'] == true,
+        ),
+      );
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  static bool _pathOccupied(String path) =>
+      FileSystemEntity.typeSync(path, followLinks: false) !=
+      FileSystemEntityType.notFound;
+
+  Future<void> _sleepCancellable(
+    Duration delay,
+    CancelToken? cancelToken,
+  ) async {
+    if (cancelToken == null) {
+      await _sleep(delay);
+      return;
+    }
+    if (cancelToken.isCancelled) throw cancelToken.cancelError!;
+    final done = Completer<void>();
+    unawaited(
+      cancelToken.whenCancel.then((e) {
+        if (!done.isCompleted) done.completeError(e);
+      }),
+    );
+    unawaited(
+      _sleep(delay).then((_) {
+        if (!done.isCompleted) done.complete();
+      }),
+    );
+    await done.future;
+  }
+
+  Future<Uint8List> _fetchV4PartBytes(
+    String id,
+    int partIndex, {
+    int? rangeStart,
+    int? rangeEnd,
+    String? token,
+    CancelToken? cancelToken,
+  }) async {
+    final uri = Uri.parse(
+      _config.baseUrl,
+    ).resolve(OdinEndPoint.v4Part(id, partIndex));
+    var pendingAttempts = 0;
+    var transientAttempts = 0;
+    while (true) {
+      if (cancelToken?.isCancelled ?? false) throw cancelToken!.cancelError!;
+      HttpClientRequest? activeReq;
+      var aborted = false;
+      void onCancel() {
+        aborted = true;
+        try {
+          activeReq?.abort();
+        } catch (_) {}
+      }
+
+      unawaited(cancelToken?.whenCancel.then((_) => onCancel()));
+      try {
+        final req = await _client().getUrl(uri).timeout(_stallTimeout);
+        activeReq = req;
+        if (aborted || (cancelToken?.isCancelled ?? false)) {
+          req.abort();
+          throw cancelToken!.cancelError!;
+        }
+        req.headers.set('X-App-Version', _config.appVersion);
+        if (token != null) req.headers.set('X-Odin-Download', token);
+        if (rangeStart != null && rangeEnd != null) {
+          req.headers.set(
+            HttpHeaders.rangeHeader,
+            'bytes=$rangeStart-$rangeEnd',
+          );
+        }
+        final resp = await req.close().timeout(_stallTimeout);
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in resp.timeout(_stallTimeout)) {
+          if (aborted || (cancelToken?.isCancelled ?? false)) {
+            throw cancelToken!.cancelError!;
+          }
+          builder.add(chunk);
+        }
+        final bytes = builder.takeBytes();
+        if (resp.statusCode == 200 || resp.statusCode == 206) {
+          return bytes;
+        }
+        final bodyText = utf8.decode(bytes, allowMalformed: true);
+        if (resp.statusCode == 404 &&
+            bodyText.contains('part_pending') &&
+            ++pendingAttempts <= 90) {
+          await _sleepCancellable(const Duration(seconds: 1), cancelToken);
+          continue;
+        }
+        if (resp.statusCode >= 500 && ++transientAttempts <= 3) {
+          await _sleepCancellable(
+            Duration(milliseconds: 500 * transientAttempts),
+            cancelToken,
+          );
+          continue;
+        }
+        throw _V4HttpException(
+          _statusFailure(
+            resp.statusCode,
+            body: bodyText,
+            retryAfterHeader: resp.headers.value(HttpHeaders.retryAfterHeader),
+          ),
+        );
+      } on _V4HttpException {
+        rethrow;
+      } on Object catch (e) {
+        if (aborted || (cancelToken?.isCancelled ?? false)) {
+          throw cancelToken!.cancelError!;
+        }
+        if (++transientAttempts <= 3 &&
+            (e is SocketException ||
+                e is HttpException ||
+                e is TimeoutException)) {
+          await _sleepCancellable(
+            Duration(milliseconds: 500 * transientAttempts),
+            cancelToken,
+          );
+          continue;
+        }
+        rethrow;
+      } finally {
+        activeReq = null;
+      }
+    }
+  }
+
+  Future<Result<DownloadResult, OdinFailure>> _downloadV4(
+    ShareCode code,
+    V3Keys keys,
+    FileInfo info,
+    String saveDir, {
+    required OdinProgress? onProgress,
+    required CancelToken? cancelToken,
+    required bool autoExtract,
+  }) async {
+    try {
+      await Directory(saveDir).create(recursive: true);
+      final pSize = info.partSize ?? v4PartSize;
+      final pCount =
+          info.partCount ?? v4PartCountFor(info.ctSize, partSize: pSize);
+      if (pSize <= 0 ||
+          pSize % chunkCt != 0 ||
+          pCount != v4PartCountFor(info.ctSize, partSize: pSize)) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.corrupted,
+            message: 'Invalid v4 part geometry.',
+          ),
+        );
+      }
+      final chunksPerPart = pSize ~/ chunkCt;
+      final totalChunks = max(1, (info.size + chunkPt - 1) ~/ chunkPt);
+      final token = info.once ? await _downloadToken(code.id) : null;
+      var doneBytes = 0;
+      var sawFinalChunk = false;
+
+      Stream<Uint8List> decryptedChunks() async* {
+        for (var pIdx = 0; pIdx < pCount; pIdx++) {
+          final ctPart = await _fetchV4PartBytes(
+            code.id,
+            pIdx,
+            token: token,
+            cancelToken: cancelToken,
+          );
+          final expectedLen = v4PartLength(
+            info.ctSize,
+            pCount,
+            pIdx,
+            partSize: pSize,
+          );
+          if (ctPart.length != expectedLen) {
+            throw const V3AuthException('v4 part length mismatch');
+          }
+          final startChunk = pIdx * chunksPerPart;
+          final endChunk = min(startChunk + chunksPerPart, totalChunks);
+          var pos = 0;
+          for (var c = startChunk; c < endChunk; c++) {
+            final isLast = c == totalChunks - 1;
+            final ctChunkLen = isLast ? (ctPart.length - pos) : chunkCt;
+            if (ctChunkLen < 16 || pos + ctChunkLen > ctPart.length) {
+              throw const V3AuthException('v4 chunk truncated');
+            }
+            final slice = Uint8List.sublistView(ctPart, pos, pos + ctChunkLen);
+            pos += ctChunkLen;
+            final plain = await openChunk(
+              keys,
+              slice,
+              c,
+              isLast,
+              pool: _pool(),
+            );
+            if (isLast) sawFinalChunk = true;
+            doneBytes += plain.length;
+            onProgress?.call(min(doneBytes, info.size), info.size);
+            yield plain;
+          }
+          if (pos != ctPart.length) {
+            throw const V3AuthException('v4 trailing ciphertext bytes');
+          }
+        }
+      }
+
+      if (info.isExtent && info.files.length > 1) {
+        final baseName = safeFileName(
+          info.name,
+        ).replaceAll(RegExp(r'\.zip$', caseSensitive: false), '');
+        var outDir = p.join(
+          saveDir,
+          baseName.isEmpty ? 'Odin files' : baseName,
+        );
+        if (_pathOccupied(outDir)) {
+          var n = 2;
+          while (_pathOccupied('$outDir ($n)')) {
+            n++;
+          }
+          outDir = '$outDir ($n)';
+        }
+        // Stage into a hidden temp directory and atomically rename ONLY after
+        // every chunk (including GCM isLast) authenticates.
+        final stageDir = p.join(
+          saveDir,
+          '.odin-stage-${code.id}-${DateTime.now().microsecondsSinceEpoch}',
+        );
+        try {
+          await decryptExtentDirectToDir(
+            decryptedChunks(),
+            info.files,
+            stageDir,
+          );
+          if (!sawFinalChunk || doneBytes != info.size) {
+            throw const V3AuthException('v4 extent stream truncated');
+          }
+          await Directory(stageDir).rename(outDir);
+        } on Object {
+          await _deleteQuietly(stageDir);
+          rethrow;
+        }
+        return Success(
+          DownloadResult(path: outDir, extracted: true, info: info),
+        );
+      }
+
+      final singleName = safeFileName(
+        info.files.length == 1 ? p.basename(info.files.single.path) : info.name,
+      );
+      var outPath = p.join(saveDir, singleName);
+      if (_pathOccupied(outPath)) {
+        final stem = p.basenameWithoutExtension(singleName);
+        final ext = p.extension(singleName);
+        var n = 2;
+        while (_pathOccupied(p.join(saveDir, '$stem ($n)$ext'))) {
+          n++;
+        }
+        outPath = p.join(saveDir, '$stem ($n)$ext');
+      }
+      final tmpFile = File(
+        p.join(
+          saveDir,
+          '.odin-part-${code.id}-${DateTime.now().microsecondsSinceEpoch}',
+        ),
+      );
+      final sink = tmpFile.openWrite();
+      try {
+        await for (final chunk in decryptedChunks()) {
+          sink.add(chunk);
+        }
+        await sink.flush();
+        await sink.close();
+        if (!sawFinalChunk || doneBytes != info.size) {
+          throw const V3AuthException('v4 single-file stream truncated');
+        }
+        await tmpFile.rename(outPath);
+      } on Object {
+        await sink.close();
+        await _deleteQuietly(tmpFile.path);
+        rethrow;
+      }
+      return Success(
+        DownloadResult(path: outPath, extracted: false, info: info),
+      );
+    } on _V4HttpException catch (e) {
+      return Failure(e.failure);
+    } on V3AuthException catch (e) {
+      return Failure(
+        OdinFailure(OdinFailureReason.corrupted, message: e.message),
+      );
+    } on FormatException catch (e) {
+      return Failure(
+        OdinFailure(OdinFailureReason.corrupted, message: e.message),
+      );
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  @override
+  Future<Result<DownloadResult, OdinFailure>> downloadSingleFile(
+    ShareCode code,
+    int fileIndex,
+    String saveDir, {
+    OdinProgress? onProgress,
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      final V3Keys keys;
+      final FileInfo info;
+      switch (await _open(code, cancelToken)) {
+        case Success(:final value):
+          (keys, info) = value;
+        case Failure(:final value):
+          return Failure(value);
+      }
+      if (!info.isV4 || !info.isExtent) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.invalidRequest,
+            message: 'Selective download requires a v4 raw-extent share.',
+          ),
+        );
+      }
+      if (info.once) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.invalidRequest,
+            message: 'One-download shares must be downloaded in full.',
+          ),
+        );
+      }
+      if (fileIndex < 0 || fileIndex >= info.files.length) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.invalidRequest,
+            message: 'File index out of range.',
+          ),
+        );
+      }
+      final target = info.files[fileIndex];
+      final plan = planSingleFileRanges(
+        target,
+        info.size,
+        partSize: info.partSize ?? v4PartSize,
+      );
+      await Directory(saveDir).create(recursive: true);
+      final fileName = safeFileName(p.basename(target.path));
+      var outPath = p.join(saveDir, fileName);
+      if (_pathOccupied(outPath)) {
+        final stem = p.basenameWithoutExtension(fileName);
+        final ext = p.extension(fileName);
+        var n = 2;
+        while (_pathOccupied(p.join(saveDir, '$stem ($n)$ext'))) {
+          n++;
+        }
+        outPath = p.join(saveDir, '$stem ($n)$ext');
+      }
+
+      final token = info.once ? await _downloadToken(code.id) : null;
+
+      Stream<Uint8List> decryptedSliceChunks() async* {
+        for (final pr in plan.partRanges) {
+          final ctSlice = await _fetchV4PartBytes(
+            code.id,
+            pr.partIndex,
+            rangeStart: pr.byteStart,
+            rangeEnd: pr.byteEnd,
+            token: token,
+            cancelToken: cancelToken,
+          );
+          final expectedLen = pr.byteEnd - pr.byteStart + 1;
+          if (ctSlice.length != expectedLen) {
+            throw const V3AuthException('selective range length mismatch');
+          }
+          var pos = 0;
+          for (var c = pr.startChunk; c < pr.endChunk; c++) {
+            final isLast = c == plan.totalChunks - 1;
+            final ctChunkLen = isLast ? (ctSlice.length - pos) : chunkCt;
+            if (ctChunkLen < 16 || pos + ctChunkLen > ctSlice.length) {
+              throw const V3AuthException('selective chunk truncated');
+            }
+            final chunkBytes = Uint8List.sublistView(
+              ctSlice,
+              pos,
+              pos + ctChunkLen,
+            );
+            pos += ctChunkLen;
+            yield await openChunk(keys, chunkBytes, c, isLast, pool: _pool());
+          }
+        }
+      }
+
+      final tmpFile = File(
+        p.join(
+          saveDir,
+          '.odin-single-${code.id}-${DateTime.now().microsecondsSinceEpoch}',
+        ),
+      );
+      try {
+        await decryptSingleExtentFile(
+          decryptedSliceChunks(),
+          plan.skipHead,
+          target.size,
+          tmpFile,
+          onProgress: onProgress,
+        );
+        await tmpFile.rename(outPath);
+      } on Object {
+        await _deleteQuietly(tmpFile.path);
+        rethrow;
+      }
+      onProgress?.call(target.size, target.size);
+      final singleInfo = FileInfo(
+        name: fileName,
+        size: target.size,
+        zipped: false,
+        fileCount: 1,
+        files: [FileEntry(path: target.path, size: target.size)],
+        ctSize: ctLen(target.size),
+        expiresAt: info.expiresAt,
+        from: info.from,
+        note: info.note,
+        once: info.once,
+        version: info.version,
+        layout: info.layout,
+      );
+      return Success(
+        DownloadResult(path: outPath, extracted: false, info: singleInfo),
+      );
+    } on _V4HttpException catch (e) {
+      return Failure(e.failure);
+    } on V3AuthException catch (e) {
+      return Failure(
+        OdinFailure(OdinFailureReason.corrupted, message: e.message),
+      );
+    } on FormatException catch (e) {
+      return Failure(
+        OdinFailure(OdinFailureReason.corrupted, message: e.message),
+      );
+    } on Object catch (e) {
+      return Failure(_failureFrom(e, cancelToken));
+    }
+  }
+
+  @override
+  Future<Result<UploadResult, OdinFailure>> uploadV4Extent(
+    List<String> inputPaths, {
+    int expiryDays = 1,
+    bool once = false,
+    String? from,
+    String? note,
+    String? customerId,
+    void Function(ShareCode code)? onLinkReady,
+    OdinProgress? onProgress,
+    CancelToken? cancelToken,
+  }) async {
+    try {
+      final layout = await RawExtentLayout.prepare(inputPaths);
+      final words = ShareCode.newWords();
+      final wordsId = await ShareCode.wordsIdFor(words);
+      final rng = Random.secure();
+      final salt = Uint8List.fromList(
+        List.generate(16, (_) => rng.nextInt(256)),
+      );
+      final keys = await V3Keys.derive(words, salt);
+
+      final manifestObj = <String, Object?>{
+        'v': 4,
+        'layout': 'extent',
+        'name': layout.displayName,
+        'size': layout.totalPlainSize,
+        'zipped': false,
+        'fileCount': layout.entries.length,
+        'files': layout.toManifestFiles(),
+        if (from != null && from.trim().isNotEmpty) 'from': from.trim(),
+        if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+      };
+      if (utf8.encode(jsonEncode(manifestObj)).length > manifestCtMax - 16) {
+        return const Failure(
+          OdinFailure(
+            OdinFailureReason.tooManyFiles,
+            message: 'Too many files for a single v4 extent manifest.',
+          ),
+        );
+      }
+      final sealedManifest = await sealManifest(keys, manifestObj);
+      final initResp = await _transport.send(
+        method: 'POST',
+        path: OdinEndPoint.v4Shares,
+        headers: {'X-Odin-Customer': ?customerId},
+        jsonBody: {
+          'id': wordsId,
+          'ctSize': layout.ctSize,
+          'expiryDays': expiryDays,
+          'salt': base64Url.encode(salt).replaceAll('=', ''),
+          'manifest': base64Url.encode(sealedManifest).replaceAll('=', ''),
+          'layout': 'extent',
+          if (once) 'once': true,
+        },
+        timeout: _stallTimeout,
+        cancelToken: cancelToken,
+      );
+      if (initResp.statusCode != 200) {
+        return Failure(_transportFailure(initResp));
+      }
+      final initBody = _transportMap(initResp);
+      final id = initBody['id'] as String;
+      final ownerSecret = initBody['ownerSecret'] as String;
+      final uploadToken = initBody['uploadToken'] as String;
+      final expiresAt = DateTime.parse(initBody['expiresAt'] as String);
+      final partCount = initBody['partCount'] as int;
+      final presigned = initBody['presignedPutUrls'] is List
+          ? (initBody['presignedPutUrls'] as List).cast<String>()
+          : null;
+
+      final shareCode = ShareCode(id, words);
+      // Cut-through: share link is valid and openable immediately before part 0 finishes!
+      onLinkReady?.call(shareCode);
+
+      var uploadedBytes = 0;
+      for (var pIdx = 0; pIdx < partCount; pIdx++) {
+        if (cancelToken?.isCancelled ?? false) return const Failure(_cancelled);
+        final ctPart = await encryptExtentPart(
+          keys,
+          layout,
+          pIdx,
+          pool: _pool(),
+        );
+        var uploadedDirect = false;
+        if (presigned != null && pIdx < presigned.length) {
+          final putReq = await _client()
+              .putUrl(Uri.parse(presigned[pIdx]))
+              .timeout(_stallTimeout);
+          putReq.contentLength = ctPart.length;
+          putReq.add(ctPart);
+          final putResp = await putReq.close().timeout(_stallTimeout);
+          await putResp.drain<void>().catchError((_) {});
+          if (putResp.statusCode >= 200 && putResp.statusCode < 300) {
+            final ackResp = await _transport.send(
+              method: 'POST',
+              path: OdinEndPoint.v4PartAck(id, pIdx),
+              headers: {HttpHeaders.authorizationHeader: 'Bearer $uploadToken'},
+              timeout: _stallTimeout,
+              cancelToken: cancelToken,
+            );
+            if (ackResp.statusCode != 200) {
+              return Failure(_transportFailure(ackResp));
+            }
+            uploadedDirect = true;
+          } else if (putResp.statusCode != 403) {
+            return Failure(
+              OdinFailure(
+                OdinFailureReason.unknown,
+                statusCode: putResp.statusCode,
+                message:
+                    'Direct R2 part upload failed (${putResp.statusCode}).',
+              ),
+            );
+          }
+          // On HTTP 403 (e.g. 15-minute presigned PUT expired during a slow
+          // multi-GB upload), fall through to the 24-hour Worker-proxied PUT.
+        }
+        if (!uploadedDirect) {
+          final putUri = Uri.parse(
+            _config.baseUrl,
+          ).resolve(OdinEndPoint.v4Part(id, pIdx));
+          final putReq = await _client().putUrl(putUri).timeout(_stallTimeout);
+          putReq.headers.set('X-App-Version', _config.appVersion);
+          putReq.headers.set(
+            HttpHeaders.authorizationHeader,
+            'Bearer $uploadToken',
+          );
+          putReq.headers.set(
+            HttpHeaders.contentTypeHeader,
+            'application/octet-stream',
+          );
+          putReq.contentLength = ctPart.length;
+          putReq.add(ctPart);
+          final putResp = await putReq.close().timeout(_stallTimeout);
+          final respText = await _readHttpResponseText(
+            putResp,
+            timeout: _stallTimeout,
+          );
+          if (putResp.statusCode != 200) {
+            return Failure(
+              _statusFailure(
+                putResp.statusCode,
+                body: respText,
+                retryAfterHeader: putResp.headers.value(
+                  HttpHeaders.retryAfterHeader,
+                ),
+              ),
+            );
+          }
+        }
+        uploadedBytes += ctPart.length;
+        onProgress?.call(min(uploadedBytes, layout.ctSize), layout.ctSize);
+      }
+
+      return Success(
+        UploadResult(
+          code: shareCode,
+          ownerSecret: ownerSecret,
+          expiresAt: expiresAt,
+          once: once,
         ),
       );
     } on Object catch (e) {
@@ -3913,4 +4607,9 @@ Future<void> _deleteQuietly(String path) async {
   } on FileSystemException {
     // Already gone.
   }
+}
+
+final class _V4HttpException implements Exception {
+  const _V4HttpException(this.failure);
+  final OdinFailure failure;
 }

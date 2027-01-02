@@ -548,7 +548,68 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
           Body(note, size: 12.5),
         ],
         const SizedBox(height: 14),
-        if (names.isNotEmpty) ...[
+        if (names.isNotEmpty && info.supportsSelectiveDownload) ...[
+          Panel(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: ConstrainedBox(
+              constraints: info.files.length > 5
+                  ? const BoxConstraints(maxHeight: 280)
+                  : const BoxConstraints(),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < info.files.length; i++) ...[
+                      if (i > 0)
+                        const Divider(height: 1, color: Color(0x26FFFFFF)),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _basename(info.files[i].path),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Look.text(
+                                      13.5,
+                                      color: Colors.white,
+                                      weight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  Text(
+                                    formatBytes(
+                                      info.files[i].size,
+                                      info.files[i].size < 1024 ? 0 : 1,
+                                    ),
+                                    style: Look.text(12, color: Look.dim),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Semantics(
+                              label: 'Save ${_basename(info.files[i].path)}',
+                              button: true,
+                              child: PillButton(
+                                'Save',
+                                onPressed: () => n.downloadSingleFile(i),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+        ] else if (names.isNotEmpty) ...[
           Panel(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             child: Body(
@@ -565,7 +626,7 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
           const SizedBox(height: 10),
         ],
         BigButton(
-          'Download',
+          info.supportsSelectiveDownload ? 'Download all' : 'Download',
           icon: Icons.arrow_downward_rounded,
           onPressed: n.download,
         ),
@@ -623,7 +684,7 @@ class _MobileReceiveState extends State<_MobileReceive> with _ReceiveLogic {
       onBack: () => _back(n),
       trailing: PillButton('Report', onPressed: () => showReportSheet(context)),
       actions: [
-        BigButton(label, onPressed: n.download),
+        BigButton(label, onPressed: n.retryDownload),
         BigButton(
           'Use a different link',
           kind: ButtonKind.quiet,
