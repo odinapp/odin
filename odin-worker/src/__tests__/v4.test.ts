@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { createExecutionContext, env, runDurableObjectAlarm, SELF, waitOnExecutionContext } from 'cloudflare:test';
+import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
 import worker from '../index';
 import { b64url } from '../lib/code';
 import { presignR2Url } from '../lib/sigv4';
-import { shareDO } from '../lib/share_do';
+import { shareDO, type ShareDO, type ShareDOState } from '../lib/share_do';
 import { getShareRecord } from '../lib/share_store';
 import { V4_PART_SIZE, v4PartCountFor, v4PartKey, v4PartLength } from '../lib/v4';
 import type { Env } from '../types';
@@ -14,6 +14,16 @@ const MANIFEST = b64url(new Uint8Array(80).fill(22));
 let ipSeq = 0;
 const freshIp = () => `10.88.${Math.floor(++ipSeq / 250)}.${ipSeq % 250}`;
 const bytes = (n: number, seed = 7) => Uint8Array.from({ length: n }, (_, i) => (i * 23 + seed) & 0xff);
+
+/** The link's time is up: what the alarm waits for. */
+async function endLink(stub: DurableObjectStub<ShareDO>): Promise<void> {
+  await runInDurableObject(stub, async (_, state) => {
+    const saved = (await state.storage.get<ShareDOState>('share'))!;
+    saved.uploadExpiresAt = 0;
+    if (saved.record.expiresAt) saved.record.expiresAt = new Date(0).toISOString();
+    await state.storage.put('share', saved);
+  });
+}
 
 describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
   it('computes deterministic AWS SigV4 presigned R2 URLs locking content-length', async () => {
@@ -188,6 +198,7 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
     expect(new Uint8Array(await ok.arrayBuffer())).toEqual(bytes(512, 99));
 
     // Alarm removes part objects from R2 cleanly.
+    await endLink(shareDO(env, u.id)!);
     expect(await runDurableObjectAlarm(shareDO(env, u.id)!)).toBe(true);
     expect(await env.R2_BUCKET.head(part0Key)).toBeNull();
     expect(await getShareRecord(env, u.id)).toBeNull();

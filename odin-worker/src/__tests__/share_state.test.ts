@@ -123,6 +123,11 @@ describe('opened and downloaded', () => {
     const endedRec = await record(ended);
     await info(ended);
     const stub = shareDO(env, ended.id)!;
+    await runInDurableObject(stub, async (_, state) => {
+      const saved = (await state.storage.get<ShareDOState>('share'))!;
+      saved.record.expiresAt = new Date(0).toISOString();
+      await state.storage.put('share', saved);
+    });
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect((await call(`/api/v3/uploads/${ended.id}`, { bearer: ended.ownerSecret })).status).toBe(404);
     expect(await env.R2_BUCKET.head(endedRec.r2Key)).toBeNull();

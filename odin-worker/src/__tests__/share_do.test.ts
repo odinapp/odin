@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { createExecutionContext, env, runDurableObjectAlarm, SELF, waitOnExecutionContext } from 'cloudflare:test';
+import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
 import worker from '../index';
 import { b64url } from '../lib/code';
-import { shareDO } from '../lib/share_do';
+import { shareDO, type ShareDO, type ShareDOState } from '../lib/share_do';
 import { getShareRecord } from '../lib/share_store';
 import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUpload } from '../handlers/uploads';
 import type { Env, FileRecord } from '../types';
@@ -13,6 +13,16 @@ const MANIFEST = b64url(new Uint8Array(64).fill(5));
 let ipSeq = 0;
 const freshIp = () => `10.77.${Math.floor(++ipSeq / 250)}.${ipSeq % 250}`;
 const bytes = (n: number, seed = 9) => Uint8Array.from({ length: n }, (_, i) => (i * 19 + seed) & 0xff);
+
+/** The link's time is up: what the alarm waits for. */
+async function endLink(stub: DurableObjectStub<ShareDO>): Promise<void> {
+  await runInDurableObject(stub, async (_, state) => {
+    const saved = (await state.storage.get<ShareDOState>('share'))!;
+    saved.uploadExpiresAt = 0;
+    if (saved.record.expiresAt) saved.record.expiresAt = new Date(0).toISOString();
+    await state.storage.put('share', saved);
+  });
+}
 
 describe('ShareDO unified actor', () => {
   it('writes zero KV entries across single-shot upload, info, payload, received, status, and delete', async () => {
@@ -170,6 +180,7 @@ describe('ShareDO unified actor', () => {
     const r2Key = (await getShareRecord(env, id))!.record.r2Key;
     expect(await env.R2_BUCKET.head(r2Key)).not.toBeNull();
 
+    await endLink(shareDO(env, id)!);
     expect(await runDurableObjectAlarm(shareDO(env, id)!)).toBe(true);
     expect(await env.R2_BUCKET.head(r2Key)).toBeNull();
     expect(await getShareRecord(env, id)).toBeNull();
@@ -182,6 +193,7 @@ describe('ShareDO unified actor', () => {
     });
     const { id: upId } = (await initRes.json()) as { id: string };
     expect(await getShareRecord(env, upId)).not.toBeNull();
+    await endLink(shareDO(env, upId)!);
     expect(await runDurableObjectAlarm(shareDO(env, upId)!)).toBe(true);
     expect(await getShareRecord(env, upId)).toBeNull();
   });
@@ -598,5 +610,34 @@ describe('ShareDO unified actor', () => {
     // 4. putLegacyComplete must refuse when existing share is marked deleting (preserving 5-min retry alarm).
     const delDup = await stub.putLegacyComplete({ ...rec, status: 'complete', expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
     expect(delDup).toEqual({ ok: false, reason: 'superseded' });
+  });
+
+  it('an alarm that runs early or twice leaves a live link and its bytes alone', async () => {
+    const meta = { ctSize: 200, expiryDays: 1, salt: SALT, manifest: MANIFEST };
+    const up = await SELF.fetch(`${BASE}/api/v3/uploads/single`, {
+      method: 'POST',
+      headers: {
+        'CF-Connecting-IP': freshIp(),
+        'Content-Length': '200',
+        'X-Odin-Meta': b64url(new TextEncoder().encode(JSON.stringify(meta))),
+      },
+      body: bytes(200),
+    });
+    const { id } = (await up.json()) as { id: string };
+    const rec = (await getShareRecord(env, id))!.record;
+    const stub = shareDO(env, id)!;
+
+    // Durable Object alarms run at least once: a second delivery, or one before its time, must be harmless.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    expect(await env.R2_BUCKET.head(rec.r2Key)).not.toBeNull();
+    const dl = await SELF.fetch(`${BASE}/api/v3/files/${id}/payload`, { headers: { 'CF-Connecting-IP': freshIp() } });
+    expect(dl.status).toBe(200);
+    expect(new Uint8Array(await dl.arrayBuffer())).toEqual(bytes(200));
+    // The real alarm is back in place, so the link still ends on time.
+    await endLink(stub);
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect(await env.R2_BUCKET.head(rec.r2Key)).toBeNull();
+    expect(await getShareRecord(env, id)).toBeNull();
   });
 });

@@ -267,7 +267,6 @@ export class ShareDO extends DurableObject<Env> {
       const dueSweeps = sweeps.filter((s) => s.keys.length > 0 && now >= s.until);
       return Array.from(new Set(dueSweeps.flatMap((s) => s.keys)));
     });
-    let ranSweep = false;
     if (dueKeys.length > 0) {
       const sweptSet = new Set(dueKeys);
       try {
@@ -316,7 +315,6 @@ export class ShareDO extends DurableObject<Env> {
           await this.ctx.storage.put('presignSweeps', remaining);
         }
       });
-      ranSweep = true;
     }
 
     // 2. Re-read live share state AFTER any async presign sweep so a replacement
@@ -340,9 +338,10 @@ export class ShareDO extends DurableObject<Env> {
           return { kind: 'done' };
         }
 
-        // If this alarm woke early specifically to execute a due presignSweep while a
-        // live replacement share is still active and non-expired, preserve it and restore its alarm.
-        if (ranSweep && !isExpired(state, Date.now())) {
+        // Only a link that has ended is cleaned up. An alarm also arrives for a due presignSweep while a
+        // replacement link is live, and Durable Object alarms run at least once, so one can arrive again
+        // after a replacement took this id: keep the live link and put its own alarm back.
+        if (!isExpired(state, Date.now())) {
           const stateAlarm =
             state.record.status === 'complete' ? Date.parse(state.record.expiresAt!) + HOUR_MS : state.uploadExpiresAt;
           const sweepUntil = await this.earliestPresignSweepUntil();
