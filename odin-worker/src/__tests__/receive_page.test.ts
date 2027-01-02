@@ -2159,6 +2159,16 @@ describe('sanitizeDisplayText (swarm hardening)', () => {
     expect(safeName('a\u2764\ufe0fb.txt')).toBe('a\u2764\ufe0fb.txt');
   });
 
+  it('parseShareCode reads a link that ends a sentence, as it did before split links', () => {
+    const v3 = { id: 'K7QM3XPA', secret: '7XK2QF9MPR4TW8ZDH3NV' };
+    const split = { id: 'K7QM3XPA', secret: 'AAAAAAAAAAAAAAAAAAAAAA' };
+    for (const tail of ['.', ',', ')', '!', '?).']) {
+      expect(parseShareCode(`see https://odin.prismwalls.com/d/${v3.id}#${v3.secret}${tail}`)).toEqual(v3);
+      expect(parseShareCode(`(https://odin.prismwalls.com/d/${split.id}#${split.secret}${tail}`)).toEqual(split);
+    }
+    expect(() => parseShareCode(`https://odin.prismwalls.com/d/${split.id}#${split.secret}==`)).toThrow();
+  });
+
   it('parseShareCode accepts uppercase /D/ share links identically to lowercase /d/', () => {
     const id = 'K7QM3XPA';
     const secret = '7XK2QF9MPR4TW8ZDH3NV';

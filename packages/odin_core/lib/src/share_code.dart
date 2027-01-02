@@ -95,8 +95,11 @@ final class ShareCode {
       }
       final id = rest.substring(0, hash).split(RegExp('[/?]')).first;
       // A link pasted from a chat often has more text after it.
-      final fragment = rest.substring(hash + 1).split(RegExp(r'\s')).first;
-      if (id.isEmpty) return (id: null, secret: _words(fragment));
+      final word = rest.substring(hash + 1).split(RegExp(r'\s')).first;
+      if (id.isEmpty) return (id: null, secret: _words(word));
+      // ...and often ends a sentence: "…#7XK2QF9MPR4TW8ZDH3NV." No secret
+      // ends in one of these.
+      final fragment = word.replaceFirst(RegExp(r'''[.,;:!?)\]}>'"]+$'''), '');
       final normId = _normalize(id);
       if (normId.length == 8 && isSplitLinkSecret(fragment)) {
         return (id: normId, secret: fragment);

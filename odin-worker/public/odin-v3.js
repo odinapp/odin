@@ -174,8 +174,10 @@ export function parseShareCode(input) {
     if (hash < 0) throw codeError('That link is missing its secret.');
     const id = rest.slice(0, hash).split(/[/?]/)[0];
     // A link pasted from a chat often has more text after it.
-    const fragment = rest.slice(hash + 1).split(/\s/)[0];
-    if (id === '') return { id: null, secret: canonicalWords(fragment) };
+    const word = rest.slice(hash + 1).split(/\s/)[0];
+    if (id === '') return { id: null, secret: canonicalWords(word) };
+    // ...and often ends a sentence: "…#7XK2QF9MPR4TW8ZDH3NV." No secret ends in one of these.
+    const fragment = word.replace(/[.,;:!?)\]}>'"]+$/, '');
     const normId = normalize(id);
     if (normId.length === 8 && isV4SplitSecret(fragment)) {
       return { id: normId, secret: fragment };
