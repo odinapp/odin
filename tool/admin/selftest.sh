@@ -453,4 +453,26 @@ do
 done
 pass "takedown.sh rejects corrupt/mismatched KV records with non-zero exit and zero delete calls"
 
+# --- admin endpoint (--local vs ODIN_API_URL) ---
+cat > "$T/bin/curl" <<'EOF'
+#!/usr/bin/env node
+const fs = require("fs");
+const args = process.argv.slice(2);
+if (process.env.MOCK_CURL_LOG) {
+  fs.appendFileSync(process.env.MOCK_CURL_LOG, JSON.stringify(args) + "\n");
+}
+const oIdx = args.indexOf("-o");
+if (oIdx >= 0 && args[oIdx + 1]) fs.writeFileSync(args[oIdx + 1], '{"deleted":true}');
+process.stdout.write("200");
+EOF
+chmod +x "$T/bin/curl"
+export MOCK_CURL_LOG="$T/curl.log"
+: > "$MOCK_CURL_LOG"
+ODIN_ADMIN_TAKEDOWN_KEY="test-key" ODIN_API_URL="https://odin.prismwalls.com" \
+  run_cmd "$TAKEDOWN" "K7QM3XPA" --local --confirm
+[ "$RC" -eq 0 ] || fail "takedown.sh --local with ODIN_ADMIN_TAKEDOWN_KEY exited $RC: $(cat "$ERR")"
+grep -q "http://127.0.0.1:8787/api/v3/admin/takedown/K7QM3XPA" "$MOCK_CURL_LOG" || fail "expected loopback URL, got: $(cat "$MOCK_CURL_LOG")"
+! grep -q "https://odin.prismwalls.com" "$MOCK_CURL_LOG" || fail "--local leaked remote ODIN_API_URL: $(cat "$MOCK_CURL_LOG")"
+pass "takedown.sh --local ignores ODIN_API_URL and never hits remote host"
+
 echo "ALL $pass_count CHECKS PASSED"

@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { env } from 'cloudflare:test';
 import { resolveTier } from '../lib/tier';
 import { handleInit } from '../handlers/uploads';
+import { getShareRecord } from '../lib/share_store';
 import { b64url, hex } from '../lib/code';
 import { ctLen } from '../lib/v3';
-import type { Env, FileRecord } from '../types';
+import type { Env } from '../types';
 
 const MONTH = 'entlMonth';
 const WEEK = 'entlWeek';
@@ -231,9 +232,9 @@ describe('handleInit with RevenueCat', () => {
     const res = await handleInit(req(id, { ctSize: ctLen(5 * 1024 ** 3), expiryDays: 30 }), RC_ENV);
     expect(res.status).toBe(200);
     const { id: fileId } = (await res.json()) as { id: string };
-    const raw = (await env.KV_METADATA.get(fileId))!;
-    expect((JSON.parse(raw) as FileRecord).tier).toBe('month');
-    expect(raw).not.toContain(id);
+    const found = (await getShareRecord(env, fileId))!;
+    expect(found.record.tier).toBe('month');
+    expect(JSON.stringify(found.record)).not.toContain(id);
   });
 
   it('a weekly customer may not pick 30 days', async () => {
@@ -258,7 +259,7 @@ describe('handleInit with RevenueCat', () => {
     expect(res.status).toBe(200);
     expect(spy).toHaveBeenCalledTimes(1);
     const { id: fileId } = (await res.json()) as { id: string };
-    expect((await env.KV_METADATA.get<FileRecord>(fileId, 'json'))!.tier).toBe('month');
+    expect((await getShareRecord(env, fileId))!.record.tier).toBe('month');
     // The cache now holds month.
     expect((await handleInit(req(id, { expiryDays: 30 }), RC_ENV)).status).toBe(200);
     expect(spy).toHaveBeenCalledTimes(1);
@@ -279,7 +280,7 @@ describe('handleInit with RevenueCat', () => {
       const ok = await handleInit(req(customer(), { ctSize: FREE_MAX_CT }), RC_ENV);
       expect(ok.status).toBe(200);
       const { id } = (await ok.json()) as { id: string };
-      expect((await env.KV_METADATA.get<FileRecord>(id, 'json'))!.tier).toBe('free');
+      expect((await getShareRecord(env, id))!.record.tier).toBe('free');
     });
   }
 

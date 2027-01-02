@@ -14,6 +14,7 @@ export default defineConfig({
         r2Buckets: ['R2_BUCKET'],
         durableObjects: {
           FREE_QUOTA: { className: 'FreeQuota', useSQLite: true },
+          SHARE_DO: { className: 'ShareDO', useSQLite: true },
           SHARE_STATE: { className: 'ShareState', useSQLite: true },
         },
         ratelimits: {

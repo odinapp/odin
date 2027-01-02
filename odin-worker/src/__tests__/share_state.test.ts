@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
 import worker from '../index';
 import { b64url } from '../lib/code';
-import { addSpan, CLAIM_IDLE_MS, NO_TOKEN_GRACE_MS, shareState } from '../lib/share_state';
+import { addSpan, CLAIM_IDLE_MS, NO_TOKEN_GRACE_MS } from '../lib/share_state';
+import { shareDO, type ShareDOState } from '../lib/share_do';
+import { getShareRecord } from '../lib/share_store';
 import { reportServed } from '../handlers/files';
 import type { Env, FileRecord } from '../types';
 
@@ -63,16 +65,16 @@ async function status(s: Share) {
 }
 
 async function record(s: Share): Promise<FileRecord> {
-  return (await env.KV_METADATA.get<FileRecord>(s.id, 'json'))!;
+  return (await getShareRecord(env, s.id))!.record;
 }
 
 /** Makes the claim look [ms] older, as if that much time had passed. */
 async function age(s: Share, ms: number): Promise<void> {
-  await runInDurableObject(shareState(env, await record(s))!, async (_, state) => {
-    const saved = (await state.storage.get<any>('state'))!;
-    if (saved.claim.phase === 'held') saved.claim.lastSeen -= ms;
-    else saved.claim.at -= ms;
-    await state.storage.put('state', saved);
+  await runInDurableObject(shareDO(env, s.id)!, async (_, state) => {
+    const saved = (await state.storage.get<ShareDOState>('share'))!;
+    if (saved.claim?.phase === 'held') saved.claim.lastSeen -= ms;
+    else if (saved.claim?.phase === 'done') saved.claim.at = (saved.claim.at ?? Date.now()) - ms;
+    await state.storage.put('share', saved);
   });
 }
 
@@ -107,21 +109,27 @@ describe('opened and downloaded', () => {
     await info(s, { token: ANA });
     await payload(s, { token: ANA });
     await received(s, { token: ANA });
-    await runInDurableObject(shareState(env, await record(s))!, async (_, state) => {
-      expect([...(await state.storage.list())]).toEqual([['state', { opened: true, downloaded: true }]]);
+    await runInDurableObject(shareDO(env, s.id)!, async (_, state) => {
+      const saved = (await state.storage.get<ShareDOState>('share'))!;
+      expect(saved.opened).toBe(true);
+      expect(saved.downloaded).toBe(true);
+      expect(saved.claim).toBeUndefined();
+      expect(JSON.stringify(saved)).not.toContain(ANA);
     });
   });
 
   it('is gone after the link ends and after a delete', async () => {
     const ended = await share();
+    const endedRec = await record(ended);
     await info(ended);
-    const stub = shareState(env, await record(ended))!;
+    const stub = shareDO(env, ended.id)!;
     expect(await runDurableObjectAlarm(stub)).toBe(true);
-    expect(await status(ended)).toEqual({ opened: false, downloaded: false });
+    expect((await call(`/api/v3/uploads/${ended.id}`, { bearer: ended.ownerSecret })).status).toBe(404);
+    expect(await env.R2_BUCKET.head(endedRec.r2Key)).toBeNull();
 
     const deleted = await share();
     await info(deleted);
-    const gone = shareState(env, await record(deleted))!;
+    const gone = shareDO(env, deleted.id)!;
     expect((await call(`/api/v3/uploads/${deleted.id}`, { method: 'DELETE', bearer: deleted.ownerSecret })).status).toBe(204);
     await runInDurableObject(gone, async (_, state) => {
       expect((await state.storage.list()).size).toBe(0);
@@ -130,17 +138,22 @@ describe('opened and downloaded', () => {
   });
 
   it('does without the binding: links open, the status is empty, one-download links are refused', async () => {
-    const e = { ...env, SHARE_STATE: undefined } as Env;
+    const legacyEnv = { ...env, SHARE_DO: undefined } as Env;
+    const e = { ...env, SHARE_DO: undefined, SHARE_STATE: undefined } as Env;
     const ctx = createExecutionContext();
     const get = (path: string, headers = {}) =>
       worker.fetch(new Request(`${BASE}${path}`, { headers: { 'CF-Connecting-IP': freshIp(), ...headers } }), e, ctx);
-    const s = await share();
+    const sRes = await init({}, legacyEnv);
+    expect(sRes.status).toBe(200);
+    const s = (await sRes.json()) as Share;
     expect((await get(`/api/v3/files/${s.id}`)).status).toBe(200);
     expect(await (await get(`/api/v3/uploads/${s.id}`, { Authorization: `Bearer ${s.ownerSecret}` })).json()).toEqual({});
     expect(((await (await get('/api/v3/config')).json()) as any).oneDownload).toBe(false);
     expect((await init({ once: true }, e)).status).toBe(400);
     // A link made while the binding was there must not turn into a normal one.
-    const once = await share({ once: true });
+    const onceRes = await init({ once: true }, legacyEnv);
+    expect(onceRes.status).toBe(200);
+    const once = (await onceRes.json()) as Share;
     expect((await get(`/api/v3/files/${once.id}`)).status).toBe(503);
     expect((await get(`/api/v3/files/${once.id}/payload`)).status).toBe(503);
   });
@@ -308,8 +321,8 @@ describe('one-download links', () => {
   it('stores no download timestamp in done phase when a token was sent', async () => {
     const s = await share({ once: true });
     expect((await payload(s, { token: ANA })).status).toBe(200);
-    await runInDurableObject(shareState(env, await record(s))!, async (_, state) => {
-      const saved = (await state.storage.get<any>('state'))!;
+    await runInDurableObject(shareDO(env, s.id)!, async (_, state) => {
+      const saved = (await state.storage.get<ShareDOState>('share'))!;
       expect(saved.claim).toEqual({ phase: 'done', token: ANA });
     });
   });
@@ -327,12 +340,9 @@ describe('one-download links', () => {
         received: async () => {
           throw new Error('DO down');
         },
-        receivedOnce: async () => {
-          throw new Error('DO down');
-        },
       }),
-    } as unknown as Env['SHARE_STATE'];
-    const brokenEnv = { ...env, SHARE_STATE: broken } as Env;
+    } as unknown as Env['SHARE_DO'];
+    const brokenEnv = { ...env, SHARE_DO: broken } as Env;
     const req = (path: string, method = 'GET') =>
       worker.fetch(
         new Request(`${BASE}${path}`, { method, headers: { 'CF-Connecting-IP': freshIp() } }),

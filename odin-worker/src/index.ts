@@ -1,5 +1,6 @@
 import type { Env } from './types';
 import { handleConfig } from './handlers/config';
+import { handleAdminTakedown } from './handlers/admin';
 import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUpload, handleStatus } from './handlers/uploads';
 import { handleReport } from './handlers/reports';
 import { handleInfo, handlePayload, handleReceived } from './handlers/files';
@@ -8,6 +9,7 @@ import { count } from './lib/metrics';
 import { jsonError } from './lib/response';
 
 export { FreeQuota } from './lib/quota';
+export { ShareDO } from './lib/share_do';
 export { ShareState } from './lib/share_state';
 
 const DEFAULT_CSP = "default-src 'none'; frame-ancestors 'none'";
@@ -51,6 +53,9 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   }
   if ((m = /^\/api\/v3\/files\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/received$/.exec(path)) && method === 'POST') {
     return handleReceived(req, env, ctx, m[1]);
+  }
+  if ((m = /^\/api\/v3\/admin\/takedown\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)$/.exec(path)) && (method === 'GET' || method === 'DELETE')) {
+    return handleAdminTakedown(req, env, m[1]);
   }
   const page = method === 'GET' || method === 'HEAD';
   if (path === '/' && page) {
