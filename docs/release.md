@@ -74,6 +74,11 @@ Common variations:
 - **Worker secret.** Production has `REVENUECAT_SECRET_KEY`, a read-only V2 key (set 2026-12-16), and
   the `REVENUECAT_*` vars are in the production `wrangler.toml`. Without the secret every upload is
   free.
+- **Share storage.** Before the first deploy with `ShareDO`, copy the `SHARE_STATE` and `SHARE_DO`
+  bindings and their `v2` and `v3` `[[migrations]]` from `wrangler.toml.example` into the production
+  `wrangler.toml`, and set the takedown key (see "Abuse reports and takedowns"). Keep `SHARE_STATE`:
+  links made before the deploy still use it. Links made after the deploy exist only in `ShareDO`, so a
+  rollback to an older worker makes them all answer 404.
 
 App Review rejections also come back to you: fix the cause, then run `/odin-release --ios-only`.
 
@@ -96,7 +101,9 @@ use `/verify-odin` (`.claude/skills/verify-odin/SKILL.md`).
 
 ## Abuse reports and takedowns
 
-Reports come from the app's "Report" button and the receive page's "Report this file" link. They are KV records (`report:<id>:...`) kept 90 days. There is no admin endpoint; use the scripts in `tool/admin/` from the repo root. They run `wrangler` against production. Add `--local` to test against `wrangler dev` storage.
+Reports come from the app's "Report" button and the receive page's "Report this file" link. They are KV records (`report:<id>:...`) kept 90 days. Use the scripts in `tool/admin/` from the repo root. They work on production; add `--local` to test against `wrangler dev`.
+
+Takedowns need a key once, because wrangler can't reach links in `ShareDO`. Make one with `openssl rand -hex 32`, store it with `npx wrangler secret put ADMIN_TAKEDOWN_KEY` (in `odin-worker/`) and in a password manager, and export it as `ODIN_ADMIN_TAKEDOWN_KEY` when you run `takedown.sh`. Without it the script finds only old KV links, and fails for the rest.
 
 ```bash
 tool/admin/reports.sh                          # newest first: time, id, reason, country, details, contact, link
@@ -105,8 +112,8 @@ tool/admin/takedown.sh <id | link | code> --confirm
 ```
 
 - Reports with a `link` include the key, so you can open the file in the app or browser to review it. Treat that output as private.
-- A takedown deletes the R2 object and then the KV record, so `GET /api/v3/files/<id>` returns 404 right away. Reports about it stay until they expire.
-- For an unfinished upload, wrangler cannot abort the multipart upload. Deleting the record is enough: the bucket's lifecycle rule clears the leftover parts after a day.
+- A takedown deletes the bytes in R2 and the record, so `GET /api/v3/files/<id>` returns 404 right away. Reports about it stay until they expire.
+- Without the key, wrangler cannot abort the multipart upload of an unfinished old upload. Deleting the record is enough: the bucket's lifecycle rule clears the leftover parts after a day.
 - Set `REPORT_WEBHOOK_URL` (`npx wrangler secret put REPORT_WEBHOOK_URL`) to get a Discord or Slack ping with the id, reason and country for each report.
 
 ### Raising the minimum app version
