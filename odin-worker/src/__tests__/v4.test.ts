@@ -394,4 +394,27 @@ describe('v4 raw-extent cut-through shares & SigV4 presigning', () => {
     // Gen 1's late-written part is still untouched before its deadline, and its sweep alarm remains scheduled (so runDurableObjectAlarm still finds an alarm!).
     expect(await env.R2_BUCKET.head(oldPartKey)).not.toBeNull();
   });
+
+  it('takes an abuse report for a link that is open while it still uploads', async () => {
+    const initBody = JSON.stringify({ ctSize: 1024, expiryDays: 1, salt: SALT, manifest: MANIFEST, layout: 'extent' });
+    const initRes = await SELF.fetch(`${BASE}/api/v4/shares`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Length': String(initBody.length) },
+      body: initBody,
+    });
+    const { id } = (await initRes.json()) as { id: string };
+    // Anyone with the link can open it now, and read each part as it lands...
+    const open = await SELF.fetch(`${BASE}/api/v4/shares/${id}`, { headers: { 'CF-Connecting-IP': freshIp() } });
+    expect(((await open.json()) as { status: string }).status).toBe('uploading');
+    // ...so they must be able to report it, even if the sender never sends the last part.
+    const report = JSON.stringify({ id, reason: 'illegal' });
+    const res = await SELF.fetch(`${BASE}/api/v3/reports`, {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': freshIp(), 'Content-Type': 'application/json', 'Content-Length': String(report.length) },
+      body: report,
+    });
+    expect(res.status).toBe(202);
+    const { keys } = await env.KV_METADATA.list({ prefix: `report:${id}:` });
+    expect(keys).toHaveLength(1);
+  });
 });
