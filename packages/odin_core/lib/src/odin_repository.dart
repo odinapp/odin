@@ -7,12 +7,12 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart' show Hmac, SecretKey;
 import 'package:dio/dio.dart';
-import 'package:dio/io.dart';
 import 'package:path/path.dart' as p;
 
 import 'crypto_pool.dart';
 import 'end_points.dart';
 import 'environment.dart';
+import 'http_transport.dart';
 import 'models/file_info.dart';
 import 'models/upload_job.dart';
 import 'odin_v3.dart';
@@ -140,6 +140,7 @@ class OdinRepositoryImpl implements OdinRepository {
   OdinRepositoryImpl({
     required OdinClientConfig config,
     Dio? dio,
+    OdinHttpTransport? transport,
     Duration completeRetryWindow = _defaultCompleteRetryWindow,
     Duration completeRetryInitialWait = const Duration(seconds: 1),
     Duration stallTimeout = const Duration(seconds: 60),
@@ -152,21 +153,17 @@ class OdinRepositoryImpl implements OdinRepository {
        _ownsDio = dio == null,
        _completeRetryWindow = completeRetryWindow,
        _completeRetryInitialWait = completeRetryInitialWait,
-       _dio =
-           dio ??
-           Dio(
-             BaseOptions(
-               baseUrl: config.baseUrl,
-               validateStatus: (_) => true,
-               connectTimeout: config.connectTimeout,
-               receiveTimeout: stallTimeout,
-               responseType: ResponseType.plain,
-               headers: {'X-App-Version': config.appVersion},
-             ),
-           ) {
-    if (_ownsDio) {
-      _dio.httpClientAdapter = IOHttpClientAdapter(createHttpClient: _client);
-    }
+       _dio = dio {
+    _transport =
+        transport ??
+        (dio != null
+            ? DioHttpTransport(dio)
+            : IoHttpTransport(
+                baseUri: Uri.parse(config.baseUrl),
+                clientProvider: _client,
+                appVersion: config.appVersion,
+                defaultTimeout: stallTimeout,
+              ));
   }
 
   final OdinClientConfig _config;
@@ -184,7 +181,8 @@ class OdinRepositoryImpl implements OdinRepository {
 
   /// Waits between retries. Tests pass a fake so nothing really sleeps.
   final Future<void> Function(Duration delay) _sleep;
-  final Dio _dio;
+  final Dio? _dio;
+  late final OdinHttpTransport _transport;
   HttpClient? _httpClient;
   CryptoPool? _cryptoPool;
   bool _closed = false;
@@ -284,7 +282,6 @@ class OdinRepositoryImpl implements OdinRepository {
   void close() {
     _closed = true;
     _openCache.clear();
-    if (_ownsDio) _dio.close(force: true);
     _httpClient?.close(force: true);
     _httpClient = null;
     final pool = _cryptoPool;
@@ -482,9 +479,10 @@ class OdinRepositoryImpl implements OdinRepository {
             }
           }
 
-          Future<Response<dynamic>> init() => _dio.post<dynamic>(
-            OdinEndPoint.uploads,
-            data: {
+          Future<OdinHttpResponse> init() => _transport.send(
+            method: 'POST',
+            path: OdinEndPoint.uploads,
+            jsonBody: {
               // A words code's id comes from the words, so the receiver can
               // find the file from them alone. ponytail: a taken id (odds
               // about 1 in 10^9 per upload at a million live files) fails
@@ -496,23 +494,15 @@ class OdinRepositoryImpl implements OdinRepository {
               'manifest': sealed,
               if (job.once) 'once': true,
             },
-            // Use `<dynamic>` so Dio preserves `ResponseType.plain` instead of
-            // forcing `ResponseType.json` (which Dio does for any non-dynamic,
-            // non-String type argument).
-            options: Options(
-              contentType: Headers.jsonContentType,
-              responseType: ResponseType.plain,
-              sendTimeout: _dio.options.sendTimeout ?? _stallTimeout,
-              receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
-              headers: {'X-Odin-Customer': ?customerId},
-            ),
+            timeout: _stallTimeout,
+            headers: {'X-Odin-Customer': ?customerId},
             cancelToken: cancelToken,
           );
           var r = await init();
           if (r.statusCode == 503 ||
               (r.statusCode == 429 && _config.waitOutRateLimit)) {
             // Busy or rate limited: wait as told, once, before giving up.
-            final wait = _httpFailure(r).retryAfter;
+            final wait = _transportFailure(r).retryAfter;
             if (wait != null && wait <= _maxRetryWait) {
               if (!await _pause(wait, cancelToken)) {
                 return const Failure(_cancelled);
@@ -520,8 +510,8 @@ class OdinRepositoryImpl implements OdinRepository {
               r = await init();
             }
           }
-          if (r.statusCode != 200) return Failure(_httpFailure(r));
-          final body = _map(r);
+          if (r.statusCode != 200) return Failure(_transportFailure(r));
+          final body = _transportMap(r);
           if (body['partSize'] != partSize ||
               body['partCount'] != job.partCount) {
             final serverId = body['id'];
@@ -870,7 +860,7 @@ class OdinRepositoryImpl implements OdinRepository {
 
       armStallTimer();
       try {
-        final r = await _dio.post<dynamic>(
+        final r = await _dio!.post<dynamic>(
           OdinEndPoint.singleUpload,
           data: _sliceBytesStream(ctBytes),
           options: Options(
@@ -1340,7 +1330,7 @@ class OdinRepositoryImpl implements OdinRepository {
       watched[n] = watch;
 
       try {
-        final r = await _dio.put<dynamic>(
+        final r = await _dio!.put<dynamic>(
           OdinEndPoint.part(job.id!, n),
           data: _sliceStream(encryptPartForJob(n)),
           options: Options(
@@ -1504,22 +1494,18 @@ class OdinRepositoryImpl implements OdinRepository {
           OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
         );
       }
-      final r = await _dio.post<dynamic>(
-        OdinEndPoint.complete(job.id!),
-        data: {'parts': parts},
-        options: Options(
-          contentType: Headers.jsonContentType,
-          responseType: ResponseType.plain,
-          sendTimeout: _dio.options.sendTimeout ?? _stallTimeout,
-          receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
-          headers: {'Authorization': 'Bearer ${job.uploadToken}'},
-        ),
+      final r = await _transport.send(
+        method: 'POST',
+        path: OdinEndPoint.complete(job.id!),
+        jsonBody: {'parts': parts},
+        timeout: _stallTimeout,
+        headers: {'Authorization': 'Bearer ${job.uploadToken}'},
         cancelToken: cancelToken,
       );
       if (r.statusCode == 200) {
         final DateTime expiresAt;
         try {
-          expiresAt = DateTime.parse(_map(r)['expiresAt'] as String);
+          expiresAt = DateTime.parse(_transportMap(r)['expiresAt'] as String);
         } on Object {
           throw const _BadResponse();
         }
@@ -1538,7 +1524,7 @@ class OdinRepositoryImpl implements OdinRepository {
         if (r.statusCode == 422 || r.statusCode == 401 || r.statusCode == 404) {
           job.skipNotFoundRetry = true;
         }
-        return Failure(_httpFailure(r));
+        return Failure(_transportFailure(r));
       }
       final remaining = deadline.difference(DateTime.now());
       final sleep = wait < remaining ? wait : remaining;
@@ -1651,27 +1637,25 @@ class OdinRepositoryImpl implements OdinRepository {
       _openCache.remove(code);
     }
 
-    Future<Response<dynamic>> get([String? token]) => _dio.get<dynamic>(
-      OdinEndPoint.info(code.id),
-      options: Options(
-        responseType: ResponseType.plain,
-        receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
-        headers: {'X-Odin-Download': ?token},
-      ),
+    Future<OdinHttpResponse> get([String? token]) => _transport.send(
+      method: 'GET',
+      path: OdinEndPoint.info(code.id),
+      timeout: _stallTimeout,
+      headers: {'X-Odin-Download': ?token},
       cancelToken: cancelToken,
     );
     var r = await get();
     if (r.statusCode != 200) {
-      final failure = _httpFailure(r);
+      final failure = _transportFailure(r);
       if (failure.reason != OdinFailureReason.linkUsed &&
           failure.reason != OdinFailureReason.linkInUse) {
         return Failure(failure);
       }
       // Perhaps by this device, which holds the claim or lost the last bytes.
       r = await get(await _downloadToken(code.id));
-      if (r.statusCode != 200) return Failure(_httpFailure(r));
+      if (r.statusCode != 200) return Failure(_transportFailure(r));
     }
-    final body = _map(r);
+    final body = _transportMap(r);
 
     final V3Keys keys;
     final List<int> sealedManifest;
@@ -1757,13 +1741,10 @@ class OdinRepositoryImpl implements OdinRepository {
   /// only hold the download at "Starting" for those 90 s.
   Future<bool> _isGone(String id, CancelToken? cancelToken) async {
     try {
-      final r = await _dio.get<dynamic>(
-        OdinEndPoint.info(id),
-        options: Options(
-          responseType: ResponseType.plain,
-          receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
-          validateStatus: (_) => true,
-        ),
+      final r = await _transport.send(
+        method: 'GET',
+        path: OdinEndPoint.info(id),
+        timeout: _stallTimeout,
         cancelToken: cancelToken,
       );
       return r.statusCode == 404;
@@ -1928,15 +1909,14 @@ class OdinRepositoryImpl implements OdinRepository {
     if (once) _openCache.remove(code);
     const patience = Duration(seconds: 5);
     try {
-      await _dio
-          .post<dynamic>(
-            OdinEndPoint.received(code.id),
-            options: Options(
-              responseType: ResponseType.plain,
-              headers: {
-                if (once) 'X-Odin-Download': await _downloadToken(code.id),
-              },
-            ),
+      await _transport
+          .send(
+            method: 'POST',
+            path: OdinEndPoint.received(code.id),
+            timeout: patience,
+            headers: {
+              if (once) 'X-Odin-Download': await _downloadToken(code.id),
+            },
           )
           .timeout(patience);
     } on Object {
@@ -3034,20 +3014,20 @@ class OdinRepositoryImpl implements OdinRepository {
   }) async {
     String? opt(String? s) => (s == null || s.trim().isEmpty) ? null : s.trim();
     try {
-      final r = await _dio.post<Object?>(
-        OdinEndPoint.reports,
-        data: {
+      final r = await _transport.send(
+        method: 'POST',
+        path: OdinEndPoint.reports,
+        jsonBody: {
           'id': id,
           'reason': reason.name,
           'details': ?opt(details),
           'contact': ?opt(contact),
           'link': ?opt(link),
         },
-        options: Options(contentType: Headers.jsonContentType),
         cancelToken: cancelToken,
       );
       if (r.statusCode == 202) return const Success(null);
-      return Failure(_httpFailure(r));
+      return Failure(_transportFailure(r));
     } on Object catch (e) {
       return Failure(_failureFrom(e, cancelToken));
     }
@@ -3059,13 +3039,14 @@ class OdinRepositoryImpl implements OdinRepository {
     CancelToken? cancelToken,
   }) async {
     try {
-      final r = await _dio.get<Object?>(
-        OdinEndPoint.config,
-        options: Options(receiveTimeout: timeout),
+      final r = await _transport.send(
+        method: 'GET',
+        path: OdinEndPoint.config,
+        timeout: timeout,
         cancelToken: cancelToken,
       );
-      if (r.statusCode != 200) return Failure(_httpFailure(r));
-      final body = _map(r);
+      if (r.statusCode != 200) return Failure(_transportFailure(r));
+      final body = _transportMap(r);
       final min = body['minAppVersion'];
       final free = switch (body['tiers']) {
         {'free': {'maxBytes': final int n}} when n > 0 => n,
@@ -3090,16 +3071,14 @@ class OdinRepositoryImpl implements OdinRepository {
     CancelToken? cancelToken,
   }) async {
     try {
-      final r = await _dio.get<dynamic>(
-        OdinEndPoint.upload(id),
-        options: Options(
-          responseType: ResponseType.plain,
-          headers: {'Authorization': 'Bearer $ownerSecret'},
-        ),
+      final r = await _transport.send(
+        method: 'GET',
+        path: OdinEndPoint.upload(id),
+        headers: {'Authorization': 'Bearer $ownerSecret'},
         cancelToken: cancelToken,
       );
-      if (r.statusCode != 200) return Failure(_httpFailure(r));
-      return Success(switch (_map(r)) {
+      if (r.statusCode != 200) return Failure(_transportFailure(r));
+      return Success(switch (_transportMap(r)) {
         {'downloaded': true} => LinkActivity.downloaded,
         {'opened': true} => LinkActivity.opened,
         {'opened': false} => LinkActivity.notOpened,
@@ -3132,20 +3111,18 @@ class OdinRepositoryImpl implements OdinRepository {
             OdinFailure(OdinFailureReason.cancelled, message: 'Cancelled'),
           );
         }
-        final r = await _dio.delete<dynamic>(
-          OdinEndPoint.upload(id),
-          options: Options(
-            responseType: ResponseType.plain,
-            receiveTimeout: _dio.options.receiveTimeout ?? _stallTimeout,
-            headers: {'Authorization': 'Bearer $ownerSecret'},
-          ),
+        final r = await _transport.send(
+          method: 'DELETE',
+          path: OdinEndPoint.upload(id),
+          timeout: _stallTimeout,
+          headers: {'Authorization': 'Bearer $ownerSecret'},
           cancelToken: cancelToken,
         );
         if (r.statusCode == 204) {
           _openCache.removeWhere((code, _) => code.id == id);
           return const Success(null);
         }
-        if (r.statusCode != 404) return Failure(_httpFailure(r));
+        if (r.statusCode != 404) return Failure(_transportFailure(r));
         // A 404 on a fresh upload may be KV lag, not "already gone".
         final remaining = _completeRetryWindow - elapsed.elapsed;
         if (!fresh || remaining <= Duration.zero) {
@@ -3800,6 +3777,15 @@ OdinFailure _httpFailure(Response<Object?> r) => _statusFailure(
   r.statusCode,
   body: r.data,
   retryAfterHeader: r.headers.value(HttpHeaders.retryAfterHeader),
+);
+
+Map<String, dynamic> _transportMap(OdinHttpResponse r) =>
+    _decodeJsonMap(r.body);
+
+OdinFailure _transportFailure(OdinHttpResponse r) => _statusFailure(
+  r.statusCode,
+  body: r.body,
+  retryAfterHeader: r.header(HttpHeaders.retryAfterHeader),
 );
 
 String _sanitizeMessage(String message) {

@@ -15,8 +15,9 @@ extern "C" {
 #endif
 
 /* CPU feature bitmask returned by odin_crypto_cpu_features(). */
-#define ODIN_CPU_FEAT_HW_AES_GCM (1u << 0)
-#define ODIN_CPU_FEAT_HW_CRC32   (1u << 1)
+#define ODIN_CPU_FEAT_HW_AES_GCM      (1u << 0)
+#define ODIN_CPU_FEAT_HW_CRC32        (1u << 1)
+#define ODIN_CPU_FEAT_APPLE_CRYPTOKIT (1u << 2)
 
 /*
  * AES-256-GCM authenticated encryption (empty AAD, 12-byte nonce, 16-byte tag).

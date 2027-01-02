@@ -9,6 +9,9 @@ bool get isNativeCryptoAvailable => false;
 /// CPU hardware feature bitmask (0 on non-FFI platforms).
 int get nativeCryptoCpuFeatures => 0;
 
+/// Whether AES-256-GCM is backed by Apple's FIPS-validated CryptoKit framework.
+bool get nativeCryptoUsesAppleCryptoKit => false;
+
 Uint8List nativeSealChunk(
   Uint8List key32,
   Uint8List nonce12,

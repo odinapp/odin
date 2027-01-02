@@ -195,8 +195,26 @@ static volatile LONG g_cpu_features = 0;
 static _Atomic uint32_t g_cpu_features = 0;
 #endif
 
+#if defined(ODIN_USE_APPLE_CRYPTOKIT)
+extern int32_t odin_apple_aes256_gcm_seal(
+    const uint8_t *key,
+    const uint8_t *nonce,
+    const uint8_t *plain,
+    size_t len,
+    uint8_t *out);
+extern int32_t odin_apple_aes256_gcm_open(
+    const uint8_t *key,
+    const uint8_t *nonce,
+    const uint8_t *ct_and_tag,
+    size_t ct_len,
+    uint8_t *plain_out);
+#endif
+
 static uint32_t detect_cpu_features_uncached(void) {
   uint32_t feats = 0;
+#if defined(ODIN_USE_APPLE_CRYPTOKIT)
+  feats |= ODIN_CPU_FEAT_APPLE_CRYPTOKIT;
+#endif
 #if defined(ODIN_ARCH_ARM64)
 #if defined(__APPLE__)
   /* All Apple Silicon / iOS arm64 CPUs support ARMv8 Crypto (AES+PMULL) and CRC32. */
@@ -1310,6 +1328,9 @@ ODIN_EXPORT int32_t odin_aes256_gcm_seal(
       (len > 0 && plain == NULL) || !odin_gcm_plain_len_valid(len)) {
     return -1;
   }
+#if defined(ODIN_USE_APPLE_CRYPTOKIT)
+  return odin_apple_aes256_gcm_seal(key, nonce, plain, len, out);
+#else
   uint8_t tag[16];
 #if defined(ODIN_ARCH_ARM64)
   if ((get_cpu_features() & ODIN_CPU_FEAT_HW_AES_GCM) != 0) {
@@ -1329,6 +1350,7 @@ ODIN_EXPORT int32_t odin_aes256_gcm_seal(
   memcpy(out + len, tag, 16);
   odin_secure_zero(tag, sizeof(tag));
   return 0;
+#endif
 }
 
 ODIN_EXPORT int32_t odin_aes256_gcm_open(
@@ -1345,6 +1367,9 @@ ODIN_EXPORT int32_t odin_aes256_gcm_open(
       !odin_gcm_plain_len_valid(plain_len)) {
     return -1;
   }
+#if defined(ODIN_USE_APPLE_CRYPTOKIT)
+  return odin_apple_aes256_gcm_open(key, nonce, ct_and_tag, ct_len, plain_out);
+#else
   uint8_t expected_tag[16];
   memcpy(expected_tag, ct_and_tag + plain_len, 16);
   uint8_t computed_tag[16];
@@ -1373,6 +1398,7 @@ ODIN_EXPORT int32_t odin_aes256_gcm_open(
     return -2;
   }
   return 0;
+#endif
 }
 
 /* =========================================================================

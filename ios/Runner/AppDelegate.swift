@@ -24,6 +24,7 @@ import UserNotifications
     picker = PickerHost(messenger: messenger)
     shareIntake = ShareIntakeHost(messenger: messenger)
     uploadActivity = UploadActivityHost(messenger: messenger)
+    BackgroundTransferHost.shared.attach(messenger: messenger)
     nearby = NearbyHost(messenger: messenger)
     FlutterMethodChannel(name: "com.odin.odin/app_icon", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleAppIcon)
@@ -33,6 +34,18 @@ import UserNotifications
       .setMethodCallHandler(Self.handleLinkReminders)
     FlutterMethodChannel(name: "com.odin.odin/clipboard", binaryMessenger: messenger)
       .setMethodCallHandler(Self.handleClipboard)
+  }
+
+  override func application(
+    _ application: UIApplication,
+    handleEventsForBackgroundURLSession identifier: String,
+    completionHandler: @escaping () -> Void
+  ) {
+    if identifier == BackgroundTransferHost.sessionIdentifier {
+      BackgroundTransferHost.shared.attachBackgroundCompletionHandler(completionHandler)
+    } else {
+      completionHandler()
+    }
   }
 
   /// "Save to Photos" (lib/services/photo_library.dart). Answers how many files were added, or nil
