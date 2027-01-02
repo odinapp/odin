@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Take a file down: delete its R2 object, then its KV record.
+# Take a file down: delete its bytes in R2, then its record.
 #   tool/admin/takedown.sh <id | full link | typed code> [--confirm] [--local]
 # Default is a dry run. --confirm deletes. --local targets `wrangler dev`'s
 # local storage (odin-worker/.wrangler/state) instead of production.
+# Needs ODIN_ADMIN_TAKEDOWN_KEY (the worker's ADMIN_TAKEDOWN_KEY secret); without it only old KV links are found.
 set -euo pipefail
 
-usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 target="" confirm=0 scope="--remote"
 for a in "$@"; do
@@ -53,6 +54,13 @@ if [ -n "${ODIN_ADMIN_TAKEDOWN_KEY:-}" ]; then
   body="$(cat /tmp/odin-takedown-resp.$$)"
   rm -f /tmp/odin-takedown-resp.$$
   if [ "$http_code" = "404" ]; then
+    # The worker also answers 404 when it has no ADMIN_TAKEDOWN_KEY. A request without a key tells them
+    # apart: 403 when takedowns are on.
+    probe="$(curl -sS -o /dev/null -w '%{http_code}' "$api_url/api/v3/admin/takedown/$id")"
+    if [ "$probe" != "403" ]; then
+      echo "the worker at $api_url has no ADMIN_TAKEDOWN_KEY secret, so nothing was checked or deleted (see docs/release.md)" >&2
+      exit 1
+    fi
     echo "no record for $id (already expired or taken down). Nothing to delete."
     exit 0
   fi
@@ -108,8 +116,9 @@ echo "target: $where, id $id, bucket $bucket"
 
 rec="$(wr kv key get "$id" --binding KV_METADATA ${kvflags[@]+"${kvflags[@]}"} --text)"
 if [ "$rec" = "Value not found" ]; then
-  echo "no KV record for $id (already expired or taken down). Nothing to delete."
-  exit 0
+  echo "no KV record for $id. Newer links are not in KV, so this link may still be live." >&2
+  echo "Set ODIN_ADMIN_TAKEDOWN_KEY and run this again (see docs/release.md)." >&2
+  exit 1
 fi
 
 parsed="$(printf '%s' "$rec" | node -e '

@@ -4,7 +4,7 @@ import { handleAdminTakedown } from './handlers/admin';
 import { handleComplete, handleDelete, handleInit, handlePart, handleSingleUpload, handleStatus } from './handlers/uploads';
 import { handleReport } from './handlers/reports';
 import { handleInfo, handlePayload, handleReceived } from './handlers/files';
-import { handleV4Events, handleV4Info, handleV4Init, handleV4PartAck, handleV4PartGet, handleV4PartPut } from './handlers/v4';
+import { handleV4Events, handleV4Info, handleV4Init, handleV4ManifestPut, handleV4Oprf, handleV4PartAck, handleV4PartGet, handleV4PartPut } from './handlers/v4';
 import { handleAppleAppSiteAssociation, handleAssetLinks, handlePage, handleStatic, STATIC_FILES } from './handlers/web';
 import { count } from './lib/metrics';
 import { jsonError } from './lib/response';
@@ -73,6 +73,12 @@ async function route(req: Request, env: Env, ctx: ExecutionContext): Promise<Res
   }
   if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/events$/.exec(path)) && method === 'GET') {
     return handleV4Events(req, env, m[1]);
+  }
+  if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/manifest$/.exec(path)) && method === 'PUT') {
+    return handleV4ManifestPut(req, env, m[1]);
+  }
+  if ((m = /^\/api\/v4\/shares\/([0-9A-Z]{8}(?:[0-9A-Z]{8})?)\/oprf$/.exec(path)) && method === 'POST') {
+    return handleV4Oprf(req, env, m[1]);
   }
   const page = method === 'GET' || method === 'HEAD';
   if (path === '/' && page) {

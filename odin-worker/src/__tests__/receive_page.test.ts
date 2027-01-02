@@ -203,8 +203,8 @@ describe('GET /d/:id', () => {
     expectBaselineHeaders(res, PAGE_CSP);
     expect(PAGE_CSP).toContain('img-src data:');
     expect(PAGE_CSP).not.toContain("img-src 'self'");
-    // Only Argon2's WebAssembly may compile; no unsafe-eval or unsafe-inline.
-    expect(PAGE_CSP.replace("'wasm-unsafe-eval'", '')).not.toContain('unsafe');
+    // Zero unsafe directives on the main document: legacy Argon2 WASM runs strictly inside /argon2-worker.js.
+    expect(PAGE_CSP).not.toContain('unsafe');
     expect(res.headers.get('X-Frame-Options')).toBe('DENY');
     expect(res.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
     expect(res.headers.get('Cache-Control')).toBe('no-store, no-transform');
@@ -255,11 +255,11 @@ describe('GET /d/:id', () => {
     }
   });
 
-  it('serves /d/ for words codes, whose secret is all in the fragment', async () => {
+  it('serves /d/ without eager argon2.js or wasm-unsafe-eval on the main document', async () => {
     const res = await SELF.fetch(`${BASE}/d/`);
     expect(res.status).toBe(200);
-    expect(res.headers.get('Content-Security-Policy')).toContain("'wasm-unsafe-eval'");
-    expect(await res.text()).toContain('/argon2.js');
+    expect(res.headers.get('Content-Security-Policy')).not.toContain("'wasm-unsafe-eval'");
+    expect(await res.text()).not.toContain('/argon2.js');
   });
 
   it('serves the code form page for /d', async () => {
@@ -387,57 +387,48 @@ describe('static files and baseline headers', () => {
     expect(js).toContain("importScripts('/argon2.js')");
   });
 
-  it('wordsRoot runs in /argon2-worker.js when Worker is available, and falls back to main thread on worker error', async () => {
+  it('wordsRoot runs in /argon2-worker.js and recovers cleanly on retry after a transient worker error', async () => {
     const g = globalThis as Record<string, unknown>;
     const realWorker = g.Worker;
-    const realHashwasm = g.hashwasm;
     const spawned: string[] = [];
     const expectedWorkerRoot = new Uint8Array(32).fill(42);
-    const expectedFallbackRoot = new Uint8Array(32).fill(99);
-    let fallbackCalls = 0;
+    let failFirst = false;
 
-    class GoodWorker {
+    class FlakyWorker {
       onmessage: ((ev: { data: unknown }) => void) | null = null;
       onerror: ((ev: unknown) => void) | null = null;
       constructor(url: string) {
         spawned.push(url);
       }
       postMessage(msg: { id: number; words: string }) {
+        if (failFirst) {
+          failFirst = false;
+          queueMicrotask(() => this.onerror?.({ preventDefault() {} }));
+          return;
+        }
         queueMicrotask(() => this.onmessage?.({ data: { id: msg.id, root: expectedWorkerRoot } }));
-      }
-      terminate() {}
-    }
-
-    class BrokenWorker {
-      onmessage: ((ev: { data: unknown }) => void) | null = null;
-      onerror: ((ev: unknown) => void) | null = null;
-      constructor(url: string) {
-        spawned.push(url);
-      }
-      postMessage() {
-        queueMicrotask(() => this.onerror?.({ preventDefault() {} }));
       }
       terminate() {}
     }
 
     try {
       const { wordsRoot } = await import('../../public/odin-v3.js');
-      g.hashwasm = { argon2id: async () => (fallbackCalls++, expectedFallbackRoot) };
-      g.Worker = GoodWorker;
+      g.Worker = FlakyWorker;
       const r1 = await wordsRoot('worker-test-code-1');
       expect(r1).toEqual(expectedWorkerRoot);
       expect(spawned).toEqual(['/argon2-worker.js']);
-      expect(fallbackCalls).toBe(0);
 
-      g.Worker = BrokenWorker;
+      // Simulate a transient worker error: must reject cleanly without permanently latching broken.
+      failFirst = true;
+      await expect(wordsRoot('worker-test-code-2')).rejects.toThrow(/decrypter/i);
+
+      // Retrying the same words spawns a fresh /argon2-worker.js and succeeds.
       const r2 = await wordsRoot('worker-test-code-2');
-      expect(r2).toEqual(expectedFallbackRoot);
-      expect(fallbackCalls).toBe(1);
+      expect(r2).toEqual(expectedWorkerRoot);
+      expect(spawned).toEqual(['/argon2-worker.js', '/argon2-worker.js']);
     } finally {
       if (realWorker === undefined) delete g.Worker;
       else g.Worker = realWorker;
-      if (realHashwasm === undefined) delete g.hashwasm;
-      else g.hashwasm = realHashwasm;
     }
   });
 
@@ -2166,6 +2157,16 @@ describe('sanitizeDisplayText (swarm hardening)', () => {
     expect(safeName('\u3164')).toBe('odin-download');
     expect(sanitizeDisplayText('a\u2764\ufe0fb')).toBe('a\u2764\ufe0fb');
     expect(safeName('a\u2764\ufe0fb.txt')).toBe('a\u2764\ufe0fb.txt');
+  });
+
+  it('parseShareCode reads a link that ends a sentence, as it did before split links', () => {
+    const v3 = { id: 'K7QM3XPA', secret: '7XK2QF9MPR4TW8ZDH3NV' };
+    const split = { id: 'K7QM3XPA', secret: 'AAAAAAAAAAAAAAAAAAAAAA' };
+    for (const tail of ['.', ',', ')', '!', '?).']) {
+      expect(parseShareCode(`see https://odin.prismwalls.com/d/${v3.id}#${v3.secret}${tail}`)).toEqual(v3);
+      expect(parseShareCode(`(https://odin.prismwalls.com/d/${split.id}#${split.secret}${tail}`)).toEqual(split);
+    }
+    expect(() => parseShareCode(`https://odin.prismwalls.com/d/${split.id}#${split.secret}==`)).toThrow();
   });
 
   it('parseShareCode accepts uppercase /D/ share links identically to lowercase /d/', () => {

@@ -10,7 +10,7 @@ Odin is an open-source file sharing app. It has three parts:
 - A Dart CLI (`packages/odin_cli`).
 - A Cloudflare Workers backend (`odin-worker/`).
 
-A user uploads files and gets a share code. No account is needed. Multiple files or folders are zipped first. The app, CLI, and worker all speak v3, where the code is an 8-symbol id plus a 20-symbol secret that never reaches the server. Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 1 GiB, 1 day; weekly: 5 GiB, up to 7 days; monthly and yearly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
+A user uploads files and gets a share code. No account is needed. Multiple files or folders are zipped first. The app, CLI, and worker all speak v3, where the code is an 8-symbol id plus a 20-symbol secret that never reaches the server. v4 is in the code but nothing sends it yet (see "v4" below). Size and expiry limits per tier live in `odin-worker/src/lib/tier.ts` (free: 1 GiB, 1 day; weekly: 5 GiB, up to 7 days; monthly and yearly: 5 GiB, up to 30 days). Keep `lib/constants/sharing_policy.dart` in sync.
 
 ## Flutter / Dart rule
 
@@ -35,21 +35,23 @@ metadata/            Store listing copy and screenshots (play/, app-store/)
 
 ## Backend (`odin-worker/`)
 
-- Cloudflare Workers, v3 API. R2 stores ciphertext only; KV stores the file record. The worker never sees a key, filename or plaintext.
+- Cloudflare Workers, v3 and v4 APIs. R2 stores ciphertext only; `ShareDO` (`src/lib/share_do.ts`), a Durable Object per share, stores the file record, the link status and the one-download claim. KV still serves records from before `ShareDO`, and all records when the `SHARE_DO` binding is missing (`src/lib/share_store.ts`). The worker never sees a key, filename or plaintext.
 - Routes are in `src/index.ts`:
   - `POST /api/v3/uploads` (rate limit `RL_INIT`, tier check), `PUT /api/v3/uploads/:id/parts/:n`, `POST /api/v3/uploads/:id/complete` (both `Authorization: Bearer <uploadToken>`), `DELETE /api/v3/uploads/:id` (rate limit `RL_READ`, `Bearer <ownerSecret>`), `GET /api/v3/uploads/:id` (same token) returns `{opened, downloaded}` for the sender.
   - `GET /api/v3/files/:id` (rate limit `RL_READ`), `GET /api/v3/files/:id/payload` (one `Range`) and `POST /api/v3/files/:id/received` (the client saved the files). The last two, and the sender's status, count against `RL_PART` under their own key, because one download is up to 8 requests.
   - `POST /api/v3/reports` (rate limit `RL_INIT`) takes an abuse report `{id, reason, details?, contact?, link?}`, stores it in KV as `report:<id>:<ts>-<rand>` for 90 days (never the IP), and returns 202. If `REPORT_WEBHOOK_URL` is set (Discord or Slack), it pings id, reason and country only.
-  - `GET /api/v3/config` returns only `{tiers, chunkSize, partSize, singleUploadMaxBytes, minAppVersion, oneDownload}`; the app keeps its UI copy locally.
+  - `GET`/`DELETE /api/v3/admin/takedown/:id` needs `Bearer <ADMIN_TAKEDOWN_KEY>` and is 404 without that secret. `tool/admin/takedown.sh` uses it.
+  - `GET /api/v3/config` returns only `{tiers, chunkSize, partSize, singleUploadMaxBytes, minAppVersion, oneDownload, v4, v4PartSize, cutThrough, splitKey, oprf}`; the app keeps its UI copy locally.
   - `MIN_APP_VERSION` (optional var, semver) is the forced-update floor. `POST /api/v3/uploads` returns 426 `{error: "update_required", minAppVersion}` for an `X-App-Version` below it. The CLI (`odin-cli/...`) and a missing header are never blocked. The app checks `getConfig()` at boot (`ConfigBooter`) and on a 426, then shows a full-screen `UpdateRequiredPage` (`lib/pages/update/`).
   - `GET /d/:id` serves the browser receive page (`public/receive.{html,css,js}`, static assets with `run_worker_first`). It decrypts in the browser: it streams to disk through `showSaveFilePicker` where that exists, and otherwise uses an in-memory Blob up to 250 MiB.
   - `GET /` serves the front page (`public/home.{html,css,js}`), `GET /terms` the terms of use. All pages share the look in `public/receive.css`. The 3D box behind the front page is `odin-worker/scene/scene.js` (three.js), bundled into `public/scene.js` by `npm run build:scene`: commit the result, deploying does not build it. The page must work without it. The front page also sends files: `public/send.js` zips, encrypts and uploads in the browser with the app's own calls, up to `BROWSER_MAX` (1 GiB) or the free limit if that is lower, always for 1 day. It remembers sent links in `localStorage` until they end. Every file in `public/` must also be in `STATIC_FILES` (`src/handlers/web.ts`).
   - `GET /privacy` serves the privacy policy (`public/privacy.html`) with the receive page's headers; store listings link to it.
   - `GET /.well-known/assetlinks.json` lists `com.odin.odin` with the fingerprints in the `ANDROID_CERT_SHA256` var (comma-separated). Fingerprints are normalized and validated (invalid entries dropped; 404 when none remain).
 - Uploads use R2 multipart with fixed parts of `PART_SIZE` = 8,388,736 bytes (`src/lib/v3.ts`). Tiers (size, allowed `expiryDays`) are in `src/lib/tier.ts`; keep `lib/constants/sharing_policy.dart` in sync.
-- Expiry: KV `expiration` decides access (24h TTL while uploading, `now + expiryDays` once complete). R2 lifecycle rules in `r2-lifecycle.json` delete the bytes; apply them once with `npx wrangler r2 bucket lifecycle set <bucket> --file r2-lifecycle.json`. There is no cron.
+- Expiry: 24 h while uploading, `now + expiryDays` once complete. `ShareDO` checks it on every read, and its alarm deletes the bytes and the record. KV records use KV `expiration`. R2 lifecycle rules in `r2-lifecycle.json` delete what is left; apply them once with `npx wrangler r2 bucket lifecycle set <bucket> --file r2-lifecycle.json`. There is no cron.
 - Free limits: `FREE_MAX_BYTES` (unset: 1 GiB) moves the free limit without an app release, because the app reads `tiers.free.maxBytes` from the config at boot. `FREE_DAILY_BYTES` (unset: 10 GiB) is the free allowance per network per UTC day, counted by the `FreeQuota` Durable Object (`src/lib/quota.ts`) under an HMAC of the address and the day. Past it, init returns 429 `{error: "daily_limit"}` (`OdinFailureReason.dailyLimit`). The `FREE_QUOTA` binding (with its `[[migrations]]` entry) and the `METRICS` binding are optional, so a missing one fails silently: a `wrangler.toml` made before 2.4.0 must copy them from `wrangler.toml.example`, or there is no daily allowance and no totals.
-- Link status and one-download links: `src/lib/share_state.ts`, a Durable Object per upload (`SHARE_STATE` binding, migration `v2`), spec section 8. It holds yes or no for opened and downloaded, never who, when, where or how often: the privacy policy promises that. Without the binding the status is empty, `oneDownload` is false in the config, and `once` uploads are refused, so clients must check the config before they send `once`.
+- Link status and one-download links: in `ShareDO` (`SHARE_DO` binding, migration `v3`), spec section 8. Older links use `src/lib/share_state.ts` (`SHARE_STATE`, migration `v2`), so keep that binding. Both hold yes or no for opened and downloaded, never who, when, where or how often: the privacy policy promises that. Without either binding the status is empty, `oneDownload` is false in the config, and `once` uploads are refused, so clients must check the config before they send `once`.
+- In `ShareDO`, change stored state only inside `serialize()`, and never await R2 in there. Check the generation (`r2Key` or `uploadId`) before you delete anything: a new upload may have taken the id.
 - Totals: `src/lib/metrics.ts` writes anonymous counts to Analytics Engine (`METRICS`); read them with `tool/admin/stats.sh`. Never add an address, file id, customer id or exact size: the privacy policy promises that.
 - `REPORT_WEBHOOK_URL` is optional; treat it as a secret (`npx wrangler secret put REPORT_WEBHOOK_URL`).
 - `REVENUECAT_SECRET_KEY` is optional; without it every upload is free. See "Paid tiers" below.
@@ -66,6 +68,16 @@ Spec: `docs/superpowers/specs/2026-12-15-v3-e2e-transport.md`. It is the source 
 - `packages/odin_core/test/vectors/v3.json` pins the format. The Dart tests and `odin-worker/src/__tests__/v3_vectors.test.ts` both check against it. Change the format only by regenerating the vectors (`ODIN_WRITE_VECTORS=1`) and passing both test suites.
 - The worker stores and serves only ciphertext. Never add a server-side key or decrypt path.
 - Migration status: all spec slices (1 to 6) have landed.
+- On Apple platforms `packages/odin_core/hook/build.dart` builds `odin_apple_crypto.swift` (CryptoKit) into the native library; other platforms use `odin_crypto.c`.
+
+### v4 (receive only)
+
+The app, CLI, website and worker can open v4 shares, but no shipped screen or command makes one: nothing calls `OdinV4Repository.uploadV4Extent`. Apps before this can't open them, so raise `MIN_APP_VERSION` and check the CLI before you turn sending on.
+
+- Raw extents (`packages/odin_core/lib/src/raw_extent.dart`): files one after another with offsets in the manifest, no ZIP, so a receiver can save one file. Parts are separate R2 objects of 32 MiB (`odin-worker/src/lib/v4.ts`), readable while later parts still upload.
+- Routes are under `/api/v4/shares` (`src/handlers/v4.ts`). With the optional `R2_ACCOUNT_ID`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, they hand out presigned R2 URLs (`src/lib/sigv4.ts`).
+- Split-key links are `/d/<ID>#<22 base64url characters>`: a 128-bit key with no Argon2id step and no code to read out. Word codes can use a P-256 OPRF instead (10 tries per share, `src/lib/oprf.ts`). `test/vectors/v4_split_key.json` pins both.
+- `ios/Runner/BackgroundTransferHost.swift` and `lib/services/background_transfer.dart` can hand upload parts to iOS, but no upload uses them yet.
 
 ## Paid tiers (Phase 3, RevenueCat)
 

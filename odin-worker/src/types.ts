@@ -64,6 +64,8 @@ export interface FileRecord {
   expiryDays: number;
   /** The link closes after one download. */
   once?: true;
+  /** Keys are derived via per-share rate-limited P-256 OPRF instead of Argon2id. */
+  oprf?: true;
   createdAt: string;
   expiresAt?: string;
 }

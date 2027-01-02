@@ -21,5 +21,7 @@ export function handleConfig(env: Env): Response {
     v4,
     v4PartSize: V4_PART_SIZE,
     cutThrough: v4,
+    splitKey: true,
+    oprf: v4,
   });
 }

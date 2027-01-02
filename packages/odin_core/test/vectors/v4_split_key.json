@@ -1,0 +1,22 @@
+{
+  "splitKey": {
+    "id": "K7QM3XPA",
+    "secret": "AxQlNkdYaXqLnK2-z-DxAg",
+    "link": "https://odin.prismwalls.com/d/K7QM3XPA#AxQlNkdYaXqLnK2-z-DxAg",
+    "saltHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "manifestKeyHex": "5c43201af363943df3cb0f25fc236d1eb92aca989bb8fd6e3bfb6d7bfb512a94",
+    "payloadKeyHex": "0b4d743f7cefc45cb870ee28176521f02235add6e7b318521e102fccca6f7d39"
+  },
+  "oprf": {
+    "words": "tiger-taco-squad-bunch-latch",
+    "blindScalarHex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "serverScalarHex": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "hashToPointHex": "02ad620ce20811c979fb9277c1e9a5eb61028cd455b22c36c7b84d0591775fe738",
+    "blindedHex": "02df6a4ff29ef5beaedeec7d2513f8014e87e4321ff20a272a4aab28edaa73f4f5",
+    "evaluatedHex": "034b28282c5a8c607af4a1a74a83f70d99a8b2f71de50462c7c4ebca41a0599957",
+    "outputHex": "29cb892cac387933052722761a729b3de29b320b1186a371560dc3dee56b8f55",
+    "saltHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "manifestKeyHex": "2b90860baf28f88ed25dfc8c99fd911707628f621b55e0ae9054c106b0db307c",
+    "payloadKeyHex": "294d76bdbc4ead7ec42c93fba7506f3ab9b54ae65fe3275b1da5f0ca3fa25967"
+  }
+}

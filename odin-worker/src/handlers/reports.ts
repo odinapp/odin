@@ -1,7 +1,7 @@
 import type { Env } from '../types';
 import { rateLimited } from '../lib/ratelimit';
 import { jsonError } from '../lib/response';
-import { getCompleteShareRecord } from '../lib/share_store';
+import { getOpenShareRecord } from '../lib/share_store';
 
 export const REPORT_REASONS = ['illegal', 'csam', 'malware', 'copyright', 'harassment', 'other'] as const;
 const MAX_BODY = 8 * 1024;
@@ -81,7 +81,7 @@ export async function handleReport(req: Request, env: Env, ctx: ExecutionContext
   const link = optString(body.link, 300);
   if (link === undefined) return jsonError(400, 'invalid link');
 
-  const found = await getCompleteShareRecord(env, id);
+  const found = await getOpenShareRecord(env, id);
   if (!found) {
     return jsonError(404, 'not found');
   }

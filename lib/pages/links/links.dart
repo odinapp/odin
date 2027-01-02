@@ -972,61 +972,64 @@ class LinkTicket extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 12),
-              const SizedBox(
-                height: 3,
-                width: double.infinity,
-                child: CustomPaint(painter: _DashPainter()),
-              ),
-              const SizedBox(height: 12),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                child: Column(
-                  children: [
-                    Body(
-                      code.isWords
-                          ? 'or read out these 5 words'
-                          : 'or read out this code',
-                      size: 13,
-                      color: grey,
-                    ),
-                    const SizedBox(height: 10),
-                    if (code.isWords)
-                      Semantics(
-                        label: 'The 5 words: ${code.typed}',
-                        excludeSemantics: true,
-                        child: Wrap(
-                          alignment: WrapAlignment.center,
-                          spacing: 7,
-                          runSpacing: 7,
-                          children: [
-                            for (final (i, w) in code.typed.split(' ').indexed)
-                              WordSticker(w, i),
-                          ],
-                        ),
-                      )
-                    else
-                      Semantics(
-                        label: 'The code: ${code.typed}',
-                        excludeSemantics: true,
-                        child: Text(
-                          code.typed,
-                          textAlign: TextAlign.center,
-                          style: Look.text(
-                            18,
-                            color: Look.ink,
-                            weight: FontWeight.w800,
+              if (!code.isSplitLink) ...[
+                const SizedBox(
+                  height: 3,
+                  width: double.infinity,
+                  child: CustomPaint(painter: _DashPainter()),
+                ),
+                const SizedBox(height: 12),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: Column(
+                    children: [
+                      Body(
+                        code.isWords
+                            ? 'or read out these 5 words'
+                            : 'or read out this code',
+                        size: 13,
+                        color: grey,
+                      ),
+                      const SizedBox(height: 10),
+                      if (code.isWords)
+                        Semantics(
+                          label: 'The 5 words: ${code.typed}',
+                          excludeSemantics: true,
+                          child: Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: 7,
+                            runSpacing: 7,
+                            children: [
+                              for (final (i, w)
+                                  in code.typed.split(' ').indexed)
+                                WordSticker(w, i),
+                            ],
+                          ),
+                        )
+                      else
+                        Semantics(
+                          label: 'The code: ${code.typed}',
+                          excludeSemantics: true,
+                          child: Text(
+                            code.typed,
+                            textAlign: TextAlign.center,
+                            style: Look.text(
+                              18,
+                              color: Look.ink,
+                              weight: FontWeight.w800,
+                            ),
                           ),
                         ),
+                      const SizedBox(height: 11),
+                      Body(
+                        'Type them in the app or at ${base.host}',
+                        size: 12,
+                        color: grey,
                       ),
-                    const SizedBox(height: 11),
-                    Body(
-                      'Type them in the app or at ${base.host}',
-                      size: 12,
-                      color: grey,
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -1121,21 +1124,23 @@ class LinkButtons extends StatelessWidget {
                 ),
               ),
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: BigButton(
-                code.isWords ? 'Copy words' : 'Copy code',
-                kind: ButtonKind.soft,
-                onPressed: () => _copy(
-                  context,
-                  code.typed,
-                  copiedMessage(
-                    code.isWords ? 'Words' : 'Code',
-                    result.expiresAt,
+            if (!code.isSplitLink) ...[
+              const SizedBox(width: 10),
+              Expanded(
+                child: BigButton(
+                  code.isWords ? 'Copy words' : 'Copy code',
+                  kind: ButtonKind.soft,
+                  onPressed: () => _copy(
+                    context,
+                    code.typed,
+                    copiedMessage(
+                      code.isWords ? 'Words' : 'Code',
+                      result.expiresAt,
+                    ),
                   ),
                 ),
               ),
-            ),
+            ],
           ],
         ),
         _Reminder(result.expiresAt),

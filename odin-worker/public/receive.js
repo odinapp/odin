@@ -11,6 +11,7 @@ import {
   ctLen,
   decryptStream,
   deriveKeys,
+  deriveOprfKeys,
   errorCode,
   fetchExtentFile,
   fetchPayload,
@@ -25,6 +26,7 @@ import {
   wordsRoot,
 } from './odin-v3.js';
 import { TransferRate, formatBytes, progressText, sanitizeDisplayText } from './format.js';
+import { oprfBlind, oprfFinalize } from './oprf.js';
 
 /** Largest file the in-memory Blob fallback saves (no showSaveFilePicker and no OPFS). */
 export const BLOB_MAX = 250 * 1024 * 1024;
@@ -132,6 +134,36 @@ export function fromB64url(s) {
     throw new Error('The file metadata is invalid.');
   }
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+function toB64url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function evaluateShareOprf(id, secret) {
+  const { blindScalar, blinded } = await oprfBlind(secret);
+  const body = JSON.stringify({ blinded: toB64url(blinded) });
+  const res = await fetch(`/api/v4/shares/${id}/oprf`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+    cache: 'no-store',
+  });
+  if (res.status === 429) {
+    throw userError(t('This file could not be opened. Ask the sender to send it again.'));
+  }
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  if (!data || typeof data.evaluated !== 'string') {
+    throw userError(t('This file could not be opened. Ask the sender to send it again.'));
+  }
+  return oprfFinalize(secret, blindScalar, fromB64url(data.evaluated));
 }
 
 export function validateFileMeta(info, manifest) {
@@ -690,7 +722,11 @@ async function open(code, raw) {
     if (!info || typeof info !== 'object' || (info.v !== 3 && info.v !== 4)) {
       throw userError(t('This file could not be opened. Ask the sender to send it again.'));
     }
-    const keys = await deriveKeys(code.secret, fromB64url(info.salt));
+    const saltBytes = fromB64url(info.salt);
+    const keys =
+      info.v === 4 && info.oprf === true
+        ? await deriveOprfKeys(await evaluateShareOprf(code.id, code.secret), saltBytes)
+        : await deriveKeys(code.secret, saltBytes);
     const manifest = await openManifest(keys, fromB64url(info.manifest));
     validateFileMeta(info, manifest);
     const v4ExtentMulti =

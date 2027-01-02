@@ -35,15 +35,17 @@ export async function getShareRecord(env: Env, id: string): Promise<{ record: Fi
 }
 
 /**
- * Reads a completed, non-expired share record from ShareDO (preferred) or KV_METADATA.
+ * A share record that readers can open now: complete and not expired, or a v4 share that is open while it
+ * still uploads (ShareDO only hands out an uploading record that has not timed out).
  */
-export async function getCompleteShareRecord(
+export async function getOpenShareRecord(
   env: Env,
   id: string,
 ): Promise<{ record: FileRecord; source: 'do' | 'kv' } | null> {
   const found = await getShareRecord(env, id);
   if (!found) return null;
-  const { record } = found;
+  const { record, source } = found;
+  if (source === 'do' && record.v === 4 && record.status === 'uploading' && record.manifest) return found;
   if (record.status !== 'complete' || !(Date.parse(record.expiresAt ?? '') > Date.now())) return null;
   return found;
 }

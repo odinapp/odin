@@ -1,7 +1,7 @@
-// Odin v3 codec. Plain ES module, WebCrypto only, no build step.
+// Odin v3/v4 codec. Plain ES module, WebCrypto only, no build step.
 // Mirrors packages/odin_core/lib/src/odin_v3.dart and share_code.dart.
-// Words codes also need Argon2id: /argon2.js (hash-wasm 4.12.0, MIT) sets
-// globalThis.hashwasm; load it before using a words code.
+// Legacy 5-word codes derive Argon2id inside /argon2-worker.js (which loads
+// /argon2.js under its own worker CSP).
 
 import { WORDS } from './words.js';
 
@@ -134,7 +134,33 @@ function canonicalWords(input) {
   return tokens.map(word).join('-');
 }
 
-export const isWordsSecret = (secret) => secret.includes('-');
+const SPLIT_LINK_SECRET = /^[A-Za-z0-9_-]{21}[AQgw]$/;
+
+export const isWordsSecret = (secret) => {
+  const parts = secret.split('-');
+  return parts.length === WORD_COUNT && parts.every((w) => /^[a-z]+$/.test(w));
+};
+
+export const isV4SplitSecret = (secret) =>
+  typeof secret === 'string' && SPLIT_LINK_SECRET.test(secret) && !isWordsSecret(secret);
+
+/** Generates a 128-bit random URL-safe base64 link secret (22 chars, 0 ms KDF). */
+export function newSplitLinkSecret() {
+  const bytes = new Uint8Array(16);
+  for (;;) {
+    crypto.getRandomValues(bytes);
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    const s = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (isV4SplitSecret(s)) return s;
+  }
+}
+
+function decodeSplitSecret(secret) {
+  const padded = secret.replace(/-/g, '+').replace(/_/g, '/') + '==';
+  const bin = atob(padded);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
 
 /**
  * Accepts a share link or a typed code, without the slow key step. Returns
@@ -148,9 +174,20 @@ export function parseShareCode(input) {
     if (hash < 0) throw codeError('That link is missing its secret.');
     const id = rest.slice(0, hash).split(/[/?]/)[0];
     // A link pasted from a chat often has more text after it.
-    const fragment = rest.slice(hash + 1).split(/\s/)[0];
-    if (id === '') return { id: null, secret: canonicalWords(fragment) };
-    return fromSymbols(normalize(id), normalize(fragment));
+    const word = rest.slice(hash + 1).split(/\s/)[0];
+    if (id === '') return { id: null, secret: canonicalWords(word) };
+    // ...and often ends a sentence: "…#7XK2QF9MPR4TW8ZDH3NV." No secret ends in one of these.
+    const fragment = word.replace(/[.,;:!?)\]}>'"]+$/, '');
+    const normId = normalize(id);
+    if (normId.length === 8 && isV4SplitSecret(fragment)) {
+      return { id: normId, secret: fragment };
+    }
+    // Reject malformed base64url split fragments (e.g. bad trailing bits, `=`, `_`,
+    // or hyphen-bearing 22-char strings) instead of normalizing them into a v3 secret.
+    if (!/^(?:[0-9A-Za-z]{20}|[0-9A-Za-z]{4}(?:-[0-9A-Za-z]{4}){4})$/.test(fragment)) {
+      throw codeError('That link is not valid.');
+    }
+    return fromSymbols(normId, normalize(fragment));
   }
   // v3 codes almost always have a digit; words only have the numbers of a list.
   if (codeWordsIn(input) || !hasCodeDigits(input)) {
@@ -191,24 +228,9 @@ const ARGON2_WORKER_IDLE_MS = 10_000;
 const roots = new Map();
 let argon2Worker = null;
 let argon2WorkerCtor = null;
-let argon2WorkerBroken = false;
 let argon2Seq = 0;
 let argon2IdleTimer = null;
 const argon2Pending = new Map();
-
-function argon2MainThread(words) {
-  const argon2id = globalThis.hashwasm?.argon2id;
-  if (!argon2id) return Promise.reject(new Error('This browser could not load the decrypter. Reload the page.'));
-  return argon2id({
-    password: words,
-    salt: ARGON2_SALT,
-    parallelism: 1,
-    iterations: 3,
-    memorySize: 64 * 1024,
-    hashLength: 32,
-    outputType: 'binary',
-  });
-}
 
 function scheduleArgon2Shutdown() {
   if (argon2IdleTimer !== null) clearTimeout(argon2IdleTimer);
@@ -223,10 +245,23 @@ function scheduleArgon2Shutdown() {
 }
 
 function computeWordsRoot(words) {
-  if (typeof Worker !== 'function') return argon2MainThread(words);
+  if (typeof Worker !== 'function') {
+    const argon2id = globalThis.hashwasm?.argon2id;
+    if (!argon2id) {
+      return Promise.reject(new Error('This browser could not load the decrypter. Reload the page.'));
+    }
+    return argon2id({
+      password: words,
+      salt: ARGON2_SALT,
+      parallelism: 1,
+      iterations: 3,
+      memorySize: 64 * 1024,
+      hashLength: 32,
+      outputType: 'binary',
+    });
+  }
   if (argon2WorkerCtor !== Worker) {
     argon2WorkerCtor = Worker;
-    argon2WorkerBroken = false;
     if (argon2IdleTimer !== null) {
       clearTimeout(argon2IdleTimer);
       argon2IdleTimer = null;
@@ -236,7 +271,6 @@ function computeWordsRoot(words) {
       argon2Worker = null;
     }
   }
-  if (argon2WorkerBroken) return argon2MainThread(words);
   if (!argon2Worker) {
     try {
       const w = new Worker('/argon2-worker.js');
@@ -250,19 +284,17 @@ function computeWordsRoot(words) {
       };
       w.onerror = (e) => {
         e?.preventDefault?.();
-        argon2WorkerBroken = true;
         if (argon2Worker === w) argon2Worker = null;
         w.terminate();
         const inflight = [...argon2Pending.values()];
         argon2Pending.clear();
         for (const entry of inflight) {
-          argon2MainThread(entry.words).then(entry.resolve, entry.reject);
+          entry.reject(new Error('This browser could not load the decrypter. Try again.'));
         }
       };
       argon2Worker = w;
     } catch {
-      argon2WorkerBroken = true;
-      return argon2MainThread(words);
+      return Promise.reject(new Error('This browser could not load the decrypter. Try again.'));
     }
   }
   if (argon2IdleTimer !== null) {
@@ -319,8 +351,14 @@ export async function wordsId(words) {
 /** HKDF-SHA256 -> non-extractable AES-256-GCM keys {manifest, payload}. */
 export async function deriveKeys(secret, salt) {
   if (salt.length !== 16) throw new RangeError('salt must be 16 bytes');
-  const raw = isWordsSecret(secret) ? await wordsRoot(secret) : new TextEncoder().encode(secret);
+  const split = isV4SplitSecret(secret);
+  const raw = split
+    ? decodeSplitSecret(secret)
+    : isWordsSecret(secret)
+      ? await wordsRoot(secret)
+      : new TextEncoder().encode(secret);
   const ikm = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveKey']);
+  const prefix = split ? 'odin/v4' : 'odin/v3';
   const derive = (info) =>
     crypto.subtle.deriveKey(
       { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode(info) },
@@ -329,7 +367,23 @@ export async function deriveKeys(secret, salt) {
       false,
       ['encrypt', 'decrypt'],
     );
-  return { manifest: await derive('odin/v3/manifest'), payload: await derive('odin/v3/payload') };
+  return { manifest: await derive(`${prefix}/manifest`), payload: await derive(`${prefix}/payload`) };
+}
+
+/** Derives AES-256-GCM keys from a 32-byte P-256 OPRF output (0 MiB RAM, ~2 ms). */
+export async function deriveOprfKeys(oprfOutput, salt) {
+  if (salt.length !== 16) throw new RangeError('salt must be 16 bytes');
+  if (oprfOutput.byteLength !== 32) throw new RangeError('oprfOutput must be 32 bytes');
+  const ikm = await crypto.subtle.importKey('raw', oprfOutput, 'HKDF', false, ['deriveKey']);
+  const derive = (info) =>
+    crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode(info) },
+      ikm,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+  return { manifest: await derive('odin/v4/oprf/manifest'), payload: await derive('odin/v4/oprf/payload') };
 }
 
 // ---- Chunks --------------------------------------------------------------

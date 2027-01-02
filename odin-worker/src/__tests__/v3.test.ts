@@ -107,14 +107,18 @@ describe('GET /api/v3/config', () => {
       'cutThrough',
       'minAppVersion',
       'oneDownload',
+      'oprf',
       'partSize',
       'singleUploadMaxBytes',
+      'splitKey',
       'tiers',
       'v4',
       'v4PartSize',
     ]);
     expect(body.v4).toBe(true);
     expect(body.cutThrough).toBe(true);
+    expect(body.splitKey).toBe(true);
+    expect(body.oprf).toBe(true);
     expect(body.tiers.free).toEqual({ maxBytes: 1024 ** 3, expiryDays: [1] });
     expect(body.chunkSize).toBe(1048576);
     expect(body.partSize).toBe(PART_SIZE);

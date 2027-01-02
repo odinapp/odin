@@ -421,10 +421,10 @@ write_default_toml
 clear_mock
 export MOCK_GET_MAP='{"K7QM3XPA":"Value not found\n"}'
 run_cmd "$TAKEDOWN" "K7QM3XPA" --confirm
-[ "$RC" -eq 0 ] || fail "takedown.sh missing key exited $RC: $(cat "$ERR")"
-grep -q "no KV record for K7QM3XPA (already expired or taken down). Nothing to delete." "$OUT" || fail "unexpected missing key output: $(cat "$OUT")"
+[ "$RC" -ne 0 ] || fail "takedown.sh said success for a link that may still be live"
+grep -q "ODIN_ADMIN_TAKEDOWN_KEY" "$ERR" || fail "unexpected missing key output: $(cat "$ERR")"
 assert_log '[["--no-install","wrangler","kv","key","get","K7QM3XPA","--binding","KV_METADATA","--text","--remote"]]'
-pass "takedown.sh exits 0 cleanly on Value not found with zero deletes"
+pass "takedown.sh fails on Value not found without the admin key, with zero deletes"
 
 clear_mock
 export MOCK_GET_EXIT=1
@@ -463,7 +463,8 @@ if (process.env.MOCK_CURL_LOG) {
 }
 const oIdx = args.indexOf("-o");
 if (oIdx >= 0 && args[oIdx + 1]) fs.writeFileSync(args[oIdx + 1], '{"deleted":true}');
-process.stdout.write("200");
+const authed = args.some(a => a.startsWith("Authorization:"));
+process.stdout.write((authed ? process.env.MOCK_CURL_CODE : process.env.MOCK_CURL_PROBE) || "200");
 EOF
 chmod +x "$T/bin/curl"
 export MOCK_CURL_LOG="$T/curl.log"
@@ -474,5 +475,15 @@ ODIN_ADMIN_TAKEDOWN_KEY="test-key" ODIN_API_URL="https://odin.prismwalls.com" \
 grep -q "http://127.0.0.1:8787/api/v3/admin/takedown/K7QM3XPA" "$MOCK_CURL_LOG" || fail "expected loopback URL, got: $(cat "$MOCK_CURL_LOG")"
 ! grep -q "https://odin.prismwalls.com" "$MOCK_CURL_LOG" || fail "--local leaked remote ODIN_API_URL: $(cat "$MOCK_CURL_LOG")"
 pass "takedown.sh --local ignores ODIN_API_URL and never hits remote host"
+
+MOCK_CURL_CODE=404 MOCK_CURL_PROBE=403 ODIN_ADMIN_TAKEDOWN_KEY="test-key" run_cmd "$TAKEDOWN" "K7QM3XPA" --confirm
+[ "$RC" -eq 0 ] || fail "takedown.sh failed for a link that is gone: $(cat "$ERR")"
+grep -q "Nothing to delete" "$OUT" || fail "unexpected output for a link that is gone: $(cat "$OUT")"
+pass "takedown.sh exits 0 when the worker says the link is gone"
+
+MOCK_CURL_CODE=404 MOCK_CURL_PROBE=404 ODIN_ADMIN_TAKEDOWN_KEY="test-key" run_cmd "$TAKEDOWN" "K7QM3XPA" --confirm
+[ "$RC" -ne 0 ] || fail "takedown.sh said success while the worker has takedowns off"
+grep -q "no ADMIN_TAKEDOWN_KEY secret" "$ERR" || fail "unexpected output with takedowns off: $(cat "$ERR")"
+pass "takedown.sh fails when the worker has no ADMIN_TAKEDOWN_KEY"
 
 echo "ALL $pass_count CHECKS PASSED"

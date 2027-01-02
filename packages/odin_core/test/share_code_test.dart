@@ -78,6 +78,20 @@ void main() {
     expect(await ShareCode.parse(link.toString()), code);
   });
 
+  test('a link that ends a sentence still reads', () {
+    const split = 'AAAAAAAAAAAAAAAAAAAAAA';
+    for (final tail in ['.', ',', ')', '!', '?).']) {
+      final v3 = ShareCode.check(
+        'see https://odin.prismwalls.com/d/K7QM3XPA#7XK2QF9MPR4TW8ZDH3NV$tail',
+      );
+      expect((v3.id, v3.secret), ('K7QM3XPA', '7XK2QF9MPR4TW8ZDH3NV'));
+      final v4 = ShareCode.check(
+        '(https://odin.prismwalls.com/d/K7QM3XPA#$split$tail',
+      );
+      expect((v4.id, v4.secret), ('K7QM3XPA', split));
+    }
+  });
+
   test('typing slips are forgiven', () async {
     expect(await ShareCode.parse(' k7qm3xpa 7xk2 qf9m pr4t w8zd h3nv '), code);
     expect(

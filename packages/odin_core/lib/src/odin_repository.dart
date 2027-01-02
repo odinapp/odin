@@ -16,6 +16,7 @@ import 'http_transport.dart';
 import 'models/file_info.dart';
 import 'models/upload_job.dart';
 import 'odin_v3.dart';
+import 'oprf.dart';
 import 'raw_extent.dart';
 import 'responses.dart';
 import 'result.dart';
@@ -147,6 +148,8 @@ abstract interface class OdinV4Repository {
     List<String> inputPaths, {
     int expiryDays = 1,
     bool once = false,
+    bool splitKey = true,
+    bool oprf = false,
     String? from,
     String? note,
     String? customerId,
@@ -1722,7 +1725,7 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
       final salt = base64Url.decode(
         base64Url.normalize(body['salt'] as String),
       );
-      keys = await V3Keys.derive(code.secret, salt);
+      final useOprf = version == 4 && body['oprf'] == true;
       sealedManifest = base64Url.decode(
         base64Url.normalize(body['manifest'] as String),
       );
@@ -1741,6 +1744,32 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
             ),
           );
         }
+      }
+      if (useOprf) {
+        final (:blindScalar, :blinded) = oprfBlind(code.secret);
+        final OdinHttpResponse oprfResp;
+        try {
+          oprfResp = await _transport.send(
+            method: 'POST',
+            path: OdinEndPoint.v4Oprf(code.id),
+            jsonBody: {'blinded': base64Url.encode(blinded).replaceAll('=', '')},
+            timeout: _stallTimeout,
+            cancelToken: cancelToken,
+          );
+        } on Object catch (e) {
+          return Failure(_failureFrom(e, cancelToken));
+        }
+        if (oprfResp.statusCode != 200) {
+          return Failure(_transportFailure(oprfResp));
+        }
+        final oprfBody = _transportMap(oprfResp);
+        final evaluated = base64Url.decode(
+          base64Url.normalize(oprfBody['evaluated'] as String),
+        );
+        final oprfOut = oprfFinalize(code.secret, blindScalar, evaluated);
+        keys = await V3Keys.deriveFromOprf(oprfOut, salt);
+      } else {
+        keys = await V3Keys.derive(code.secret, salt);
       }
     } on Object {
       return const Failure(
@@ -3145,6 +3174,8 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
               ? body['v4PartSize'] as int
               : null,
           cutThrough: body['cutThrough'] == true,
+          splitKey: body['splitKey'] == true,
+          oprf: body['oprf'] == true,
         ),
       );
     } on Object catch (e) {
@@ -3595,6 +3626,8 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
     List<String> inputPaths, {
     int expiryDays = 1,
     bool once = false,
+    bool splitKey = true,
+    bool oprf = false,
     String? from,
     String? note,
     String? customerId,
@@ -3604,13 +3637,20 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
   }) async {
     try {
       final layout = await RawExtentLayout.prepare(inputPaths);
-      final words = ShareCode.newWords();
-      final wordsId = await ShareCode.wordsIdFor(words);
       final rng = Random.secure();
+      final String secret;
+      final String? wantedId;
+      final useOprf = !splitKey && oprf;
+      if (splitKey) {
+        secret = ShareCode.randomV4Link().secret;
+        wantedId = null;
+      } else {
+        secret = ShareCode.newWords();
+        wantedId = await ShareCode.wordsIdFor(secret);
+      }
       final salt = Uint8List.fromList(
         List.generate(16, (_) => rng.nextInt(256)),
       );
-      final keys = await V3Keys.derive(words, salt);
 
       final manifestObj = <String, Object?>{
         'v': 4,
@@ -3631,25 +3671,75 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
           ),
         );
       }
-      final sealedManifest = await sealManifest(keys, manifestObj);
-      final initResp = await _transport.send(
-        method: 'POST',
-        path: OdinEndPoint.v4Shares,
-        headers: {'X-Odin-Customer': ?customerId},
-        jsonBody: {
-          'id': wordsId,
-          'ctSize': layout.ctSize,
-          'expiryDays': expiryDays,
-          'salt': base64Url.encode(salt).replaceAll('=', ''),
-          'manifest': base64Url.encode(sealedManifest).replaceAll('=', ''),
-          'layout': 'extent',
-          if (once) 'once': true,
-        },
-        timeout: _stallTimeout,
-        cancelToken: cancelToken,
-      );
-      if (initResp.statusCode != 200) {
-        return Failure(_transportFailure(initResp));
+
+      final V3Keys keys;
+      final OdinHttpResponse initResp;
+      if (useOprf) {
+        final (:blindScalar, :blinded) = oprfBlind(secret);
+        initResp = await _transport.send(
+          method: 'POST',
+          path: OdinEndPoint.v4Shares,
+          headers: {'X-Odin-Customer': ?customerId},
+          jsonBody: {
+            'id': ?wantedId,
+            'ctSize': layout.ctSize,
+            'expiryDays': expiryDays,
+            'salt': base64Url.encode(salt).replaceAll('=', ''),
+            'layout': 'extent',
+            'oprf': true,
+            'blinded': base64Url.encode(blinded).replaceAll('=', ''),
+            if (once) 'once': true,
+          },
+          timeout: _stallTimeout,
+          cancelToken: cancelToken,
+        );
+        if (initResp.statusCode != 200) {
+          return Failure(_transportFailure(initResp));
+        }
+        final initBody = _transportMap(initResp);
+        final id = initBody['id'] as String;
+        final uploadToken = initBody['uploadToken'] as String;
+        final oprfEvaluated = base64Url.decode(
+          base64Url.normalize(initBody['oprfEvaluated'] as String),
+        );
+        final oprfOut = oprfFinalize(secret, blindScalar, oprfEvaluated);
+        keys = await V3Keys.deriveFromOprf(oprfOut, salt);
+        final sealedManifest = await sealManifest(keys, manifestObj);
+        final manifestResp = await _transport.send(
+          method: 'PUT',
+          path: OdinEndPoint.v4Manifest(id),
+          headers: {HttpHeaders.authorizationHeader: 'Bearer $uploadToken'},
+          jsonBody: {
+            'manifest': base64Url.encode(sealedManifest).replaceAll('=', ''),
+          },
+          timeout: _stallTimeout,
+          cancelToken: cancelToken,
+        );
+        if (manifestResp.statusCode != 204) {
+          return Failure(_transportFailure(manifestResp));
+        }
+      } else {
+        keys = await V3Keys.derive(secret, salt);
+        final sealedManifest = await sealManifest(keys, manifestObj);
+        initResp = await _transport.send(
+          method: 'POST',
+          path: OdinEndPoint.v4Shares,
+          headers: {'X-Odin-Customer': ?customerId},
+          jsonBody: {
+            'id': ?wantedId,
+            'ctSize': layout.ctSize,
+            'expiryDays': expiryDays,
+            'salt': base64Url.encode(salt).replaceAll('=', ''),
+            'manifest': base64Url.encode(sealedManifest).replaceAll('=', ''),
+            'layout': 'extent',
+            if (once) 'once': true,
+          },
+          timeout: _stallTimeout,
+          cancelToken: cancelToken,
+        );
+        if (initResp.statusCode != 200) {
+          return Failure(_transportFailure(initResp));
+        }
       }
       final initBody = _transportMap(initResp);
       final id = initBody['id'] as String;
@@ -3661,7 +3751,7 @@ class OdinRepositoryImpl implements OdinRepository, OdinV4Repository {
           ? (initBody['presignedPutUrls'] as List).cast<String>()
           : null;
 
-      final shareCode = ShareCode(id, words);
+      final shareCode = ShareCode(id, secret);
       // Cut-through: share link is valid and openable immediately before part 0 finishes!
       onLinkReady?.call(shareCode);
 

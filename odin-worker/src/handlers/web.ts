@@ -2,7 +2,7 @@ import type { Env } from '../types';
 import { jsonError } from '../lib/response';
 
 export const PAGE_CSP =
-  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src data:; " +
+  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src data:; " +
   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /** The front page sends files, like the receive page opens them. It also shows its own icon. */
@@ -15,6 +15,7 @@ export const STATIC_FILES = new Set([
   '/format.js',
   '/receive.css',
   '/odin-v3.js',
+  '/oprf.js',
   '/words.js',
   '/argon2.js',
   '/argon2-worker.js',
